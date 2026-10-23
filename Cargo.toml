@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/aos-core"]
+members = ["crates/aos-core", "crates/aos-native"]
 resolver = "3"
 
 [workspace.package]

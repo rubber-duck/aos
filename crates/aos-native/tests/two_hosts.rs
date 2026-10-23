@@ -1,0 +1,383 @@
+//! Real process/transport acceptance tests. No in-process stand-ins for the actors.
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use smol::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdout, Command, Stdio},
+};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+struct Fixture {
+    directory: Option<tempfile::TempDir>,
+    root: PathBuf,
+    output: PathBuf,
+    binary: Vec<u8>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("source");
+        let output = directory.path().join("output");
+        fs::create_dir(&root).unwrap();
+        let binary: Vec<u8> = (0..100_003)
+            .map(|i| ((i * 73 + i / 251) % 256) as u8)
+            .collect();
+        fs::write(root.join("binary.bin"), &binary).unwrap();
+        fs::write(root.join("empty.bin"), []).unwrap();
+        fs::write(
+            directory.path().join("outside.txt"),
+            b"outside content must not escape",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                directory.path().join("outside.txt"),
+                root.join("escape.bin"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(root.join("binary.bin"), root.join("inside-link.bin"))
+                .unwrap();
+        }
+        Self {
+            directory: Some(directory),
+            root,
+            output,
+            binary,
+        }
+    }
+    fn path(&self) -> &Path {
+        self.directory.as_ref().unwrap().path()
+    }
+    fn report(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.output.join("report.json")).unwrap()).unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let path = self.directory.take().unwrap().keep();
+            eprintln!("Failed scenario evidence retained at {}", path.display());
+        }
+    }
+}
+
+struct Participant {
+    child: Child,
+    lines: smol::io::Lines<BufReader<ChildStdout>>,
+    log: File,
+}
+impl Participant {
+    fn launch(fixture: &Fixture, role: &str, args: &[&str]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aos-native"));
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(
+                File::create(fixture.path().join(format!("{role}.stderr.log"))).unwrap(),
+            ))
+            .kill_on_drop(true);
+        let mut child = command.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        Self {
+            child,
+            lines: BufReader::new(stdout).lines(),
+            log: File::create(fixture.path().join(format!("{role}.stdout.log"))).unwrap(),
+        }
+    }
+    async fn event(&mut self, name: &str) -> Value {
+        let timeout = async {
+            smol::Timer::after(Duration::from_secs(25)).await;
+            panic!("timed out waiting for {name}");
+        };
+        let read = async {
+            while let Some(line) = self.lines.next().await {
+                let line = line.unwrap();
+                writeln!(self.log, "{line}").unwrap();
+                if let Ok(event) = serde_json::from_str::<Value>(&line)
+                    && event["event"] == name
+                {
+                    return event;
+                }
+            }
+            panic!("participant exited before {name}; inspect retained logs");
+        };
+        smol::future::race(read, timeout).await
+    }
+    async fn success(&mut self) {
+        let status = smol::future::race(async { self.child.status().await.unwrap() }, async {
+            smol::Timer::after(Duration::from_secs(5)).await;
+            panic!("participant did not exit after completion");
+        })
+        .await;
+        assert!(status.success(), "participant failed: {status}");
+    }
+    async fn stop(&mut self) {
+        let _ = self.child.kill();
+        self.child.status().await.unwrap();
+    }
+}
+
+#[test]
+fn filesystem_reader_observer_across_two_real_hosts() {
+    smol::block_on(async {
+        let fixture = Fixture::new();
+        let mut source = Participant::launch(
+            &fixture,
+            "source",
+            &["source", "--root", fixture.root.to_str().unwrap()],
+        );
+        let ready = source.event("ready").await;
+        let mut client = Participant::launch(
+            &fixture,
+            "client",
+            &[
+                "client",
+                "--connect",
+                ready["endpoint"].as_str().unwrap(),
+                "--output",
+                fixture.output.to_str().unwrap(),
+                "--scenario",
+                "checks",
+            ],
+        );
+        assert_ne!(source.child.id(), client.child.id());
+        let subscribed = client.event("observation-ready").await;
+        assert_eq!(subscribed["initialSnapshot"], false);
+        client.event("complete").await;
+        client.success().await;
+        source.stop().await;
+        assert_eq!(
+            fs::read(fixture.output.join("binary.bin")).unwrap(),
+            fixture.binary
+        );
+        assert_eq!(
+            fs::read(fixture.output.join("empty.bin")).unwrap(),
+            Vec::<u8>::new()
+        );
+        let console = fs::read_to_string(fixture.path().join("client.stdout.log")).unwrap();
+        assert!(console.contains("OBSERVE state-changed:"));
+        assert!(console.contains("requester=/client/reader"));
+        let report = fixture.report();
+        assert_eq!(report["subscriptionReady"], true);
+        assert_eq!(report["cleanup"], true);
+        assert_eq!(report["outbox"]["observers"], 0);
+        assert_eq!(report["filesystem"]["feedActive"], false);
+        assert_eq!(report["reader"]["completed"], 2);
+        assert_eq!(report["filesystem"]["sourcesFinished"], 2);
+        assert_eq!(report["filesystem"]["sourcesFailed"], 1);
+        assert_eq!(report["failures"].as_array().unwrap().len(), 14);
+        let events = report["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["message"]["type"] == "state-changed")
+        );
+        for phase in [
+            "list.requested",
+            "list.completed",
+            "stream.requested",
+            "stream.available",
+            "stream.opened",
+            "stream.source-finished",
+        ] {
+            let matching: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    e["message"]["payload"]["phase"] == phase
+                        && e["message"]["payload"]["requester"]["address"] == "/client/reader"
+                })
+                .collect();
+            assert_eq!(matching.len(), 2, "phase {phase}");
+            for event in matching {
+                assert_eq!(event["from"]["address"], "/source/filesystem");
+                assert_eq!(event["causation"], event["message"]["payload"]["request"]);
+                assert_ne!(event["from"]["id"], event["from"]["address"]);
+                assert!(
+                    event["correlation"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("client-")
+                );
+            }
+        }
+        let descriptions = report["descriptions"].as_object().unwrap();
+        assert_eq!(descriptions.len(), 14);
+        for description in descriptions.values() {
+            assert!(jsonschema::is_valid(
+                &aos_core::schema::description_schema(),
+                description
+            ));
+            for kind in ["get-state", "health", "subscribe", "unsubscribe"] {
+                assert!(
+                    description["messages"][kind]["directions"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("incoming"))
+                );
+            }
+            assert!(description["messages"].get("ping").is_none());
+        }
+    });
+}
+
+#[test]
+fn producer_death_is_failure_after_an_observed_binary_chunk() {
+    smol::block_on(async {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.root.join("interrupt.bin"),
+            vec![0x91; 3 * 32 * 1024],
+        )
+        .unwrap();
+        let mut source = Participant::launch(
+            &fixture,
+            "source",
+            &["source", "--root", fixture.root.to_str().unwrap()],
+        );
+        let ready = source.event("ready").await;
+        let mut client = Participant::launch(
+            &fixture,
+            "client",
+            &[
+                "client",
+                "--connect",
+                ready["endpoint"].as_str().unwrap(),
+                "--output",
+                fixture.output.to_str().unwrap(),
+                "--scenario",
+                "interrupt",
+            ],
+        );
+        client.event("observation-ready").await;
+        let first = client.event("first-chunk").await;
+        assert!(first["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(first["readerState"]["phase"], "reading");
+        source.stop().await;
+        let mut input = client.child.stdin.take().unwrap();
+        input.write_all(b"continue\n").await.unwrap();
+        input.flush().await.unwrap();
+        drop(input);
+        client.event("complete").await;
+        client.success().await;
+        let report = fixture.report();
+        assert_eq!(report["reader"]["phase"], "failed");
+        assert_eq!(report["reader"]["completed"], 0);
+        assert_eq!(report["reader"]["bytes"], first["bytes"]);
+        assert!(!fixture.output.join("interrupt.bin").exists());
+        assert_eq!(report["error"]["code"], "read-failed");
+        assert!(
+            report["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("interrupted")
+        );
+    });
+}
+
+#[test]
+fn generic_description_schema_rejects_ambiguous_directions() {
+    let schema = aos_core::schema::description_schema();
+    let mut description =
+        aos_core::schema::description("example", "Example actor", Default::default());
+    description["messages"]["state"]["directions"] = json!(["incoming", "outgoing"]);
+    assert!(jsonschema::is_valid(&schema, &description));
+    for invalid in [json!([]), json!(["incoming", "incoming"]), json!(["event"])] {
+        description["messages"]["state"]["directions"] = invalid;
+        assert!(!jsonschema::is_valid(&schema, &description));
+    }
+    description["messages"]["state"]["directions"] = json!(["outgoing"]);
+    description.as_object_mut().unwrap().remove("actorType");
+    assert!(!jsonschema::is_valid(&schema, &description));
+}
+
+#[test]
+fn colliding_hosts_use_aliases_for_globs_registry_and_binary_streams() {
+    smol::block_on(async {
+        let fixture = Fixture::new();
+        let mut source = Participant::launch(
+            &fixture,
+            "source",
+            &[
+                "source",
+                "--root",
+                fixture.root.to_str().unwrap(),
+                "--host",
+                "/shared",
+                "--routing",
+            ],
+        );
+        let ready = source.event("ready").await;
+        let mut client = Participant::launch(
+            &fixture,
+            "client",
+            &[
+                "client",
+                "--connect",
+                ready["endpoint"].as_str().unwrap(),
+                "--output",
+                fixture.output.to_str().unwrap(),
+                "--scenario",
+                "routing",
+                "--host",
+                "/shared",
+                "--peer-alias",
+                "/worker",
+            ],
+        );
+        assert_ne!(source.child.id(), client.child.id());
+        client.event("observation-ready").await;
+        client.event("complete").await;
+        client.success().await;
+        source.stop().await;
+        assert_eq!(
+            fs::read(fixture.output.join("binary.bin")).unwrap(),
+            fixture.binary
+        );
+        assert!(
+            fs::read(fixture.output.join("empty.bin"))
+                .unwrap()
+                .is_empty()
+        );
+        let report = fixture.report();
+        let routing = &report["routing"];
+        assert_eq!(routing["nativeHost"], "/shared");
+        assert_eq!(routing["remoteNativeHost"], "/shared");
+        assert_eq!(routing["alias"], "/worker");
+        assert_eq!(routing["reverseAlias"], "/shared-2");
+        for field in [
+            "busyLookupCompleted",
+            "opaquePayloadPreserved",
+            "wildcardsVerified",
+            "requiredDescriptionVerified",
+        ] {
+            assert_eq!(routing[field], true, "{field}");
+        }
+        let records = routing["remoteAfter"].as_array().unwrap();
+        assert!(
+            records
+                .iter()
+                .all(|r| r["address"].as_str().unwrap().starts_with("/worker/"))
+        );
+        assert!(records.iter().any(|r| r["address"] == "/worker/jobs/d"));
+        assert!(!records.iter().any(|r| r["address"] == "/worker/jobs/b"));
+        let activity = report["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["message"]["payload"]["phase"] == "stream.source-finished")
+            .unwrap();
+        assert_eq!(activity["from"]["address"], "/worker/filesystem");
+        assert_eq!(
+            activity["message"]["payload"]["requester"]["address"],
+            "/shared/reader"
+        );
+        assert_eq!(report["cleanup"], true);
+    });
+}

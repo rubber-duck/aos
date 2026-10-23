@@ -1,0 +1,42 @@
+# Runtime platforms and protocol direction
+
+Platform decision: October 15, 2026. JSON message decision: October 23, 2026. Tracks `aos-qui.1`.
+
+## Selected direction
+
+The host and routing layer will be Rust, with shared logic targeting native execution and browser WebAssembly. The user selected the smol async direction. Use smol for the native adapter; the browser executor and I/O integration still need a reviewed implementation choice and real browser tests. The earlier TypeScript/Node host recommendation was rejected. Actor SDK languages and inspector UI technology remain open.
+
+Define the actor messaging protocol from a language-independent specification using JSON messages. The user selected JSON to keep the protocol simple. Messages reference named binary streams transferred through separate channels, including finite files; binary content is not embedded in routine control messages. This applies to actor communication within a host and between hosts.
+
+## Portability evidence
+
+A scratch compile check on Rust 1.98.1 with an unconditional smol 2.0.2 dependency failed for `wasm32-unknown-unknown` in its errno dependency, which rejects that OS target. The smol facade includes native filesystem, process, networking, and OS I/O dependencies. Portable Rust futures do not imply portable OS services.
+
+A second scratch library passed `cargo check` for native Linux and `wasm32-unknown-unknown`. Native code used `smol::LocalExecutor` and `smol::block_on`; browser code used `async_executor::LocalExecutor` driven by `wasm_bindgen_futures::spawn_local`, plus `web_sys::WebSocket` bindings. This establishes compile feasibility for the split, not browser runtime correctness, transport interoperability, or performance.
+
+Keep OS I/O, timers, process spawning, storage, and executor integration at platform boundaries. Browser adapters must yield to the browser event loop and accommodate local, non-Send futures. Native adapters can impose Send bounds where they actually cross threads. Do not use blocking native executor entry points on the browser event loop. Browser hosts initiate WebSocket connections to native listeners or relays.
+
+## JSON protocol direction
+
+Use JSON for the routing/control envelope and actor messages. JSON Schema can describe message structure. The first slice specifies envelope fields, message declarations and description schemas in the [portable protocol reference](../../crates/aos-core/README.md); broader protocol evolution remains open.
+
+The native slice validates typed envelopes against mounted host identities and actor payloads against their current host-owned schemas. The [routing/discovery extension](routing-discovery.md) defines host aliases, destination-owned wildcard expansion and per-host registries. JSON Schema validation does not authorize operations or resource access. Trusted sender and authority context must come from authenticated host/link state, not unverified sender assertions.
+
+The schema describes representation. A companion protocol contract still owns message bounds, framing, negotiation, acceptance versus completion, retries, duplicate handling, disconnect outcomes, authentication/authorization, and resource lifetimes. Separate binary channels do not imply zero-copy transfer or preservation of a disconnected live stream.
+
+## Accepted initial scope
+
+The [observable filesystem MVP](filesystem-mvp.md) selects two native host processes on one machine for the first slice. Browser execution, checkpointing and suspension are excluded. The core retains its native/WebAssembly compilation boundary. JSON control messages reference named byte streams, including finite files. The common actor protocol and ordinary outboxes are specified in that topic.
+
+## Earlier proposed scope — deferred
+
+Demonstrate the same Rust routing core running natively and in a browser worker, exchanging messages over a real WebSocket connection. Use deterministic test actors, hierarchical addressing, bounded queues, and causal observation events. Include native/browser codec interoperability, malformed-input rejection, schema-evolution fixtures, and disconnect behavior. A small cooperative snapshot/recreate experiment should validate the state interface without promising crash-durable queues or resumption of arbitrary futures.
+
+Authorization, including role lookup stubs and permission checks, is outside the MVP. Keep future implementation choices compatible with the [async role lookup design](authorization.md).
+
+Defer general federation/discovery, durable delivery, complete resource services, live audio/model integration, and arbitrary untrusted actor isolation. Actor execution backends, acceptance durability, and the exact milestone boundary remain decisions for this task and the following contract tasks.
+
+## References
+
+- [smol dependencies](https://github.com/smol-rs/smol/blob/master/Cargo.toml)
+- [Browser future scheduling](https://docs.rs/wasm-bindgen-futures/latest/wasm_bindgen_futures/fn.spawn_local.html)

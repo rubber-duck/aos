@@ -2,7 +2,7 @@
 
 [Architecture](../architecture.md) · [Workflow](workflow.md) · [Coordination](coordination.md)
 
-The Cargo workspace contains a dependency-free `aos-core` library scaffold for shared native and browser logic. It defines no runtime APIs yet. Node and npm run repository development tools; they do not select an actor SDK or inspector UI. Beads and Dolt are only needed for [task coordination](coordination.md), and build and CI commands do not connect to them.
+The Cargo workspace contains the portable `aos-core` protocol/routing library and the `aos-native` smol adapter with the [observable filesystem demo](../../crates/aos-native/README.md). Node and npm run repository development tools; they do not select an actor SDK or inspector UI. Beads and Dolt are only needed for [task coordination](coordination.md), and build and CI commands do not connect to them.
 
 ## Setup
 
@@ -32,19 +32,21 @@ The npm engine checks reject mismatched Node or npm versions during installation
 
 | Command | Purpose |
 | --- | --- |
-| `npm run build` | Build native workspace libraries with Cargo |
+| `npm run build` | Build the native host binary and workspace libraries with Cargo |
 | `npm run format` | Apply Rust, JavaScript/TypeScript/JSON, Markdown, and YAML formatting |
 | `npm run format:check` | Check formatting without edits |
 | `npm run lint` | Run Biome recommended lint rules and native Clippy with warnings treated as errors |
 | `npm run check:rust` | Check all native workspace targets |
 | `npm run check:wasm` | Compile-check the shared core for `wasm32-unknown-unknown` |
 | `npm run check` | Run formatting, lint, native, and WebAssembly checks |
+| `npm run demo` | Run the two-process filesystem/reader/observer scenario and verify exact bytes |
+| `npm run test:integration` | Run maintained scenarios that launch both actual host processes |
 | `npm test` | Run native workspace tests and Rust documentation tests |
 | `npm run validate` | Run `check` and `test`, the same gate as CI |
 
 Run smaller commands while editing and the full gate before integration. The Rust commands are ordinary Cargo invocations in `package.json` and may also be run directly. The command chain stops and returns failure when any check fails.
 
-The scaffold deliberately contains no placeholder behavior or tests. A successful `cargo test` currently reports zero tests. The WebAssembly check establishes compilation only: it does not execute in a browser or establish executor, transport, or actor behavior. Add focused tests and real participant scenarios as those contracts are implemented, following the [workflow](workflow.md).
+Native tests include core namespace/feed checks, description-schema validation and maintained real two-process scenarios using the same actors and WebSocket transport as the demo. They verify exact binary and empty-file contents, descriptive causal observation, subscription readiness/cleanup, direct actor inspection, scoped-folder failures and interrupted transfers. A further two-process scenario verifies colliding host aliases, registry discovery while a target inbox is busy, description updates/removal and host-scoped wildcard selection. The WebAssembly check establishes compilation only; it does not execute a browser adapter. Follow the [workflow](workflow.md) when expanding supported behavior.
 
 ## Formatting and dependencies
 

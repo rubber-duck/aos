@@ -19,7 +19,9 @@
     "format:docs:check": "prettier --check --ignore-path .gitignore --ignore-path .prettierignore \"**/*.{md,yml,yaml}\"",
     "lint": "biome lint --error-on-warnings . && cargo clippy --workspace --all-targets --locked -- -D warnings",
     "test": "cargo test --workspace --locked",
-    "validate": "npm run check && npm test"
+    "validate": "npm run check && npm test",
+    "demo": "cargo build -p aos-native --locked && node scripts/demo.mjs",
+    "test:integration": "cargo test -p aos-native --test two_hosts --locked"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.2",

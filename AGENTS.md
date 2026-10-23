@@ -1,6 +1,6 @@
 # AOS — Agent Guide
 
-AOS is an actor runtime for autonomous, multimodal agents. Read the [working architecture](docs/architecture.md) and verify actual capabilities before assuming a proposal is implemented. The application stack is undecided; do not import IPP's language, build, rendering, or tooling choices.
+AOS is an actor runtime for autonomous, multimodal agents. Read the [working architecture](docs/architecture.md) and verify actual capabilities before assuming a proposal is implemented. Rust is selected for the host/routing layer; follow the current platform decisions and keep unresolved choices explicit. Do not import IPP's build, rendering, or tooling choices.
 
 ## Start every task
 
@@ -28,6 +28,7 @@ The initial architecture is the supplied working brief, not a claim that its ope
 ## AOS design guardrails
 
 - Keep control messages and bulk/live binary transfer separate. JSON Schema validation does not enforce authority or resource access.
+- Preserve the [future async role lookup design](docs/architecture/authorization.md). Authorization implementation, permission checks, and role lookup stubs are outside the MVP; compatibility is a design-review requirement.
 - Keep namespace, supervision, cancellation, and child lifetime distinct until their relationship is specified.
 - Distinguish acceptance from completion, inspectable state from checkpoint state, and host-observed facts from actor-reported outcomes.
 - Do not claim exactly-once external effects, deterministic replay, rollback, crash durability, zero-copy transfer, or preservation of an absent live stream without an explicit supported contract and evidence.

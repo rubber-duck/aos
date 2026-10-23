@@ -2,15 +2,25 @@
 
 Working system-design brief · September 22, 2026
 
-AOS is an actor runtime for autonomous, multimodal agents. It combines hierarchical messaging, permission-aware communication, inspectable state, detailed audit histories, and suspension/resumption from serialized state. Static media and live streams travel through separate data channels referenced by ordinary JSON messages.
+AOS is an actor runtime for autonomous, multimodal agents. It combines hierarchical messaging, permission-aware communication, inspectable state, detailed audit histories, and suspension/resumption from serialized state. Finite media and live byte streams travel through separate data channels referenced by name in ordinary JSON messages.
 
-This document captures the current design direction. Recommendations and unresolved choices are identified explicitly; implementation languages, libraries, and exact guarantees remain to be selected.
+This document captures the current design direction. The current implementation direction below records selected platforms and message encoding; remaining recommendations and unresolved guarantees are identified explicitly.
+
+## Current implementation direction
+
+The approved [routing and discovery extension](architecture/routing-discovery.md) adds host-local aliases and host-scoped wildcard sends. Actors provide descriptions at initialization and can update host-owned records; discovery uses each host’s registry actor independently of target inboxes. This supersedes the initial actor-inbox `describe` contract.
+
+The accepted [observable filesystem MVP](architecture/filesystem-mvp.md) is the first implementation slice: three application actors across two native processes, common actor inspection and observation messages, ordinary outboxes, named binary streams and a real-process integration scenario. It supersedes the proposed initial sequence below. Browser execution and checkpoints remain later work.
+
+The [runtime platforms and protocol direction](architecture/runtime-platforms.md) records Rust for the shared native/browser host and routing layer, smol for native async execution, and a language-independent protocol specification. On October 23, 2026, the user confirmed JSON messages between actors, with named references to binary streams transferred through separate channels, including finite file contents. The first native slice fixes its message fields and modest in-memory delivery behavior in the [MVP contract](architecture/filesystem-mvp.md); browser runtime integration and broader delivery guarantees remain open. These updates supersede the original brief's undecided host language; its other unresolved contracts remain open.
+
+The [authorization direction](architecture/authorization.md) records a future async service for resolving actor roles by identity. Authorization is outside the MVP, including stubs; future design choices must remain compatible with that model.
 
 ## Purpose and core model
 
 AOS is a technical side project exploring how a small runtime can support agents that are understandable, controllable, and composable. An actor can represent an LLM agent, a tool, an audio device, a model connection, an audit collector, or an infrastructure service.
 
-Each host runs a local actor environment. Its core responsibilities are name resolution, message routing and queueing, authentication, and basic permission enforcement. Actors can spawn children and communicate asynchronously using hierarchical addresses such as `/assistant/researcher`.
+Each host runs a local actor environment. Its intended responsibilities are name resolution, message routing and queueing, authentication, and permission enforcement; authorization implementation is deferred beyond the MVP. Actors can spawn children and communicate asynchronously using hierarchical addresses such as `/assistant/researcher`.
 
 The original execution model uses subprocesses. Browser-hosted nodes are also a desired direction, so the protocol should accommodate different execution backends. Browser actors would use workers or in-process execution rather than OS subprocesses. The exact division of process lifecycle, scheduling, supervision, and persistence responsibilities between host, SDK, and actors is open.
 
@@ -18,46 +28,27 @@ The guiding preference is to implement services through actor interfaces whereve
 
 The hierarchy provides a namespace and a way to express scoped access. Whether the same hierarchy also determines supervision, cancellation, and child lifetime must be specified separately.
 
-## Messages, attachments, and streams
+## Messages and named byte streams
 
-The current direction is **JSON messages with references to binary resources**. This supports ordinary JSON Schema for message definitions and avoids embedding images, audio, or video as base64 in routine actor traffic. BSON was explored, but binary payloads no longer require choosing a binary encoding for the message envelope.
+The selected direction is **JSON messages with named references to separate binary streams**. Finite file contents and live sources share this reference shape. A reference contains one required name string; it has no attachment, file-handle or socket-handle variants. Raw local filesystem paths are not portable resource descriptors. The [portable protocol reference](../crates/aos-core/README.md) owns implemented envelope fields and schemas.
 
-An illustrative message—not a finalized schema—might be:
+An illustrative actor payload can contain a stream reference:
 
 ```json
 {
-  "type": "audio.consume",
-  "to": "/assistant/model",
-  "resources": [
-    {
-      "kind": "stream",
-      "ref": "microphone-stream",
-      "mediaType": "application/octet-stream",
-      "format": {
-        "encoding": "pcm",
-        "sampleRate": 24000,
-        "channels": 1,
-        "sampleFormat": "s16le"
-      }
-    }
-  ]
+  "stream": {
+    "name": "/audio/_streams/microphone"
+  }
 }
 ```
 
-The envelope will also need identity, authorization, and correlation/causation information. Exact field names and versioning rules are open. JSON Schema can describe structure; runtime policy must enforce permissions and resource access.
+The host supplies sender identity and causal context; actor-provided JSON does not establish authority. JSON Schema describes representation. Future runtime policy will enforce permissions and resource access, following the [authorization direction](architecture/authorization.md); no authorization implementation or placeholders are part of the MVP.
 
-Two resource types share a reference mechanism but have different behavior:
+The stream service resolves names and transfers bytes through a separate channel. Native transport endpoints are adapter information, not portable resource identities. A finite source has an explicit end or failure; a socket closing without a terminal record does not establish successful EOF. The filesystem MVP lists scoped relative entry names but serves contents through named streams, never inline/base64 messages or local handles.
 
-| Resource | Meaning | Consumer behavior |
-| --- | --- | --- |
-| Static attachment | Completed binary content, such as an image or recording | Fetch the content; optionally cache or read a portion |
-| Live stream | Content produced over time, such as microphone audio | Open or subscribe to a channel and consume incrementally |
+For example, an audio-device actor can advertise a named stream and a model actor can open it. Audio then travels through a binary channel while coordination continues through JSON messages. Framing, buffering, copying and model-provider format conversion still exist; separate channels do not imply direct or zero-copy transfer.
 
-The router is the logical entry point for resolving resources and authorizing access. Storage and transfer can be provided by separate services. A reference may resolve to a direct connection or a relayed channel, depending on the environment.
-
-For example, an audio-device actor advertises a stream, and a model actor opens it. Audio then travels through a binary channel while coordination continues through JSON messages. This avoids serializing every audio chunk into JSON. Framing, buffering, copying, and any required model-provider format conversion still exist; direct transfer and zero-copy behavior are not automatic consequences of references.
-
-Recommended resource rules to resolve in the protocol are immutable static content, explicit readiness, access checks, and retention that accounts for pending work, checkpoints, and audit needs. Live streams need separate rules for buffering, slow consumers, multiple subscribers, disconnection, and whether missed content remains available.
+Immutable-content storage, retention, caching, live-source fan-out, missed-data behavior and reconnect remain future contracts. The MVP implements single-use finite file streams with bounded transfer buffers and explicit failure. A reference alone does not preserve a live source or bytes produced while a consumer is absent.
 
 ## Observation, audit, and resumable state
 
@@ -83,7 +74,7 @@ Acknowledgment transfers responsibility: once the actor acknowledges a message, 
 
 The durability of that acceptance is unresolved. If accepted work must survive a crash, the actor or a supporting SDK/service must durably record responsibility before acknowledgment. If receipt into memory is sufficient, a crash can lose accepted work. Retries before acknowledgment may produce duplicates. No general exactly-once execution or external-effect guarantee has been established.
 
-Authentication and basic authorization belong at the routing boundary. Actors can additionally check whether a requested operation is permitted. The intended model allows scoped authority, inheritance or delegation, and user-approved elevation. Short-lived scoped tokens are a candidate mechanism; token format, revocation, and delegation semantics remain open.
+Authentication and authorization belong at the routing boundary, and actors can additionally check whether a requested operation is permitted. The selected [authorization direction](architecture/authorization.md) uses an async host service to resolve roles by actor identity. Its implementation, including role lookup and permission checks, is outside the MVP. Scoped authority, inheritance or delegation, and user-approved elevation remain future design questions.
 
 Permission to contact an actor, access its descendants, inspect its state, fetch its resources, and invoke particular operations may need distinct scopes. Authority carried in messages must have trusted provenance. Messaging permission also does not itself provide OS-level isolation for actor code.
 
@@ -93,7 +84,9 @@ A gateway actor exposes another host's available actors as a mounted subtree. It
 
 A browser node can open bidirectional WebSocket connections but cannot expose a listening WebSocket server through the standard browser API. It would participate through outbound links to native nodes or relays. Browser lifecycle restrictions also require reconnect and recovery behavior. Transport adapters should leave room for local IPC and other media transports if needed.
 
-## Decisions needed before implementation
+## Remaining design questions
+
+Resolve the questions relevant to each implementation step. The authorization model is documented for future compatibility; its detailed mechanisms are not MVP prerequisites.
 
 | Decision | What needs to be established |
 | --- | --- |
@@ -102,23 +95,23 @@ A browser node can open bidirectional WebSocket connections but cannot expose a 
 | Delivery guarantees | Meaning of acceptance, retry limits, duplicate handling, and crash durability |
 | Lifecycle contract | Safe suspension, pending work, children, cancellation, and checkpoint compatibility |
 | Identity and namespace | Actor identity across restarts, path reuse, remote mounts, and naming ownership |
-| Authorization and actor trust | Scope inheritance, delegation, elevation, revocation, and any isolation requirements |
+| Authorization and actor trust | Async identity-based role lookup is selected for later implementation; role definitions, trust, delegation, elevation, revocation, and isolation remain open |
 | Audit reliability | Required records, permitted gaps, storage failure behavior, and media retention |
-| Resource semantics | Static attachment lifetime; stream buffering, fan-out, deadlines, and reconnection |
+| Resource semantics | Finite-content retention; stream buffering, fan-out, deadlines, and reconnection |
 | Protocol discovery and evolution | Schema publication, supported operations, versioning, and compatibility |
 
 Automatic placement, transparent migration, replicated hosts, and cluster consensus have not been selected as requirements. Planned suspension and recovery after an unexpected crash should be treated as separate guarantees.
 
 ## Proposed first implementation sequence
 
-1. **Specify the minimum contracts.** Define the message envelope, actor lifecycle, acceptance, observation events, resource descriptors, and authorization context. Walk through normal delivery, a lost acknowledgment, suspension during work, and a disconnected stream.
-2. **Build a local host and inspector.** Demonstrate a parent and child actors exchanging authorized messages, publishing state, and producing a causal audit view. Begin with predictable test actors.
-3. **Add checkpoints and resource services.** Demonstrate suspension, process recreation, and resumption; send a static attachment and connect a live binary stream. Make failure and retention behavior visible in the inspector.
+1. **Specify the minimum contracts.** Define the message envelope, actor lifecycle, acceptance, observation events, and resource descriptors. Review compatibility with the documented future authorization model. Walk through normal delivery, a lost acknowledgment, suspension during work, and a disconnected stream.
+2. **Build a local host and inspector.** Demonstrate parent and child actors exchanging messages, publishing state, and producing a causal audit view. Begin with predictable test actors. Authorization is outside this MVP.
+3. **Add checkpoints and resource services.** Demonstrate suspension, process recreation, and resumption; send finite file data and connect a live binary stream. Make failure and retention behavior visible in the inspector.
 4. **Connect native and browser nodes.** Expose a subtree through a gateway, resolve resources across the connection, and run an audio-device/model example. Measure audio delay and queue growth during concurrent bulk transfer.
 
-This sequence is a proposal. The first milestone and durability requirements still need agreement before choosing implementation details.
+This original sequence is a historical proposal. The accepted [filesystem MVP](architecture/filesystem-mvp.md) defines the first native milestone and explicitly excludes checkpoints and durability; later milestones still need review.
 
-Useful initial architecture documents would cover runtime boundaries, the JSON message protocol and schemas, attachment/stream operations, lifecycle and delivery guarantees, authorization, and the audit/inspection model.
+Useful initial architecture documents would cover runtime boundaries, the JSON message protocol and schemas, named stream operations, lifecycle and delivery guarantees, authorization, and the audit/inspection model.
 
 ## Existing approaches to consult
 

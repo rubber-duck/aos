@@ -1,0 +1,19 @@
+[package]
+name = "aos-native"
+description = "smol native host and observable filesystem scenario for AOS"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aos-core = { path = "../aos-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
+async-tungstenite = "0.34"
+futures-util = { version = "0.3", features = ["sink"] }
+cap-std = "4"
+jsonschema = { version = "0.46", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

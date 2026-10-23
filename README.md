@@ -1,10 +1,16 @@
 # AOS — Actor OS
 
-AOS explores a small actor runtime for autonomous, multimodal agents: hierarchical messaging, permission-aware communication, inspectable state, causal audit histories, and cooperative suspension and resumption. JSON messages reference static attachments and live binary streams carried through separate data channels.
+AOS explores a small actor runtime for autonomous, multimodal agents: hierarchical messaging, permission-aware communication, inspectable state, causal audit histories, and cooperative suspension and resumption. JSON messages reference named byte streams carried through separate data channels.
 
-This repository starts with a working system-design brief and project coordination. No runtime, SDK, inspector, implementation language, or application stack has been selected or implemented. Proposed mechanisms and unresolved guarantees remain explicitly open.
+The first runtime slice runs a filesystem actor, reader and independent observer across two native host processes. Rust provides the portable protocol and routing core; smol provides native execution. Actors exchange JSON control messages and named byte streams over separate WebSocket channels. Every actor supports direct state and health requests plus observation through ordinary outboxes. Host registries provide descriptions independently of actor inboxes, and routing supports host-local aliases and host-scoped wildcards. The console observer shows causal requests and outcomes. Browser execution, authorization, checkpoints and general actor SDKs remain future work.
 
+- [Build and validation](docs/development/building.md)
+- [Runnable two-process demo and native limits](crates/aos-native/README.md)
+- [Host-scoped routing and discovery](docs/architecture/routing-discovery.md)
+- [Portable actor protocol](crates/aos-core/README.md)
+- [Accepted filesystem MVP](docs/architecture/filesystem-mvp.md)
 - [Architecture and original design brief](docs/architecture.md)
+- [Future authorization model and MVP exclusion](docs/architecture/authorization.md)
 - [Implementation approach](docs/plans/README.md)
 - [Agent guide](AGENTS.md)
 - [Development workflow](docs/development/workflow.md)
@@ -14,4 +20,4 @@ This repository starts with a working system-design brief and project coordinati
 
 Read the architecture before choosing implementation work. Beads owns tasks, dependencies, claims, acceptance criteria, and handoffs; the documents own design and contributor guidance. After following the coordination setup, use `bd ready` to find unblocked work and `bd show <task-id>` to inspect its scope.
 
-The first design work establishes initial environments and the host/SDK/actor boundary, followed by the minimum protocol, delivery, lifecycle, authority, resource, and audit contracts. Native subprocesses and browser execution are design directions; WebSocket is a candidate transport. These are not yet implementation commitments.
+After the pinned tools are installed, run `npm ci`, `npm run demo` and `npm run validate`. The validation gate includes real two-process integration tests and native/WebAssembly core compilation. The WebAssembly check does not establish browser runtime behavior. Future contracts remain explicit in the architecture.
