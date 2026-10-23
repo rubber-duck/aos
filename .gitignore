@@ -7,3 +7,6 @@ work/
 .env
 .env.*
 !.env.example
+target/
+node_modules/
+npm-debug.log*

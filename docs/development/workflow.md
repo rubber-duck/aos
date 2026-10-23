@@ -1,6 +1,6 @@
 # Development workflow
 
-[Agent guide](../../AGENTS.md) · [Coordination](coordination.md) · [Task template](task-template.md) · [Handoff template](handoff-template.md)
+[Agent guide](../../AGENTS.md) · [Build and checks](building.md) · [Coordination](coordination.md) · [Task template](task-template.md) · [Handoff template](handoff-template.md)
 
 ## Read, scope, and claim
 
@@ -31,9 +31,9 @@ Name the smallest environment that can observe the change and the inputs that wo
 
 ## Validate
 
-For the current documentation-only repository, review relative links, code fences, design consistency, and `git diff --check`. For staged changes, also run `git diff --cached --check`. Beads setup changes require a successful connection, dependency/readiness inspection, and recovery from published history when sync changes.
+For documentation-only changes, run `npm run format:docs:check` and review relative links, code fences, design consistency, and `git diff --check`. For staged changes, also run `git diff --cached --check`. Beads setup changes require a successful connection, dependency/readiness inspection, and recovery from published history when sync changes.
 
-No runtime test suite or language-specific formatter exists yet. Establish maintained build, format, test, and CI entry points with the selected stack. Documentation checks must not be presented as proof of actor behavior.
+The [building guide](building.md) documents pinned Rust and Node tools and focused commands. Run `npm run validate` before integration of code or tooling changes; CI runs the same formatting, lint, native/WASM compilation, and native test gate. The core is currently a library scaffold with no actor behavior or runtime tests. Compilation and documentation checks must not be presented as proof of actor or browser runtime behavior.
 
 Future behavior changes include focused tests plus maintained scenarios using real participating actors, hosts, transports, resource services, and inspector interfaces where affected. Use predictable fixtures, await observable readiness and completion, assert outcomes and relevant failure semantics, retain failure evidence, and clean up owned participants. Unit tests supplement integration evidence. Do not build every deployment arrangement for every edit; expand coverage when the changed boundary requires it.
 

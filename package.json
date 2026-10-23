@@ -1,0 +1,28 @@
+{
+  "name": "aos-development",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "npm@10.9.7",
+  "engines": {
+    "node": "22.22.2",
+    "npm": "10.9.7"
+  },
+  "scripts": {
+    "build": "cargo build --workspace --locked",
+    "check": "npm run format:check && npm run lint && npm run check:rust && npm run check:wasm",
+    "check:rust": "cargo check --workspace --all-targets --locked",
+    "check:wasm": "cargo check -p aos-core --target wasm32-unknown-unknown --locked",
+    "format": "cargo fmt --all && biome format --write . && npm run format:docs",
+    "format:check": "cargo fmt --all --check && biome format . && npm run format:docs:check",
+    "format:docs": "prettier --write --ignore-path .gitignore --ignore-path .prettierignore \"**/*.{md,yml,yaml}\"",
+    "format:docs:check": "prettier --check --ignore-path .gitignore --ignore-path .prettierignore \"**/*.{md,yml,yaml}\"",
+    "lint": "biome lint --error-on-warnings . && cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "test": "cargo test --workspace --locked",
+    "validate": "npm run check && npm test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.2",
+    "prettier": "3.9.10"
+  }
+}

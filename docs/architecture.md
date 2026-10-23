@@ -49,7 +49,7 @@ The envelope will also need identity, authorization, and correlation/causation i
 Two resource types share a reference mechanism but have different behavior:
 
 | Resource | Meaning | Consumer behavior |
-|---|---|---|
+| --- | --- | --- |
 | Static attachment | Completed binary content, such as an image or recording | Fetch the content; optionally cache or read a portion |
 | Live stream | Content produced over time, such as microphone audio | Open or subscribe to a channel and consume incrementally |
 
@@ -96,7 +96,7 @@ A browser node can open bidirectional WebSocket connections but cannot expose a 
 ## Decisions needed before implementation
 
 | Decision | What needs to be established |
-|---|---|
+| --- | --- |
 | Initial execution environments | Native host, browser host, or both in the first milestone; initial language and SDK |
 | Host/SDK/actor boundary | Ownership of spawning, supervision, queues, persistence, and resource transfer |
 | Delivery guarantees | Meaning of acceptance, retry limits, duplicate handling, and crash durability |

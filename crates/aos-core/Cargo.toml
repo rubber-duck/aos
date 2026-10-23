@@ -1,0 +1,6 @@
+[package]
+name = "aos-core"
+description = "Shared native and browser runtime core for AOS"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
