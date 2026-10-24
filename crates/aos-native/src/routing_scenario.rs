@@ -17,7 +17,8 @@ async fn state(driver: &Context, address: &str) -> Result<Value> {
         .call(address, "get-state", json!({}), None)
         .await?
         .message
-        .payload)
+        .payload["state"]
+        .clone())
 }
 async fn list(driver: &Context, host: &str) -> Result<Vec<Value>> {
     Ok(driver

@@ -14,6 +14,12 @@ Follow the [host-scoped routing and discovery contract](../architecture/routing-
 
 ## Contract exploration
 
+The [Cargo](../architecture/rust-compiler.md), [Rust LSP](../architecture/rust-lsp.md) and [Git](../architecture/git.md) services use the existing actor registry, independent observation feeds and named streams. Validate them with real native tools and disposable projects/repositories across two AOS processes, including busy-state inspection, failure and resource cleanup. Protocol fixtures supplement real-tool tests for deterministic edge cases. Their native execution does not establish OS isolation.
+
+Extend the [filesystem tools contract](../architecture/filesystem-tools.md) through real actor messages and bidirectional named streams. Exercise mutations on temporary roots, retain read-only review mounts, and compare generic versus prebound tools on the same source and model. Save actual usage and elapsed-time evidence with coverage differences.
+
+The [Codex actor extension](../architecture/codex-actor.md) first separates state deltas from activity events and adds nested scoped reads. Then wrap app-server with explicit tool restrictions, responsive actor inspection and queued input. Exercise the real AOS participants with a deterministic server fixture in CI, and separately run the requested subscription-backed model against project source. Preserve discovery, named-stream and observer evidence; never infer live operation from a mock.
+
 Resolve the initial execution environments and host/SDK/actor responsibilities before committing to APIs or persistence mechanisms. Specify the minimum message envelope, identity, acceptance, lifecycle, observation, and resource contracts together. Review their compatibility with the [future async role lookup design](../architecture/authorization.md); authorization implementation and stubs are outside the MVP, and its detailed mechanisms do not block that work. Walk through normal delivery, a lost acknowledgment and duplicate, suspension with pending work, a disconnected stream, and an uncertain external outcome. Record decisions in their owning architecture topic and retain unresolved alternatives explicitly.
 
 ## Local runtime and inspection

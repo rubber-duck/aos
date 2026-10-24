@@ -12,6 +12,121 @@ use std::{
     time::Duration,
 };
 
+type RawSocket = async_tungstenite::WebSocketStream<smol::net::TcpStream>;
+async fn raw_socket(endpoint: &str) -> RawSocket {
+    let tcp = smol::net::TcpStream::connect(endpoint.strip_prefix("ws://").unwrap())
+        .await
+        .unwrap();
+    async_tungstenite::client_async(endpoint, tcp)
+        .await
+        .unwrap()
+        .0
+}
+async fn raw_next(socket: &mut RawSocket) -> async_tungstenite::tungstenite::Message {
+    smol::future::race(async { socket.next().await.unwrap().unwrap() }, async {
+        smol::Timer::after(Duration::from_secs(5)).await;
+        panic!("transport did not reply after heartbeat");
+    })
+    .await
+}
+async fn raw_json(socket: &mut RawSocket, value: Value) {
+    socket
+        .send(async_tungstenite::tungstenite::Message::Text(
+            value.to_string().into(),
+        ))
+        .await
+        .unwrap();
+}
+async fn raw_heartbeat(socket: &mut RawSocket) {
+    use async_tungstenite::tungstenite::Message;
+    socket
+        .send(Message::Ping(b"heartbeat".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_next(socket).await,
+        Message::Pong(b"heartbeat".to_vec().into())
+    );
+    socket
+        .send(Message::Pong(b"unsolicited".to_vec().into()))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn websocket_heartbeats_preserve_control_and_binary_transfers() {
+    smol::block_on(async {
+        use async_tungstenite::tungstenite::Message;
+        let fixture = Fixture::new();
+        let mut source = Participant::launch(
+            &fixture,
+            "source",
+            &["source", "--root", fixture.root.to_str().unwrap()],
+        );
+        let ready = source.event("ready").await;
+        let endpoint = ready["endpoint"].as_str().unwrap();
+        let mut control = raw_socket(endpoint).await;
+        // Heartbeats are legal even before the AOS channel handshake.
+        raw_heartbeat(&mut control).await;
+        raw_json(
+            &mut control,
+            json!({"channel":"control", "version":aos_core::PROTOCOL_VERSION,
+            "namespace":"/heartbeat", "instance":"heartbeat-test", "mount_alias":"/source"}),
+        )
+        .await;
+        let hello: Value =
+            serde_json::from_str(raw_next(&mut control).await.to_text().unwrap()).unwrap();
+        assert_eq!(hello["channel"], "control");
+        raw_heartbeat(&mut control).await;
+        for (id, kind, payload) in [
+            ("health", "health", json!({})),
+            ("open", "open", json!({"entry":"binary.bin"})),
+        ] {
+            raw_json(
+                &mut control,
+                json!({"id":id,"from":{"id":"heartbeat-test:1","address":"/heartbeat/client"},
+                "to":"/source/filesystem","correlation":id,"causation":null,"reply_to":null,
+                "message":{"type":kind,"payload":payload}}),
+            )
+            .await;
+            let response: Value =
+                serde_json::from_str(raw_next(&mut control).await.to_text().unwrap()).unwrap();
+            assert_eq!(response["reply_to"], id);
+            if kind == "health" {
+                assert_eq!(response["message"]["type"], "healthy");
+                continue;
+            }
+            assert_eq!(response["message"]["type"], "stream");
+            let mut stream = raw_socket(endpoint).await;
+            raw_json(
+                &mut stream,
+                json!({"channel":"stream","name":response["message"]["payload"]["name"]}),
+            )
+            .await;
+            let opened: Value =
+                serde_json::from_str(raw_next(&mut stream).await.to_text().unwrap()).unwrap();
+            assert_eq!(opened["status"], "opened");
+            let mut bytes = Vec::new();
+            loop {
+                raw_heartbeat(&mut stream).await;
+                raw_json(&mut stream, json!({"next":true})).await;
+                match raw_next(&mut stream).await {
+                    Message::Binary(chunk) => bytes.extend_from_slice(&chunk),
+                    Message::Text(text) => {
+                        let end: Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(end, json!({"status":"end","bytes":fixture.binary.len()}));
+                        break;
+                    }
+                    other => panic!("unexpected transfer response {other:?}"),
+                }
+            }
+            assert_eq!(bytes, fixture.binary);
+        }
+        control.close(None).await.unwrap();
+        source.stop().await;
+    });
+}
+
 struct Fixture {
     directory: Option<tempfile::TempDir>,
     root: PathBuf,
@@ -379,5 +494,171 @@ fn colliding_hosts_use_aliases_for_globs_registry_and_binary_streams() {
             "/shared/reader"
         );
         assert_eq!(report["cleanup"], true);
+    });
+}
+
+async fn codex_fixture_scenario(failure: bool, file_tools: bool) {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.root.join("nested")).unwrap();
+    fs::write(
+        fixture.root.join("nested/review.rs"),
+        b"pub fn example() -> u8 { 7 }\n",
+    )
+    .unwrap();
+    let mut source = Participant::launch(
+        &fixture,
+        "source",
+        &["source", "--root", fixture.root.to_str().unwrap()],
+    );
+    let ready = source.event("ready").await;
+    let harness = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/codex/server.mjs")
+        .canonicalize()
+        .unwrap();
+    let mut args = vec![
+        "codex-review",
+        "--connect",
+        ready["endpoint"].as_str().unwrap(),
+        "--output",
+        fixture.output.to_str().unwrap(),
+        "--harness",
+        harness.to_str().unwrap(),
+        "--fixture",
+    ];
+    if failure {
+        args.push("--failure");
+    }
+    if file_tools {
+        args.push("--file-tools");
+    }
+    let mut client = Participant::launch(&fixture, "codex-client", &args);
+    client.event("codex-complete").await;
+    client.success().await;
+    source.stop().await;
+    let report: Value =
+        serde_json::from_slice(&fs::read(fixture.output.join("codex-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["fixture"], true);
+    assert_eq!(report["deltasReconstructed"], true);
+    assert_eq!(report["independentFeedsVerified"], true);
+    assert_eq!(report["cleanup"], true);
+    let events = report["events"].as_array().unwrap();
+    assert!(events.iter().any(
+        |e| e["from"]["address"] == "/review/codex" && e["message"]["type"] == "state-changed"
+    ));
+    assert!(
+        events
+            .iter()
+            .all(|e| e["message"]["type"] != "state-changed"
+                || (e["message"]["payload"].get("set").is_some()
+                    && e["message"]["payload"].get("state").is_none()))
+    );
+    if !failure {
+        for event in events
+            .iter()
+            .filter(|e| e["message"]["payload"]["phase"] == "stream.failed")
+        {
+            let request = &event["message"]["payload"]["request"];
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e["message"]["type"] == "state-changed" && &e["causation"] == request),
+                "failed file operation emitted a state delta without a state change"
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| e["message"]["payload"]["phase"] == "codex.tool-result"
+                    && e["message"]["payload"]["data"]["success"] == false)
+        );
+        assert_eq!(report["reviews"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            report["final"]["/review/codex"]["state"]["turnsCompleted"],
+            2
+        );
+        if !file_tools {
+            assert_eq!(report["final"]["/review/codex"]["state"]["bytesRead"], 58);
+        } else {
+            assert!(
+                report["final"]["/review/codex"]["state"]["fileToolDownloads"]
+                    .as_u64()
+                    .unwrap()
+                    >= 6
+            );
+        }
+        assert!(events.iter().any(|e| e["message"]["payload"]["phase"]
+            == if file_tools {
+                "read-lines.failed"
+            } else {
+                "stream.failed"
+            }));
+        assert!(
+            events
+                .iter()
+                .any(|e| e["message"]["payload"]["phase"] == "codex.output")
+        );
+    } else {
+        assert_eq!(report["final"]["/review/codex"]["state"]["phase"], "failed");
+    }
+}
+#[test]
+fn codex_adapter_discovers_reads_and_observes_real_actor_hosts() {
+    smol::block_on(codex_fixture_scenario(false, false));
+}
+#[test]
+fn codex_adapter_reports_provider_exit_without_success() {
+    smol::block_on(codex_fixture_scenario(true, false));
+}
+
+#[test]
+fn common_file_tools_drive_codex_without_model_discovery() {
+    smol::block_on(codex_fixture_scenario(false, true));
+}
+
+#[test]
+fn filesystem_mutations_and_upload_failures_cross_real_hosts() {
+    smol::block_on(async {
+        for readonly in [false, true] {
+            let fixture = Fixture::new();
+            let mut args = vec!["source", "--root", fixture.root.to_str().unwrap()];
+            if !readonly {
+                args.push("--writable");
+            }
+            let mut source = Participant::launch(&fixture, "source", &args);
+            let ready = source.event("ready").await;
+            let mut args = vec![
+                "file-checks",
+                "--connect",
+                ready["endpoint"].as_str().unwrap(),
+                "--output",
+                fixture.output.to_str().unwrap(),
+            ];
+            if readonly {
+                args.push("--readonly");
+            }
+            let mut client = Participant::launch(&fixture, "file-client", &args);
+            client.event("file-complete").await;
+            client.success().await;
+            source.stop().await;
+            if readonly {
+                assert!(!fixture.root.join("denied.txt").exists());
+                assert!(fixture.root.join("empty.bin").exists());
+            } else {
+                assert_eq!(
+                    fs::read(fixture.root.join("moved.txt")).unwrap(),
+                    b"alpha\r\ninsert\nbeta\r\n"
+                );
+                assert_eq!(
+                    fs::read(fixture.root.join("binary-upload")).unwrap(),
+                    b"raw"
+                );
+                assert!(!fixture.root.join("work").exists());
+            }
+            assert_eq!(
+                fs::read(fixture.path().join("outside.txt")).unwrap(),
+                b"outside content must not escape"
+            );
+        }
     });
 }

@@ -18,10 +18,14 @@
     "format:docs": "prettier --write --ignore-path .gitignore --ignore-path .prettierignore \"**/*.{md,yml,yaml}\"",
     "format:docs:check": "prettier --check --ignore-path .gitignore --ignore-path .prettierignore \"**/*.{md,yml,yaml}\"",
     "lint": "biome lint --error-on-warnings . && cargo clippy --workspace --all-targets --locked -- -D warnings",
-    "test": "cargo test --workspace --locked",
+    "test": "cargo test --workspace --locked && node --test scripts/codex/*.test.mjs",
     "validate": "npm run check && npm test",
     "demo": "cargo build -p aos-native --locked && node scripts/demo.mjs",
-    "test:integration": "cargo test -p aos-native --test two_hosts --locked"
+    "test:integration": "cargo test -p aos-native --test two_hosts --test compiler_hosts --test rust_lsp --test git_hosts --locked",
+    "demo:codex": "cargo build -p aos-native --locked && node scripts/codex-demo.mjs",
+    "demo:codex:fixture": "npm run demo:codex -- --fixture",
+    "demo:codex:files": "npm run demo:codex -- --file-tools",
+    "benchmark:file-tools": "cargo build -p aos-native --locked && node scripts/benchmark-file-tools.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.2",

@@ -1,0 +1,194 @@
+{
+  "sourceCommit": "793f54e8b1853e9044872964eece739a346e09c3",
+  "prompt": "Review the source code available through this AOS system. Report a concise code review with concrete findings and file/line references, or say what you checked if you find no issue. Mention files you actually read. Do not modify files or inspect credentials or unrelated personal data. Limit the investigation to at most 50 tool calls; prioritize core behavior and tests.",
+  "executionOrder": ["generic", "file-tools"],
+  "historical": {
+    "model": "gpt-6.1-sol",
+    "effort": "high",
+    "modelCalls": 38,
+    "callsByTool": {
+      "aos_describe": 4,
+      "aos_discover": 3,
+      "aos_read_stream": 12,
+      "aos_send": 19
+    },
+    "providerTokens": {
+      "cacheWriteInputTokens": 0,
+      "cachedInputTokens": 159616,
+      "inputTokens": 215802,
+      "outputTokens": 1999,
+      "reasoningOutputTokens": 848,
+      "totalTokens": 217801
+    },
+    "uncachedInputTokens": 56186,
+    "reviewWallMs": null,
+    "scenarioWallMs": null,
+    "consumedStreamBytes": 118723,
+    "successfulHelperActorCalls": null,
+    "successfulActorCalls": 37,
+    "streams": 12,
+    "toolFailures": 0,
+    "filesRead": [
+      "AGENTS.md",
+      "Cargo.toml",
+      "README.md",
+      "crates/aos-core/src/routing.rs",
+      "crates/aos-native/README.md",
+      "crates/aos-native/src/filesystem.rs",
+      "crates/aos-native/src/runtime.rs",
+      "crates/aos-native/src/transport.rs",
+      "crates/aos-native/src/wire.rs",
+      "crates/aos-native/tests/two_hosts.rs",
+      "docs/architecture/filesystem-mvp.md"
+    ],
+    "review": [
+      {
+        "status": "completed",
+        "truncated": false,
+        "text": "### Finding\n\n- **[P2] File-type check races with opening** — `crates/aos-native/src/filesystem.rs:197–204`: `symlink_metadata()` checks the filename before `dir.open()` resolves it again. Concurrent replacement can allow an in-folder symlink despite the stated exclusion, or block opening a replacement FIFO before the post-open check runs, stalling the filesystem actor. Capability confinement prevents escaping the root but does not eliminate this race. Use no-follow opening and nonblocking handling of special files, then validate the opened handle. Existing tests check static symlinks, not concurrent replacement (`crates/aos-native/tests/two_hosts.rs:37–45`).\n\n### Scope\n\nDiscovered both hosts and inspected filesystem, review-driver, observer, and Codex actor descriptions.\n\nRead:\n- `crates/aos-core/src/routing.rs`\n- `crates/aos-native/src/{filesystem,runtime,transport,wire}.rs`\n- `crates/aos-native/tests/two_hosts.rs`\n- Root and native READMEs, `AGENTS.md`, `Cargo.toml`, and `docs/architecture/filesystem-mvp.md`\n\nStatic review only; tests were not run. No credentials or unrelated personal data were opened."
+      }
+    ],
+    "independentFeedsVerified": true,
+    "deltasReconstructed": true,
+    "cleanup": true
+  },
+  "runs": {
+    "generic": {
+      "model": "gpt-6.1-sol",
+      "effort": "high",
+      "modelCalls": 50,
+      "callsByTool": {
+        "aos_describe": 1,
+        "aos_discover": 3,
+        "aos_read_stream": 22,
+        "aos_send": 24
+      },
+      "providerTokens": {
+        "cacheWriteInputTokens": 0,
+        "cachedInputTokens": 633088,
+        "inputTokens": 693379,
+        "outputTokens": 3251,
+        "reasoningOutputTokens": 1620,
+        "totalTokens": 696630
+      },
+      "uncachedInputTokens": 60291,
+      "reviewWallMs": 105874.499391,
+      "scenarioWallMs": 106726.055083,
+      "consumedStreamBytes": 168751,
+      "successfulHelperActorCalls": null,
+      "successfulActorCalls": 49,
+      "streams": 22,
+      "toolFailures": 0,
+      "filesRead": [
+        "AGENTS.md",
+        "README.md",
+        "crates/aos-core/src/lib.rs",
+        "crates/aos-core/src/protocol.rs",
+        "crates/aos-core/src/routing.rs",
+        "crates/aos-core/src/schema.rs",
+        "crates/aos-native/README.md",
+        "crates/aos-native/src/actors.rs",
+        "crates/aos-native/src/filesystem.rs",
+        "crates/aos-native/src/outbox.rs",
+        "crates/aos-native/src/registry.rs",
+        "crates/aos-native/src/runtime.rs",
+        "crates/aos-native/src/transport.rs",
+        "crates/aos-native/src/wire.rs",
+        "crates/aos-native/src/workers.rs",
+        "crates/aos-native/tests/two_hosts.rs",
+        "docs/architecture.md",
+        "docs/architecture/filesystem-mvp.md"
+      ],
+      "review": [
+        {
+          "status": "completed",
+          "truncated": false,
+          "text": "### Findings\n\n- **[P2] WebSocket heartbeats disconnect healthy peers** — `crates/aos-native/src/transport.rs:139–150`. The control reader rejects every frame except Text and Close, so a normal Ping or Pong tears down the shared link and interrupts pending requests. Handle heartbeat frames without disconnecting; add a transport regression test.\n\n- **[P2] Symlink rejection has a check/open race** — `crates/aos-native/src/filesystem.rs:197–204`. A regular entry can be replaced with an in-root symlink between `symlink_metadata` and `dir.open`. The subsequent metadata check follows the opened target, allowing the symlink despite the documented exclusion. Use an atomic no-follow open. This does **not** establish an escape from cap-std confinement.\n\n### Scope\n\nRead:\n- `crates/aos-core/src/{lib,protocol,routing,schema}.rs`\n- `crates/aos-native/src/{actors,filesystem,outbox,registry,runtime,transport,wire,workers}.rs`\n- `crates/aos-native/tests/two_hosts.rs`\n- `AGENTS.md`, both root/native READMEs, `docs/architecture.md`, and `docs/architecture/filesystem-mvp.md`.\n\nStatic review only; tests were read, not executed. No files modified or credentials inspected. Used 50 AOS tool calls."
+        }
+      ],
+      "independentFeedsVerified": true,
+      "deltasReconstructed": true,
+      "cleanup": true,
+      "processWallMs": 106903.325734
+    },
+    "file-tools": {
+      "model": "gpt-6.1-sol",
+      "effort": "high",
+      "modelCalls": 39,
+      "callsByTool": {
+        "glob_file_search": 3,
+        "read_file": 36
+      },
+      "providerTokens": {
+        "cacheWriteInputTokens": 0,
+        "cachedInputTokens": 388480,
+        "inputTokens": 470373,
+        "outputTokens": 3410,
+        "reasoningOutputTokens": 2025,
+        "totalTokens": 473783
+      },
+      "uncachedInputTokens": 81893,
+      "reviewWallMs": 90064.954855,
+      "scenarioWallMs": 90726.203403,
+      "consumedStreamBytes": 207362,
+      "successfulHelperActorCalls": 78,
+      "successfulActorCalls": 78,
+      "streams": 39,
+      "toolFailures": 0,
+      "filesRead": [
+        "AGENTS.md",
+        "Cargo.toml",
+        "crates/aos-core/README.md",
+        "crates/aos-core/src/lib.rs",
+        "crates/aos-core/src/protocol.rs",
+        "crates/aos-core/src/routing.rs",
+        "crates/aos-core/src/schema.rs",
+        "crates/aos-native/Cargo.toml",
+        "crates/aos-native/README.md",
+        "crates/aos-native/src/actors.rs",
+        "crates/aos-native/src/filesystem.rs",
+        "crates/aos-native/src/main.rs",
+        "crates/aos-native/src/outbox.rs",
+        "crates/aos-native/src/registry.rs",
+        "crates/aos-native/src/routing_scenario.rs",
+        "crates/aos-native/src/runtime.rs",
+        "crates/aos-native/src/scenario.rs",
+        "crates/aos-native/src/transport.rs",
+        "crates/aos-native/src/wire.rs",
+        "crates/aos-native/src/workers.rs",
+        "crates/aos-native/tests/two_hosts.rs",
+        "docs/architecture.md",
+        "docs/architecture/filesystem-mvp.md",
+        "docs/architecture/routing-discovery.md",
+        "docs/development/workflow.md",
+        "package.json"
+      ],
+      "review": [
+        {
+          "status": "completed",
+          "truncated": false,
+          "text": "### Findings\n\n- **[P2] Failed worker creation leaves an orphan registration** — `crates/aos-native/src/workers.rs:68–74`. The worker registers before its outbox. If outbox registration fails—for example, adding `/_outbox` exceeds the 512-byte address limit—the worker remains registered without a running task or owner-map entry. Roll back registration on failure.\n\n- **[P2] Cancelled requests leak pending entries** — `crates/aos-native/src/runtime.rs:348–373`. Cleanup occurs only after the request finishes awaiting. Dropping the request future leaves its pending entry indefinitely if no response arrives; its deadline is also cancelled. Use cancellation-safe cleanup and test dropping an outstanding request.\n\n- **[P2] File checks race with opening** — `crates/aos-native/src/filesystem.rs:197–204`. A regular file can become an in-root symlink between `symlink_metadata` and `open`, bypassing symlink rejection. On Unix, replacement with a FIFO can block opening and stall the filesystem actor. Use no-follow/nonblocking opening and validate the opened descriptor.\n\n### Scope\n\nRead `aos-core/src/{lib,protocol,routing,schema}.rs`; `aos-native/src/{actors,filesystem,main,outbox,registry,routing_scenario,runtime,scenario,transport,wire,workers}.rs`; and `aos-native/tests/two_hosts.rs`, plus supporting manifests and architecture/protocol documentation.\n\nStatic review only; tests were not run. No files were modified or credentials inspected."
+        }
+      ],
+      "independentFeedsVerified": true,
+      "deltasReconstructed": true,
+      "cleanup": true,
+      "processWallMs": 90920.96790500001
+    }
+  },
+  "limitations": [
+    "One run per interface; model outputs, file coverage and provider scheduling vary.",
+    "Historical run used a discovery-specific prompt; its unrecorded elapsed time is null, not estimated.",
+    "Matched runs use identical tracked source and user prompt; tool definitions/instructions necessarily differ.",
+    "Provider cached input is reported separately. Total token count is not a price or billing estimate.",
+    "Stream bytes include selected text/search results for helpers versus whole-file bytes for generic reads.",
+    "Coordinator-tool exclusion remains unproven; this comparison concerns observed AOS tool calls.",
+    "modelCalls counts exposed AOS function invocations, not inference rounds or coordinator wrappers.",
+    "Matched runs completed before strict rejection of invalid optional helper arguments was added; their successful input semantics did not change."
+  ],
+  "evidence": {
+    "historical": "/tmp/aos-crh-live-final/codex-report.json",
+    "generic": "/tmp/aos-rll-benchmark/generic/codex-report.json",
+    "fileTools": "/tmp/aos-rll-benchmark/file-tools/codex-report.json"
+  }
+}

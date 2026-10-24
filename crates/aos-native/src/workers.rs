@@ -10,7 +10,7 @@ use smol::channel::{Sender, bounded};
 use std::{collections::BTreeMap, sync::Arc};
 struct Worker {
     actor: Arc<Context>,
-    outbox: Arc<Context>,
+    outbox: Vec<Arc<Context>>,
     release: Sender<()>,
 }
 pub fn description() -> Value {
@@ -71,7 +71,13 @@ fn spawn(host: &Arc<Host>, name: &str) -> Result<Worker> {
         description(),
         json!({"counts":{},"held":false,"lastPayload":null}),
     )?;
-    let outbox = outbox::start(host, &actor)?;
+    let outbox = match outbox::start(host, &actor) {
+        Ok(outbox) => outbox,
+        Err(error) => {
+            let _ = host.remove(&actor.actor);
+            return Err(error);
+        }
+    };
     let (release, gate) = bounded(1);
     let context = actor.clone();
     smol::spawn(async move {
@@ -84,16 +90,17 @@ fn spawn(host: &Arc<Host>, name: &str) -> Result<Worker> {
                 match message.message.kind.as_str() {
                     "record" => {
                         let tag = message.message.payload["tag"].as_str().unwrap();
-                        let mut state = context.state.lock().unwrap();
-                        let previous = state["counts"][tag].as_u64().unwrap_or(0);
-                        state["counts"][tag] = json!(previous + 1);
-                        state["lastPayload"] = message.message.payload.clone();
+                        context.mutate_state(&message, |state| {
+                            let previous = state["counts"][tag].as_u64().unwrap_or(0);
+                            state["counts"][tag] = json!(previous + 1);
+                            state["lastPayload"] = message.message.payload.clone();
+                        });
                     }
                     "hold" => {
-                        context.state.lock().unwrap()["held"] = json!(true);
+                        context.mutate_state(&message, |s| s["held"] = json!(true));
                         context.reply(&message, "held", json!({}))?;
                         gate.recv().await.map_err(|e| e.to_string())?;
-                        context.state.lock().unwrap()["held"] = json!(false);
+                        context.mutate_state(&message, |s| s["held"] = json!(false));
                     }
                     "set-description" => {
                         context
@@ -171,7 +178,9 @@ pub fn start(host: &Arc<Host>) -> Result<()> {
                         let worker = workers.remove(name).ok_or("unknown worker")?;
                         // Explicit ownership, not automatic namespace child lifetime.
                         context.host.remove(&worker.actor.actor)?;
-                        context.host.remove(&worker.outbox.actor)?;
+                        for outbox in worker.outbox {
+                            context.host.remove(&outbox.actor)?;
+                        }
                     }
                     "workers.release" => {
                         workers
@@ -192,4 +201,53 @@ pub fn start(host: &Arc<Host>) -> Result<()> {
     })
     .detach();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_worker_start_removes_only_its_own_registrations() {
+        let host = Host::new("/test");
+        // Failure on the second feed must also roll back the first feed.
+        let (collision, inbox) = host
+            .register(
+                "/test/jobs/conflict/_events",
+                true,
+                description(),
+                json!({}),
+            )
+            .unwrap();
+        let before = json!(host.records());
+        assert!(spawn(&host, "jobs/conflict").is_err());
+        assert_eq!(json!(host.records()), before);
+        assert!(
+            !inbox.is_closed(),
+            "pre-existing actors must survive rollback"
+        );
+        // A valid parent address can still be too long for either outbox.
+        let name = format!("jobs/{}", "x".repeat(501));
+        assert_eq!(host.address(&name).len(), 512);
+        assert!(spawn(&host, &name).is_err());
+        assert_eq!(json!(host.records()), before);
+
+        host.remove(&collision.actor).unwrap();
+        let worker = spawn(&host, "jobs/conflict").unwrap();
+        smol::block_on(async {
+            let (caller, _) = host
+                .register("/test/caller", false, description(), json!({}))
+                .unwrap();
+            let response = caller
+                .call(&worker.actor.actor.address, "health", json!({}), None)
+                .await
+                .unwrap();
+            assert_eq!(response.message.kind, "healthy");
+            host.remove(&caller.actor).unwrap();
+        });
+        host.remove(&worker.actor.actor).unwrap();
+        for outbox in worker.outbox {
+            host.remove(&outbox.actor).unwrap();
+        }
+    }
 }

@@ -1,6 +1,6 @@
 use aos_core::{
-    ActorRecord, ActorRef, Envelope, Feed, MAILBOX_CAPACITY, MAX_CONTROL_BYTES, Message, Pattern,
-    Peer, Router, Selection, schema,
+    ActorRecord, ActorRef, Envelope, Feed, FeedKind, MAILBOX_CAPACITY, MAX_CONTROL_BYTES, Message,
+    Pattern, Peer, Router, Selection, StateDelta, schema,
 };
 use serde_json::{Value, json};
 use smol::channel::{Receiver, Sender, bounded};
@@ -27,6 +27,24 @@ struct Pending {
     source: ActorRef,
     target: String,
     sender: Sender<Envelope>,
+}
+// Own the waiter for the entire request future, including cancellation at await.
+struct PendingRequest<'a> {
+    host: &'a Host,
+    id: String,
+}
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        // Keep the same lock order as route so a late reply cannot slip between
+        // removing its waiter and recording that the request has ended.
+        let mut pending = self.host.pending.lock().unwrap();
+        pending.remove(&self.id);
+        let mut completed = self.host.completed_requests.lock().unwrap();
+        if completed.len() == 256 {
+            completed.pop_front();
+        }
+        completed.push_back(self.id.clone());
+    }
 }
 #[derive(Clone)]
 struct Mailbox {
@@ -63,6 +81,11 @@ impl Host {
             rejected: AtomicU64::new(0),
         })
     }
+    pub fn namespaces(&self) -> Vec<String> {
+        std::iter::once(self.namespace.clone())
+            .chain(self.peers.lock().unwrap().keys().cloned())
+            .collect()
+    }
     pub fn address(&self, suffix: &str) -> String {
         format!("{}/{}", self.namespace, suffix.trim_start_matches('/'))
     }
@@ -87,6 +110,9 @@ impl Host {
         state: Value,
     ) -> Result<(Arc<Context>, Receiver<Envelope>)> {
         Self::validate_description(&description)?;
+        if !state.is_object() {
+            return Err("inspection state must be an object".into());
+        }
         let mut router = self.router.lock().unwrap();
         let actor = router.register(address, system, description)?;
         let (tx, rx) = bounded(MAILBOX_CAPACITY);
@@ -103,7 +129,8 @@ impl Host {
                 host: self.clone(),
                 actor,
                 state: Mutex::new(state),
-                feed: Mutex::new(Feed::default()),
+                revision: AtomicU64::new(0),
+                feeds: Mutex::new(BTreeMap::new()),
                 dropped: AtomicU64::new(0),
             }),
             rx,
@@ -353,6 +380,7 @@ impl Host {
                 sender,
             },
         );
+        let _pending = PendingRequest { host: self, id };
         let result = match self.route(envelope, None) {
             Ok(()) => {
                 deadline(REQUEST_TIMEOUT, async {
@@ -365,12 +393,6 @@ impl Host {
             }
             Err(error) => Err(error),
         };
-        self.pending.lock().unwrap().remove(&id);
-        let mut completed = self.completed_requests.lock().unwrap();
-        if completed.len() == 256 {
-            completed.pop_front();
-        }
-        completed.push_back(id);
         result.map_err(|error| format!("{kind} to {to}: {error}"))
     }
 }
@@ -379,7 +401,8 @@ pub struct Context {
     pub host: Arc<Host>,
     pub actor: ActorRef,
     pub state: Mutex<Value>,
-    pub feed: Mutex<Feed>,
+    pub revision: AtomicU64,
+    pub feeds: Mutex<BTreeMap<FeedKind, Feed>>,
     pub dropped: AtomicU64,
 }
 
@@ -477,7 +500,18 @@ impl Context {
         Ok(reply)
     }
     pub fn publish(&self, kind: &str, payload: Value, cause: &Envelope) {
-        let destination = self.feed.lock().unwrap().destination().cloned();
+        let feed = if kind == "state-changed" {
+            FeedKind::State
+        } else {
+            FeedKind::Events
+        };
+        let destination = self
+            .feeds
+            .lock()
+            .unwrap()
+            .get(&feed)
+            .and_then(Feed::destination)
+            .cloned();
         if let Some(destination) = destination
             && self
                 .host
@@ -497,26 +531,39 @@ impl Context {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+    pub fn mutate_state(&self, cause: &Envelope, change: impl FnOnce(&mut Value)) {
+        let mut state = self.state.lock().unwrap();
+        let before = state.clone();
+        change(&mut state);
+        if before != *state {
+            let base = self.revision.fetch_add(1, Ordering::Relaxed);
+            let delta = StateDelta::between(base, &before, &state);
+            self.publish("state-changed", json!(delta), cause);
+        }
+    }
     pub fn change_state(&self, state: Value, cause: &Envelope) {
-        *self.state.lock().unwrap() = state.clone();
-        self.publish("state-changed", state, cause);
+        self.mutate_state(cause, |current| *current = state);
     }
     pub fn state_view(&self) -> Value {
-        let mut state = self.state.lock().unwrap().clone();
-        state["feedActive"] = json!(self.feed.lock().unwrap().destination().is_some());
-        state["droppedPublications"] = json!(self.dropped.load(Ordering::Relaxed));
-        state
+        let state = self.state.lock().unwrap();
+        let feeds = self.feeds.lock().unwrap();
+        json!({"revision":self.revision.load(Ordering::Relaxed),"state":*state,
+            "observation":{"state":feeds.get(&FeedKind::State).and_then(Feed::destination).is_some(),
+            "events":feeds.get(&FeedKind::Events).and_then(Feed::destination).is_some(),
+            "dropped":self.dropped.load(Ordering::Relaxed)}})
     }
     pub fn common(&self, request: &Envelope) -> Result<bool> {
         match request.message.kind.as_str() {
             "get-state" => self.reply(request, "state", self.state_view())?,
-            "health" => self.reply(request, "healthy", json!({"status":if self.dropped.load(Ordering::Relaxed) == 0 { "ok" } else { "degraded" }, "detail":"in-memory actor; no persistence or delivery durability"}))?,
+            "health" => self.reply(request, "healthy", json!({"status":if self.dropped.load(Ordering::Relaxed) == 0 && self.state.lock().unwrap()["phase"] != "failed" { "ok" } else { "degraded" }, "detail":"in-memory actor; no persistence or delivery durability"}))?,
             "subscribe" => {
-                self.feed.lock().unwrap().subscribe(&self.actor.address, &request.from)?;
+                let kind = FeedKind::for_subscriber(&self.actor.address, &request.from.address)?;
+                self.feeds.lock().unwrap().entry(kind).or_default().subscribe(&self.actor.address, kind, &request.from)?;
                 self.reply(request, "subscribed", json!({"active":true}))?;
             }
             "unsubscribe" => {
-                self.feed.lock().unwrap().unsubscribe(&request.from)?;
+                let kind = FeedKind::for_subscriber(&self.actor.address, &request.from.address)?;
+                self.feeds.lock().unwrap().entry(kind).or_default().unsubscribe(&request.from)?;
                 self.reply(request, "unsubscribed", json!({"active":false}))?;
             }
             _ => return Ok(false),
@@ -543,6 +590,43 @@ pub fn start_standard(context: Arc<Context>, inbox: Receiver<Envelope>) {
 mod tests {
     use super::*;
     use aos_core::schema;
+
+    #[test]
+    fn cancelling_a_request_cleans_up_and_discards_its_late_reply() {
+        smol::block_on(async {
+            let host = Host::new("/test");
+            let description =
+                || schema::description("test", "Cancellation participant", Default::default());
+            let (caller, caller_inbox) = host
+                .register("/test/caller", false, description(), json!({}))
+                .unwrap();
+            let (target, target_inbox) = host
+                .register("/test/target", false, description(), json!({}))
+                .unwrap();
+            for _ in 0..300 {
+                let mut pending =
+                    Box::pin(caller.request(&target.actor.address, "health", json!({}), None));
+                assert!(smol::future::poll_once(pending.as_mut()).await.is_none());
+                let request = target_inbox.try_recv().unwrap();
+                assert_eq!(host.pending.lock().unwrap().len(), 1);
+                drop(pending);
+                assert!(host.pending.lock().unwrap().is_empty());
+                target.reply(&request, "healthy", json!({})).unwrap();
+                assert!(
+                    caller_inbox.is_empty(),
+                    "cancelled replies must not become new inbox messages"
+                );
+            }
+            assert_eq!(host.completed_requests.lock().unwrap().len(), 256);
+            assert!(
+                caller
+                    .request("/test/missing", "health", json!({}), None)
+                    .await
+                    .is_err()
+            );
+            assert!(host.pending.lock().unwrap().is_empty());
+        });
+    }
 
     #[test]
     fn bounded_routing_rejects_forged_origins_and_discards_late_replies() {
@@ -701,7 +785,7 @@ mod send_tests {
                 .await
                 .unwrap();
                 if message.message.kind == "state" {
-                    assert_eq!(message.message.payload["value"], 1);
+                    assert_eq!(message.message.payload["state"]["value"], 1);
                     got_response = true;
                 }
             }

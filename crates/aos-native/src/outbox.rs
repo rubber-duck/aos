@@ -1,14 +1,35 @@
 use crate::runtime::{Context, Host, Result};
-use aos_core::{Observers, schema};
+use aos_core::{FeedKind, Observers, schema};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// An ordinary actor. Publications are accepted only from its registered source.
-pub fn start(host: &Arc<Host>, source: &Arc<Context>) -> Result<Arc<Context>> {
+pub fn start(host: &Arc<Host>, source: &Arc<Context>) -> Result<Vec<Arc<Context>>> {
+    let mut started: Vec<Arc<Context>> = Vec::new();
+    for kind in [FeedKind::State, FeedKind::Events] {
+        match start_feed(host, source, kind) {
+            Ok(context) => started.push(context),
+            Err(error) => {
+                for context in started {
+                    // Removal closes the inbox and ends its task. Actor identity
+                    // protects a replacement if another owner already removed it.
+                    let _ = host.remove(&context.actor);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(started)
+}
+fn start_feed(host: &Arc<Host>, source: &Arc<Context>, kind: FeedKind) -> Result<Arc<Context>> {
     let mut extra = BTreeMap::new();
     for (name, message) in source.description()?["messages"].as_object().unwrap() {
-        if message["directions"]
+        if (if kind == FeedKind::State {
+            name == "state-changed"
+        } else {
+            name != "state-changed"
+        }) && message["directions"]
             .as_array()
             .unwrap()
             .iter()
@@ -33,7 +54,7 @@ pub fn start(host: &Arc<Host>, source: &Arc<Context>) -> Result<Arc<Context>> {
         description["messages"][kind]["directions"] = json!(["incoming", "outgoing"]);
     }
     let (context, inbox) = host.register(
-        &format!("{}/_outbox", source.actor.address),
+        &format!("{}/{}", source.actor.address, kind.suffix()),
         true,
         description,
         json!({"observers":0,"upstreamActive":false,"dropped":0}),
@@ -54,7 +75,7 @@ pub fn start(host: &Arc<Host>, source: &Arc<Context>) -> Result<Arc<Context>> {
                     forwarded.to = observer.address;
                     if context.host.route(forwarded, None).is_err() { dropped += 1; context.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                 }
-                *context.state.lock().unwrap() = json!({"observers":observers.len(),"upstreamActive":!observers.is_empty(),"dropped":dropped});
+                context.change_state(json!({"observers":observers.len(),"upstreamActive":!observers.is_empty(),"dropped":dropped}), &message);
                 continue;
             }
             let result: Result<()> = async {
@@ -64,7 +85,7 @@ pub fn start(host: &Arc<Host>, source: &Arc<Context>) -> Result<Arc<Context>> {
                             context.call(&source_actor.address, "subscribe", json!({}), Some(&message)).await?;
                         }
                         observers.add(message.from.clone());
-                        *context.state.lock().unwrap() = json!({"observers":observers.len(),"upstreamActive":true,"dropped":dropped});
+                        context.change_state(json!({"observers":observers.len(),"upstreamActive":true,"dropped":dropped}), &message);
                         context.reply(&message, "subscribed", json!({"active":true}))?;
                     }
                     "unsubscribe" => {
@@ -73,7 +94,7 @@ pub fn start(host: &Arc<Host>, source: &Arc<Context>) -> Result<Arc<Context>> {
                         if was_active && observers.is_empty() {
                             context.call(&source_actor.address, "unsubscribe", json!({}), Some(&message)).await?;
                         }
-                        *context.state.lock().unwrap() = json!({"observers":observers.len(),"upstreamActive":!observers.is_empty(),"dropped":dropped});
+                        context.change_state(json!({"observers":observers.len(),"upstreamActive":!observers.is_empty(),"dropped":dropped}), &message);
                         context.reply(&message, "unsubscribed", json!({"active":false}))?;
                     }
                     "get-state" | "health" => { context.common(&message)?; }

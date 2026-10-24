@@ -4,11 +4,13 @@
 pub mod protocol;
 pub mod schema;
 
+pub mod observation;
 pub mod routing;
+pub use observation::{FeedKind, StateDelta};
 pub use protocol::{ActorRef, Envelope, Message, StreamRef};
 pub use routing::{ActorRecord, Pattern, Peer, Router, Selection, valid_address};
 use std::collections::BTreeMap;
-pub const PROTOCOL_VERSION: &str = "aos/0.2";
+pub const PROTOCOL_VERSION: &str = "aos/0.3";
 pub const MAILBOX_CAPACITY: usize = 128;
 pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
 
@@ -18,9 +20,14 @@ pub struct Feed {
     destination: Option<ActorRef>,
 }
 impl Feed {
-    pub fn subscribe(&mut self, source: &str, subscriber: &ActorRef) -> Result<(), String> {
-        if subscriber.address != format!("{source}/_outbox") {
-            return Err("subscribe through the source's _outbox".into());
+    pub fn subscribe(
+        &mut self,
+        source: &str,
+        kind: FeedKind,
+        subscriber: &ActorRef,
+    ) -> Result<(), String> {
+        if subscriber.address != format!("{source}/{}", kind.suffix()) {
+            return Err("subscribe through the designated source outbox".into());
         }
         self.destination = Some(subscriber.clone());
         Ok(())
@@ -71,10 +78,14 @@ mod tests {
         };
         let outbox = ActorRef {
             id: "outbox".into(),
-            address: "/source/fs/_outbox".into(),
+            address: "/source/fs/_events".into(),
         };
-        assert!(feed.subscribe("/source/fs", &observer).is_err());
-        feed.subscribe("/source/fs", &outbox).unwrap();
+        assert!(
+            feed.subscribe("/source/fs", FeedKind::Events, &observer)
+                .is_err()
+        );
+        feed.subscribe("/source/fs", FeedKind::Events, &outbox)
+            .unwrap();
         assert!(feed.unsubscribe(&observer).is_err());
         let mut observers = Observers::default();
         observers.add(observer.clone());

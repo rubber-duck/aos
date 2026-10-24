@@ -16,11 +16,15 @@ fn ensure(condition: bool, message: &str) -> Result<()> {
     }
 }
 async fn state(driver: &Context, target: &str) -> Result<Value> {
-    Ok(driver
+    let response = driver
         .call(target, "get-state", json!({}), None)
         .await?
         .message
-        .payload)
+        .payload;
+    let mut state = response["state"].clone();
+    state["feedActive"] = response["observation"]["events"].clone();
+    state["stateFeedActive"] = response["observation"]["state"].clone();
+    Ok(state)
 }
 async fn await_phase(driver: &Context, phase: &str, count: u64) -> Result<()> {
     driver
@@ -115,19 +119,19 @@ pub async fn run(
     let mut initial_states = BTreeMap::new();
     for address in [
         filesystem,
-        &format!("{filesystem}/_outbox"),
+        &format!("{filesystem}/_events"),
         streams,
-        &format!("{streams}/_outbox"),
+        &format!("{streams}/_events"),
         reader_address,
-        &format!("{reader_address}/_outbox"),
+        &format!("{reader_address}/_events"),
         observer_address,
-        &format!("{observer_address}/_outbox"),
+        &format!("{observer_address}/_events"),
         driver_address,
-        &format!("{driver_address}/_outbox"),
+        &format!("{driver_address}/_events"),
         &host.address("_registry"),
-        &host.address("_registry/_outbox"),
+        &host.address("_registry/_events"),
         &format!("{alias}/_registry"),
-        &format!("{alias}/_registry/_outbox"),
+        &format!("{alias}/_registry/_events"),
     ] {
         let description = registry::lookup(&driver, address).await?;
         ensure(
@@ -164,7 +168,7 @@ pub async fn run(
         "upstream subscription is not ready",
     )?;
     ensure(
-        state(&driver, &format!("{filesystem}/_outbox")).await?["observers"] == 1,
+        state(&driver, &format!("{filesystem}/_events")).await?["observers"] == 1,
         "missing observer registration",
     )?;
     println!(
@@ -231,19 +235,19 @@ pub async fn run(
     // A second listener exercises first/last transitions without changing the source feed.
     driver
         .call(
-            &format!("{filesystem}/_outbox"),
+            &format!("{filesystem}/_events"),
             "subscribe",
             json!({}),
             None,
         )
         .await?;
     ensure(
-        state(&driver, &format!("{filesystem}/_outbox")).await?["observers"] == 2,
+        state(&driver, &format!("{filesystem}/_events")).await?["observers"] == 2,
         "second observer was not added",
     )?;
     driver
         .call(
-            &format!("{filesystem}/_outbox"),
+            &format!("{filesystem}/_events"),
             "unsubscribe",
             json!({}),
             None,
@@ -374,7 +378,7 @@ pub async fn run(
     driver
         .call(observer_address, "unwatch", json!({}), None)
         .await?;
-    let final_outbox = state(&driver, &format!("{filesystem}/_outbox")).await?;
+    let final_outbox = state(&driver, &format!("{filesystem}/_events")).await?;
     let final_source = state(&driver, filesystem).await?;
     ensure(
         final_outbox["observers"] == 0
@@ -390,7 +394,7 @@ pub async fn run(
     )?;
     let final_reader = state(&driver, reader_address).await?;
     ensure(
-        final_reader["completed"] == 2 && reader.state_view()["phase"] == "complete",
+        final_reader["completed"] == 2 && reader.state_view()["state"]["phase"] == "complete",
         "reader exposed state is inconsistent",
     )?;
     let events = timeline.lock().unwrap().clone();

@@ -46,9 +46,15 @@ pub fn activity_schema() -> Value {
         json!({
             "phase":{"type":"string"},"detail":{"type":"string"},
             "requester":actor_ref(),"request":{"type":"string"},
-            "entry":{"type":["string","null"]}
+            "entry":{"type":["string","null"]},"data":{}
         }),
         &["phase", "detail", "requester", "request", "entry"],
+    )
+}
+pub fn state_delta_schema() -> Value {
+    object(
+        json!({"baseRevision":{"type":"integer","minimum":0},"revision":{"type":"integer","minimum":1},"set":{"type":"object"},"remove":{"type":"array","items":{"type":"string"},"uniqueItems":true}}),
+        &["baseRevision", "revision", "set", "remove"],
     )
 }
 pub fn description(actor_type: &str, text: &str, extra: BTreeMap<String, Value>) -> Value {
@@ -103,8 +109,8 @@ pub fn description(actor_type: &str, text: &str, extra: BTreeMap<String, Value>)
         "state-changed".into(),
         definition(
             &["outgoing"],
-            json!({"type":"object"}),
-            "Inspectable state changed",
+            state_delta_schema(),
+            "Changed inspection fields, with base/new revisions; get-state resynchronizes gaps",
         ),
     );
     messages.extend(extra);

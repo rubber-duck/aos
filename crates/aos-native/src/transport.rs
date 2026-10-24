@@ -34,6 +34,9 @@ enum Hello {
     Stream {
         name: String,
     },
+    Upload {
+        name: String,
+    },
 }
 fn config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -54,11 +57,19 @@ async fn send_json(socket: &mut Socket, value: &impl Serialize) -> Result<()> {
 }
 async fn next(socket: &mut Socket) -> Result<Message> {
     deadline(IO_TIMEOUT, async {
-        socket
-            .next()
-            .await
-            .ok_or("stream interrupted before explicit end")?
-            .map_err(|e| format!("stream interrupted: {e}"))
+        loop {
+            let message = socket
+                .next()
+                .await
+                .ok_or("stream interrupted before explicit end")?
+                .map_err(|e| format!("stream interrupted: {e}"))?;
+            match message {
+                // Tungstenite queues Pong on Ping and flushes it on the next
+                // read. Heartbeats do not extend the application-frame deadline.
+                Message::Ping(_) | Message::Pong(_) => continue,
+                message => return Ok(message),
+            }
+        }
     })
     .await
 }
@@ -145,6 +156,7 @@ fn start_control(
                         host.receive(envelope, &alias)?;
                     }
                     Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => continue,
                     _ => {
                         return Err("only JSON actor messages belong on the control channel".into());
                     }
@@ -210,6 +222,19 @@ pub async fn serve(host: Arc<Host>, listener: TcpListener, streams: Arc<Streams>
                         })
                         .detach();
                     }
+                    Hello::Upload { name } => {
+                        smol::spawn(async move {
+                            let result = receive_upload(&streams, &mut socket, &name).await;
+                            if let Err(error) = result {
+                                let _ = send_json(
+                                    &mut socket,
+                                    &json!({"status":"failed","message":error}),
+                                )
+                                .await;
+                            }
+                        })
+                        .detach();
+                    }
                 }
                 Ok(())
             })
@@ -220,6 +245,85 @@ pub async fn serve(host: Arc<Host>, listener: TcpListener, streams: Arc<Streams>
         })
         .detach();
     }
+}
+
+async fn receive_upload(streams: &Streams, socket: &mut Socket, name: &str) -> Result<()> {
+    let size = streams.begin_upload(name)?;
+    let result = async {
+        send_json(socket, &json!({"status":"ready","size":size})).await?;
+        let mut bytes = Vec::with_capacity(size);
+        loop {
+            match next(socket).await? {
+                Message::Binary(chunk) => {
+                    if chunk.len() > CHUNK_BYTES || bytes.len() + chunk.len() > size {
+                        return Err("upload exceeds declared size or chunk limit".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                    send_json(socket, &json!({"status":"received","bytes":bytes.len()})).await?;
+                }
+                Message::Text(text) => {
+                    let end: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                    if end != json!({"status":"end","bytes":size}) || bytes.len() != size {
+                        return Err("upload terminal size mismatch".into());
+                    }
+                    streams.finish_upload(name, bytes)?;
+                    return send_json(socket, &json!({"status":"stored","bytes":size})).await;
+                }
+                _ => return Err("upload interrupted before explicit end".into()),
+            }
+        }
+    }
+    .await;
+    if result.is_err() {
+        streams.discard_upload(name);
+    }
+    result
+}
+
+pub async fn upload_stream(endpoint: &str, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut socket = deadline(IO_TIMEOUT, dial(endpoint)).await?;
+    send_json(&mut socket, &Hello::Upload { name: name.into() }).await?;
+    let ready: Value = parse_text(next(&mut socket).await?)?;
+    if ready["status"] != "ready" || ready["size"].as_u64() != Some(bytes.len() as u64) {
+        return Err(format!("upload rejected: {ready}"));
+    }
+    let mut total = 0;
+    for chunk in bytes.chunks(CHUNK_BYTES) {
+        deadline(IO_TIMEOUT, async {
+            socket
+                .send(Message::Binary(chunk.to_vec().into()))
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        total += chunk.len();
+        let ack: Value = parse_text(next(&mut socket).await?)?;
+        if ack != json!({"status":"received","bytes":total}) {
+            return Err("upload chunk not acknowledged".into());
+        }
+    }
+    send_json(&mut socket, &json!({"status":"end","bytes":bytes.len()})).await?;
+    let stored: Value = parse_text(next(&mut socket).await?)?;
+    if stored != json!({"status":"stored","bytes":bytes.len()}) {
+        return Err(format!("upload did not complete: {stored}"));
+    }
+    Ok(())
+}
+
+/// Maintained failure scenario: disconnect before upload terminal record.
+pub async fn interrupt_upload(endpoint: &str, name: &str) -> Result<()> {
+    let mut socket = dial(endpoint).await?;
+    send_json(&mut socket, &Hello::Upload { name: name.into() }).await?;
+    let ready: Value = parse_text(next(&mut socket).await?)?;
+    if ready["status"] != "ready" {
+        return Err("upload did not open".into());
+    }
+    socket
+        .send(Message::Binary(vec![1, 2].into()))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _: Value = parse_text(next(&mut socket).await?)?;
+    socket.close(None).await.map_err(|e| e.to_string())
 }
 
 async fn send_stream(streams: &Streams, socket: &mut Socket, name: &str) -> Result<()> {

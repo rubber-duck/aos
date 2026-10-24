@@ -164,7 +164,10 @@ pub fn observer_description() -> Value {
                 "watch".into(),
                 schema::definition(
                     &["incoming"],
-                    schema::object(json!({"source":{"type":"string"}}), &["source"]),
+                    schema::object(
+                        json!({"source":{"type":"string"},"feeds":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["state","events"]}}}),
+                        &["source"],
+                    ),
                     "Subscribe through the source outbox and await readiness",
                 ),
             ),
@@ -172,8 +175,8 @@ pub fn observer_description() -> Value {
                 "unwatch".into(),
                 schema::definition(
                     &["incoming"],
-                    schema::object(json!({}), &[]),
-                    "Remove the observation subscription",
+                    schema::object(json!({"source":{"type":"string"}}), &[]),
+                    "Remove all feeds for one source, or every source when omitted",
                 ),
             ),
             (
@@ -193,6 +196,28 @@ pub fn observer_description() -> Value {
                         &["phase", "count"],
                     ),
                     "Wait until a phase has been observed a specified number of times",
+                ),
+            ),
+            (
+                "await-state".into(),
+                schema::definition(
+                    &["incoming"],
+                    schema::object(
+                        json!({"source":{"type":"string"},"revision":{"type":"integer","minimum":1}}),
+                        &["source", "revision"],
+                    ),
+                    "Wait until an explicit source state revision has been observed",
+                ),
+            ),
+            (
+                "state-observed".into(),
+                schema::definition(
+                    &["outgoing"],
+                    schema::object(
+                        json!({"source":{"type":"string"},"revision":{"type":"integer","minimum":1}}),
+                        &["source", "revision"],
+                    ),
+                    "State publication reached this observer",
                 ),
             ),
             (
@@ -218,16 +243,34 @@ pub fn observer_description() -> Value {
                 "state-changed".into(),
                 schema::definition(
                     &["incoming", "outgoing"],
-                    json!({"type":"object"}),
-                    "Inspectable source state change",
+                    schema::state_delta_schema(),
+                    "Inspectable source state delta",
                 ),
             ),
         ]),
     ))
 }
 
-fn satisfy_waiters(context: &Context, counts: &BTreeMap<String, u64>, waiters: &mut Vec<Envelope>) {
+fn satisfy_waiters(
+    context: &Context,
+    counts: &BTreeMap<String, u64>,
+    revisions: &BTreeMap<String, u64>,
+    waiters: &mut Vec<Envelope>,
+) {
     waiters.retain(|request| {
+        if request.message.kind == "await-state" {
+            let source = request.message.payload["source"].as_str().unwrap();
+            let revision = revisions.get(source).copied().unwrap_or(0);
+            if revision >= request.message.payload["revision"].as_u64().unwrap() {
+                let _ = context.reply(
+                    request,
+                    "state-observed",
+                    json!({"source":source,"revision":revision}),
+                );
+                return false;
+            }
+            return true;
+        }
         let phase = request.message.payload["phase"].as_str().unwrap();
         let count = counts.get(phase).copied().unwrap_or(0);
         if count >= request.message.payload["count"].as_u64().unwrap() {
@@ -251,8 +294,9 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
     let recorded = timeline.clone();
     let actor = context.clone();
     smol::spawn(async move {
-        let mut source: Option<String> = None;
+        let mut sources = BTreeMap::<String, Vec<String>>::new();
         let mut counts = BTreeMap::<String, u64>::new();
+        let mut revisions=BTreeMap::<String,u64>::new();
         let mut waiters = Vec::new();
         while let Ok(message) = inbox.recv().await {
             if let Err(error) = actor.validate(&message) { actor.error(&message, "invalid-message", error); continue; }
@@ -260,40 +304,42 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
                 if actor.common(&message)? { return Ok(()); }
                 match message.message.kind.as_str() {
                     "watch" => {
-                        if source.is_some() { return Err("observer already watching a source".into()); }
                         let target = message.message.payload["source"].as_str().unwrap().to_owned();
-                        actor.call(&format!("{target}/_outbox"), "subscribe", json!({}), Some(&message)).await?;
-                        source = Some(target);
-                        actor.state.lock().unwrap()["watching"] = json!(true);
+                        if sources.contains_key(&target) { return Err("already watching this source".into()); }
+                        let feeds: Vec<String> = message.message.payload["feeds"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap().to_owned()).collect()).unwrap_or_else(|| vec!["state".into(),"events".into()]);
+                        for feed in &feeds { let suffix=if feed=="state" { "_state-changes" } else { "_events" }; actor.call(&format!("{target}/{suffix}"), "subscribe", json!({}), Some(&message)).await?; }
+                        sources.insert(target, feeds);
+                        actor.mutate_state(&message, |s| s["watching"] = json!(true));
                         actor.reply(&message, "watching", json!({"active":true}))?;
                     }
                     "unwatch" => {
-                        if let Some(target) = &source { actor.call(&format!("{target}/_outbox"), "unsubscribe", json!({}), Some(&message)).await?; }
-                        source = None;
-                        actor.state.lock().unwrap()["watching"] = json!(false);
+                        let targets: Vec<String> = message.message.payload["source"].as_str().map(|s| vec![s.into()]).unwrap_or_else(|| sources.keys().cloned().collect());
+                        for target in targets { if let Some(feeds)=sources.get(&target) { for feed in feeds { let suffix=if feed=="state" { "_state-changes" } else { "_events" }; actor.call(&format!("{target}/{suffix}"), "unsubscribe", json!({}), Some(&message)).await?; } } sources.remove(&target); }
+                        actor.mutate_state(&message, |s| s["watching"] = json!(!sources.is_empty()));
                         actor.reply(&message, "watching", json!({"active":false}))?;
                     }
-                    "await-activity" => {
+                    "await-activity" | "await-state" => {
                         if waiters.len() >= 32 { return Err("observer waiter limit reached".into()); }
                         waiters.push(message.clone());
-                        satisfy_waiters(&actor, &counts, &mut waiters);
+                        satisfy_waiters(&actor, &counts, &revisions, &mut waiters);
                     }
                     "activity" | "state-changed" => {
-                        if source.as_ref() != Some(&message.from.address) { return Err("publication is not from the observed source".into()); }
+                        if !sources.contains_key(&message.from.address) { return Err("publication is not from the observed source".into()); }
                         if message.message.kind == "activity" {
                             let phase = message.message.payload["phase"].as_str().unwrap().to_owned();
                             *counts.entry(phase.clone()).or_default() += 1;
                             println!("OBSERVE {phase}: {} | requester={} correlation={} cause={}", message.message.payload["detail"].as_str().unwrap(), message.message.payload["requester"]["address"].as_str().unwrap(), message.correlation, message.causation.as_deref().unwrap_or("none"));
                         } else {
+                            revisions.insert(message.from.address.clone(),message.message.payload["revision"].as_u64().unwrap());
                             println!("OBSERVE state-changed: {} | source={} correlation={} cause={}", message.message.payload, message.from.address, message.correlation, message.causation.as_deref().unwrap_or("none"));
                         }
                         {
                             let mut timeline = recorded.lock().unwrap();
-                            if timeline.len() == 256 { timeline.remove(0); }
+                            if timeline.len() == 4096 { timeline.remove(0); }
                             timeline.push(message.clone());
-                            *actor.state.lock().unwrap() = json!({"watching":source.is_some(),"messages":timeline.len(),"activityCounts":counts});
+                            actor.change_state(json!({"watching":!sources.is_empty(),"messages":timeline.len(),"activityCounts":counts}), &message);
                         }
-                        satisfy_waiters(&actor, &counts, &mut waiters);
+                        satisfy_waiters(&actor, &counts, &revisions, &mut waiters);
                     }
                     _ => return Err("unexpected observer message".into()),
                 }

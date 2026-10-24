@@ -8,6 +8,14 @@ This document captures the current design direction. The current implementation 
 
 ## Current implementation direction
 
+The [Cargo compiler actor](architecture/rust-compiler.md) runs native build/check/test operations with completed output replies. The [Rust LSP factory](architecture/rust-lsp.md) creates project language-server actors with bidirectional protocol forwarding. Both retain responsive inspection and separate observation feeds.
+
+The [Git repository actors](architecture/git.md) expose a host-configured repository factory and serialized per-repository operations through JSON control messages and named result streams.
+
+The [filesystem service and common agent tools](architecture/filesystem-tools.md) extend scoped access with writes and file operations, and bind familiar text-oriented tools directly to filesystem actors while preserving named streams.
+
+The approved [observable Codex actor](architecture/codex-actor.md) adds a subscription-backed review harness and independently subscribable state-delta and activity-event outboxes. It supersedes the MVP's combined outbox and full-state publications while retaining explicit state queries and host-owned descriptions.
+
 The approved [routing and discovery extension](architecture/routing-discovery.md) adds host-local aliases and host-scoped wildcard sends. Actors provide descriptions at initialization and can update host-owned records; discovery uses each host’s registry actor independently of target inboxes. This supersedes the initial actor-inbox `describe` contract.
 
 The accepted [observable filesystem MVP](architecture/filesystem-mvp.md) is the first implementation slice: three application actors across two native processes, common actor inspection and observation messages, ordinary outboxes, named binary streams and a real-process integration scenario. It supersedes the proposed initial sequence below. Browser execution and checkpoints remain later work.

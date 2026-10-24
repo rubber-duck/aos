@@ -10,7 +10,7 @@ Install [rustup](https://rustup.rs/) and Node with your preferred version manage
 
 | Tool | Version | Pin |
 | --- | --- | --- |
-| Rust | 1.98.1 | `rust-toolchain.toml`, including rustfmt, Clippy, and `wasm32-unknown-unknown` |
+| Rust | 1.98.1 | `rust-toolchain.toml`, including rustfmt, Clippy, rust-analyzer, and `wasm32-unknown-unknown` |
 | Node | 22.22.2 | `.node-version` and `package.json` engines |
 | npm | 10.9.7 | `package.json` packageManager and engines |
 
@@ -41,12 +41,16 @@ The npm engine checks reject mismatched Node or npm versions during installation
 | `npm run check` | Run formatting, lint, native, and WebAssembly checks |
 | `npm run demo` | Run the two-process filesystem/reader/observer scenario and verify exact bytes |
 | `npm run test:integration` | Run maintained scenarios that launch both actual host processes |
-| `npm test` | Run native workspace tests and Rust documentation tests |
+| `npm test` | Run native workspace, Rust documentation and Node adapter-policy tests |
+| `npm run demo:codex:fixture` | Run the Codex adapter with a deterministic provider fixture and real AOS hosts |
+| `npm run demo:codex -- --root /path/to/source --output /path/to/evidence` | Opt-in live subscription review; requires supported Codex sign-in/model |
 | `npm run validate` | Run `check` and `test`, the same gate as CI |
 
 Run smaller commands while editing and the full gate before integration. The Rust commands are ordinary Cargo invocations in `package.json` and may also be run directly. The command chain stops and returns failure when any check fails.
 
 Native tests include core namespace/feed checks, description-schema validation and maintained real two-process scenarios using the same actors and WebSocket transport as the demo. They verify exact binary and empty-file contents, descriptive causal observation, subscription readiness/cleanup, direct actor inspection, scoped-folder failures and interrupted transfers. A further two-process scenario verifies colliding host aliases, registry discovery while a target inbox is busy, description updates/removal and host-scoped wildcard selection. The WebAssembly check establishes compilation only; it does not execute a browser adapter. Follow the [workflow](workflow.md) when expanding supported behavior.
+
+The native gate also runs real Cargo, the pinned rust-analyzer, and libgit2 operations through two-process actor scenarios using disposable projects and local repositories. The default Git backend needs no OpenSSL or SSH setup. Optional `cargo build -p aos-native --features git-https` enables public HTTPS with platform OpenSSL development dependencies; authenticated remotes and SSH are not implemented. The [service guides](../../crates/aos-native/README.md#native-development-services) describe each interface and its limits.
 
 ## Formatting and dependencies
 
