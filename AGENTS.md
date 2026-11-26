@@ -28,7 +28,7 @@ The initial architecture is the supplied working brief, not a claim that its ope
 ## AOS design guardrails
 
 - Keep control messages and bulk/live binary transfer separate. JSON Schema validation does not enforce authority or resource access.
-- Preserve the [future async role lookup design](docs/architecture/authorization.md). Authorization implementation, permission checks, and role lookup stubs are outside the MVP; compatibility is a design-review requirement.
+- Follow the [authorization design](docs/architecture/authorization.md): actors and the host declare actions; the authorization service owns scoped roles and assignments through async lookup. Enforce trusted identity and policy at protected operations; distinguish implemented coverage from unresolved transport and OS isolation boundaries.
 - Keep namespace, supervision, cancellation, and child lifetime distinct until their relationship is specified.
 - Distinguish acceptance from completion, inspectable state from checkpoint state, and host-observed facts from actor-reported outcomes.
 - Do not claim exactly-once external effects, deterministic replay, rollback, crash durability, zero-copy transfer, or preservation of an absent live stream without an explicit supported contract and evidence.

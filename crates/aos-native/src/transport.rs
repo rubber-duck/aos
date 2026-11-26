@@ -2,7 +2,7 @@ use crate::{
     filesystem::Streams,
     runtime::{Host, Result, deadline},
 };
-use aos_core::{Envelope, MAILBOX_CAPACITY, MAX_CONTROL_BYTES, PROTOCOL_VERSION, Peer};
+use aos_core::{Envelope, MAILBOX_CAPACITY, PROTOCOL_VERSION, Peer};
 use async_tungstenite::{
     WebSocketStream, accept_async_with_config, client_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
@@ -30,19 +30,38 @@ enum Hello {
         namespace: String,
         instance: String,
         mount_alias: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth: Option<aos_core::tokens::Issuer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
     },
     Stream {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
         name: String,
     },
+    Pipe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
+        name: String,
+        operation: String,
+    },
+    Packet {
+        ticket: String,
+        name: String,
+        operation: String,
+    },
     Upload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
         name: String,
     },
 }
 fn config() -> WebSocketConfig {
     WebSocketConfig::default()
-        .max_message_size(Some(MAX_CONTROL_BYTES))
-        .max_frame_size(Some(MAX_CONTROL_BYTES))
-        .max_write_buffer_size(2 * MAX_CONTROL_BYTES)
+        .max_message_size(Some(aos_core::tokens::MAX_FRAME))
+        .max_frame_size(Some(aos_core::tokens::MAX_FRAME))
+        .max_write_buffer_size(2 * aos_core::tokens::MAX_FRAME)
         .write_buffer_size(0)
 }
 async fn send_json(socket: &mut Socket, value: &impl Serialize) -> Result<()> {
@@ -92,15 +111,20 @@ async fn dial(endpoint: &str) -> Result<Socket> {
     Ok(socket)
 }
 fn hello(host: &Host, mount_alias: &str) -> Hello {
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).expect("peer challenge entropy unavailable");
     Hello::Control {
         version: PROTOCOL_VERSION.into(),
         namespace: host.namespace.clone(),
         instance: host.instance.clone(),
         mount_alias: mount_alias.into(),
+        auth: Some(host.authorization.tokens.lock().unwrap().issuer.clone()),
+        nonce: Some(nonce.iter().map(|b| format!("{b:02x}")).collect()),
     }
 }
 pub struct Connection {
     pub alias: String,
+    ready: smol::channel::Receiver<()>,
     finished: smol::channel::Receiver<()>,
 }
 
@@ -115,6 +139,8 @@ fn start_control(
         namespace,
         instance,
         mount_alias,
+        auth,
+        ..
     } = peer
     else {
         return Err("expected control handshake".into());
@@ -132,11 +158,38 @@ fn start_control(
     host.mount(peer, sender)?;
     let returned_alias = alias.clone();
     let (finished_tx, finished_rx) = bounded(1);
+    let issuer = auth
+        .map(|issuer| {
+            host.authorization
+                .tokens
+                .lock()
+                .unwrap()
+                .trust(issuer.clone())?;
+            Ok::<_, String>(issuer.id)
+        })
+        .transpose()?;
+    let (wire_tx, wire_rx) = bounded::<Value>(MAILBOX_CAPACITY);
+    let (ready_tx, ready_rx) = bounded(1);
+    if issuer.is_some() {
+        wire_tx
+            .try_send(json!(aos_core::tokens::Frame::Ready))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let _ = ready_tx.try_send(());
+    }
+    let waiting = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+        String,
+        smol::channel::Sender<aos_core::tokens::Frame>,
+    >::new()));
     let (mut sink, mut source) = socket.split();
     smol::spawn(async move {
+        use aos_core::tokens::{Frame, Grant};
         let write = async {
-            while let Ok(envelope) = receiver.recv().await {
-                let text = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
+            while let Ok(value) = wire_rx.recv().await {
+                let text = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+                if text.len() > aos_core::tokens::MAX_FRAME {
+                    return Err("token control frame exceeds bound".into());
+                }
                 deadline(IO_TIMEOUT, async {
                     sink.send(Message::Text(text.into()))
                         .await
@@ -144,27 +197,292 @@ fn start_control(
                 })
                 .await?;
             }
-            sink.close(None).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(())
+        };
+        let send = async {
+            let mut cache = std::collections::BTreeMap::<String, Grant>::new();
+            let exchange = |frame: Frame, key: String| {
+                let wire = &wire_tx;
+                let waiting = &waiting;
+                async move {
+                    let (tx, rx) = bounded(1);
+                    waiting.lock().unwrap().insert(key.clone(), tx);
+                    let result = async {
+                        wire.send(json!(frame)).await.map_err(|e| e.to_string())?;
+                        deadline(IO_TIMEOUT, async {
+                            rx.recv().await.map_err(|e| e.to_string())
+                        })
+                        .await
+                    }
+                    .await;
+                    waiting.lock().unwrap().remove(&key);
+                    result
+                }
+            };
+            let acquire = |envelope: Envelope| {
+                let exchange = &exchange;
+                let host = &host;
+                let issuer = issuer.as_deref();
+                async move {
+                    let frame = exchange(
+                        Frame::Acquire {
+                            id: envelope.id.clone(),
+                            envelope: envelope.clone(),
+                        },
+                        envelope.id.clone(),
+                    )
+                    .await?;
+                    let Frame::Granted { grants, error, .. } = frame else {
+                        return Err("invalid acquisition response".into());
+                    };
+                    let mut tokens = host.authorization.tokens.lock().unwrap();
+                    let issuer = issuer.ok_or("missing issuer")?;
+                    if let Some(error) = error {
+                        return Err(error);
+                    }
+                    for grant in &grants {
+                        tokens.import(
+                            &grant.token,
+                            issuer,
+                            &envelope.from.id,
+                            &grant.actor.id,
+                            envelope.reply_to.as_deref(),
+                            crate::authorization::token_time(),
+                        )?;
+                    }
+                    Ok::<_, String>(grants)
+                }
+            };
+            while let Ok(envelope) = receiver.recv().await {
+                let Some(issuer) = issuer.as_deref() else {
+                    wire_tx
+                        .send(json!(envelope))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                };
+                let cache_key = format!(
+                    "{}|{}|{}",
+                    envelope.from.id, envelope.to, envelope.message.kind
+                );
+                let exact = !envelope.to.contains('*') && envelope.reply_to.is_none();
+                let cached = if exact {
+                    cache
+                        .get(&cache_key)
+                        .filter(|g| {
+                            host.authorization
+                                .tokens
+                                .lock()
+                                .unwrap()
+                                .import(
+                                    &g.token,
+                                    issuer,
+                                    &envelope.from.id,
+                                    &g.actor.id,
+                                    None,
+                                    crate::authorization::token_time(),
+                                )
+                                .is_ok()
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
+                let grants = if let Some(g) = cached {
+                    vec![g]
+                } else {
+                    match acquire(envelope.clone()).await {
+                        Ok(g) => g,
+                        Err(e) => {
+                            host.transport_error(&envelope, &alias, e);
+                            continue;
+                        }
+                    }
+                };
+                for mut grant in grants {
+                    let mut delivery = envelope.clone();
+                    delivery.to = grant.actor.address.clone();
+                    for attempt in 0..2 {
+                        let key = format!("{}|{}", delivery.id, delivery.to);
+                        let result = exchange(
+                            Frame::Delivery {
+                                envelope: delivery.clone(),
+                                token: grant.token.clone(),
+                            },
+                            key,
+                        )
+                        .await;
+                        match result {
+                            Ok(Frame::Accepted { error: None, .. }) => {
+                                if exact {
+                                    if cache.len() >= 1024 {
+                                        cache.clear();
+                                    }
+                                    cache.insert(cache_key.clone(), grant);
+                                }
+                                break;
+                            }
+                            Ok(Frame::Accepted {
+                                error: Some(_),
+                                retry: true,
+                                ..
+                            }) if attempt == 0 => {
+                                cache.remove(&cache_key);
+                                match acquire(delivery.clone()).await {
+                                    Ok(mut g) if g.len() == 1 => grant = g.remove(0),
+                                    Ok(_) => break,
+                                    Err(e) => {
+                                        host.transport_error(&envelope, &alias, e);
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Frame::Accepted { error: Some(e), .. }) | Err(e) => {
+                                host.transport_error(&envelope, &alias, e);
+                                break;
+                            }
+                            _ => return Err("invalid acceptance response".into()),
+                        }
+                    }
+                }
+            }
+            Ok::<_, String>(())
+        };
+        let heartbeat = async {
+            loop {
+                if issuer.is_some() {
+                    wire_tx
+                        .send(json!(Frame::Snapshot {
+                            snapshot: host.authorization.token_snapshot()?
+                        }))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                smol::Timer::after(Duration::from_secs(2)).await;
+            }
+            #[allow(unreachable_code)]
             Ok::<_, String>(())
         };
         let read = async {
             while let Some(message) = source.next().await {
                 match message.map_err(|e| e.to_string())? {
                     Message::Text(text) => {
-                        let envelope: Envelope =
-                            serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                        host.receive(envelope, &alias)?;
+                        let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                        if value.get("auth").is_some() {
+                            let issuer = issuer
+                                .as_deref()
+                                .ok_or("token protocol was not negotiated")?;
+                            match serde_json::from_value::<Frame>(value).map_err(|e| e.to_string())? {
+                                Frame::Ready => { let _=ready_tx.try_send(()); },
+                                Frame::Acquire { id, envelope } => {
+                                    let result = host.acquire_tokens(&envelope, &alias);
+                                    let (grants, error) = match result {
+                                        Ok(grants) => (grants, None),
+                                        Err(e) => (vec![], Some(e)),
+                                    };
+                                    let snapshot = host.authorization.token_snapshot()?;
+                                    let mut reply = json!(Frame::Granted {
+                                        id: id.clone(),
+                                        grants,
+                                        error,
+                                        snapshot: snapshot.clone()
+                                    });
+                                    if reply.to_string().len() > aos_core::tokens::MAX_FRAME {
+                                        reply=json!(Frame::Granted{id,grants:vec![],error:Some("token fanout exceeds response bound; use a narrower pattern".into()),snapshot});
+                                    }
+                                    wire_tx.send(reply).await.map_err(|e| e.to_string())?;
+                                }
+                                frame @ Frame::Granted { .. } => {
+                                    let Frame::Granted {
+                                        ref id,
+                                        ref snapshot,
+                                        ..
+                                    } = frame
+                                    else {
+                                        unreachable!()
+                                    };
+                                    host.authorization.tokens.lock().unwrap().apply_snapshot(
+                                        snapshot,
+                                        issuer,
+                                        crate::authorization::token_time(),
+                                    )?;
+                                    let waiter = waiting.lock().unwrap().remove(id);
+                                    if let Some(waiter) = waiter {
+                                        let _ = waiter.try_send(frame);
+                                    }
+                                }
+                                Frame::Delivery { envelope, token } => {
+                                    let id = envelope.id.clone();
+                                    let target = envelope.to.clone();
+                                    let error =
+                                        host.accept_remote_token(envelope, &alias, &token).err();
+                                    let retry = error.as_ref().is_some_and(|e| {
+                                        e.contains("token revoked") || e.contains("token expired")
+                                    });
+                                    wire_tx
+                                        .send(json!(Frame::Accepted {
+                                            id,
+                                            target,
+                                            error,
+                                            retry
+                                        }))
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                frame @ Frame::Accepted { .. } => {
+                                    let Frame::Accepted {
+                                        ref id, ref target, ..
+                                    } = frame
+                                    else {
+                                        unreachable!()
+                                    };
+                                    let waiter =
+                                        waiting.lock().unwrap().remove(&format!("{id}|{target}"));
+                                    if let Some(waiter) = waiter {
+                                        let _ = waiter.try_send(frame);
+                                    }
+                                }
+                                Frame::Snapshot { snapshot } => {
+                                    host.authorization.tokens.lock().unwrap().apply_snapshot(
+                                        &snapshot,
+                                        issuer,
+                                        crate::authorization::token_time(),
+                                    )?
+                                }
+                            }
+                        } else {
+                            if issuer.is_some()
+                                || !host
+                                    .trusted_peers
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return Err("unsigned actor delivery is disabled on this link".into());
+                            }
+                            let envelope: Envelope =
+                                serde_json::from_value(value).map_err(|e| e.to_string())?;
+                            host.receive(envelope, &alias)?;
+                        }
                     }
                     Message::Close(_) => break,
                     Message::Ping(_) | Message::Pong(_) => continue,
-                    _ => {
-                        return Err("only JSON actor messages belong on the control channel".into());
-                    }
+                    _ => return Err("only JSON control frames belong on this channel".into()),
                 }
             }
             Ok::<_, String>(())
         };
-        let result = smol::future::race(write, read).await;
+        let result = smol::future::race(
+            smol::future::race(write, send),
+            smol::future::race(read, heartbeat),
+        )
+        .await;
+        if let Some(issuer) = issuer {
+            host.authorization
+                .tokens
+                .lock()
+                .unwrap()
+                .disconnect(&issuer);
+        }
+        waiting.lock().unwrap().clear();
         host.disconnect(&alias);
         if let Err(error) = result {
             eprintln!("control link ended: {error}");
@@ -174,17 +492,57 @@ fn start_control(
     .detach();
     Ok(Connection {
         alias: returned_alias,
+        ready: ready_rx,
         finished: finished_rx,
     })
+}
+
+async fn authenticate_link(
+    host: &Host,
+    socket: &mut Socket,
+    local: &Hello,
+    remote: &Hello,
+) -> Result<()> {
+    let local = serde_json::to_value(local).map_err(|e| e.to_string())?;
+    let remote = serde_json::to_value(remote).map_err(|e| e.to_string())?;
+    if remote.get("auth").is_none() {
+        if host
+            .trusted_peers
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        return Err("peer must support token authentication".into());
+    }
+    let proof = host
+        .authorization
+        .tokens
+        .lock()
+        .unwrap()
+        .link_proof(&local, &remote)?;
+    send_json(socket, &json!({"auth":"proof","proof":proof})).await?;
+    let reply: Value = parse_text(next(socket).await?)?;
+    if reply["auth"] != "proof" {
+        return Err("expected peer proof".into());
+    }
+    host.authorization.tokens.lock().unwrap().verify_link(
+        reply["proof"].as_str().ok_or("missing peer proof")?,
+        &local,
+        &remote,
+    )
 }
 
 pub async fn connect(host: Arc<Host>, endpoint: &str, preferred_alias: &str) -> Result<Connection> {
     deadline(IO_TIMEOUT, async {
         let mut socket = dial(endpoint).await?;
         let alias = host.choose_alias(preferred_alias)?;
-        send_json(&mut socket, &hello(&host, &alias)).await?;
+        let local = hello(&host, &alias);
+        send_json(&mut socket, &local).await?;
         let peer = parse_text(next(&mut socket).await?)?;
-        start_control(host, socket, peer, alias)
+        authenticate_link(&host, &mut socket, &local, &peer).await?;
+        let connection = start_control(host, socket, peer, alias)?;
+        connection.ready.recv().await.map_err(|e| e.to_string())?;
+        Ok(connection)
     })
     .await
 }
@@ -206,13 +564,18 @@ pub async fn serve(host: Arc<Host>, listener: TcpListener, streams: Arc<Streams>
                             unreachable!()
                         };
                         let alias = host.choose_alias(namespace)?;
-                        send_json(&mut socket, &hello(&host, &alias)).await?;
+                        let local = hello(&host, &alias);
+                        send_json(&mut socket, &local).await?;
+                        authenticate_link(&host, &mut socket, &local, &peer).await?;
                         let _ = start_control(host, socket, peer, alias)?;
                     }
-                    Hello::Stream { name } => {
+                    Hello::Stream { name, ticket } => {
+                        let access = streams.claim_access(&name, ticket.as_deref())?;
                         // Transfer has a deadline per credit/chunk, not a total file duration.
                         smol::spawn(async move {
-                            if let Err(error) = send_stream(&streams, &mut socket, &name).await {
+                            if let Err(error) =
+                                send_stream(&streams, &mut socket, &name, access.as_ref()).await
+                            {
                                 let _ = send_json(
                                     &mut socket,
                                     &json!({"status":"failed","message":error}),
@@ -222,9 +585,32 @@ pub async fn serve(host: Arc<Host>, listener: TcpListener, streams: Arc<Streams>
                         })
                         .detach();
                     }
-                    Hello::Upload { name } => {
+                    Hello::Pipe {
+                        name,
+                        operation,
+                        ticket,
+                    } => {
+                        let access = streams.claim_access(&name, ticket.as_deref())?;
                         smol::spawn(async move {
-                            let result = receive_upload(&streams, &mut socket, &name).await;
+                            if let Err(error) = pipe_operation(
+                                &streams,
+                                &mut socket,
+                                &name,
+                                &operation,
+                                access.as_ref(),
+                            )
+                            .await
+                            {
+                                let _ = send_json(&mut socket, &json!({"error":error})).await;
+                            }
+                        })
+                        .detach();
+                    }
+                    Hello::Upload { name, ticket } => {
+                        let access = streams.claim_access(&name, ticket.as_deref())?;
+                        smol::spawn(async move {
+                            let result =
+                                receive_upload(&streams, &mut socket, &name, access.as_ref()).await;
                             if let Err(error) = result {
                                 let _ = send_json(
                                     &mut socket,
@@ -234,6 +620,26 @@ pub async fn serve(host: Arc<Host>, listener: TcpListener, streams: Arc<Streams>
                             }
                         })
                         .detach();
+                    }
+                    Hello::Packet { name, ticket, operation } => {
+                        let access = streams.claim_access(&name, Some(&ticket))?.ok_or("packet access ticket required")?;
+                        let resource = streams.media.check(&streams.context, &name, &access.subject)?;
+                        let _lease = resource.lease()?;
+                        if operation != resource.access { return Err("packet access mismatch".into()); }
+                        if operation == "write" {
+                            send_json(&mut socket, &json!({"ready":true})).await?;
+                            let Message::Binary(data) = next(&mut socket).await? else { return Err("expected binary packet".into()); };
+                            streams.authorize_access(&access)?;
+                            let frame = aos_core::media::Frame::decode(&data)?;
+                            if !resource.queue.try_send(frame)? { return send_json(&mut socket, &json!({"accepted":false,"backpressure":true})).await; }
+                            send_json(&mut socket, &json!({"accepted":true})).await?;
+                        } else {
+                            streams.authorize_access(&access)?;
+                            match resource.queue.read()? {
+                                Some(frame) => socket.send(Message::Binary(frame.encode().into())).await.map_err(|e|e.to_string())?,
+                                None => send_json(&mut socket, &json!({"pending":resource.queue.terminal().is_none(),"eof":resource.queue.terminal()==Some(crate::media::queue::End::Finished)})).await?,
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -247,12 +653,20 @@ pub async fn serve(host: Arc<Host>, listener: TcpListener, streams: Arc<Streams>
     }
 }
 
-async fn receive_upload(streams: &Streams, socket: &mut Socket, name: &str) -> Result<()> {
+async fn receive_upload(
+    streams: &Streams,
+    socket: &mut Socket,
+    name: &str,
+    access: Option<&crate::filesystem::StreamAccess>,
+) -> Result<()> {
     let size = streams.begin_upload(name)?;
     let result = async {
         send_json(socket, &json!({"status":"ready","size":size})).await?;
         let mut bytes = Vec::with_capacity(size);
         loop {
+            if let Some(access) = access {
+                streams.authorize_access(access)?;
+            }
             match next(socket).await? {
                 Message::Binary(chunk) => {
                     if chunk.len() > CHUNK_BYTES || bytes.len() + chunk.len() > size {
@@ -265,6 +679,9 @@ async fn receive_upload(streams: &Streams, socket: &mut Socket, name: &str) -> R
                     let end: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
                     if end != json!({"status":"end","bytes":size}) || bytes.len() != size {
                         return Err("upload terminal size mismatch".into());
+                    }
+                    if let Some(access) = access {
+                        streams.authorize_access(access)?;
                     }
                     streams.finish_upload(name, bytes)?;
                     return send_json(socket, &json!({"status":"stored","bytes":size})).await;
@@ -281,8 +698,23 @@ async fn receive_upload(streams: &Streams, socket: &mut Socket, name: &str) -> R
 }
 
 pub async fn upload_stream(endpoint: &str, name: &str, bytes: &[u8]) -> Result<()> {
+    upload_stream_authorized(endpoint, name, bytes, None).await
+}
+pub async fn upload_stream_authorized(
+    endpoint: &str,
+    name: &str,
+    bytes: &[u8],
+    ticket: Option<String>,
+) -> Result<()> {
     let mut socket = deadline(IO_TIMEOUT, dial(endpoint)).await?;
-    send_json(&mut socket, &Hello::Upload { name: name.into() }).await?;
+    send_json(
+        &mut socket,
+        &Hello::Upload {
+            name: name.into(),
+            ticket,
+        },
+    )
+    .await?;
     let ready: Value = parse_text(next(&mut socket).await?)?;
     if ready["status"] != "ready" || ready["size"].as_u64() != Some(bytes.len() as u64) {
         return Err(format!("upload rejected: {ready}"));
@@ -313,7 +745,14 @@ pub async fn upload_stream(endpoint: &str, name: &str, bytes: &[u8]) -> Result<(
 /// Maintained failure scenario: disconnect before upload terminal record.
 pub async fn interrupt_upload(endpoint: &str, name: &str) -> Result<()> {
     let mut socket = dial(endpoint).await?;
-    send_json(&mut socket, &Hello::Upload { name: name.into() }).await?;
+    send_json(
+        &mut socket,
+        &Hello::Upload {
+            name: name.into(),
+            ticket: None,
+        },
+    )
+    .await?;
     let ready: Value = parse_text(next(&mut socket).await?)?;
     if ready["status"] != "ready" {
         return Err("upload did not open".into());
@@ -326,14 +765,19 @@ pub async fn interrupt_upload(endpoint: &str, name: &str) -> Result<()> {
     socket.close(None).await.map_err(|e| e.to_string())
 }
 
-async fn send_stream(streams: &Streams, socket: &mut Socket, name: &str) -> Result<()> {
+async fn send_stream(
+    streams: &Streams,
+    socket: &mut Socket,
+    name: &str,
+    access: Option<&crate::filesystem::StreamAccess>,
+) -> Result<()> {
     let ticket = streams.take(name)?;
     streams.activity(
         "stream.opened",
         "Stream service opened the separate binary channel",
         &ticket,
     );
-    let result: Result<()> = async {
+    let transfer = async {
         send_json(socket, &json!({"status":"opened","size":ticket.size})).await?;
         let file = ticket.file.try_clone().map_err(|e| e.to_string())?;
         let mut reader = smol::Unblock::new(file);
@@ -344,10 +788,16 @@ async fn send_stream(streams: &Streams, socket: &mut Socket, name: &str) -> Resu
             if credit != json!({"next":true}) {
                 return Err("expected one chunk credit".into());
             }
+            if let Some(access) = access {
+                streams.authorize_access(access)?;
+            }
             let count = deadline(IO_TIMEOUT, async {
                 reader.read(&mut buffer).await.map_err(|e| e.to_string())
             })
             .await?;
+            if let Some(access) = access {
+                streams.authorize_access(access)?;
+            }
             if count == 0 {
                 if total != ticket.size {
                     return Err("file length changed during transfer".into());
@@ -367,8 +817,17 @@ async fn send_stream(streams: &Streams, socket: &mut Socket, name: &str) -> Resu
             })
             .await?;
         }
-    }
-    .await;
+    };
+    let result: Result<()> = match access.and_then(|access| access.consumer_link.as_ref()) {
+        Some(link) => {
+            smol::future::race(transfer, async {
+                link.closed().await;
+                Err("stream consumer disconnected".into())
+            })
+            .await
+        }
+        None => transfer.await,
+    };
     match &result {
         Ok(()) => streams.terminal(
             &ticket,
@@ -384,6 +843,7 @@ async fn send_stream(streams: &Streams, socket: &mut Socket, name: &str) -> Resu
 /// one chunk. The parent kills the producer and releases stdin; no timed sleep.
 #[derive(Clone, Default)]
 pub struct ReadOptions {
+    pub ticket: Option<String>,
     pub first_chunk_barrier: Option<smol::channel::Sender<()>>,
 }
 
@@ -394,7 +854,14 @@ pub async fn read_stream(
     mut progress: impl FnMut(u64),
 ) -> Result<Vec<u8>> {
     let mut socket = deadline(IO_TIMEOUT, dial(endpoint)).await?;
-    send_json(&mut socket, &Hello::Stream { name: name.into() }).await?;
+    send_json(
+        &mut socket,
+        &Hello::Stream {
+            name: name.into(),
+            ticket: options.ticket.clone(),
+        },
+    )
+    .await?;
     let opened: Value = parse_text(next(&mut socket).await?)?;
     if opened["status"] != "opened" {
         return Err(format!("stream unavailable: {opened}"));
@@ -453,7 +920,14 @@ pub async fn read_stream(
 /// Exercise producer disconnect reporting through the real stream service.
 pub async fn abandon_stream(endpoint: &str, name: &str) -> Result<()> {
     let mut socket = dial(endpoint).await?;
-    send_json(&mut socket, &Hello::Stream { name: name.into() }).await?;
+    send_json(
+        &mut socket,
+        &Hello::Stream {
+            name: name.into(),
+            ticket: None,
+        },
+    )
+    .await?;
     let opened: Value = parse_text(next(&mut socket).await?)?;
     if opened["status"] != "opened" {
         return Err("abandoned stream did not open".into());
@@ -469,4 +943,104 @@ pub async fn shutdown(host: &Host, connection: Connection) -> Result<()> {
         finished.recv().await.map_err(|e| e.to_string())
     })
     .await
+}
+
+async fn pipe_operation(
+    streams: &Streams,
+    socket: &mut Socket,
+    name: &str,
+    operation: &str,
+    access: Option<&crate::filesystem::StreamAccess>,
+) -> Result<()> {
+    if let Some(access) = access {
+        streams.authorize_access(access)?;
+    }
+    let pipe = streams
+        .pipes
+        .lock()
+        .unwrap()
+        .get(name)
+        .cloned()
+        .ok_or("unknown pipe")?;
+    match operation {
+        "read" => {
+            let mut value = pipe.read().await?;
+            if let Some(access) = access {
+                streams.authorize_access(access)?;
+            }
+            if let Some(bytes) = value.as_object_mut().unwrap().remove("bytes") {
+                let bytes: Vec<u8> = serde_json::from_value(bytes).map_err(|e| e.to_string())?;
+                deadline(IO_TIMEOUT, async {
+                    socket
+                        .send(Message::Binary(bytes.into()))
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await
+            } else {
+                send_json(socket, &value).await
+            }
+        }
+        "write" => {
+            send_json(socket, &json!({"ready":true})).await?;
+            let Message::Binary(bytes) = next(socket).await? else {
+                return Err("expected binary stdin chunk".into());
+            };
+            if let Some(access) = access {
+                streams.authorize_access(access)?;
+            }
+            pipe.write(&bytes).await?;
+            send_json(socket, &json!({"written":bytes.len()})).await
+        }
+        "close" => {
+            pipe.close().await?;
+            send_json(socket, &json!({"closed":true})).await
+        }
+        _ => Err("unknown pipe operation".into()),
+    }
+}
+/// Each operation carries at most one binary chunk. A disconnected write has
+/// unknown outcome; callers must not retry it as if it were unaccepted.
+pub async fn pipe_io_authorized(
+    endpoint: &str,
+    name: &str,
+    operation: &str,
+    bytes: Option<Vec<u8>>,
+    ticket: Option<String>,
+) -> Result<Value> {
+    let mut socket = dial(endpoint).await?;
+    send_json(
+        &mut socket,
+        &Hello::Pipe {
+            ticket,
+            name: name.into(),
+            operation: operation.into(),
+        },
+    )
+    .await?;
+    if operation == "write" {
+        let ready: Value = parse_text(next(&mut socket).await?)?;
+        if ready["ready"] != true {
+            return Err(ready.to_string());
+        }
+        let bytes = bytes.ok_or("write bytes required")?;
+        if bytes.len() > CHUNK_BYTES {
+            return Err("pipe chunk exceeds 32 KiB".into());
+        }
+        deadline(IO_TIMEOUT, async {
+            socket
+                .send(Message::Binary(bytes.into()))
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+    }
+    let value: Value = match next(&mut socket).await? {
+        Message::Binary(bytes) => json!({"bytes":bytes.to_vec()}),
+        message => parse_text(message)?,
+    };
+    if let Some(error) = value["error"].as_str() {
+        return Err(error.into());
+    }
+    Ok(value)
 }

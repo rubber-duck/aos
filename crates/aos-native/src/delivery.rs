@@ -1,0 +1,604 @@
+//! In-memory accepted deliveries. A queue entry and a handler lease refer to
+//! the same host-owned record; the final lease release records completion.
+use crate::runtime::Result;
+use aos_core::{ActorRef, Envelope, MAILBOX_CAPACITY, tokens::Token};
+use serde::Serialize;
+use serde_json::{Value, json};
+use smol::channel::{Receiver, Sender, bounded};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Deref,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+type Key = (String, String);
+pub use aos_core::tokens::RevokeMode;
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Status {
+    Queued,
+    Processing,
+    CancellationRequested,
+    Completed,
+    Failed,
+    Cancelled,
+}
+struct Record {
+    envelope: Envelope,
+    target: ActorRef,
+    authority: Arc<Token>,
+    status: Mutex<Status>,
+    cancelled: AtomicBool,
+    cancel_tx: Sender<()>,
+    cancel_rx: Receiver<()>,
+}
+impl Record {
+    fn key(&self) -> Key {
+        (self.target.id.clone(), self.envelope.id.clone())
+    }
+    fn summary(&self) -> Value {
+        json!({"id":self.envelope.id,"sender":self.envelope.from,"recipient":self.target,"type":self.envelope.message.kind,"status":*self.status.lock().unwrap(),"policyVersion":self.authority.policy_version,"token":self.authority.claims.jti})
+    }
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel_tx.close();
+    }
+}
+struct Queue {
+    actor: ActorRef,
+    keys: VecDeque<Key>,
+    wake: Sender<()>,
+}
+#[derive(Default)]
+struct State {
+    records: BTreeMap<Key, Arc<Record>>,
+    queues: BTreeMap<String, Queue>,
+    history: VecDeque<Value>,
+    cancellations: Vec<Envelope>,
+}
+#[derive(Default)]
+pub struct Deliveries {
+    state: Mutex<State>,
+}
+impl Deliveries {
+    pub fn open(self: &Arc<Self>, actor: ActorRef) -> Inbox {
+        let (tx, rx) = bounded(1);
+        self.state.lock().unwrap().queues.insert(
+            actor.id.clone(),
+            Queue {
+                actor: actor.clone(),
+                keys: VecDeque::new(),
+                wake: tx,
+            },
+        );
+        Inbox {
+            store: self.clone(),
+            actor,
+            wake: rx,
+        }
+    }
+    pub fn accept(
+        &self,
+        target: &ActorRef,
+        message: Envelope,
+        authority: Arc<Token>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let key = (target.id.clone(), message.id.clone());
+        if state.records.contains_key(&key) {
+            return Err("delivery is already outstanding".into());
+        }
+        // Bound all outstanding work, including JS's scheduled and retained work.
+        if state.records.len() >= 16384
+            || state
+                .records
+                .keys()
+                .filter(|(id, _)| id == &target.id)
+                .count()
+                >= MAILBOX_CAPACITY
+        {
+            return Err("mailbox full (queued and processing deliveries)".into());
+        }
+        let queue = state
+            .queues
+            .get_mut(&target.id)
+            .filter(|q| q.actor == *target)
+            .ok_or("actor removed after selection")?;
+        if queue.wake.is_closed() {
+            return Err("inbox receiver closed".into());
+        }
+        queue.keys.push_back(key.clone());
+        let wake = queue.wake.clone();
+        let (cancel_tx, cancel_rx) = bounded(1);
+        state.records.insert(
+            key,
+            Arc::new(Record {
+                envelope: message,
+                target: target.clone(),
+                authority,
+                status: Mutex::new(Status::Queued),
+                cancelled: AtomicBool::new(false),
+                cancel_tx,
+                cancel_rx,
+            }),
+        );
+        let _ = wake.try_send(());
+        Ok(())
+    }
+    fn pop(self: &Arc<Self>, actor: &ActorRef, begin: bool) -> Result<Option<Delivery>> {
+        let mut state = self.state.lock().unwrap();
+        let key = state
+            .queues
+            .get_mut(&actor.id)
+            .ok_or("inbox closed")?
+            .keys
+            .pop_front();
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let record = state.records[&key].clone();
+        if begin {
+            *record.status.lock().unwrap() = Status::Processing;
+        }
+        Ok(Some(Delivery(Arc::new(Lease {
+            record,
+            store: Arc::downgrade(self),
+        }))))
+    }
+    fn record(&self, actor: &ActorRef, message: &Envelope) -> Result<Arc<Record>> {
+        self.state
+            .lock()
+            .unwrap()
+            .records
+            .get(&(actor.id.clone(), message.id.clone()))
+            .filter(|r| r.envelope == *message)
+            .cloned()
+            .ok_or_else(|| "DeliveryUnavailable: no accepted delivery context".into())
+    }
+    pub fn ensure(&self, actor: &ActorRef, message: &Envelope) -> Result<()> {
+        let record = self.record(actor, message)?;
+        if record.cancelled.load(Ordering::Acquire) {
+            Err("DeliveryCancelled: accepted work was cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+    pub fn begin(&self, actor: &ActorRef, message: &Envelope) -> Result<()> {
+        // Same lock as revoke: a queued cancellation and handler start cannot pass each other.
+        let state = self.state.lock().unwrap();
+        let record = state
+            .records
+            .get(&(actor.id.clone(), message.id.clone()))
+            .ok_or("DeliveryCancelled: queued work was removed")?;
+        if record.envelope != *message || record.cancelled.load(Ordering::Acquire) {
+            return Err("DeliveryCancelled: accepted work was cancelled".into());
+        }
+        *record.status.lock().unwrap() = Status::Processing;
+        Ok(())
+    }
+    pub fn authority(&self, actor: &ActorRef, message: &Envelope) -> Result<Arc<Token>> {
+        self.ensure(actor, message)?;
+        Ok(self.record(actor, message)?.authority.clone())
+    }
+    pub fn failed(&self, actor: &ActorRef, message: &Envelope) {
+        if let Ok(record) = self.record(actor, message) {
+            *record.status.lock().unwrap() = Status::Failed;
+        }
+    }
+    pub fn check_cause(&self, actor: &ActorRef, message: &Envelope) -> Result<()> {
+        if let Ok(record) = self.record(actor, message)
+            && record.cancelled.load(Ordering::Acquire)
+        {
+            return Err("DeliveryCancelled: operation belongs to cancelled work".into());
+        }
+        Ok(())
+    }
+    pub fn take_cancellations(&self) -> Vec<Envelope> {
+        std::mem::take(&mut self.state.lock().unwrap().cancellations)
+    }
+    pub async fn cancelled(&self, actor: &ActorRef, message: &Envelope) {
+        if let Ok(record) = self.record(actor, message) {
+            let _ = record.cancel_rx.recv().await;
+        }
+    }
+    fn remember(state: &mut State, record: &Record) {
+        if state.history.len() == 256 {
+            state.history.pop_front();
+        }
+        state.history.push_back(record.summary());
+    }
+    fn finish(&self, record: &Record) {
+        let mut state = self.state.lock().unwrap();
+        if state.records.remove(&record.key()).is_none() {
+            return;
+        }
+        let mut status = record.status.lock().unwrap();
+        *status = if record.cancelled.load(Ordering::Acquire) {
+            Status::Cancelled
+        } else if *status == Status::Failed || std::thread::panicking() {
+            Status::Failed
+        } else {
+            Status::Completed
+        };
+        drop(status);
+        Self::remember(&mut state, record);
+    }
+    /// Called while the policy lock is held, serializing revocation with acceptance.
+    pub fn revoke(&self, binding: &str, mode: RevokeMode) -> Value {
+        let mut state = self.state.lock().unwrap();
+        let mut dropped = Vec::new();
+        let mut running = Vec::new();
+        if mode != RevokeMode::Future {
+            let affected: Vec<_> = state
+                .records
+                .values()
+                .filter(|r| r.authority.depends_on(binding))
+                .cloned()
+                .collect();
+            for record in affected {
+                let mut status = record.status.lock().unwrap();
+                if *status == Status::Queued {
+                    record.cancel();
+                    *status = Status::Cancelled;
+                    dropped.push(record.key());
+                    state.cancellations.push(record.envelope.clone());
+                } else if mode == RevokeMode::Running && *status == Status::Processing {
+                    record.cancel();
+                    *status = Status::CancellationRequested;
+                    running.push(record.key());
+                    state.cancellations.push(record.envelope.clone());
+                }
+            }
+            for key in &dropped {
+                if let Some(queue) = state.queues.get_mut(&key.0) {
+                    queue.keys.retain(|k| k != key);
+                }
+                if let Some(record) = state.records.remove(key) {
+                    Self::remember(&mut state, &record);
+                }
+            }
+        }
+        json!({"mode":mode,"dropped":dropped.len(),"cancellationRequested":running.len()})
+    }
+    pub fn remove(&self, actor: &ActorRef) {
+        let mut state = self.state.lock().unwrap();
+        state.queues.remove(&actor.id);
+        let keys: Vec<_> = state
+            .records
+            .keys()
+            .filter(|(id, _)| id == &actor.id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(record) = state.records.get(&key).cloned() {
+                record.cancel();
+                let mut status = record.status.lock().unwrap();
+                if *status == Status::Queued {
+                    *status = Status::Cancelled;
+                    drop(status);
+                    state.records.remove(&key);
+                    Self::remember(&mut state, &record);
+                } else {
+                    *status = Status::CancellationRequested;
+                }
+            }
+        }
+    }
+    pub fn inspect(&self, actor: Option<&str>) -> Value {
+        let state = self.state.lock().unwrap();
+        json!({"outstanding":state.records.values().filter(|r| actor.is_none_or(|id| r.target.id == id)).map(|r| r.summary()).collect::<Vec<_>>(),"recent":state.history.iter().filter(|r| actor.is_none_or(|id| r["recipient"]["id"] == id)).collect::<Vec<_>>()})
+    }
+}
+struct Lease {
+    record: Arc<Record>,
+    store: Weak<Deliveries>,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.upgrade() {
+            store.finish(&self.record);
+        }
+    }
+}
+/// Clones retain work responsibility. Dropping the final lease acknowledges completion.
+#[derive(Clone)]
+pub struct Delivery(Arc<Lease>);
+impl Deref for Delivery {
+    type Target = Envelope;
+    fn deref(&self) -> &Envelope {
+        &self.0.record.envelope
+    }
+}
+impl std::fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.deref().fmt(f)
+    }
+}
+impl Serialize for Delivery {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.deref().serialize(serializer)
+    }
+}
+impl Delivery {
+    pub fn envelope(&self) -> Envelope {
+        self.deref().clone()
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.record.cancelled.load(Ordering::Acquire)
+    }
+    pub async fn cancelled(&self) {
+        let _ = self.0.record.cancel_rx.recv().await;
+    }
+    pub async fn run<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        smol::future::race(
+            async {
+                self.cancelled().await;
+                Err(
+                    "DeliveryCancelled: running work cancelled; effects may already have occurred"
+                        .into(),
+                )
+            },
+            work,
+        )
+        .await
+    }
+}
+pub struct Inbox {
+    store: Arc<Deliveries>,
+    actor: ActorRef,
+    wake: Receiver<()>,
+}
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.store.remove(&self.actor);
+    }
+}
+impl Inbox {
+    async fn receive(&self, begin: bool) -> Result<Delivery> {
+        loop {
+            if let Some(message) = self.store.pop(&self.actor, begin)? {
+                return Ok(message);
+            }
+            self.wake.recv().await.map_err(|_| "inbox closed")?;
+        }
+    }
+    pub async fn recv(&self) -> Result<Delivery> {
+        self.receive(true).await
+    }
+    pub async fn recv_queued(&self) -> Result<Delivery> {
+        self.receive(false).await
+    }
+    pub fn try_recv(&self) -> Result<Delivery> {
+        self.store
+            .pop(&self.actor, true)?
+            .ok_or_else(|| "inbox empty".into())
+    }
+    #[cfg(test)]
+    pub fn is_closed(&self) -> bool {
+        self.wake.is_closed()
+    }
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .queues
+            .get(&self.actor.id)
+            .map_or(0, |q| q.keys.len())
+    }
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{Context, Host};
+    use aos_core::{
+        authorization::{Permission, Scope},
+        schema,
+    };
+    struct Fixture {
+        host: Arc<Host>,
+        admin: Arc<Context>,
+        caller: Arc<Context>,
+        target: Arc<Context>,
+        inbox: Inbox,
+        binding: String,
+        _caller_inbox: Inbox,
+    }
+    fn fixture() -> Fixture {
+        let host = Host::new("/test");
+        let description = || schema::description("test", "Delivery test", Default::default());
+        let (admin, _) = host
+            .register("/test/admin", false, description(), json!({}))
+            .unwrap();
+        let (caller, caller_inbox) = host
+            .register_with_authority("/test/caller", false, description(), json!({}), false)
+            .unwrap();
+        let (target, inbox) = host
+            .register("/test/target", false, description(), json!({}))
+            .unwrap();
+        let resource = host.authorization.resource(&target.actor);
+        let mut policy = host.authorization.policy.lock().unwrap();
+        let role = policy
+            .publish_role(
+                &admin.actor.id,
+                "reader",
+                vec![Permission {
+                    resource_type: resource.resource_type,
+                    action: "health".into(),
+                }],
+                0,
+            )
+            .unwrap();
+        policy.activate(&admin.actor.id, &role.id, 1, None).unwrap();
+        let binding = policy
+            .assign(
+                &admin.actor.id,
+                &caller.actor.id,
+                &role.id,
+                Scope::Resource {
+                    id: resource.id,
+                    descendants: false,
+                },
+            )
+            .unwrap()
+            .id;
+        drop(policy);
+        Fixture {
+            host,
+            admin,
+            caller,
+            target,
+            inbox,
+            binding,
+            _caller_inbox: caller_inbox,
+        }
+    }
+    impl Fixture {
+        fn send(&self) {
+            self.caller
+                .send(&self.target.actor.address, "health", json!({}), None)
+                .unwrap();
+        }
+        fn revoke(&self, mode: &str) -> Value {
+            smol::block_on(self.host.authorization.dispatch(
+                &self.admin.actor,
+                &self.admin.actor.id,
+                "roles.revoke",
+                &json!({"binding":self.binding,"mode":mode}),
+            ))
+            .unwrap()
+        }
+        fn outstanding(&self) -> Vec<Value> {
+            self.host
+                .authorization
+                .deliveries
+                .inspect(Some(&self.target.actor.id))["outstanding"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+    }
+    #[test]
+    fn accepted_authority_survives_policy_change_and_final_lease_completes() {
+        let f = fixture();
+        f.send();
+        let before = f.outstanding();
+        assert_eq!(before[0]["status"], "queued");
+        f.revoke("future");
+        assert!(
+            f.caller
+                .send(&f.target.actor.address, "health", json!({}), None)
+                .is_err()
+        );
+        let message = f.inbox.try_recv().unwrap();
+        f.target.validate(&message).unwrap();
+        let snapshot = f
+            .host
+            .authorization
+            .deliveries
+            .authority(&f.target.actor, &message)
+            .unwrap();
+        assert!(
+            snapshot
+                .check("health", &f.host.authorization.resource(&f.target.actor).id)
+                .allowed()
+        );
+        assert_eq!(json!(snapshot.policy_version), before[0]["policyVersion"]);
+        assert_eq!(f.outstanding()[0]["status"], "processing");
+        let retained = message.clone();
+        drop(message);
+        assert_eq!(f.outstanding().len(), 1);
+        drop(retained);
+        assert!(f.outstanding().is_empty());
+        assert_eq!(
+            f.host.authorization.deliveries.inspect(None)["recent"][0]["status"],
+            "completed"
+        );
+    }
+    #[test]
+    fn queued_revocation_removes_scheduled_work_and_releases_capacity() {
+        let f = fixture();
+        f.send();
+        f.send();
+        let scheduled = smol::block_on(f.inbox.recv_queued()).unwrap();
+        let result = f.revoke("queued");
+        assert_eq!(result["dropped"], 2);
+        assert!(f.inbox.try_recv().is_err());
+        assert!(
+            f.host
+                .authorization
+                .deliveries
+                .begin(&f.target.actor, &scheduled)
+                .is_err()
+        );
+        assert!(scheduled.is_cancelled());
+        assert!(f.outstanding().is_empty());
+        for _ in 0..MAILBOX_CAPACITY {
+            f.admin
+                .send(&f.target.actor.address, "health", json!({}), None)
+                .unwrap();
+        }
+        assert_eq!(f.inbox.len(), MAILBOX_CAPACITY);
+    }
+    #[test]
+    fn running_cancellation_is_requested_until_execution_releases_its_lease() {
+        let f = fixture();
+        f.send();
+        let running = f.inbox.try_recv().unwrap();
+        assert_eq!(f.revoke("running")["cancellationRequested"], 1);
+        assert_eq!(f.outstanding()[0]["status"], "cancellation-requested");
+        assert!(
+            smol::block_on(running.run(std::future::pending::<Result<()>>()))
+                .unwrap_err()
+                .contains("DeliveryCancelled")
+        );
+        assert!(
+            f.target
+                .send(&f.caller.actor.address, "health", json!({}), Some(&running))
+                .is_err()
+        );
+        drop(running);
+        assert!(f.outstanding().is_empty());
+        assert_eq!(
+            f.host.authorization.deliveries.inspect(None)["recent"][0]["status"],
+            "cancelled"
+        );
+    }
+    #[test]
+    fn revocation_and_start_are_ordered_without_rechecking_policy() {
+        for _ in 0..32 {
+            let f = fixture();
+            f.send();
+            let scheduled = smol::block_on(f.inbox.recv_queued()).unwrap();
+            let (start, revoked) = std::thread::scope(|scope| {
+                let start = scope.spawn(|| {
+                    f.host
+                        .authorization
+                        .deliveries
+                        .begin(&f.target.actor, &scheduled)
+                });
+                let revoke = scope.spawn(|| f.revoke("queued"));
+                (start.join().unwrap(), revoke.join().unwrap())
+            });
+            if start.is_ok() {
+                assert_eq!(revoked["dropped"], 0);
+                f.target.validate(&scheduled).unwrap();
+            } else {
+                assert_eq!(revoked["dropped"], 1);
+                assert!(scheduled.is_cancelled());
+            }
+        }
+    }
+}

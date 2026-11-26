@@ -141,7 +141,7 @@ fn cleanup(ctx: &Context, feeds: &[Arc<Context>]) {
     }
     let _ = ctx.host.remove(&ctx.actor);
 }
-type Registered = (Arc<Context>, Receiver<Envelope>, Vec<Arc<Context>>);
+type Registered = (Arc<Context>, crate::delivery::Inbox, Vec<Arc<Context>>);
 fn register(
     host: &Arc<Host>,
     address: &str,
@@ -226,7 +226,7 @@ pub fn start(
         let mut children = BTreeMap::<String, Session>::new();
         loop {
             enum Input {
-                Message(Envelope),
+                Message(crate::delivery::Delivery),
                 Finished((String, String)),
                 Stop,
             }
@@ -313,7 +313,7 @@ pub fn start(
                             &project,
                             &server,
                             streams.clone(),
-                            message.clone(),
+                            message.envelope(),
                         )?;
                         if let Err(error) = ctx.reply(
                             &message,
@@ -564,7 +564,7 @@ fn backend(server: &Path, project: &Path) -> Result<Backend> {
 }
 
 struct PendingRequest {
-    cause: Envelope,
+    cause: crate::delivery::Delivery,
     method: String,
 }
 struct SessionState {
@@ -572,7 +572,7 @@ struct SessionState {
     server_pending: BTreeMap<String, Value>,
     owner: ActorRef,
     opening: Envelope,
-    closing: Option<(Envelope, Instant)>,
+    closing: Option<(crate::delivery::Delivery, Instant)>,
     shutdown_id: String,
     shutdown_seen: bool,
     exit_sent: bool,
@@ -599,7 +599,7 @@ fn send_client(
     streams: &Streams,
     backend: &Backend,
     state: &mut SessionState,
-    request: &Envelope,
+    request: &crate::delivery::Delivery,
 ) -> Result<()> {
     if request.from != state.owner {
         return Err("LSP conversation belongs to its opening actor instance".into());
@@ -684,6 +684,7 @@ fn receive_server(
     value: Value,
 ) -> Result<()> {
     let mut cause = state.opening.clone();
+    let mut delivery = None;
     if value.get("method").is_some() {
         if let Some(id) = value.get("id") {
             let key = rpc_id(id)?;
@@ -712,8 +713,10 @@ fn receive_server(
         if pending.method == "shutdown" {
             state.shutdown_seen = true;
         }
-        cause = pending.cause;
+        cause = pending.cause.envelope();
+        delivery = Some(pending.cause);
     }
+    let _delivery = delivery;
     output(ctx, streams, value.clone(), &cause, &state.owner)?;
     ctx.mutate_state(&cause, |s| {
         s["received"] = json!(s["received"].as_u64().unwrap() + 1);
@@ -765,7 +768,7 @@ fn start_session(
         let mut reason="LSP process exited".to_owned();
         loop {
             if state.closing.as_ref().is_some_and(|(_,started)|started.elapsed()>=CLOSE_GRACE) || state.exit_started.is_some_and(|started|started.elapsed()>=CLOSE_GRACE) {forced=true;reason="LSP close grace period expired".into();break;}
-            enum Input {Actor(Envelope), Backend(BackendEvent), Exit(Result<bool>), Stop, Tick}
+            enum Input {Actor(crate::delivery::Delivery), Backend(BackendEvent), Exit(Result<bool>), Stop, Tick}
             let input=smol::future::race(async {match inbox.recv().await {Ok(m)=>Input::Actor(m),Err(_)=>Input::Stop}},smol::future::race(async {match backend.events.recv().await {Ok(m)=>Input::Backend(m),Err(_)=>std::future::pending().await}},smol::future::race(async {Input::Exit(backend.done.recv().await.unwrap_or_else(|e|Err(e.to_string())))},smol::future::race(async {let _=stopping.recv().await;Input::Stop},async {smol::Timer::after(Duration::from_millis(100)).await;Input::Tick})))).await;
             match input {
                 Input::Exit(result)=>{terminal=Some(result);break;},
@@ -831,7 +834,7 @@ mod tests {
     use super::*;
     #[test]
     fn failed_registration_and_spawn_preserve_existing_actors() {
-        let host = Host::new("/test");
+        let host = Host::new_trusted("/test");
         let (existing, _) = host
             .register(
                 "/test/rust/lsp/collision/_events",
@@ -887,7 +890,7 @@ mod tests {
     fn stopping_factory_reaps_its_child_and_removes_all_registrations() {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
-            let host = Host::new("/test");
+            let host = Host::new_trusted("/test");
             let streams =
                 crate::filesystem::start(&host, root.path(), "ws://127.0.0.1:1".into(), false)
                     .unwrap();

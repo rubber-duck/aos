@@ -1,0 +1,12 @@
+{
+  "manifestVersion": 1,
+  "name": "@demo/ui-agent",
+  "version": "1.0.0",
+  "description": "Agent creates and messages its child IPP UI",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "^1.5.0"
+  }
+}

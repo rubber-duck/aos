@@ -2,7 +2,7 @@ use crate::{
     outbox,
     runtime::{Context, Host, Result},
 };
-use aos_core::{Envelope, StreamRef, schema};
+use aos_core::{ActorRef, Envelope, StreamRef, schema};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir, File, OpenOptions};
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ enum FileResult {
 }
 
 struct Upload {
+    owner: Option<ActorRef>,
     size: usize,
     bytes: Option<Vec<u8>>,
     receiving: bool,
@@ -39,15 +40,148 @@ pub struct Ticket {
 }
 
 pub struct Streams {
+    pub media: crate::media::Media,
+    pub pipe_owners: Mutex<BTreeMap<String, (ActorRef, ActorRef, String)>>,
+    access: Mutex<BTreeMap<String, StreamAccess>>,
+    pub pipes: Mutex<BTreeMap<String, Arc<crate::byte_stream::Pipe>>>,
     pub context: Arc<Context>,
+    #[cfg(test)]
     pub filesystem: Arc<Context>,
     tickets: Mutex<BTreeMap<String, Ticket>>,
     next: AtomicU64,
-    endpoint: String,
+    pub(crate) endpoint: String,
     uploads: Mutex<BTreeMap<String, Upload>>,
 }
 
+#[derive(Clone)]
+pub struct StreamAccess {
+    pub subject: ActorRef,
+    /// Finite downloads inherit the resolving reader's control-connection lifetime.
+    pub consumer_link: Option<smol::channel::Sender<Envelope>>,
+    pub target: ActorRef,
+    pub action: String,
+    name: String,
+    created: Instant,
+}
+
 impl Streams {
+    pub fn is_upload(&self, name: &str) -> bool {
+        self.uploads.lock().unwrap().contains_key(name)
+    }
+    pub fn require_upload_owner(&self, name: &str, subject: &ActorRef) -> Result<()> {
+        let admin = self
+            .context
+            .host
+            .authorization
+            .policy
+            .lock()
+            .unwrap()
+            .is_admin(&subject.id);
+        let uploads = self.uploads.lock().unwrap();
+        let upload = uploads.get(name).ok_or("unknown upload")?;
+        if admin || upload.owner.as_ref() == Some(subject) {
+            Ok(())
+        } else {
+            Err("PermissionDenied: upload belongs to another caller".into())
+        }
+    }
+    pub fn authorize_access(&self, access: &StreamAccess) -> Result<()> {
+        if self.media.resource(&access.name).is_ok() {
+            self.context
+                .host
+                .authorization
+                .require_host(&access.subject.id, "stream.transfer")?;
+        }
+        if access.consumer_link.as_ref().is_some_and(|s| s.is_closed())
+            || !self.context.host.owner_present(&access.subject)
+        {
+            return Err("PermissionDenied: stream caller is no longer present".into());
+        }
+        if access.target == access.subject {
+            return Ok(());
+        }
+        self.context.host.authorization.require_message(
+            &access.subject.id,
+            &access.target,
+            &access.action,
+        )
+    }
+    pub fn access_ticket(&self, name: &str, subject: &ActorRef) -> Result<String> {
+        let admin = self
+            .context
+            .host
+            .authorization
+            .policy
+            .lock()
+            .unwrap()
+            .is_admin(&subject.id);
+        let mut consumer_link = None;
+        let claim = if let Some(ticket) = self.tickets.lock().unwrap().get(name) {
+            if !admin && ticket.request.from != *subject && ticket.producer.actor != *subject {
+                return Err("PermissionDenied: stream belongs to another request".into());
+            }
+            consumer_link = self.context.host.consumer_link(subject)?;
+            (
+                ticket.producer.actor.clone(),
+                ticket.request.message.kind.clone(),
+            )
+        } else if let Some(upload) = self.uploads.lock().unwrap().get(name) {
+            if !admin && upload.owner.as_ref() != Some(subject) {
+                return Err("PermissionDenied: upload belongs to another caller".into());
+            }
+            (self.context.actor.clone(), "create-upload".into())
+        } else if let Some((owner, factory, action)) = self.pipe_owners.lock().unwrap().get(name) {
+            if !admin && owner != subject {
+                return Err("PermissionDenied: pipe belongs to another caller".into());
+            }
+            (factory.clone(), action.clone())
+        } else if let Ok(resource) = self.media.check(&self.context, name, subject) {
+            (resource.producer.clone(), resource.action.clone())
+        } else {
+            return Err("unknown, expired or consumed stream".into());
+        };
+        let access = StreamAccess {
+            subject: subject.clone(),
+            consumer_link,
+            target: claim.0,
+            action: claim.1,
+            name: name.into(),
+            created: Instant::now(),
+        };
+        self.authorize_access(&access)?;
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+        let token = random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut pending = self.access.lock().unwrap();
+        pending.retain(|_, a| a.created.elapsed() < Duration::from_secs(30));
+        if pending.len() >= 4096 {
+            return Err("stream access ticket capacity reached".into());
+        }
+        pending.insert(token.clone(), access);
+        Ok(token)
+    }
+    pub fn claim_access(&self, name: &str, ticket: Option<&str>) -> Result<Option<StreamAccess>> {
+        let Some(ticket) = ticket else {
+            if self.context.host.trusted_peers.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            return Err("PermissionDenied: a stream access ticket is required".into());
+        };
+        let access = self
+            .access
+            .lock()
+            .unwrap()
+            .remove(ticket)
+            .ok_or("PermissionDenied: invalid or consumed stream access ticket")?;
+        if access.name != name || access.created.elapsed() >= Duration::from_secs(30) {
+            return Err("PermissionDenied: stream access ticket expired or mismatched".into());
+        }
+        self.authorize_access(&access)?;
+        Ok(Some(access))
+    }
     pub fn reserve_upload(&self, size: usize) -> Result<StreamRef> {
         if size > crate::file_ops::CONTENT_LIMIT {
             return Err("upload exceeds 4 MiB".into());
@@ -65,6 +199,7 @@ impl Streams {
         uploads.insert(
             name.clone(),
             Upload {
+                owner: None,
                 size,
                 bytes: None,
                 receiving: false,
@@ -112,9 +247,7 @@ impl Streams {
         }
         Ok(uploads.remove(name).unwrap().bytes.unwrap())
     }
-    fn register_bytes(&self, bytes: Vec<u8>, cause: &Envelope, entry: &str) -> Result<StreamRef> {
-        self.register_bytes_for(bytes, cause, entry, self.filesystem.clone())
-    }
+
     /// Publish bytes using the named-stream service, retaining the actual producer
     /// for transfer activity and completion counters.
     pub fn register_bytes_for(
@@ -139,15 +272,7 @@ impl Streams {
     fn prune(tickets: &mut BTreeMap<String, Ticket>) {
         tickets.retain(|_, ticket| ticket.created.elapsed() < Duration::from_secs(30));
     }
-    pub fn register(
-        &self,
-        file: File,
-        size: u64,
-        request: &Envelope,
-        entry: &str,
-    ) -> Result<StreamRef> {
-        self.register_for(file, size, request, entry, self.filesystem.clone())
-    }
+
     fn register_for(
         &self,
         file: File,
@@ -300,6 +425,19 @@ pub fn description() -> Value {
         .as_object_mut()
         .unwrap()
         .extend(crate::file_ops::definitions());
+    for (name, text) in [
+        (
+            "tmp",
+            "Create an independent writable temporary filesystem; returns its actor address",
+        ),
+        (
+            "tmp.close",
+            "Close a temporary filesystem and remove its files",
+        ),
+    ] {
+        description["messages"][name] =
+            schema::definition(&["incoming"], schema::object(json!({}), &[]), text);
+    }
     description
 }
 
@@ -350,6 +488,15 @@ pub(crate) fn open_entry(root: &Dir, entry: &str) -> Result<(File, u64)> {
     Ok((file, metadata.len()))
 }
 
+fn mount_description(writable: bool) -> Value {
+    let mut desc = description();
+    desc["description"] = json!(format!(
+        "Scoped filesystem ({}). Root-relative paths; list/open for binary reads; read-lines/glob/grep return text streams. Writes consume completed uploads. Symlinks are excluded.",
+        if writable { "read/write" } else { "read-only" }
+    ));
+    desc
+}
+
 pub fn start(
     host: &Arc<Host>,
     root: &Path,
@@ -359,11 +506,7 @@ pub fn start(
     let dir = Arc::new(
         Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(|e| e.to_string())?,
     );
-    let mut desc = description();
-    desc["description"] = json!(format!(
-        "Scoped filesystem ({}). Root-relative paths; list/open for binary reads; read-lines/glob/grep return text streams. Writes consume completed uploads. Symlinks are excluded.",
-        if writable { "read/write" } else { "read-only" }
-    ));
+    let desc = mount_description(writable);
     let (filesystem, inbox) = host.register(
         &host.address("filesystem"),
         false,
@@ -373,7 +516,7 @@ pub fn start(
     outbox::start(host, &filesystem)?;
     let stream_description = schema::description(
         "streams",
-        "Resolves single-use, process-lifetime named streams to a separate binary WebSocket channel.",
+        "Resolves finite file transfers, uploads and ongoing process byte pipes to separate binary WebSocket channels.",
         BTreeMap::from([
             (
                 "create-upload".into(),
@@ -407,7 +550,7 @@ pub fn start(
                 schema::definition(
                     &["outgoing"],
                     schema::object(
-                        json!({"name":{"type":"string"},"endpoint":{"type":"string"}}),
+                        json!({"name":{"type":"string"},"endpoint":{"type":"string"},"ticket":{"type":"string"}}),
                         &["name", "endpoint"],
                     ),
                     "Native transport endpoint; the resource identity remains its name",
@@ -415,6 +558,11 @@ pub fn start(
             ),
         ]),
     );
+    let mut stream_description = stream_description;
+    stream_description["messages"]
+        .as_object_mut()
+        .unwrap()
+        .extend(crate::media::Media::descriptions());
     let (service, service_inbox) = host.register(
         &host.address("_streams"),
         true,
@@ -423,7 +571,12 @@ pub fn start(
     )?;
     outbox::start(host, &service)?;
     let streams = Arc::new(Streams {
+        media: crate::media::Media::default(),
+        pipe_owners: Mutex::new(BTreeMap::new()),
+        access: Mutex::new(BTreeMap::new()),
+        pipes: Mutex::new(BTreeMap::new()),
         context: service.clone(),
+        #[cfg(test)]
         filesystem: filesystem.clone(),
         tickets: Mutex::new(BTreeMap::new()),
         next: AtomicU64::new(1),
@@ -431,8 +584,44 @@ pub fn start(
         uploads: Mutex::new(BTreeMap::new()),
     });
     let service_streams = streams.clone();
+    crate::media::Media::watch(&streams);
     smol::spawn(async move {
         while let Ok(message) = service_inbox.recv().await {
+            if message.message.kind.starts_with("stream.") {
+                let streams = service_streams.clone();
+                let service = service.clone();
+                smol::spawn(async move {
+                    let result = async {
+                        service.validate(&message)?;
+                        crate::media::Media::handle(&streams, &service, &message).await
+                    }
+                    .await;
+                    match result {
+                        Ok(value) => {
+                            if !matches!(
+                                message.message.kind.as_str(),
+                                "stream.describe" | "stream.webrtc.status"
+                            ) {
+                                activity(
+                                    &service,
+                                    &message.message.kind,
+                                    "Stream operation accepted",
+                                    &message,
+                                    None,
+                                );
+                                service.mutate_state(&message, |state| {
+                                    state["mediaResources"] =
+                                        json!(streams.media.resources.lock().unwrap().len())
+                                });
+                            }
+                            let _ = service.reply(&message, "stream.result", value);
+                        }
+                        Err(error) => service.error(&message, "stream-failed", error),
+                    }
+                })
+                .detach();
+                continue;
+            }
             let result = (|| -> Result<()> {
                 service.validate(&message)?;
                 if service.common(&message)? {
@@ -445,22 +634,22 @@ pub fn start(
                             .ok_or("upload size must be an unsigned integer")?
                             as usize,
                     )?;
+                    if let Some(upload) = service_streams
+                        .uploads
+                        .lock()
+                        .unwrap()
+                        .get_mut(&reference.name)
+                    {
+                        upload.owner = Some(message.from.clone());
+                    }
                     return service.reply(&message, "upload", json!(reference));
                 }
                 let name = message.message.payload["name"].as_str().unwrap();
-                let mut tickets = service_streams.tickets.lock().unwrap();
-                Streams::prune(&mut tickets);
-                let uploads = service_streams.uploads.lock().unwrap();
-                let upload = uploads
-                    .get(name)
-                    .is_some_and(|u| u.created.elapsed() < Duration::from_secs(30));
-                if !tickets.contains_key(name) && !upload {
-                    return Err("unknown, expired or consumed stream".into());
-                }
+                let ticket = service_streams.access_ticket(name, &message.from)?;
                 service.reply(
                     &message,
                     "resolved",
-                    json!({"name":name,"endpoint":service_streams.endpoint}),
+                    json!({"name":name,"endpoint":service_streams.endpoint,"ticket":ticket}),
                 )
             })();
             if let Err(error) = result {
@@ -469,9 +658,145 @@ pub fn start(
         }
     })
     .detach();
+    run_mount(
+        filesystem,
+        inbox,
+        dir,
+        writable,
+        streams.clone(),
+        None,
+        None,
+    )?;
+    Ok(streams)
+}
+
+/// A normal filesystem actor over an independent root. Persistent mounts use
+/// host configuration; temporary mounts are owned by the opening actor instance.
+pub fn mount(
+    host: &Arc<Host>,
+    address: &str,
+    root: &Path,
+    writable: bool,
+    streams: Arc<Streams>,
+    owner: Option<aos_core::ActorRef>,
+    temporary: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let dir = Arc::new(
+        Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(|e| e.to_string())?,
+    );
+    let (actor, inbox) = host.register(
+        address,
+        true,
+        mount_description(writable),
+        json!({"lists":0,"streams":0,"sourcesFinished":0,"sourcesFailed":0,"writable":writable}),
+    )?;
+    if let Err(error) = outbox::start(host, &actor) {
+        let _ = host.remove(&actor.actor);
+        return Err(error);
+    }
+    run_mount(actor, inbox, dir, writable, streams, owner, temporary)
+}
+fn run_mount(
+    filesystem: Arc<Context>,
+    inbox: crate::delivery::Inbox,
+    dir: Arc<Dir>,
+    writable: bool,
+    streams: Arc<Streams>,
+    owner: Option<aos_core::ActorRef>,
+    temporary: Option<std::path::PathBuf>,
+) -> Result<()> {
     let fs_streams = streams.clone();
     smol::spawn(async move {
-        while let Ok(message) = inbox.recv().await {
+        let mut closing = None;
+        loop {
+            let message = if let Some(owner) = &owner {
+                if !filesystem.host.owner_present(owner) {
+                    break;
+                }
+                match smol::future::race(async { Some(inbox.recv().await) }, async {
+                    smol::Timer::after(Duration::from_millis(100)).await;
+                    None
+                })
+                .await
+                {
+                    Some(Ok(message)) => message,
+                    Some(Err(_)) => break,
+                    None => continue,
+                }
+            } else {
+                match inbox.recv().await {
+                    Ok(message) => message,
+                    Err(_) => break,
+                }
+            };
+            if let Some(owner) = &owner
+                && message.from != *owner
+            {
+                filesystem.error(
+                    &message,
+                    "filesystem-failed",
+                    "temporary folder belongs to its opener",
+                );
+                continue;
+            }
+            if let Err(error) = filesystem.validate(&message) {
+                filesystem.error(&message, "invalid-message", error);
+                continue;
+            }
+            if message.message.kind == "tmp.close" && owner.is_some() {
+                closing = Some(message);
+                break;
+            }
+            if message.message.kind == "tmp" {
+                let result = (|| -> Result<String> {
+                    filesystem.validate(&message)?;
+                    if owner.is_some() {
+                        return Err("request temporary folders from the root filesystem".into());
+                    }
+                    if filesystem
+                        .host
+                        .records()
+                        .iter()
+                        .filter(|r| {
+                            r.actor
+                                .address
+                                .starts_with(&format!("{}/_tmp-", filesystem.actor.address))
+                                && !r.actor.address.ends_with("/_events")
+                                && !r.actor.address.ends_with("/_state-changes")
+                        })
+                        .count()
+                        >= 64
+                    {
+                        return Err("temporary folder limit reached".into());
+                    }
+                    let temporary = tempfile::tempdir().map_err(|e| e.to_string())?;
+                    let address = format!(
+                        "{}/_tmp-{}",
+                        filesystem.actor.address,
+                        fs_streams.next.fetch_add(1, Ordering::Relaxed)
+                    );
+                    mount(
+                        &filesystem.host,
+                        &address,
+                        temporary.path(),
+                        true,
+                        fs_streams.clone(),
+                        Some(message.from.clone()),
+                        Some(temporary.path().to_owned()),
+                    )?;
+                    // The mounted actor owns cleanup; retaining the directory avoids early removal.
+                    let _ = temporary.keep();
+                    Ok(address)
+                })();
+                match result {
+                    Ok(address) => {
+                        let _ =
+                            filesystem.reply(&message, "file-result", json!({"address":address}));
+                    }
+                    Err(error) => filesystem.error(&message, "filesystem-failed", error),
+                };
+                continue;
+            }
             if let Err(error) = filesystem.validate(&message) {
                 filesystem.error(&message, "invalid-message", error);
                 continue;
@@ -498,8 +823,10 @@ pub fn start(
                     if !writable {
                         Err("filesystem is read-only".into())
                     } else {
+                        let name = payload["stream"]["name"].as_str().unwrap();
                         fs_streams
-                            .consume_upload(payload["stream"]["name"].as_str().unwrap())
+                            .require_upload_owner(name, &message.from)
+                            .and_then(|()| fs_streams.consume_upload(name))
                             .map(Some)
                     }
                 } else {
@@ -528,12 +855,13 @@ pub fn start(
                     }
                     if let Some(bytes) = outcome.content {
                         outcome.data["stream"] = json!(
-                            fs_streams.register_bytes(
+                            fs_streams.register_bytes_for(
                                 bytes,
                                 &message,
                                 message.message.payload["entry"]
                                     .as_str()
-                                    .unwrap_or(&operation)
+                                    .unwrap_or(&operation),
+                                filesystem.clone()
                             )?
                         );
                     }
@@ -634,7 +962,13 @@ pub fn start(
                     )
                 }
                 Ok(FileResult::Opened(file, size)) => {
-                    match fs_streams.register(file, size, &message, entry.as_deref().unwrap()) {
+                    match fs_streams.register_for(
+                        file,
+                        size,
+                        &message,
+                        entry.as_deref().unwrap(),
+                        filesystem.clone(),
+                    ) {
                         Ok(reference) => {
                             filesystem.mutate_state(&message, |s| {
                                 s["streams"] = json!(s["streams"].as_u64().unwrap() + 1)
@@ -677,9 +1011,42 @@ pub fn start(
                 );
             }
         }
+        if let Some(path) = temporary {
+            let cause = filesystem.host.envelope(
+                &filesystem.actor,
+                &filesystem.actor.address,
+                "tmp.close",
+                json!({}),
+                None,
+                false,
+            );
+            fs_streams.revoke_producer(&filesystem.actor, &cause);
+            for suffix in ["_events", "_state-changes"] {
+                if let Ok(record) = filesystem
+                    .host
+                    .record(&format!("{}/{suffix}", filesystem.actor.address))
+                {
+                    let _ = filesystem.host.remove(&record.actor);
+                }
+            }
+            let cleanup =
+                smol::unblock(move || std::fs::remove_dir_all(path).map_err(|e| e.to_string()))
+                    .await;
+            if let Some(request) = closing {
+                match cleanup {
+                    Ok(()) => {
+                        let _ = filesystem.reply(&request, "file-result", json!({"closed":true}));
+                    }
+                    Err(error) => filesystem.error(&request, "cleanup-failed", error),
+                }
+            } else if let Err(error) = cleanup {
+                eprintln!("temporary filesystem cleanup failed: {error}");
+            }
+            let _ = filesystem.host.remove(&filesystem.actor);
+        }
     })
     .detach();
-    Ok(streams)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -772,7 +1139,7 @@ mod stream_producer_tests {
     #[test]
     fn service_attributes_non_filesystem_streams_to_their_producer() {
         let root = tempfile::tempdir().unwrap();
-        let host = Host::new("/source");
+        let host = Host::new_trusted("/source");
         let streams = start(&host, root.path(), "ws://unused".into(), false).unwrap();
         let (producer, _) = host
             .register(

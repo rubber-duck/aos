@@ -1,0 +1,129 @@
+//! Shared policy operations. Hosts provide the authenticated caller and accepted
+//! administration decision; cancellation and persistence belong to the adapter.
+use crate::{
+    ActorRef,
+    authorization::{Authorization, Scope},
+};
+use serde_json::{Value, json};
+pub fn dispatch(
+    policy: &mut Authorization,
+    caller: &ActorRef,
+    subject: &str,
+    operation: &str,
+    args: &Value,
+    accepted_admin: Option<bool>,
+    host_resource: &str,
+) -> Result<Value, String> {
+    let text = |key: &str| args[key].as_str().ok_or_else(|| format!("missing {key}"));
+    let resource = || {
+        args["resource"]
+            .as_str()
+            .or_else(|| args["resource"]["id"].as_str())
+            .ok_or("resource reference required")
+    };
+    let admin = accepted_admin.unwrap_or_else(|| policy.is_admin(&caller.id));
+    match operation {
+        "identity" => Ok(
+            json!({"self":caller,"subject":caller.id,"resource":policy.resources.get(&format!("{}::resource::actor",caller.id)),"hostResource":host_resource}),
+        ),
+        "check" | "roles" => {
+            let id = resource()?;
+            if subject != caller.id
+                && !admin
+                && !policy
+                    .resources
+                    .get(id)
+                    .is_some_and(|r| r.owner == caller.id)
+            {
+                return Err(
+                    "PermissionDenied: query another identity only on resources you own".into(),
+                );
+            }
+            if operation == "check" {
+                Ok(json!(policy.check(subject, text("action")?, id)))
+            } else {
+                Ok(json!(policy.roles_for(subject, id)))
+            }
+        }
+        "types.define" => Ok(json!(policy.declare_type(
+            &caller.id,
+            text("name")?,
+            text("version")?,
+            serde_json::from_value(args["actions"].clone()).map_err(|e| e.to_string())?
+        )?)),
+        "resources.register" => Ok(json!(
+            policy.register_resource_authorized(
+                &caller.id,
+                text("key")?,
+                args["type"]["id"].as_str().ok_or("type id required")?,
+                args["type"]["version"]
+                    .as_str()
+                    .ok_or("type version required")?,
+                args["parent"].as_str().map(String::from),
+                admin
+            )?
+        )),
+        "resources.update" => Ok(json!(policy.update_resource_authorized(
+            &caller.id,
+            resource()?,
+            text("version")?,
+            text("expectedVersion")?,
+            admin
+        )?)),
+        "roles.publish" => Ok(json!(
+            policy.publish_role_authorized(
+                &caller.id,
+                text("name")?,
+                serde_json::from_value(args["permissions"].clone()).map_err(|e| e.to_string())?,
+                args["expectedRevision"]
+                    .as_u64()
+                    .ok_or("expectedRevision required")?,
+                admin
+            )?
+        )),
+        "roles.activate" => Ok(json!(policy.activate_authorized(
+            &caller.id,
+            text("role")?,
+            args["revision"].as_u64().ok_or("revision required")?,
+            args["expectedActiveRevision"].as_u64(),
+            admin
+        )?)),
+        "roles.assign" => Ok(json!(policy.assign_authorized(
+            &caller.id,
+            text("subject")?,
+            text("role")?,
+            serde_json::from_value::<Scope>(args["scope"].clone()).map_err(|e| e.to_string())?,
+            admin
+        )?)),
+        "roles.revoke" => {
+            policy.revoke_authorized(&caller.id, text("binding")?, admin)?;
+            Ok(Value::Null)
+        }
+        "catalog" => {
+            if !admin {
+                return Err(
+                    "PermissionDenied: catalog requires authorization administration".into(),
+                );
+            }
+            if let Some(subject) = args.get("subject") {
+                let subject = subject.as_str().ok_or("subject must be a string")?;
+                let bindings: Vec<_> = policy
+                    .bindings
+                    .values()
+                    .filter(|b| b.subject == subject)
+                    .collect();
+                let roles: Vec<_> = policy
+                    .roles
+                    .values()
+                    .filter(|r| bindings.iter().any(|b| b.role == r.id))
+                    .collect();
+                Ok(json!({"roles":roles,"bindings":bindings,"policyVersion":policy.revision}))
+            } else {
+                Ok(
+                    json!({"types":policy.types.values().collect::<Vec<_>>(),"resources":policy.resources.values().collect::<Vec<_>>(),"roles":policy.roles.values().collect::<Vec<_>>(),"bindings":policy.bindings.values().collect::<Vec<_>>(),"policyVersion":policy.revision,"events":policy.events}),
+                )
+            }
+        }
+        _ => Err(format!("unsupported authorization operation: {operation}")),
+    }
+}

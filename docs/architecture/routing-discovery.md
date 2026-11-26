@@ -1,6 +1,14 @@
 # Host-scoped routing and discovery
 
-Accepted October 23, 2026. These decisions supersede the filesystem MVP's initial exact-only routing and actor-inbox `describe` requirement. They preserve its ordinary observation outboxes, separate named binary streams and [future authorization boundary](authorization.md).
+Accepted October 23, 2026. These decisions supersede the filesystem MVP's initial exact-only routing and actor-inbox `describe` requirement. They preserve its ordinary observation outboxes, separate named binary streams and [authorization boundary](authorization.md).
+
+## Host identity and durability
+
+The current host identity lasts for one runtime instance. Native hosts generate a new random instance suffix and Ed25519 signing key at creation; browser hosts generate a new instance UUID and signing seed. The token issuer ID is derived from the public key. Peer challenge proofs bind a connected instance to that signing identity, while namespace prefixes and local mount aliases remain routing names. Neither native nor browser hosts currently restore their signing identity across starts. Saving package catalogs or actor managed state does not make the host identity durable.
+
+For a durable server, the accepted restart contract uses a persistent server identity, a fresh runtime instance on each start, and independently chosen routing aliases. The restarted server proves its identity through its configured authentication method. Returning clients reauthenticate as persistent principals. The authorization service rebuilds effective permissions from the current roles, assignments and revocations for those principals. For example, a user whose edit grant was revoked before restart can sign in again and still has only the permissions that remain. Temporary hosts can continue to use identities scoped to one run.
+
+Credential storage and rotation, the authentication provider, and how the authorization service obtains current policy remain implementation design questions. Rebuilding authenticated access tells a client what it may do now. Recovery of actor execution, mailboxes, live streams and unfinished external operations requires separate evidence.
 
 ## Names, aliases and sends
 
@@ -22,4 +30,4 @@ Local discovery reads local host records through the local registry. Remote disc
 
 Link adapters translate envelope sender/destination addresses and protocol-owned registry records and named stream descriptors. Actor identities, message IDs and causal references remain unchanged. Known filesystem activity requester references also retain useful requester-relative addresses. Arbitrary actor payloads and description schemas remain opaque; strings that happen to resemble addresses are not rewritten. Binary channel opening uses the connected host's native name after local alias resolution, preserving the separation between portable stream identity and native transport endpoint.
 
-The first native implementation remains a trusted same-machine WebSocket topology with bounded in-memory mailboxes. Authentication, authorization/stubs, browser execution, checkpoints, consensus, migration and the later Codex actor adapter are outside this change. Concrete API names, framing and limits are maintained in the [core protocol reference](../../crates/aos-core/README.md) and [native guide](../../crates/aos-native/README.md).
+The first native implementation remains a trusted same-machine WebSocket topology with bounded in-memory mailboxes. The subsequent [authorization implementation](authorization.md) filters discovery and checks each selected destination using router-managed JWT authority. Native and browser peers prove signing-key possession over fresh challenges; initial peer enrollment remains a deployment trust decision. The browser adapter exercises these boundaries through the [IPP integration](ipp-worlds.md), and native hosts permit up to eight directly mounted peers. External identity-provider enrollment, transitive forwarding, durable inboxes, consensus and migration remain separate work. Concrete API names, framing and limits are maintained in the [core protocol reference](../../crates/aos-core/README.md) and [native guide](../../crates/aos-native/README.md).

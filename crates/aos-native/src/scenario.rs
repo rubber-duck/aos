@@ -63,7 +63,7 @@ pub async fn run(
         matches!(mode, "demo" | "checks" | "interrupt" | "routing"),
         "unknown scenario",
     )?;
-    let host = Host::new(namespace);
+    let host = Host::new_trusted(namespace);
     registry::start(&host)?;
     if mode == "routing" {
         crate::workers::start(&host)?;
@@ -83,6 +83,7 @@ pub async fn run(
     let (reader, outputs) = actors::start_reader(
         &host,
         ReadOptions {
+            ticket: None,
             first_chunk_barrier: if mode == "interrupt" {
                 Some(first_chunk_tx)
             } else {

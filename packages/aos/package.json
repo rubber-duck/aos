@@ -1,0 +1,10 @@
+{
+  "manifestVersion": 1,
+  "name": "@aos",
+  "version": "1.5.0",
+  "description": "AOS asynchronous actor framework and managed state",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {}
+}

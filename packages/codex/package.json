@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 1,
+  "name": "@aos/codex",
+  "version": "1.3.0",
+  "description": "Observable subscription-backed Codex actor in plain JavaScript",
+  "exports": {
+    ".": "./index.ts",
+    "./policy": "./policy.ts"
+  },
+  "dependencies": {
+    "@aos": "^1.4.0",
+    "@aos/process": "^2.0.0",
+    "@aos/agent-tools": "^1.0.0"
+  }
+}

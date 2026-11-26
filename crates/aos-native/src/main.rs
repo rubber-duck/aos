@@ -1,22 +1,34 @@
 mod actors;
+mod audio;
+mod authorization;
+mod authorization_scenario;
+mod byte_stream;
 mod codex;
 mod codex_scenario;
-mod compiler_scenario;
+mod delivery;
 mod file_ops;
 mod file_scenario;
 mod file_tools;
 mod filesystem;
-mod git_actor;
-mod git_scenario;
+mod js_host;
+mod js_scenario;
+mod js_vm;
 mod lsp_scenario;
+mod lsp_tools;
+mod lsp_view;
+mod media;
 mod outbox;
+mod packages;
+mod persistent_files;
+mod process_actor;
+mod process_sandbox;
 mod registry;
 mod routing_scenario;
 mod runtime;
-mod rust_compiler;
 mod rust_lsp;
 mod scenario;
 mod transport;
+mod websocket;
 mod wire;
 mod workers;
 
@@ -34,32 +46,54 @@ fn argument(args: &[String], flag: &str) -> Result<String> {
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("compiler-source") => {
-            rust_compiler::serve(&PathBuf::from(argument(&args, "--root")?)).await
+        Some("authorization-peer") => {
+            crate::authorization_scenario::peer(&argument(&args, "--connect")?).await
         }
-        Some("compiler-checks") => {
-            compiler_scenario::run(
-                &argument(&args, "--connect")?,
-                &PathBuf::from(argument(&args, "--output")?),
-                &argument(&args, "--mode").unwrap_or_else(|_| "success".into()),
+        Some("js") => {
+            let mut profiles = Vec::new();
+            let mut excluded = Vec::new();
+            for (index, flag) in args.iter().enumerate() {
+                if flag == "--process-profile" {
+                    let value = args.get(index + 1).ok_or("missing process profile")?;
+                    let (name, program) = value
+                        .split_once('=')
+                        .ok_or("process profile must be NAME=EXECUTABLE")?;
+                    if program.is_empty() {
+                        return Err("empty process executable".into());
+                    }
+                    profiles.push((name.to_owned(), program.to_owned()));
+                } else if flag == "--exclude-package" {
+                    excluded.push(
+                        args.get(index + 1)
+                            .ok_or("missing excluded package")?
+                            .clone(),
+                    );
+                }
+            }
+            js_scenario::run(
+                &PathBuf::from(
+                    argument(&args, "--repository")
+                        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned() + "/../.."),
+                ),
+                &PathBuf::from(argument(&args, "--state")?),
+                &PathBuf::from(argument(&args, "--root")?),
+                &argument(&args, "--mode").unwrap_or_else(|_| "packages".into()),
+                argument(&args, "--connect").ok().as_deref(),
+                args.iter().any(|arg| arg == "--file-tools"),
+                args.iter().any(|arg| arg == "--writable"),
+                &profiles,
+                &excluded,
+                args.iter().any(|arg| arg == "--shutdown-on-stdin"),
             )
             .await
         }
-        Some("git-checks") => {
-            git_scenario::run(
-                &argument(&args, "--connect")?,
-                &PathBuf::from(argument(&args, "--output")?),
-                &argument(&args, "--remote")?,
-            )
-            .await
-        }
-        Some("source") | Some("git-source") => {
+        Some("source") => {
             let root = PathBuf::from(argument(&args, "--root")?);
             let namespace = argument(&args, "--host").unwrap_or_else(|_| "/source".into());
             if !aos_core::routing::valid_host(&namespace) {
                 return Err("invalid host prefix".into());
             }
-            let host = Host::new(&namespace);
+            let host = Host::new_trusted(&namespace);
             registry::start(&host)?;
             if args.iter().any(|arg| arg == "--routing") {
                 workers::start(&host)?;
@@ -74,8 +108,53 @@ async fn run() -> Result<()> {
                 endpoint.clone(),
                 args.iter().any(|a| a == "--writable"),
             )?;
-            if args.get(1).is_some_and(|a| a == "git-source") {
-                git_actor::start(&host, streams.clone(), &root)?;
+            if args.iter().any(|arg| arg == "--processes") {
+                let mut profiles = process_actor::command_profiles(&root);
+                if let Ok(path) = argument(&args, "--process-fixture") {
+                    profiles.insert(
+                        "fixture".into(),
+                        process_actor::Profile {
+                            program: "node".into(),
+                            arguments: vec![path],
+                            cwd: root.clone(),
+                            private_cwd: false,
+                            sandbox: crate::process_sandbox::Sandbox::Unrestricted,
+                            environment: std::collections::BTreeMap::new(),
+                        },
+                    );
+                }
+                if let Ok(path) = argument(&args, "--process-sandbox-fixture") {
+                    let path = PathBuf::from(path)
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?;
+                    let mut policy = process_sandbox::Policy::offline();
+                    policy.mounts.push(process_sandbox::Mount {
+                        source: path.clone(),
+                        target: path.clone(),
+                        writable: false,
+                    });
+                    policy.network = process_sandbox::Network::Https {
+                        hosts: vec!["example.com".into()],
+                    };
+                    if args.iter().any(|a| a == "--sandbox-resources") {
+                        policy.limits = Some(process_sandbox::Limits {
+                            memory_bytes: 512 * 1024 * 1024,
+                            processes: 64,
+                        });
+                    }
+                    profiles.insert(
+                        "sandbox-fixture".into(),
+                        process_actor::Profile {
+                            program: "node".into(),
+                            arguments: vec![path.to_string_lossy().into_owned()],
+                            cwd: root.clone(),
+                            private_cwd: true,
+                            sandbox: process_sandbox::Sandbox::Required(policy),
+                            environment: std::collections::BTreeMap::new(),
+                        },
+                    );
+                }
+                process_actor::Processes::start(&host, profiles, streams.clone())?;
             }
             println!(
                 "{}",
@@ -89,7 +168,7 @@ async fn run() -> Result<()> {
             let server = PathBuf::from(
                 argument(&args, "--server").unwrap_or_else(|_| "rust-analyzer".into()),
             );
-            let host = Host::new("/lsp");
+            let host = Host::new_trusted("/lsp");
             registry::start(&host)?;
             let listener = smol::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -124,7 +203,13 @@ async fn run() -> Result<()> {
                 &script,
                 args.iter().any(|a| a == "--fixture"),
                 args.iter().any(|a| a == "--failure"),
-                args.iter().any(|a| a == "--file-tools"),
+                if args.iter().any(|a| a == "--lsp-tools") {
+                    codex_scenario::ToolProfile::Lsp
+                } else if args.iter().any(|a| a == "--file-tools") {
+                    codex_scenario::ToolProfile::Filesystem
+                } else {
+                    codex_scenario::ToolProfile::Discovery
+                },
                 args.iter().any(|a| a == "--benchmark"),
             )
             .await
@@ -150,9 +235,7 @@ async fn run() -> Result<()> {
         }
         _ => Err(concat!(
             "usage: aos-native source --root FOLDER [--host /HOST] [--routing] | ",
-            "compiler-source --root PROJECT | ",
             "lsp-source --root PROJECTS [--server PROGRAM] | ",
-            "git-source --root REPOSITORIES [--host /HOST] | ",
             "codex-review --connect ENDPOINT --output FOLDER --harness SCRIPT | ",
             "client --connect ws://HOST:PORT --output FOLDER [--host /HOST] ",
             "[--peer-alias /ALIAS] [--scenario demo|checks|interrupt|routing]"
@@ -161,6 +244,16 @@ async fn run() -> Result<()> {
     }
 }
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("sandbox-entry") {
+        if let Err(error) = process_sandbox::entry() {
+            eprintln!("AOS sandbox: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // V8 must initialize before smol creates worker threads on hosts with PKU.
+    js_vm::initialize();
     if let Err(error) = smol::block_on(run()) {
         eprintln!("AOS failed: {error}");
         std::process::exit(1);

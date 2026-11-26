@@ -1,8 +1,13 @@
 //! Portable actor protocol, host-owned names, descriptions and observation state.
 //! Platform I/O and executor integration belong to adapters, not this crate.
 
+pub mod auth_api;
+pub mod authorization;
+pub mod media;
 pub mod protocol;
 pub mod schema;
+pub mod tokens;
+pub mod wire;
 
 pub mod observation;
 pub mod routing;

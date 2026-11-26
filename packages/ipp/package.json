@@ -1,0 +1,13 @@
+{
+  "manifestVersion": 1,
+  "name": "@ipp",
+  "version": "1.0.0",
+  "description": "Retained IPP world actors, explicit package reload and ordered SDK transports",
+  "exports": {
+    ".": "./index.ts",
+    "./transport": "./transport.ts"
+  },
+  "dependencies": {
+    "@aos": "^1.5.0"
+  }
+}

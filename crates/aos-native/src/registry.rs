@@ -44,7 +44,7 @@ pub fn description() -> Value {
                 schema::definition(
                     &["outgoing"],
                     schema::object(
-                        json!({"actor":schema::actor_ref(),"description":schema::description_schema()}),
+                        json!({"actor":schema::actor_ref(),"description":schema::description_schema(),"authorization":{"type":"object"}}),
                         &["actor", "description"],
                     ),
                     "Latest accepted description and unchanged actor identity",
@@ -54,6 +54,7 @@ pub fn description() -> Value {
     )
 }
 pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
+    crate::authorization::start(host)?;
     let (context, inbox) = host.register(
         &host.address("_registry"),
         true,
@@ -71,8 +72,10 @@ pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
                 }
                 match message.message.kind.as_str() {
                     "registry.list" => {
-                        let actors: Vec<_> =
-                            actor.host.records().into_iter().map(|r| r.actor).collect();
+                        let actors: Vec<_> = actor.host.records().into_iter().filter(|r| {
+                            let resource = actor.host.authorization.resource(&r.actor);
+                            actor.host.authorization.check(&message.from.id, "discover", &resource.id).allowed()
+                        }).map(|r| r.actor).collect();
                         actor.reply(&message, "registry.actors", json!({"actors": actors}))
                     }
                     "registry.describe" => {
@@ -83,10 +86,13 @@ pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
                                 "registry lookup needs an exact actor on its own host".into()
                             );
                         }
+                        let record = actor.host.record(address)?;
+                        let resource = actor.host.authorization.resource(&record.actor);
+                        actor.host.authorization.check(&message.from.id, "describe", &resource.id).require()?;
                         actor.reply(
                             &message,
                             "registry.description",
-                            json!(actor.host.record(address)?),
+                            json!({"actor":record.actor,"description":record.description,"authorization":{"resource":resource}}),
                         )
                     }
                     _ => Err("unsupported registry message".into()),

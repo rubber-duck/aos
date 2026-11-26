@@ -45,6 +45,10 @@ fn start_feed(host: &Arc<Host>, source: &Arc<Context>, kind: FeedKind) -> Result
             );
         }
     }
+    let publication_kinds = extra
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
     let mut description = schema::description(
         "outbox",
         "Ordinary observation actor; incoming publications are source-only. Subscribe acknowledges upstream readiness; no initial snapshot.",
@@ -60,6 +64,12 @@ fn start_feed(host: &Arc<Host>, source: &Arc<Context>, kind: FeedKind) -> Result
         json!({"observers":0,"upstreamActive":false,"dropped":0}),
     )?;
     let source_actor = source.actor.clone();
+    host.authorization.observe(
+        &source_actor,
+        &context.actor,
+        &context.actor,
+        publication_kinds.clone(),
+    );
     let retained = context.clone();
     smol::spawn(async move {
         let mut observers = Observers::default();
@@ -71,9 +81,17 @@ fn start_feed(host: &Arc<Host>, source: &Arc<Context>, kind: FeedKind) -> Result
             }
             if message.from == source_actor && message.reply_to.is_none() && !matches!(message.message.kind.as_str(), "get-state" | "health" | "subscribe" | "unsubscribe") {
                 for observer in observers.members() {
-                    let mut forwarded = message.clone();
+                    if context.host.authorization.require_message(&observer.id, &context.actor, "subscribe").is_err() {
+                        observers.remove(&observer);
+                        context.host.authorization.unobserve(&observer, &context.actor);
+                        continue;
+                    }
+                    let mut forwarded = message.envelope();
                     forwarded.to = observer.address;
                     if context.host.route(forwarded, None).is_err() { dropped += 1; context.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                }
+                if observers.is_empty() {
+                    let _ = context.call(&source_actor.address, "unsubscribe", json!({}), Some(&message)).await;
                 }
                 context.change_state(json!({"observers":observers.len(),"upstreamActive":!observers.is_empty(),"dropped":dropped}), &message);
                 continue;
@@ -85,12 +103,14 @@ fn start_feed(host: &Arc<Host>, source: &Arc<Context>, kind: FeedKind) -> Result
                             context.call(&source_actor.address, "subscribe", json!({}), Some(&message)).await?;
                         }
                         observers.add(message.from.clone());
+                        context.host.authorization.observe(&source_actor, &message.from, &context.actor, publication_kinds.clone());
                         context.change_state(json!({"observers":observers.len(),"upstreamActive":true,"dropped":dropped}), &message);
                         context.reply(&message, "subscribed", json!({"active":true}))?;
                     }
                     "unsubscribe" => {
                         let was_active = !observers.is_empty();
                         observers.remove(&message.from);
+                        context.host.authorization.unobserve(&message.from, &context.actor);
                         if was_active && observers.is_empty() {
                             context.call(&source_actor.address, "unsubscribe", json!({}), Some(&message)).await?;
                         }

@@ -92,7 +92,7 @@ struct Backend {
     events: Receiver<Value>,
     done: Receiver<Result<()>>,
 }
-fn backend(script: &Path, fixture: bool, filesystem: Option<&str>) -> Result<Backend> {
+fn backend(script: &Path, fixture: bool, filesystem: Option<&str>, lsp: bool) -> Result<Backend> {
     let mut command = Command::new("node");
     command
         .arg(script)
@@ -101,6 +101,9 @@ fn backend(script: &Path, fixture: bool, filesystem: Option<&str>) -> Result<Bac
         .stderr(Stdio::null());
     if fixture {
         command.arg("--fixture");
+    }
+    if lsp {
+        command.arg("--lsp-tools");
     }
     if let Some(address) = filesystem {
         command.arg("--filesystem").arg(address);
@@ -171,7 +174,7 @@ fn backend(script: &Path, fixture: bool, filesystem: Option<&str>) -> Result<Bac
 }
 
 enum Input {
-    Actor(Envelope),
+    Actor(crate::delivery::Delivery),
     Backend(Value),
     Stop,
 }
@@ -180,22 +183,23 @@ pub fn start(
     script: &Path,
     fixture: bool,
     filesystem: Option<String>,
+    lsp: Option<Arc<smol::lock::Mutex<crate::lsp_tools::LspTools>>>,
 ) -> Result<Running> {
     let (context,inbox) = host.register(&host.address("codex"), false, description(), json!({"phase":"starting","model":MODEL,"effort":EFFORT,"session":null,"turn":null,"queued":0,"turnsCompleted":0,"tools":0,"bytesRead":0,"lastError":null}))?;
     outbox::start(host, &context)?;
-    let bridge = backend(script, fixture, filesystem.as_deref())?;
+    let bridge = backend(script, fixture, filesystem.as_deref(), lsp.is_some())?;
     let actor = context.clone();
     let (stop, stopping) = bounded(1);
     let (done, finished) = bounded(1);
     smol::spawn(async move {
-        let mut queue = VecDeque::<Envelope>::new();
-        let mut active: Option<Envelope> = None;
+        let mut queue = VecDeque::<crate::delivery::Delivery>::new();
+        let mut active: Option<crate::delivery::Delivery> = None;
         let mut ready = false;
         let mut failed = false;
         let mut turn_tools = 0;
         let mut tool_jobs=Vec::new();
         loop {
-            let input = smol::future::race(async { match inbox.recv().await { Ok(m)=>Input::Actor(m),Err(_)=>Input::Stop } },
+            let input = smol::future::race(async { match inbox.recv_queued().await { Ok(m)=>Input::Actor(m),Err(_)=>Input::Stop } },
                 smol::future::race(async { match bridge.events.recv().await { Ok(v)=>Input::Backend(v), Err(_)=>std::future::pending().await } }, async { let _=stopping.recv().await; Input::Stop })).await;
             match input {
                 Input::Stop => break,
@@ -212,7 +216,7 @@ pub fn start(
                 }
                 Input::Backend(event) => {
                     if failed { continue; }
-                    let cause = active.as_ref().or_else(|| queue.front()).cloned().unwrap_or_else(|| actor.host.envelope(&actor.actor,&actor.actor.address,"health",json!({}),None,false));
+                    let cause = active.as_ref().or_else(|| queue.front()).map(|m|m.envelope()).unwrap_or_else(|| actor.host.envelope(&actor.actor,&actor.actor.address,"health",json!({}),None,false));
                     match event["type"].as_str().unwrap_or("") {
                         "ready" => {
                             ready = true;
@@ -240,10 +244,23 @@ pub fn start(
                             activity(&actor,&cause,"codex.tool-requested","Codex requested an AOS operation",json!({"tool":event["tool"],"arguments":logged_args,"callId":event["id"]}));
                             let actor=actor.clone();let sender=bridge.input.clone();
                             let filesystem=filesystem.clone();
+                            let lsp=lsp.clone();
                             tool_jobs.retain(|job: &smol::Task<()>| !job.is_finished());
+                            let delivery=active.clone();
                             tool_jobs.push(smol::spawn(async move {
+                                let _delivery=delivery;
+                                let started=std::time::Instant::now();
                                 let name=event["tool"].as_str().unwrap_or("");
-                                let result = if let Some(target)=filesystem.as_deref() {
+                                let result = if name=="lsp_query" {
+                                    match lsp {
+                                        Some(helper)=>{
+                                            let mut helper=helper.lock().await;
+                                            let result=helper.query(&event["arguments"],&cause).await;
+                                            activity(&actor,&cause,"lsp-tools.completed","Semantic query completed",json!({"success":result.is_ok(),"method":event["arguments"]["method"],"stats":helper.stats}));
+                                            result
+                                        },None=>Err("LSP tools are not enabled".into())
+                                    }
+                                } else if let Some(target)=filesystem.as_deref() {
                                     match crate::file_tools::FilesystemTools::new(&actor,target,&cause).call(name,&event["arguments"]).await {
                                         Ok(result)=>{
                                             let stats=&result.stats;
@@ -254,7 +271,8 @@ pub fn start(
                                     }
                                 } else {tool(&actor,name,&event["arguments"],&cause).await};
                                 let success=result.is_ok();
-                                let summary = match &result {Ok(v)=>json!({"tool":event["tool"],"success":true,"resultBytes":v.to_string().len()}),Err(error)=>json!({"tool":event["tool"],"success":false,"error":error})};
+                                let mut summary = match &result {Ok(v)=>json!({"tool":event["tool"],"success":true,"resultBytes":v.to_string().len()}),Err(error)=>json!({"tool":event["tool"],"success":false,"error":error})};
+                                summary["callId"]=event["id"].clone();summary["elapsedMs"]=json!(started.elapsed().as_secs_f64()*1000.0);
                                 activity(&actor,&cause,"codex.tool-result","AOS operation completed",summary);
                                 let result=result.unwrap_or_else(|error| json!({"error":error}));
                                 let _=sender.send(json!({"type":"tool-result","id":event["id"],"success":success,"result":result})).await;
@@ -279,6 +297,7 @@ pub fn start(
                 }
             }
             if ready && !failed && active.is_none() && let Some(next)=queue.pop_front() {
+                if actor.host.authorization.deliveries.begin(&actor.actor,&next).is_err() {continue;}
                 actor.mutate_state(&next,|s| {s["phase"]=json!("running");s["queued"]=json!(queue.len());});
                 if bridge.input.send(json!({"type":"review","prompt":next.message.payload["prompt"]})).await.is_err() { break; }
                 turn_tools=0;

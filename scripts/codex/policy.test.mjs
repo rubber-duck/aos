@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { configArgs, disabledFeatures, verifyConfig } from "./policy.mjs";
 
 test("explicit inherited server disables and effective policy verification", () => {
@@ -24,8 +24,13 @@ test("tool policy permits only named AOS calls and rejects malformed input", () 
   const hook = fileURLToPath(new URL("./deny-tools.mjs", import.meta.url));
   for (const name of [
     "aos_send",
+    "aos_update_work",
     "read_file",
     "edit_file",
+    "process_start",
+    "process_poll",
+    "aos_view_image",
+    "aos_accept_messages",
     "apply_patch",
     "Bash",
     "spawn_agent",
@@ -38,7 +43,18 @@ test("tool policy permits only named AOS calls and rejects malformed input", () 
     assert.equal(result.status, 0);
     assert.equal(
       JSON.parse(result.stdout).hookSpecificOutput.permissionDecision,
-      ["aos_send", "read_file", "edit_file"].includes(name) ? "allow" : "deny",
+      [
+        "aos_send",
+        "aos_update_work",
+        "read_file",
+        "edit_file",
+        "process_start",
+        "process_poll",
+        "aos_view_image",
+        "aos_accept_messages",
+      ].includes(name)
+        ? "allow"
+        : "deny",
     );
   }
   assert.equal(spawnSync(process.execPath, [hook], { input: "{" }).status, 2);

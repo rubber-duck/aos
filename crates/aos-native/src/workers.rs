@@ -99,7 +99,9 @@ fn spawn(host: &Arc<Host>, name: &str) -> Result<Worker> {
                     "hold" => {
                         context.mutate_state(&message, |s| s["held"] = json!(true));
                         context.reply(&message, "held", json!({}))?;
-                        gate.recv().await.map_err(|e| e.to_string())?;
+                        message
+                            .run(async { gate.recv().await.map_err(|e| e.to_string()) })
+                            .await?;
                         context.mutate_state(&message, |s| s["held"] = json!(false));
                     }
                     "set-description" => {
@@ -209,7 +211,7 @@ mod tests {
 
     #[test]
     fn failed_worker_start_removes_only_its_own_registrations() {
-        let host = Host::new("/test");
+        let host = Host::new_trusted("/test");
         // Failure on the second feed must also roll back the first feed.
         let (collision, inbox) = host
             .register(

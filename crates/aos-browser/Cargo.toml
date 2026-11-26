@@ -1,0 +1,15 @@
+[package]
+name = "aos-browser"
+description = "Browser adapter for the shared AOS router and authorization core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aos-core = { path = "../aos-core" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+jsonschema = { version = "0.46", default-features = false }

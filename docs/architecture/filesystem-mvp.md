@@ -1,12 +1,12 @@
 # Observable filesystem MVP
 
-Accepted October 23, 2026. This is the first implementation slice of the [architecture](../architecture.md), superseding earlier proposed browser/checkpoint milestone boundaries. The [authorization direction](authorization.md) remains future work, including all role lookup stubs and permission checks.
+Accepted October 23, 2026. This is the first implementation slice of the [architecture](../architecture.md), superseding earlier proposed browser/checkpoint milestone boundaries. This is a historical milestone; the subsequent [authorization implementation](authorization.md) supersedes its original permission-free boundary.
 
 ## Participants and boundaries
 
 Two native host processes run on one machine. The source host owns `/source/filesystem`, configured with one local folder. The client host owns `/client/reader` and `/client/observer`. The observer subscribes before the reader lists entries, selects a file and consumes its named byte stream. Infrastructure outboxes and the stream service have ordinary actor addresses. Rust protocol, name resolution and observation logic live in portable `aos-core`; smol, filesystem access, sockets and process orchestration live in the native adapter. The core must compile for WebAssembly; browser execution is outside this slice.
 
-Host-owned hierarchical names are absolute slash-separated paths. Segments beginning `_` are reserved for system actors. Actor identity is distinct from address; the host supplies sender identity. The local demo trusts its configured loopback peer and has no authentication or authorization. Names, identities and streams last for one process lifetime; this establishes no restart identity, reclamation, supervision or migration contract.
+Host-owned hierarchical names are absolute slash-separated paths. Segments beginning `_` are reserved for system actors. Actor identity is distinct from address; the host supplies sender identity. The local demo explicitly bootstraps its trusted loopback peer; peer authentication is not implemented. Names, identities and streams last for one process lifetime; this establishes no restart identity, reclamation, supervision or migration contract.
 
 ## Actor protocol and observation
 

@@ -16,15 +16,38 @@ const definition = (name, description, properties, required) => ({
     additionalProperties: false,
   },
 });
-export function filesystemTools(binding) {
+export function filesystemTools(binding, { readOnly = false } = {}) {
   if (!/^\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_/-]+$/.test(binding))
     throw new Error("Invalid filesystem actor binding");
   return [
     definition(
       "read_file",
-      "Read UTF-8 text with one-based offset and line limit (defaults 1, 200), line numbers and whole-file sha256. Use ranges for large files; no discovery required.",
+      "Read UTF-8 text with one-based offset and line limit (defaults 1, 200), line numbers and whole-file sha256. rangeComplete means the requested range was fully returned, hasMoreAfter means later file lines exist.",
       { file_path: path, offset: { type: "integer", minimum: 1 }, limit },
       ["file_path"],
+    ),
+    definition(
+      "read_files",
+      "Read up to 8 ranges in one call; overlapping/adjacent ranges merge. Defaults: offset 1, limit 100, shared text budget 12288 bytes (max 24576). Returns per-range results/errors and pending ranges to resume. Batch known reads to reduce round trips.",
+      {
+        reads: {
+          type: "array",
+          minItems: 1,
+          maxItems: 8,
+          items: {
+            type: "object",
+            properties: {
+              file_path: path,
+              offset: { type: "integer", minimum: 1 },
+              limit,
+            },
+            required: ["file_path"],
+            additionalProperties: false,
+          },
+        },
+        max_bytes: { type: "integer", minimum: 256, maximum: 24576 },
+      },
+      ["reads"],
     ),
     definition(
       "glob_file_search",
@@ -34,8 +57,16 @@ export function filesystemTools(binding) {
     ),
     definition(
       "grep_files",
-      "Search file contents using Rust regex, returning path:line:text. Optional include glob, directory path, case_sensitive (default true), limit (default 200). Reports skipped files/truncation.",
-      { pattern: text, path: text, include: text, case_sensitive: flag, limit },
+      "Search file contents using Rust regex, returning path:line:text with optional context_lines (0..10), overlapping context merged. output=files returns matching paths only. Optional include glob, directory path, case_sensitive (default true), limit (default 200). Reports skipped files/truncation.",
+      {
+        pattern: text,
+        path: text,
+        include: text,
+        case_sensitive: flag,
+        limit,
+        context_lines: { type: "integer", minimum: 0, maximum: 10 },
+        output: { enum: ["content", "files"] },
+      },
       ["pattern"],
     ),
     definition(
@@ -91,10 +122,17 @@ export function filesystemTools(binding) {
       { file_path: path },
       ["file_path"],
     ),
-  ].map((tool) => ({
-    ...tool,
-    description: `${tool.description} Paths are relative to the configured AOS filesystem ${binding}; all I/O uses actor messages and streams.`,
-  }));
+  ].filter(
+    (tool) =>
+      !readOnly ||
+      [
+        "read_file",
+        "read_files",
+        "glob_file_search",
+        "grep_files",
+        "file_info",
+      ].includes(tool.name),
+  );
 }
 export const fileToolNames = new Set(
   filesystemTools("/source/filesystem").map((t) => t.name),

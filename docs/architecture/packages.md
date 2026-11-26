@@ -1,0 +1,184 @@
+# Actor packages and TypeScript compilation
+
+Accepted and implemented initial direction: October 29, 2026. Native hosts embed V8, type-check and emit packages using official TypeScript 6, and run each JavaScript actor in its own isolate. The initial manifest/resolver below is selected for this implementation. The shared SDK/compiler also execute in isolated browser workers; the [IPP integration](ipp-worlds.md) adds a Rust WASM browser host and native peer adapter. Its package service retrieves immutable browser-target builds from a configured native registry. Offline browser publication remains separate work. [Package usage](../../packages/README.md) and [runtime boundaries](../../runtime/README.md) document the maintained implementation.
+
+## Package ownership
+
+A system actor at `/<host>/_packages` owns the AOS package registry, dependency resolution and package builds. Actors can publish packages and refer to them by package names and exports. Package imports and generated child actor code use this service rather than exposing host filesystem paths as the portable loading interface. The host remains responsible for actor execution and lifecycle; the [actor registry](routing-discovery.md) continues to describe running actor instances.
+
+An AOS package has a versioned manifest with a structure similar to `package.json`: a package name, version, exported modules and dependency declarations. Dependencies resolve within the AOS package manager, which maintains the dependency graph. Familiar manifest structure does not imply npm registry access, Node.js runtime APIs or npm installation scripts. The initial manifest and supported version ranges are specified below.
+
+Names may be root names such as `@rust` or scoped names such as `@demo/reviewer`; only the exact `@aos` framework package is host-provided. Bundling a package with the distribution does not make it part of the core. The language integrations are optional native-only `@rust`, `@python` and `@typescript` packages; their exports explicitly select `native` with no browser fallback. Browser actors may communicate with project actors on a native host through ordinary messages; they cannot instantiate these packages locally.
+
+Package resolution abstracts storage and platform-specific implementations. A host-provided `@aos` package supplies the standard actor interface and its type declarations. Native and browser implementations expose the same asynchronous actor operations through their respective host adapters. Importing a package loads code into an actor; spawning an actor remains a separate host operation using a package export. The asynchronous `@aos` SDK exposes messaging, description updates, managed state, events, named text streams, publication, spawning and chosen lifecycle restart. The native bridge has no implicit Node APIs or package installation scripts.
+
+## Package federation boundary
+
+Accepted November 15, 2026: publication remains local to the publishing host's repository. Hosts may explicitly reference and pull packages or artifacts from another host's repository. Push, synchronization, replication and automatic propagation of publications or deletions are outside this contract. Pulling code does not assign authority or change the receiving host's permissions.
+
+Each host chooses its own persistence and retention lifetimes. A remote reference does not implicitly pin data at its source or promise availability after the source retires data, disconnects or restarts. Once a host has obtained the complete code needed by a pinned build, its local retention decisions do not require distributed reference counting. Unavailable pinned inputs fail explicitly; the existing prohibition on silently substituting newer code remains. The current browser adapter's explicit fetch from a configured native registry is an initial example, not a complete general federation implementation.
+
+The reference format, repository identity and collision/provenance rules remain open. Routing aliases are local names, and current runtime IDs/signing identities are regenerated when a host starts. They do not yet provide repository identity that survives restart. [Durable hosts](routing-discovery.md#host-identity-and-durability) are a required option; temporary hosts remain possible. Any persistent identity design must distinguish a repository's identity, the host's current runtime instance and the local routing alias; persistence is a host choice rather than a requirement imposed on every browser or temporary host. This boundary does not select identity persistence, key rotation or external peer enrollment mechanisms.
+
+## Framework state and observation
+
+The optional [agent work helper](agent-work.md) in `@aos` keeps current work and bounded per-task summaries alongside managed state in the same versioned record. Its public projection uses the ordinary state and event interfaces; querying history does not invoke a model or depend on provider trace retention. Actors opt in with `work: {}`; the [SDK guide](../../packages/aos/README.md) defines the concrete API and retention limits.
+
+Managed state uses the persistent filesystem facilities described in [OS services](os-services.md). Temporary scratch space does not replace persistent state.
+
+The top-level `@aos` package includes the actor framework and its state helpers. It provides defaults for durable state management so actors can persist managed state and restore it across lifecycle restarts. Actors using those helpers should not have to implement their own persistence and observation plumbing. The host still owns lifecycle execution; `_packages` owns package resolution and builds, not live actor state.
+
+Managed state changes automatically produce the existing revisioned `state-changed` deltas through the actor's `_state-changes` outbox, following the [observation contract](codex-actor.md). Full inspection snapshots remain available through `get-state`; activity records use the independently subscribable `_events` outbox. This follows the existing Rust base actor's automatic delta publication. That Rust helper currently holds state in memory and does not provide persistence.
+
+Persisted state and the exposed inspection view remain distinct. The framework can derive the view from managed state, while actors retain control over what they expose and can keep arbitrary private runtime resources such as sockets. Changes to the exposed view produce deltas; persistence must work even when no observer subscribes. Observation messages are not the persistence store, and emitting a delta does not by itself confirm a durable save.
+
+The native backend uses normal filesystem operations on `/<host>/filesystem/_state`. Files retain their address/package-slot keys and versioned JSON format from the earlier storage backend. `ctx.update` serializes changes, checks the record version and content digest, saves, then updates the exposed view and publishes its delta. A failed save rejects without changing the managed view. Persistence works without subscribers. Reusing the same address for the same package intentionally reuses its record; this is a storage identity choice, not authorization.
+
+Managed records carry a state schema version. A mismatch requires an explicit actor migration function; otherwise startup fails. A migration is saved with the next successful update. Restart creates a new actor instance and observation revision sequence, so observers must resubscribe and query its current view. The browser worker test uses a host-owned IndexedDB dispatcher for these operations. Default persistence does not save arbitrary futures, sockets, mailbox contents or external process sessions and does not make messages and external effects transactional.
+
+## Initial compiler and transition
+
+Use the official JavaScript TypeScript 6 compiler for both type checking and JavaScript emission, initially pinned to `typescript@6.0.3`. Microsoft also publishes `@typescript/typescript6` as a compatibility package. This is a runtime compiler library dependency to bundle for the compiler service, not a requirement to run Node.js inside actors. A separate Oxc transpilation pipeline is not needed initially.
+
+The compiler service uses a custom in-memory compiler host. `_packages` resolves and loads the package graph, matching standard library declarations and `@aos` declarations before checking. TypeScript's synchronous compiler callbacks read that prepared graph; the AOS-facing operation remains asynchronous. Private virtual filenames adapt package modules to the compiler API without becoming public filesystem descriptors. Type checking and execution must agree on resolved dependencies and platform exports.
+
+Run compilation in a dedicated compiler actor or worker so compilation does not occupy the package registry's message handler. The browser backend uses a worker; the native backend uses the embedded JavaScript environment. Microsoft’s `@typescript/vfs` is a possible helper for the in-memory compiler host. The native implementation uses the pinned `v8` Rust crate (rusty_v8). The browser adapter places a worker inside an opaque-origin sandboxed iframe with a restrictive CSP. The same compiler-host script runs in V8 and a real Chromium worker. These are execution boundaries; the resource-isolation limits are recorded in the runtime guide.
+
+Transition to the official TypeScript 7.x compiler when its WebAssembly support is ready for the AOS use case. Keep the AOS package/build interface independent of TypeScript's internal API so this replaces the compiler adapter rather than actor-facing package contracts. Readiness requires a supported WASM integration and validation of package imports, diagnostics, JavaScript/declaration emission and matching native/browser behavior. A TypeScript 7 release number alone does not establish browser readiness. TypeScript 7's compiler API differs from TypeScript 6's; this is an explicit migration, not a drop-in compiler-library update.
+
+## Publication and downstream builds
+
+Publishing a new version starts a candidate build. `_packages` resolves its dependencies and builds the submitted TypeScript package, then determines which dependent packages would select that version under their dependency declarations and the resolver's rules. Rebuild the affected downstream graph, including transitive dependents whose build inputs change. The scope is the dependency graph managed by this AOS package manager.
+
+A dependency pinned to an older version of the package being published does not adopt the candidate through that dependency. The same applies to a declaration that excludes the new version. A consumer may still be affected through another direct or transitive dependency. A downstream failure is relevant when that package would actually consume the candidate, directly or through another rebuilt package; the gate must validate that candidate graph rather than accidentally checking only the old dependencies.
+
+**A minor version bump must not publish if it breaks an affected downstream package's build.** The candidate's own build and all required affected downstream builds must pass before that version becomes available through normal resolution. Failed or incomplete validation is not a successful publication. Report the affected packages and diagnostics; preserve the previously published versions and their usable resolution state. A publisher can revise the candidate or choose a different versioning approach, subject to the policies still to be defined below.
+
+This gate checks build compatibility within the managed graph. It does not prove behavioral compatibility, successful external effects or compatibility with consumers outside that graph. Successful publication makes a new build available without upgrading running actors.
+
+## Running actor versions
+
+An actor stays pinned to the code and dependency versions it started with until it chooses to restart through a lifecycle event. Pinning covers the complete transitive dependency graph and its selected platform implementations, including modules first imported after a newer version is published. Publication and downstream rebuilds never replace modules inside a running actor.
+
+The host owns carrying out the restart; `_packages` supplies resolved code, and the `@aos` framework supplies managed-state persistence and restoration. An actor chooses `ctx.restart(buildId?)`, using an existing immutable build ID or its current build. The replacement artifact is selected before stopping the old instance; the host then invokes its stop hook, releases owned native processes, removes its registration/outboxes and starts the replacement at the same address. Messages received after stopping begins are rejected; pending external effects may remain uncertain. Startup failure leaves the actor unavailable, without automatic rollback or retry. Managed state restoration follows the schema-version rule above. General suspension, crash recovery and supervision remain separate contracts.
+
+## Initial manifest
+
+The following shape is supported. `manifestVersion` versions the manifest format; `version` versions the package source. A minimal package has a name, version, description and at least one export. Dependency declarations default to an empty map. Package source is supplied separately as module content; names such as `./reviewer.ts` identify members of that package, not files on the host.
+
+```json
+{
+  "manifestVersion": 1,
+  "name": "@demo/reviewer",
+  "version": "1.2.0",
+  "description": "Reviews projects through AOS actors.",
+  "exports": {
+    ".": "./reviewer.ts",
+    "./transport": {
+      "native": "./transport.native.ts",
+      "browser": "./transport.browser.ts"
+    }
+  },
+  "dependencies": {
+    "@aos": "^1.0.0",
+    "@demo/text": "^2.1.0"
+  }
+}
+```
+
+An export is either a module used on both platforms or a map selecting `native`, `browser` and optionally `default`. Select the exact platform first, then `default`; an unavailable export is an error. The same selection supplies types and runtime code. `@aos` is host-provided: the dependency constraint must match a system interface offered by the host, with matching declarations and bindings. It is not resolved from an external registry.
+
+This JSON Schema describes the manifest structure. `_packages` must additionally validate package names, parse versions and supported ranges, check that module members exist and normalize member identifiers within the package. String schemas alone do not perform these checks. The artifact format for compiled JavaScript and generated declarations is separate from the source manifest.
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AOS package manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifestVersion", "name", "version", "description", "exports"],
+  "properties": {
+    "manifestVersion": { "const": 1 },
+    "name": { "$ref": "#/$defs/nonEmptyString" },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "An exact SemVer version, validated by the package service."
+    },
+    "description": { "$ref": "#/$defs/nonEmptyString" },
+    "exports": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^(\\.|\\./.+)$" },
+      "additionalProperties": { "$ref": "#/$defs/export" }
+    },
+    "dependencies": {
+      "type": "object",
+      "default": {},
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "description": "An exact version, caret range or tilde range; validated by the resolver."
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "module": { "type": "string", "pattern": "^\\./.+$" },
+    "export": {
+      "oneOf": [
+        { "$ref": "#/$defs/module" },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "native": { "$ref": "#/$defs/module" },
+            "browser": { "$ref": "#/$defs/module" },
+            "default": { "$ref": "#/$defs/module" }
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+## Resolution and immutable builds
+
+Use SemVer versions with an initial range subset of exact versions, caret ranges and tilde ranges written with all three numeric components. Adopt the standard npm range meanings, including the narrower caret rules for `0.x`; no npm runtime or registry dependency follows from reusing that syntax. Prereleases require explicit opt-in under those range rules. For ordinary stable releases:
+
+| Declaration | Allowed versions         |
+| ----------- | ------------------------ |
+| `2.1.0`     | Only `2.1.0`             |
+| `~2.1.0`    | `>=2.1.0`, below `2.2.0` |
+| `^2.1.0`    | `>=2.1.0`, below `3.0.0` |
+| `^0.2.1`    | `>=0.2.1`, below `0.3.0` |
+
+For a fresh resolution, select the highest published version satisfying each dependency declaration and resolve its dependencies recursively against one registry revision. Imports resolve relative to the importing package's dependency map, so separate dependencies can use different versions of the same library; no registry-wide single-version rule is imposed. Unsupported platform exports or unsatisfied dependencies produce a diagnostic with the dependency chain. `@aos` is constrained to the host-provided interface as described above.
+
+Keep published source versions immutable. Store the exact resolved dependency graph, selected exports, source identity, compiler version/options and target platform in an immutable build record with its own build identifier. This preserves each dependency edge, rather than flattening several versions of a package into one name-to-version map. Execution takes a successful build record; it does not re-resolve ranges on every import. Missing pinned artifacts must fail explicitly rather than silently substituting newer code. An explicit build identifier reuses that graph; a fresh package/range request can select a newer successful graph.
+
+For example, `@demo/reviewer@1.2.0` with `@demo/text: ^2.1.0` can have build A using text `2.1.0`. Publishing text `2.2.0` would produce candidate build B of the same reviewer source using text `2.2.0`. Build B has a distinct identifier. The minor-release gate must pass for reviewer and the other affected packages before the publication and their newly selected builds become available. A running reviewer on build A keeps build A; a later actor can select build B. The registry must keep artifacts needed by running builds, with broader retention policy still open.
+
+Validate publication against a candidate registry revision. Rebuild packages whose selected graph changes, including transitive consumers; existing actor pins do not exempt their packages from checks for future consumers. Previously validated build graphs may be reused when all inputs are unchanged. Keep the previous published revision available until the required candidate builds pass. If concurrent publication changes the inputs, revalidate before promotion. This describes coherent local publication and does not introduce distributed consensus.
+
+For an actor choosing to restart into updated code, the recommended flow is to resolve a specific replacement build before stopping the current instance, then start the next instance pinned to that build. A restart into the same build should also be possible. Automatic crash recovery should retain the original build unless an explicit upgrade was selected. The initial host implements this chosen restart. Only managed state is restored; pending work is not transferred.
+
+## Initial publication policy and remaining work
+
+The first service rejects dependency cycles and serializes candidate publication within one host. It checks every retained downstream source version whose newly resolved graph contains the candidate, on each available native/browser export, and promotes the candidate catalog only after all checks pass. The same conservative gate applies to patch, minor and major publications. A major version outside a consumer's declared range does not affect that consumer. Failure preserves the previously published catalog. Published source versions and SHA-256 build artifacts are immutable; the catalog retains all versions/builds for now.
+
+Compilation runs off the async executor on a dedicated V8 worker. Health/inspection of the package actor remain responsive, while competing package operations may wait on its serialized catalog. Static imports are discovered with TypeScript's parser. Runtime imports use the pinned per-module import table, including declared package exports selected at build time. Unlisted modules fail rather than using network or filesystem fallback.
+
+The remaining work includes catalog garbage collection and quotas, package removal, cross-host package transfer, a browser-host package service/storage adapter, richer range syntax, cycle policy beyond rejection, bounded build scheduling, and broader restart/work handoff. No registry replication, distributed consensus or automatic upgrades are implied. Build compatibility does not establish behavior or state migration compatibility.
+
+## References
+
+- [Microsoft's TypeScript 6 compatibility package](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-6-0)
+- [TypeScript compiler host API](https://github.com/microsoft/TypeScript/wiki/Using-the-Compiler-API)
+- [Microsoft's TypeScript VFS](https://www.typescriptlang.org/dev/typescript-vfs/)
+- [Official TypeScript WASM implementation work](https://github.com/microsoft/TypeScript/pull/64174)
+- [Semantic Versioning](https://semver.org/)
+- [npm version range semantics](https://github.com/npm/node-semver#ranges)

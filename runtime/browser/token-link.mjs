@@ -1,0 +1,192 @@
+// Host-only token acquisition. Actor workers never receive these credentials.
+const MAX_FRAME = 131072;
+function send(peer, frame) {
+  const text = JSON.stringify(frame);
+  if (new TextEncoder().encode(text).length > MAX_FRAME)
+    throw new Error("Token control frame exceeds bound");
+  if (peer.ws.readyState !== WebSocket.OPEN)
+    throw new Error("Peer disconnected");
+  if (peer.ws.bufferedAmount > 2 * MAX_FRAME)
+    throw new Error("Peer control queue full");
+  peer.ws.send(text);
+}
+export function attachTokens(host, peer, issuer) {
+  host.core({ op: "tokens.trust", issuer });
+  peer.issuer = issuer.id;
+  peer.tokenCache = new Map();
+  peer.tokenRequests = new Map();
+  const publish = () => {
+    if (peer.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      send(peer, {
+        auth: "snapshot",
+        snapshot: host.core({ op: "tokens.snapshot" }),
+      });
+    } catch (e) {
+      host.errors.push(String(e));
+      peer.ws.close();
+    }
+  };
+  peer.tokenHeartbeat = setInterval(publish, 2000);
+  publish();
+}
+export function detachTokens(peer) {
+  clearInterval(peer.tokenHeartbeat);
+  for (const p of peer.tokenRequests?.values() ?? [])
+    p.reject(new Error("Token authority disconnected"));
+  peer.tokenRequests?.clear();
+}
+export async function tokenFrame(host, peer, frame) {
+  if (!peer.issuer) throw new Error("Token protocol was not negotiated");
+  switch (frame.auth) {
+    case "snapshot":
+      host.core({
+        op: "tokens.sync",
+        issuer: peer.issuer,
+        snapshot: frame.snapshot,
+      });
+      return;
+    case "acquire": {
+      let grants = [],
+        error = null;
+      try {
+        grants = host.core({
+          op: "tokens.acquire",
+          envelope: frame.envelope,
+          peer: peer.alias,
+        });
+      } catch (e) {
+        error = String(e);
+      }
+      const reply = {
+        auth: "granted",
+        id: frame.id,
+        grants,
+        error,
+        snapshot: host.core({ op: "tokens.snapshot" }),
+      };
+      if (new TextEncoder().encode(JSON.stringify(reply)).length > MAX_FRAME) {
+        reply.grants = [];
+        reply.error =
+          "token fanout exceeds response bound; use a narrower pattern";
+      }
+      send(peer, reply);
+      return;
+    }
+    case "granted":
+    case "accepted": {
+      if (frame.auth === "granted")
+        host.core({
+          op: "tokens.sync",
+          issuer: peer.issuer,
+          snapshot: frame.snapshot,
+        });
+      const key =
+        frame.auth === "granted" ? frame.id : `${frame.id}|${frame.target}`;
+      const waiting = peer.tokenRequests.get(key);
+      if (waiting) {
+        peer.tokenRequests.delete(key);
+        waiting.resolve(frame);
+      }
+      return;
+    }
+    case "delivery": {
+      let error = null;
+      try {
+        await host.deliver(frame.envelope, peer.alias, frame.token);
+      } catch (e) {
+        error = String(e);
+      }
+      send(peer, {
+        auth: "accepted",
+        id: frame.envelope.id,
+        target: frame.envelope.to,
+        error,
+        retry:
+          !!error &&
+          (error.includes("token revoked") || error.includes("token expired")),
+      });
+      return;
+    }
+    default:
+      throw new Error("Unknown token frame");
+  }
+}
+export async function sendTokenMessage(host, peer, envelope) {
+  if (!peer.issuer) throw new Error("Peer lacks token protocol");
+  const key = JSON.stringify([
+    envelope.from.id,
+    envelope.to,
+    envelope.message.type,
+  ]);
+  const exact = !envelope.to.includes("*") && !envelope.reply_to;
+  const exchange = async (frame, key) => {
+    let timer;
+    try {
+      return await new Promise((resolve, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error("Token exchange timeout; acceptance outcome unknown"),
+            ),
+          10000,
+        );
+        peer.tokenRequests.set(key, { resolve, reject });
+        send(peer, frame);
+      });
+    } finally {
+      clearTimeout(timer);
+      peer.tokenRequests.delete(key);
+    }
+  };
+  const validate = (g) =>
+    host.core({
+      op: "tokens.import",
+      token: g.token,
+      issuer: peer.issuer,
+      subject: envelope.from.id,
+      target: g.actor.id,
+      reply: envelope.reply_to,
+    });
+  const acquire = async (e) => {
+    const response = await exchange(
+      { auth: "acquire", id: e.id, envelope: e },
+      e.id,
+    );
+    if (response.error) throw new Error(response.error);
+    for (const g of response.grants) validate(g);
+    return response.grants;
+  };
+  let grants = exact && peer.tokenCache.get(key);
+  if (grants) {
+    try {
+      for (const g of grants) validate(g);
+    } catch {
+      grants = null;
+    }
+  }
+  if (!grants) grants = await acquire(envelope);
+  for (let grant of grants) {
+    const delivery = { ...envelope, to: grant.actor.address };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await exchange(
+        { auth: "delivery", token: grant.token, envelope: delivery },
+        `${delivery.id}|${delivery.to}`,
+      );
+      if (!response.error) {
+        if (exact) {
+          if (peer.tokenCache.size >= 1024) peer.tokenCache.clear();
+          peer.tokenCache.set(key, [grant]);
+        }
+        break;
+      }
+      if (!response.retry || attempt) throw new Error(response.error);
+      // Only an explicit pre-acceptance credential rejection can be retried.
+      peer.tokenCache.delete(key);
+      const renewed = await acquire(delivery);
+      if (renewed.length !== 1)
+        throw new Error("Recipient changed during token renewal");
+      grant = renewed[0];
+    }
+  }
+}

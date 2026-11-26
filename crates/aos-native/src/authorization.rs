@@ -1,0 +1,799 @@
+//! Host-owned action catalog, policy administration and trusted SDK boundary.
+use crate::{
+    outbox,
+    runtime::{Context, Host, Result},
+};
+use aos_core::{
+    ActorRef,
+    authorization::{Authorization, Decision, Resource, Scope},
+    schema,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+pub struct Service {
+    pub policy: Mutex<Authorization>,
+    pub tokens: Mutex<aos_core::tokens::TokenStore>,
+    pub deliveries: Arc<crate::delivery::Deliveries>,
+    guards: Mutex<BTreeMap<(String, String), (String, String)>>,
+    pub host_resource: String,
+    observations: Mutex<Vec<Observation>>,
+}
+struct Observation {
+    source: String,
+    target: String,
+    feed: ActorRef,
+    kinds: BTreeSet<String>,
+}
+impl Service {
+    pub fn token_snapshot(&self) -> Result<String> {
+        let policy = self.policy.lock().unwrap();
+        let mut tokens = self.tokens.lock().unwrap();
+        tokens.sync_policy(policy.revision, token_time())?;
+        tokens.snapshot(token_time())
+    }
+    pub fn new() -> Self {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).expect("token signing entropy unavailable");
+        let mut policy = Authorization::default();
+        let ty = policy
+            .declare_type(
+                "$host",
+                "operations",
+                "1",
+                BTreeSet::from([
+                    "actor.spawn".into(),
+                    "actor.restart".into(),
+                    "stream.transfer".into(),
+                    "peer.send".into(),
+                ]),
+            )
+            .unwrap();
+        let resource = policy
+            .register_resource("$host", "host", &ty.id, &ty.version, None)
+            .unwrap();
+        Self {
+            policy: Mutex::new(policy),
+            tokens: Mutex::new(aos_core::tokens::TokenStore::new(
+                seed,
+                format!("{:x}", u128::from_le_bytes(seed[..16].try_into().unwrap())),
+            )),
+            deliveries: Arc::default(),
+            guards: Mutex::new(BTreeMap::new()),
+            host_resource: resource.id,
+            observations: Mutex::new(Vec::new()),
+        }
+    }
+    pub fn register_actor(
+        &self,
+        actor: &ActorRef,
+        description: &Value,
+        trusted: bool,
+    ) -> Result<()> {
+        let mut policy = self.policy.lock().unwrap();
+        let mut actions: BTreeSet<String> = description["messages"]
+            .as_object()
+            .ok_or("invalid description")?
+            .iter()
+            .filter(|(_, v)| {
+                v["directions"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "incoming"))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        actions.extend(["discover".into(), "describe".into()]);
+        let ty = policy.declare_type(&actor.id, "messages", "1", actions)?;
+        policy.register_resource(&actor.id, "actor", &ty.id, &ty.version, None)?;
+        if trusted {
+            policy.bootstrap(&actor.id);
+        }
+        Ok(())
+    }
+    pub fn resource(&self, actor: &ActorRef) -> Resource {
+        self.policy.lock().unwrap().resources[&format!("{}::resource::actor", actor.id)].clone()
+    }
+    /// A trusted factory grants its authenticated opener use of one new instance.
+    /// This is an explicit provider policy, not namespace-based inheritance.
+    pub fn grant_instance(&self, actor: &ActorRef, subject: &str) -> Result<()> {
+        let mut policy = self.policy.lock().unwrap();
+        let resource = policy.resources[&format!("{}::resource::actor", actor.id)].clone();
+        let permissions = policy.types[&(
+            resource.resource_type.clone(),
+            resource.type_version.clone(),
+        )]
+            .actions
+            .iter()
+            .map(|action| aos_core::authorization::Permission {
+                resource_type: resource.resource_type.clone(),
+                action: action.clone(),
+            })
+            .collect();
+        let role = policy.publish_role_authorized(&actor.id, "opener", permissions, 0, true)?;
+        policy.activate_authorized(&actor.id, &role.id, 1, None, true)?;
+        policy.assign_authorized(
+            &actor.id,
+            subject,
+            &role.id,
+            Scope::Resource {
+                id: resource.id,
+                descendants: false,
+            },
+            true,
+        )?;
+        Ok(())
+    }
+    pub fn update_actor(&self, actor: &ActorRef, description: &Value) -> Result<()> {
+        let mut policy = self.policy.lock().unwrap();
+        let mut actions: BTreeSet<String> = description["messages"]
+            .as_object()
+            .ok_or("invalid description")?
+            .iter()
+            .filter(|(_, v)| {
+                v["directions"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "incoming"))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        actions.extend(["discover".into(), "describe".into()]);
+        let version = (policy.revision + 1).to_string();
+        let ty = policy.declare_type(&actor.id, "messages", &version, actions)?;
+        let resource = format!("{}::resource::actor", actor.id);
+        let previous = policy
+            .resources
+            .get(&resource)
+            .ok_or("actor authorization resource missing")?
+            .type_version
+            .clone();
+        policy.update_resource(&actor.id, &resource, &ty.version, &previous)?;
+        Ok(())
+    }
+    pub fn check(&self, subject: &str, action: &str, resource: &str) -> Decision {
+        self.policy.lock().unwrap().check(subject, action, resource)
+    }
+    pub fn require_host(&self, subject: &str, action: &str) -> Result<()> {
+        self.check(subject, action, &self.host_resource).require()
+    }
+    pub fn accept_token(
+        &self,
+        message: aos_core::Envelope,
+        target: &ActorRef,
+        signed: Option<&str>,
+    ) -> Result<()> {
+        let observations = self.observations.lock().unwrap();
+        let guards = self.guards.lock().unwrap();
+        let policy = self.policy.lock().unwrap();
+        let token = self.prepare(&policy, &observations, &guards, &message, target, signed)?;
+        self.deliveries.accept(target, message, token)
+    }
+    pub fn issue(&self, message: &aos_core::Envelope, target: &ActorRef) -> Result<String> {
+        let observations = self.observations.lock().unwrap();
+        let guards = self.guards.lock().unwrap();
+        let policy = self.policy.lock().unwrap();
+        Ok(self
+            .prepare(&policy, &observations, &guards, message, target, None)?
+            .signed()
+            .into())
+    }
+    fn prepare(
+        &self,
+        policy: &Authorization,
+        observations: &[Observation],
+        guards: &BTreeMap<(String, String), (String, String)>,
+        message: &aos_core::Envelope,
+        target: &ActorRef,
+        signed: Option<&str>,
+    ) -> Result<Arc<aos_core::tokens::Token>> {
+        let now = token_time();
+        let mut tokens = self.tokens.lock().unwrap();
+        tokens.sync_policy(policy.revision, now)?;
+        let resource = format!("{}::resource::actor", target.id);
+        let observation = observations.iter().find(|o| {
+            o.source == message.from.id
+                && o.target == target.id
+                && o.kinds.contains(&message.message.kind)
+        });
+        if let Some(signed) = signed {
+            let issuer = tokens.issuer.id.clone();
+            let token = tokens.import(
+                signed,
+                &issuer,
+                &message.from.id,
+                &target.id,
+                message.reply_to.as_deref(),
+                now,
+            )?;
+            if !token.administrator {
+                token
+                    .check(
+                        &message.message.kind,
+                        &format!("{}::resource::actor", target.id),
+                    )
+                    .require()?;
+            }
+            if let Some((action, resource)) =
+                guards.get(&(target.id.clone(), message.message.kind.clone()))
+            {
+                token.check(action, resource).require()?;
+            }
+            if token.depends_on("@observation") && observation.is_none() {
+                return Err("PermissionDenied: observation ended".into());
+            }
+            return Ok(token);
+        }
+        let cached = if message.reply_to.is_none() && observation.is_none() {
+            tokens.cached(&message.from.id, &target.id, policy.revision, now)
+        } else {
+            None
+        };
+        if let Some(token) = cached {
+            if !token.administrator {
+                token.check(&message.message.kind, &resource).require()?;
+            }
+            if let Some((action, resource)) =
+                guards.get(&(target.id.clone(), message.message.kind.clone()))
+            {
+                token.check(action, resource).require()?;
+            }
+            return Ok(token);
+        }
+        let mut resolved = policy.resolve(&message.from.id, &target.id);
+        let mut allowed_observation = false;
+        if let Some(o) = observation {
+            if o.target == o.feed.id {
+                allowed_observation = true;
+            } else {
+                let observer = policy.resolve(&target.id, &o.feed.id);
+                let feed_resource = format!("{}::resource::actor", o.feed.id);
+                if let Some(bindings) = observer
+                    .grants
+                    .get(&feed_resource)
+                    .and_then(|a| a.get("subscribe"))
+                {
+                    resolved
+                        .grants
+                        .entry(resource.clone())
+                        .or_default()
+                        .insert(message.message.kind.clone(), bindings.clone());
+                    allowed_observation = true;
+                }
+            }
+        }
+        if !allowed_observation && !resolved.administrator {
+            resolved.check(&message.message.kind, &resource).require()?;
+        }
+        if let Some((action, resource)) =
+            guards.get(&(target.id.clone(), message.message.kind.clone()))
+        {
+            resolved.check(action, resource).require()?;
+        }
+        if allowed_observation {
+            resolved
+                .grants
+                .entry(resource)
+                .or_default()
+                .entry(message.message.kind.clone())
+                .or_default()
+                .insert("@observation".into());
+        }
+        tokens.issue(&target.id, resolved, message.reply_to.clone(), now)
+    }
+    pub fn require_message(&self, subject: &str, target: &ActorRef, kind: &str) -> Result<()> {
+        let resource = format!("{}::resource::actor", target.id);
+        // Trusted launcher bindings also permit transport-level error reporting
+        // for messages which will subsequently fail schema validation.
+        let observation = self.observations.lock().unwrap().iter().any(|o| {
+            o.source == subject
+                && o.target == target.id
+                && o.kinds.contains(kind)
+                && (o.target == o.feed.id
+                    || self
+                        .check(
+                            &target.id,
+                            "subscribe",
+                            &format!("{}::resource::actor", o.feed.id),
+                        )
+                        .allowed())
+        });
+        if !observation && !self.policy.lock().unwrap().is_admin(subject) {
+            self.check(subject, kind, &resource).require()?;
+        }
+        let guard = self
+            .guards
+            .lock()
+            .unwrap()
+            .get(&(target.id.clone(), kind.into()))
+            .cloned();
+        if let Some((action, resource)) = guard {
+            self.check(subject, &action, &resource).require()?;
+        }
+        Ok(())
+    }
+    pub fn observe(
+        &self,
+        source: &ActorRef,
+        target: &ActorRef,
+        feed: &ActorRef,
+        kinds: BTreeSet<String>,
+    ) {
+        let mut observations = self.observations.lock().unwrap();
+        observations
+            .retain(|o| !(o.source == source.id && o.target == target.id && o.feed.id == feed.id));
+        observations.push(Observation {
+            source: source.id.clone(),
+            target: target.id.clone(),
+            feed: feed.clone(),
+            kinds,
+        });
+    }
+    pub fn unobserve(&self, target: &ActorRef, feed: &ActorRef) {
+        self.observations
+            .lock()
+            .unwrap()
+            .retain(|o| !(o.target == target.id && o.feed.id == feed.id));
+    }
+    pub fn remove(&self, actor: &ActorRef, continuing: bool) {
+        self.deliveries.remove(actor);
+        self.guards
+            .lock()
+            .unwrap()
+            .retain(|(owner, _), _| owner != &actor.id);
+        self.observations
+            .lock()
+            .unwrap()
+            .retain(|o| o.source != actor.id && o.target != actor.id && o.feed.id != actor.id);
+        if !continuing {
+            self.policy.lock().unwrap().remove_subject(&actor.id);
+        }
+    }
+    pub async fn dispatch(
+        &self,
+        caller: &ActorRef,
+        subject: &str,
+        operation: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        self.dispatch_context(caller, subject, operation, args, None)
+            .await
+    }
+    pub async fn dispatch_accepted(
+        &self,
+        caller: &ActorRef,
+        subject: &str,
+        operation: &str,
+        args: &Value,
+        authority: &aos_core::authorization::ResolvedAuthority,
+    ) -> Result<Value> {
+        if authority.subject != caller.id {
+            return Err("PermissionDenied: accepted authority belongs to another caller".into());
+        }
+        self.dispatch_context(
+            caller,
+            subject,
+            operation,
+            args,
+            Some(authority.administrator),
+        )
+        .await
+    }
+    async fn dispatch_context(
+        &self,
+        caller: &ActorRef,
+        subject: &str,
+        operation: &str,
+        args: &Value,
+        accepted_admin: Option<bool>,
+    ) -> Result<Value> {
+        let text = |key: &str| args[key].as_str().ok_or_else(|| format!("missing {key}"));
+        let resource_id = || {
+            args["resource"]
+                .as_str()
+                .or_else(|| args["resource"]["id"].as_str())
+                .ok_or("resource reference required")
+        };
+        if operation == "guard" {
+            let resource = resource_id()?;
+            let policy = self.policy.lock().unwrap();
+            let entry = policy.resources.get(resource).ok_or("unknown resource")?;
+            if entry.owner != caller.id {
+                return Err(
+                    "PermissionDenied: guards must reference this actor's own resources".into(),
+                );
+            }
+            let action = text("action")?;
+            let ty = &policy.types[&(entry.resource_type.clone(), entry.type_version.clone())];
+            if !ty.actions.contains(action) {
+                return Err("undeclared guard action".into());
+            }
+            let message = text("message")?;
+            let actor_resource = policy
+                .resources
+                .get(&format!("{}::resource::actor", caller.id))
+                .ok_or("actor is no longer registered")?;
+            if !policy.types[&(
+                actor_resource.resource_type.clone(),
+                actor_resource.type_version.clone(),
+            )]
+                .actions
+                .contains(message)
+            {
+                return Err("guard needs an incoming message".into());
+            }
+            drop(policy);
+            self.guards.lock().unwrap().insert(
+                (caller.id.clone(), message.into()),
+                (action.into(), resource.into()),
+            );
+            return Ok(Value::Null);
+        }
+        let mut policy = self.policy.lock().unwrap();
+        let administrator = accepted_admin.unwrap_or_else(|| policy.is_admin(&caller.id));
+        match operation {
+            "roles.revoke" => {
+                let mode = serde_json::from_value::<crate::delivery::RevokeMode>(
+                    args.get("mode").cloned().unwrap_or(json!("future")),
+                )
+                .map_err(|e| e.to_string())?;
+                let mut candidate = policy.clone();
+                candidate.revoke_authorized(&caller.id, text("binding")?, administrator)?;
+                self.tokens.lock().unwrap().revoke(
+                    aos_core::tokens::Selector::Binding(text("binding")?.into()),
+                    mode,
+                    args["reason"].as_str().unwrap_or("Role assignment revoked"),
+                    token_time(),
+                )?;
+                *policy = candidate;
+                Ok(self.deliveries.revoke(text("binding")?, mode))
+            }
+            "deliveries" => {
+                let all = args["all"].as_bool().unwrap_or(false);
+                if all && !administrator {
+                    return Err("PermissionDenied: delivery catalog requires administration".into());
+                }
+                Ok(self
+                    .deliveries
+                    .inspect(if all { None } else { Some(&caller.id) }))
+            }
+            "tokens" => {
+                if !administrator {
+                    return Err("PermissionDenied: token catalog requires administration".into());
+                }
+                Ok(self.tokens.lock().unwrap().inspect(args))
+            }
+            _ => aos_core::auth_api::dispatch(
+                &mut policy,
+                caller,
+                subject,
+                operation,
+                args,
+                accepted_admin,
+                &self.host_resource,
+            ),
+        }
+    }
+}
+
+pub fn token_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock before epoch")
+        .as_secs()
+}
+
+pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
+    let mut messages = BTreeMap::new();
+    for op in [
+        "identity",
+        "check",
+        "roles",
+        "types.define",
+        "resources.register",
+        "resources.update",
+        "guard",
+        "roles.publish",
+        "roles.activate",
+        "roles.assign",
+        "roles.revoke",
+        "deliveries",
+        "catalog",
+        "tokens",
+    ] {
+        messages.insert(
+            format!("auth.{op}"),
+            schema::definition(
+                &["incoming"],
+                json!({"type":"object"}),
+                "Host-owned authorization operation",
+            ),
+        );
+    }
+    messages.insert(
+        "auth.result".into(),
+        schema::definition(&["outgoing"], json!({}), "Authorization result"),
+    );
+    messages.insert(
+        "activity".into(),
+        schema::definition(
+            &["outgoing"],
+            schema::activity_schema(),
+            "Authorization policy mutation",
+        ),
+    );
+    let (context, inbox) = host.register_trusted(
+        &host.address("_auth"),
+        true,
+        schema::description(
+            "authorization",
+            "Action catalog, scoped roles, revision activation and assignments",
+            messages,
+        ),
+        json!({}),
+    )?;
+    outbox::start(host, &context)?;
+    let ctx = context.clone();
+    smol::spawn(async move {
+        while let Ok(request) = inbox.recv().await {
+            let result: Result<()> = async {
+                ctx.validate(&request)?;
+                if ctx.common(&request)? { return Ok(()); }
+                let op = request.message.kind.strip_prefix("auth.").ok_or("invalid authorization request")?;
+                let subject = request.message.payload["subject"].as_str().unwrap_or(&request.from.id);
+                let authority = ctx.host.authorization.deliveries.authority(&ctx.actor,&request)?;
+                let result = ctx.host.authorization.dispatch_accepted(&request.from, subject, op, &request.message.payload, &authority).await?;
+                ctx.host.report_cancellations();
+                ctx.reply(&request, "auth.result", result)?;
+                if matches!(op, "roles.publish" | "roles.activate" | "roles.assign" | "roles.revoke") {
+                    let policy_version = ctx.host.authorization.policy.lock().unwrap().revision;
+                    ctx.publish("activity", json!({"phase":format!("authorization.{op}"),"detail":"Authorization policy changed","requester":request.from,"request":request.id,"entry":null,"data":{"policyVersion":policy_version}}), &request);
+                }
+                Ok(())
+            }.await;
+            if let Err(error) = result { ctx.error(&request, "authorization-failed", error); }
+        }
+    }).detach();
+    Ok(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aos_core::authorization::Permission;
+
+    #[test]
+    fn subject_catalog_excludes_unrelated_history_and_still_requires_admin() {
+        smol::block_on(async {
+            let service = Service::new();
+            let admin = ActorRef {
+                id: "admin".into(),
+                address: "/test/admin".into(),
+            };
+            let stranger = ActorRef {
+                id: "stranger".into(),
+                address: "/test/stranger".into(),
+            };
+            {
+                let mut policy = service.policy.lock().unwrap();
+                policy.bootstrap("admin");
+                policy.bootstrap("other");
+            }
+            let view = service
+                .dispatch(&admin, "admin", "catalog", &json!({"subject":"admin"}))
+                .await
+                .unwrap();
+            assert_eq!(view["bindings"].as_array().unwrap().len(), 1);
+            assert_eq!(view["bindings"][0]["subject"], "admin");
+            assert_eq!(view["roles"].as_array().unwrap().len(), 1);
+            assert!(view.get("events").is_none());
+            assert!(view.get("types").is_none());
+            assert!(
+                service
+                    .dispatch(
+                        &stranger,
+                        "stranger",
+                        "catalog",
+                        &json!({"subject":"stranger"})
+                    )
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn instance_access_is_scoped_to_the_created_actor() {
+        let host = Host::new("/test");
+        let description = || schema::description("test", "Instance scope", BTreeMap::new());
+        let (first, _first_inbox) = host
+            .register_with_authority("/test/first", false, description(), json!({}), false)
+            .unwrap();
+        let (other, _other_inbox) = host
+            .register_with_authority("/test/other", false, description(), json!({}), false)
+            .unwrap();
+        host.authorization
+            .grant_instance(&first.actor, "opener")
+            .unwrap();
+        assert!(
+            host.authorization
+                .check(
+                    "opener",
+                    "health",
+                    &host.authorization.resource(&first.actor).id
+                )
+                .allowed()
+        );
+        assert!(
+            !host
+                .authorization
+                .check(
+                    "opener",
+                    "health",
+                    &host.authorization.resource(&other.actor).id
+                )
+                .allowed()
+        );
+        assert!(
+            !host
+                .authorization
+                .check(
+                    "stranger",
+                    "health",
+                    &host.authorization.resource(&first.actor).id
+                )
+                .allowed()
+        );
+        assert!(!host.authorization.policy.lock().unwrap().is_admin("opener"));
+    }
+
+    #[test]
+    fn glob_checks_each_target_and_address_reuse_never_inherits_grants() {
+        let host = Host::new("/test");
+        let description = || schema::description("test", "Scoped routing test", BTreeMap::new());
+        let (sender, _) = host
+            .register_with_authority("/test/sender", false, description(), json!({}), false)
+            .unwrap();
+        let (first, first_inbox) = host
+            .register_with_authority("/test/group/a", false, description(), json!({}), false)
+            .unwrap();
+        let (_, second_inbox) = host
+            .register_with_authority("/test/group/b", false, description(), json!({}), false)
+            .unwrap();
+        let resource = host.authorization.resource(&first.actor);
+        {
+            let mut policy = host.authorization.policy.lock().unwrap();
+            policy.bootstrap("launcher");
+            let role = policy
+                .publish_role(
+                    "launcher",
+                    "health",
+                    vec![Permission {
+                        resource_type: resource.resource_type,
+                        action: "health".into(),
+                    }],
+                    0,
+                )
+                .unwrap();
+            policy.activate("launcher", &role.id, 1, None).unwrap();
+            policy
+                .assign(
+                    "launcher",
+                    &sender.actor.id,
+                    &role.id,
+                    Scope::Resource {
+                        id: resource.id,
+                        descendants: false,
+                    },
+                )
+                .unwrap();
+        }
+        let error = sender
+            .send("/test/group/*", "health", json!({}), None)
+            .unwrap_err();
+        assert!(error.contains("PermissionDenied"));
+        assert_eq!(first_inbox.try_recv().unwrap().to, first.actor.address);
+        assert!(second_inbox.try_recv().is_err());
+        host.remove(&first.actor).unwrap();
+        let (replacement, inbox) = host
+            .register_with_authority("/test/group/a", false, description(), json!({}), false)
+            .unwrap();
+        assert_ne!(first.actor.id, replacement.actor.id);
+        assert!(
+            sender
+                .send(&replacement.actor.address, "health", json!({}), None)
+                .unwrap_err()
+                .contains("PermissionDenied")
+        );
+        assert!(inbox.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod accepted_administration_tests {
+    use super::*;
+    #[test]
+    fn administration_uses_the_accepted_context_and_never_json_claims() {
+        smol::block_on(async {
+            let host = Host::new("/test");
+            let description = || {
+                schema::description(
+                    "admin-test",
+                    "Accepted administration fixture",
+                    Default::default(),
+                )
+            };
+            let (administrator, _) = host
+                .register("/test/admin", false, description(), json!({}))
+                .unwrap();
+            let (caller, _) = host
+                .register("/test/caller", false, description(), json!({}))
+                .unwrap();
+            let (receiver, inbox) = host
+                .register("/test/authority", false, description(), json!({}))
+                .unwrap();
+            caller
+                .send(&receiver.actor.address, "health", json!({}), None)
+                .unwrap();
+            let binding = host
+                .authorization
+                .policy
+                .lock()
+                .unwrap()
+                .bindings
+                .values()
+                .find(|b| b.subject == caller.actor.id)
+                .unwrap()
+                .id
+                .clone();
+            host.authorization
+                .dispatch(
+                    &administrator.actor,
+                    &administrator.actor.id,
+                    "roles.revoke",
+                    &json!({"binding":binding}),
+                )
+                .await
+                .unwrap();
+            let request = inbox.recv().await.unwrap();
+            receiver.validate(&request).unwrap();
+            let accepted = host
+                .authorization
+                .deliveries
+                .authority(&receiver.actor, &request)
+                .unwrap();
+            let args = json!({"name":"accepted", "permissions":[], "expectedRevision":0, "administrator":true});
+            assert!(
+                host.authorization
+                    .dispatch(&caller.actor, &caller.actor.id, "roles.publish", &args)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                host.authorization
+                    .dispatch_accepted(
+                        &caller.actor,
+                        &caller.actor.id,
+                        "roles.publish",
+                        &args,
+                        &accepted
+                    )
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                host.authorization
+                    .dispatch_accepted(
+                        &administrator.actor,
+                        &administrator.actor.id,
+                        "roles.publish",
+                        &args,
+                        &accepted
+                    )
+                    .await
+                    .is_err()
+            );
+        });
+    }
+}

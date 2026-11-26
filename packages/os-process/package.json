@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 1,
+  "name": "@aos/process",
+  "version": "2.1.0",
+  "description": "Client for native AOS process actors",
+  "exports": {
+    ".": "./index.ts",
+    "./lsp": {
+      "native": "./lsp.ts"
+    }
+  },
+  "dependencies": {
+    "@aos": "^1.1.0"
+  }
+}

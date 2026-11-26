@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ const args = process.argv.slice(2);
 const flag = (name) =>
   args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
 const fixture = args.includes("--fixture");
+const lsp = args.includes("--lsp-tools");
 const output = resolve(
   flag("--output") ?? (await mkdtemp(join(tmpdir(), "aos-codex-evidence-"))),
 );
@@ -18,12 +19,26 @@ const root = fixture
   ? join(output, "fixture-source")
   : resolve(flag("--root") ?? ".");
 if (fixture) {
+  if (lsp) {
+    await mkdir(root, { recursive: true });
+    await writeFile(
+      join(root, "Cargo.toml"),
+      '[package]\nname="review-fixture"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="nested/review.rs"\n[workspace]\n',
+    );
+  }
   await mkdir(join(root, "nested"), { recursive: true });
   await writeFile(
     join(root, "nested/review.rs"),
-    "pub fn example() -> u8 { 7 }\n",
+    lsp
+      ? "pub fn example() -> u8 { 7 }\npub fn caller() -> u8 { example() }\n"
+      : "pub fn example() -> u8 { 7 }\n",
   );
 }
+if (fixture)
+  await writeFile(
+    join(root, "nested/budget.txt"),
+    `${"日本語".repeat(20)}\n`.repeat(12),
+  );
 const binary = resolve("target/debug/aos-native");
 const processes = [];
 function launch(role, argv) {
@@ -55,7 +70,19 @@ async function ready(child) {
   throw new Error("source exited before ready");
 }
 try {
-  const source = launch("source", ["source", "--root", root]);
+  const source = launch("source", [
+    lsp ? "lsp-source" : "source",
+    "--root",
+    root,
+    ...(lsp
+      ? [
+          "--server",
+          execFileSync("rustup", ["which", "rust-analyzer"], {
+            encoding: "utf8",
+          }).trim(),
+        ]
+      : []),
+  ]);
   const endpoint = await ready(source);
   const client = launch("codex-client", [
     "codex-review",
@@ -67,6 +94,7 @@ try {
     resolve("scripts/codex/server.mjs"),
     ...(fixture ? ["--fixture"] : []),
     ...(args.includes("--file-tools") ? ["--file-tools"] : []),
+    ...(lsp ? ["--lsp-tools"] : []),
     ...(args.includes("--benchmark") ? ["--benchmark"] : []),
   ]);
   console.log(

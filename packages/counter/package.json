@@ -1,0 +1,12 @@
+{
+  "manifestVersion": 1,
+  "name": "@aos/counter",
+  "version": "1.0.0",
+  "description": "Managed-state runtime fixture",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "^1.0.0"
+  }
+}

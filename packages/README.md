@@ -1,0 +1,130 @@
+# JavaScript actor packages
+
+AOS loads TypeScript packages, checks and emits them with official TypeScript 6, and runs the resulting JavaScript in V8 isolates. Actor edits do not require a Rust rebuild. Packages resolve through `/<host>/_packages`; there is no Node runtime, npm import fallback or filesystem import API inside actors. [Architecture](../docs/architecture/packages.md) owns versioning and lifecycle decisions; [runtime adapters](../runtime/README.md) describe execution and OS services.
+
+| Package | Purpose |
+| --- | --- |
+| `@aos` | Actor definitions, messaging, state, observation, async authorization, named streams, package publication/spawning and restart |
+| `@aos/process` | Raw process stdin/stdout/stderr plus separate JSONL/LSP framing and JSON-RPC helpers |
+| `@aos/filesystem` | Scoped filesystem messages and named stream transfers |
+| `@aos/agent-tools` | Familiar text-file tools, batching, ranges, search and optional language project bindings |
+| `@aos/codex` | Subscription-backed Codex app-server actor; discovery, prebound file tools and optional language tools |
+| [`@aos/claude`](claude/README.md) | Native Claude Code actor; subscription Opus, AOS-only tools and host-managed permissions |
+| `@rust` | Rust-analyzer project actors, raw LSP sessions and semantic tool bindings |
+| `@python` | Pyright project actors, Python semantic edits and raw sessions |
+| `@typescript` | TypeScript/JavaScript and TSX/JSX project actors, semantic edits and raw sessions |
+| `@aos/counter` | Small persisted, observable actor and generated-package scenario fixture |
+| [`@ipp`](ipp/README.md) | Optional retained IPP world actors, registry-pinned UI code and explicit reload |
+
+Each directory contains its AOS `package.json` manifest and TypeScript modules. These are AOS packages, not npm workspaces. The launcher bootstraps them into its own catalog. Published source versions are immutable: change the version when changing a package in an existing catalog, or use a fresh development state directory. Fresh resolutions use highest matching versions; running actors keep their immutable build graph.
+
+## Run
+
+```sh
+npm ci
+cargo build -p aos-native --locked
+npm run demo:codex:fixture
+npm run demo:codex:files -- --root /path/to/source --output /tmp/aos-review
+npm run test:js
+npx playwright install chromium
+npm run test:browser
+```
+
+The live demo requires existing ChatGPT subscription sign-in and `gpt-6.1-sol` with high reasoning. It does not fall back to API-key billing. It starts two AOS host processes, mounts source read-only, starts the JavaScript Codex actor, and observes both Codex and filesystem activity. The output directory contains a review report, process logs and `runtime/observations.json`. The default profile uses actor discovery; `--file-tools` prebinds the filesystem operations. The existing restriction checks remain, including the explicitly unverified coordinator-helper exclusivity boundary. The retained comparison harness is `npm run demo:codex:native`.
+
+For a persistent package host:
+
+```sh
+target/debug/aos-native js --root /path/to/project --state /path/to/aos-state --mode serve
+```
+
+The first JSON line gives its loopback endpoint. The host namespace is `/js`; it exposes `_auth`, `_registry`, `_packages`, `_streams`, `filesystem`, `os/process` and a persistent `filesystem/_state` mount. `--repository` optionally selects the AOS distribution containing the packages, runtime bridge and installed TypeScript compiler. This is launcher configuration, not an actor import path.
+
+The [authorization guide](../crates/aos-native/AUTHORIZATION.md) documents `ctx.auth`, actor action declarations, scoped roles and live revisions. Native demos explicitly bootstrap trusted services and actors; administrators can launch a scoped actor with `packages.spawn {authority: "scoped", grants: [{role, scope}], ...}` to install existing roles before startup. Omitting `grants` gives a scoped actor no external permissions. Trusted factories can use `grantActorAccess(ctx, address, subject)` to grant an opener access to one created instance through ordinary policy administration.
+
+## Write an actor
+
+An actor export is an object created with `defineActor`. Descriptions are supplied during registration; the native host handles standard health, state and subscription messages independently of the JavaScript work queue.
+
+```ts
+import { defineActor, message } from "@aos";
+
+export default defineActor({
+  description: {
+    actorType: "counter",
+    description: "Counts requests across chosen restarts",
+    messages: {
+      increment: message(["incoming"], "Increment the counter"),
+      counted: message(["outgoing"], "Return the new count"),
+    },
+  },
+  initialState: { count: 0 },
+  async receive(request, ctx) {
+    await ctx.update(state => { state.count++; });
+    await ctx.emit("counter.incremented", "Counter incremented");
+    await ctx.reply(request, "counted", { count: ctx.state.count });
+  },
+});
+```
+
+`ctx.state` returns a copy. `ctx.update` saves before installing the new managed state and exposed view. Optional `inspect(state)` selects the public view; resources and transient work can stay in module-private state. Set `stateVersion` and provide `migrate(oldState, oldVersion)` when changing the persisted format. The helper does not save closures, promises, sockets or external process sessions. Managed records are limited to 1 MiB; the public view must fit the control-message limit. Large content belongs in resource services.
+
+Agent actors can opt into the [shared work helper](aos/README.md) with `work: {}`. It adds compact current work to inspection, persists bounded task summaries and provides `work.list`/`work.get` without involving the model. Codex and Claude use this convention and expose the same `aos_update_work` progress tool.
+
+Use `ctx.send` for exact or host-scoped wildcard sends, `ctx.call` for an exact-target request that rejects error replies, and `ctx.request` when the caller needs the reply type/source and handles errors itself. Calls keep the existing native request deadline; timeout does not cancel the receiver. Standard `get-state` returns the exposed snapshot, `_state-changes` carries revisioned deltas, and `_events` carries independent activity. Observers resynchronize after gaps or restarts.
+
+The `receive` callback runs serially. To launch work that continues after it returns, retain the message context with `await ctx.retain()`, then release it in the background operation's `finally` block. That preserves causal attribution without retaining every historical message. Startup work uses the lifecycle context. Native health and inspection remain available while JavaScript awaits an OS operation.
+
+## Publish, spawn and restart
+
+A source package is `{ manifest, modules }`. Module keys such as `./index.ts` are package members. Imports name declared package dependencies or relative members; the parser and pinned import table determine what is available. Native/browser conditional exports use the same selected module for checking and execution. Literal dynamic imports and declared package exports remain pinned too.
+
+```ts
+await ctx.publish({
+  manifest: {
+    manifestVersion: 1,
+    name: "@demo/helper",
+    version: "1.0.0",
+    description: "A generated child actor",
+    exports: { ".": "./index.ts" },
+    dependencies: { "@aos": "^1.0.0" },
+  },
+  modules: { "./index.ts": generatedTypeScript },
+});
+const address = await ctx.spawn({
+  name: "helper",
+  package: "@demo/helper",
+  version: "^1.0.0",
+});
+```
+
+The host places the child under the caller's namespace. The `options` object, when needed, is ordinary actor configuration. Packages do not infer filesystem roles from option names. `@aos` is supplied by the host and cannot be overwritten through the public publication interface.
+
+The package actor accepts these messages:
+
+| Message | Payload/result |
+| --- | --- |
+| `packages.list` | `{}` → `{packages: [manifest, ...]}` |
+| `packages.publish` | `{package: {manifest, modules}}` or `{stream: {name}}` → checked publication result |
+| `packages.build` | `{name, version, export?}` → immutable `build` ID and dependency `graph` |
+| `packages.spawn` | `{name, version, export?, address, options?, authority?, grants?}` or `{build, address, options?, authority?, grants?}` → actor `address`, `build`, identity and authorization resource |
+
+The SDK sends large publication source through a named stream. Compilation failure rejects the candidate without publishing it. Exact, caret and tilde versions require all three numeric components. All retained affected downstream source versions are checked before publication; cycles are rejected. The first catalog keeps all source versions and build artifacts.
+
+A running actor can request `await ctx.restart(buildId)` after selecting a new build, or `await ctx.restart()` to use the same artifact. The framework waits for pending managed-state updates, runs the stop hook and starts a new instance with restored state. No publication changes a running isolate's modules. New instances have new identities and observation revisions. There is no durable mailbox handoff, automatic upgrade, rollback or restart of external sessions.
+
+## Codex and language project boundaries
+
+`@aos/codex` drives a separate process actor through `@aos/process`; its native host does not contain Codex orchestration. Public session/turn status, tool activity, bounded output and failures are observable. Framework state persists, but restart starts a fresh Codex conversation. The tool-denial hook remains an external Node script; Node is not embedded in the actor VM.
+
+File bindings default to read-only. Writable implementation sessions require a writable host mount and `readOnly: false`. Optional `languages` bindings name a language, factory address and project; the Codex actor opens and closes its own project sessions and derives tools from their advertised schemas. Raw bridge and lifecycle operations are excluded from this model-facing menu. File search accepts a directory or a single file. `captureTrace` enables bounded tool/usage evidence exported through `session-report`; it is transient experiment evidence, not durable audit history. See the [benchmark workflow](../docs/development/building.md#ipp-harness-comparison).
+
+`@rust@1` opens Rust project actors with ergonomic rust-analyzer messages, raw request access, automatic initialization and filesystem synchronization. `mode: "raw"` retains transparent JSON-RPC sessions, including server-initiated requests. The project actor belongs to its opener; independent state and activity feeds expose useful progress. The [Rust package guide](rust/README.md) describes navigation, stale handles, edit proposals, bounds and optional agent-tool bindings. The [Python](python/README.md) and [TypeScript](typescript/README.md) packages expose the same lifecycle, coordinates and bounded result formats, with server-specific diagnostics and semantic editing. They are optional native integrations, independent of the core.
+
+## Process and temporary filesystem helpers
+
+`@aos/process@2` exports raw `Process.open(ctx, service, profile, args?, directory?, timeoutMs?)`. Use `write(bytes)`, `closeInput()`, `read("stdout" | "stderr")`, `status()`, `wait()`, `terminate()` and `close()`. Reads return `bytes`, `pending` or `eof`. Drain both outputs concurrently before waiting on a command that may fill its pipes. `FramedProcess` provides JSONL/LSP on top; `JsonRpc` consumes that framed client. `encodeText` and `decodeText` handle complete UTF-8 values without Node globals.
+
+`new Filesystem(ctx, address).temporary()` returns a separate writable scoped filesystem client. Its `closeTemporary()` removes the temporary mount. Managed state uses the persistent filesystem, independently of tmp. See the [concrete OS protocols](../runtime/README.md).
+
+The framework/filesystem/Codex packages are 1.1.0; the Rust, Python and TypeScript project packages are 1.0.0 and process helpers are 2.1.0. Existing published versions and pinned builds remain immutable. The native service ABI changed: old process/storage adapters are not supported by the new host. This migration does not promise live host-binary upgrades or resumption of old subprocess sessions.

@@ -79,9 +79,9 @@ pub fn definitions() -> BTreeMap<String, Value> {
         ),
         (
             "grep",
-            json!({"pattern":{"type":"string","maxLength":1024},"directory":folder,"include":{"type":"string","maxLength":512},"limit":n,"caseSensitive":{"type":"boolean"}}),
+            json!({"pattern":{"type":"string","maxLength":1024},"directory":folder,"entry":path,"include":{"type":"string","maxLength":512},"limit":n,"caseSensitive":{"type":"boolean"},"contextLines":{"type":"integer","minimum":0,"maximum":10},"output":{"enum":["content","files"]}}),
             vec!["pattern"],
-            "Rust regex search of UTF-8 files; bounded path:line:text results. Optional include glob; metadata reports truncation/skips",
+            "Rust regex search of UTF-8 files; bounded path:line:text results. Scope to a directory or a single entry, not both. Optional include glob; metadata reports truncation/skips",
         ),
         (
             "mkdir",
@@ -224,6 +224,10 @@ fn write(
             dir.hard_link(&temporary, &dir, &name)
                 .map_err(|e| e.to_string())?;
         }
+        dir.open(".")
+            .map_err(|e| e.to_string())?
+            .sync_all()
+            .map_err(|e| e.to_string())?;
         Ok(())
     })();
     let _ = dir.remove_file(&temporary);
@@ -251,12 +255,18 @@ pub fn run(
     match op {
         "stat" => {
             let (dir, name) = parent(root, &path)?;
-            let m = dir.symlink_metadata(name).map_err(|e| e.to_string())?;
+            let m = match dir.symlink_metadata(name) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return result(json!({"entry":path,"exists":false}), None, false);
+                }
+                Err(e) => return Err(e.to_string()),
+            };
             if m.is_symlink() {
                 return Err("symlinks are unsupported".into());
             }
             result(
-                json!({"entry":path,"kind":if m.is_dir(){"directory"}else if m.is_file(){"file"}else{"other"},"bytes":m.len()}),
+                json!({"entry":path,"exists":true,"kind":if m.is_dir(){"directory"}else if m.is_file(){"file"}else{"other"},"bytes":m.len()}),
                 None,
                 false,
             )
@@ -271,7 +281,8 @@ pub fn run(
             if offset == 0 || limit == 0 || offset > lines.len() + 1 {
                 return Err("line range outside file".into());
             }
-            let mut end = (offset - 1 + limit).min(lines.len());
+            let requested_end = (offset - 1).saturating_add(limit).min(lines.len());
+            let mut end = requested_end;
             while end > offset - 1
                 && lines[offset - 1..end]
                     .iter()
@@ -286,7 +297,7 @@ pub fn run(
             }
             let selected = lines[offset - 1..end].concat().into_bytes();
             result(
-                json!({"entry":path,"offset":offset,"lines":end-(offset-1),"totalLines":lines.len(),"sha256":hash,"truncated":end<lines.len(),"nextOffset":end+1}),
+                json!({"entry":path,"offset":offset,"lines":end-(offset-1),"totalLines":lines.len(),"sha256":hash,"truncated":end<requested_end,"rangeComplete":end==requested_end,"hasMoreAfter":end<lines.len(),"nextOffset":if end<requested_end {Some(end+1)} else {None}}),
                 Some(selected),
                 false,
             )
@@ -415,7 +426,19 @@ pub fn run(
 }
 fn search(root: &Dir, op: &str, p: &Value) -> Result<Outcome> {
     let folder = p["directory"].as_str().unwrap_or("");
-    directory(root, folder)?;
+    let single = p["entry"].as_str();
+    if let Some(entry) = single {
+        if op != "grep" || !folder.is_empty() {
+            return Err("single-entry grep cannot also specify a directory".into());
+        }
+        let (dir, name) = parent(root, entry)?;
+        let meta = dir.symlink_metadata(name).map_err(|e| e.to_string())?;
+        if meta.is_symlink() || !meta.is_file() {
+            return Err("grep entry must be a regular file, not a symlink".into());
+        }
+    } else {
+        directory(root, folder)?;
+    }
     let pattern = text(p, "pattern")?;
     let glob = GlobBuilder::new(if op == "glob" {
         &pattern
@@ -441,8 +464,15 @@ fn search(root: &Dir, op: &str, p: &Value) -> Result<Outcome> {
     if limit == 0 {
         return Err("limit must be positive".into());
     }
-    let mut folders = vec![folder.to_owned()];
-    let mut files = Vec::new();
+    let mut folders = if single.is_none() {
+        vec![folder.to_owned()]
+    } else {
+        vec![]
+    };
+    let mut files = single
+        .filter(|entry| glob.is_match(entry))
+        .map(|entry| vec![entry.to_owned()])
+        .unwrap_or_default();
     let mut visited = 0;
     let mut truncated = false;
     while let Some(folder) = folders.pop() {
@@ -481,6 +511,8 @@ fn search(root: &Dir, op: &str, p: &Value) -> Result<Outcome> {
     let mut matches = 0;
     let mut skipped = 0;
     let mut scanned = 0;
+    let context = number(p, "contextLines", 0, 10)?;
+    let files_only = p["output"] == "files";
     'files: for path in files {
         if let Some(regex) = &regex {
             let bytes = match read(root, &path, TEXT_LIMIT) {
@@ -502,15 +534,29 @@ fn search(root: &Dir, op: &str, p: &Value) -> Result<Outcome> {
                     continue;
                 }
             };
-            for (line, text) in source.lines().enumerate() {
+            let lines: Vec<_> = source.lines().collect();
+            let mut emitted_end = 0;
+            for (line, text) in lines.iter().enumerate() {
                 if regex.is_match(text) {
-                    let hit = format!("{path}:{}:{text}\n", line + 1);
+                    let start = line.saturating_sub(context).max(emitted_end);
+                    let end = (line + context + 1).min(lines.len());
+                    let hit = if files_only {
+                        format!("{path}\n")
+                    } else {
+                        (start..end)
+                            .map(|n| format!("{path}:{}:{}\n", n + 1, lines[n]))
+                            .collect::<String>()
+                    };
                     if matches == limit || output.len() + hit.len() > OUTPUT_LIMIT {
                         truncated = true;
                         break 'files;
                     }
                     output.push_str(&hit);
                     matches += 1;
+                    emitted_end = end;
+                    if files_only {
+                        break;
+                    }
                 }
             }
         } else {
@@ -556,7 +602,10 @@ mod tests {
         .unwrap();
         assert_eq!(view.content.unwrap(), "日本語\r\n".as_bytes());
         assert_eq!(view.data["totalLines"], 3);
-        assert_eq!(view.data["nextOffset"], 3);
+        assert!(view.data["nextOffset"].is_null());
+        assert_eq!(view.data["rangeComplete"], true);
+        assert_eq!(view.data["hasMoreAfter"], true);
+        assert_eq!(view.data["truncated"], false);
         let args = json!({"entry":"a.txt","startLine":2,"deleteCount":0,"expectedSha256":view.data["sha256"]});
         run(
             &dir,
@@ -690,6 +739,97 @@ mod tests {
         )
         .unwrap();
         assert!(!temp.path().join("dir").exists());
+    }
+    #[test]
+    fn grep_can_scope_one_file_and_preserves_filters_and_path_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.rs"), "before\nhit\nafter\n").unwrap();
+        std::fs::write(temp.path().join("b.rs"), "hit elsewhere\n").unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let found = run(
+            &dir,
+            "grep",
+            &json!({"entry":"a.rs","pattern":"hit","contextLines":1}),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            found.content.unwrap(),
+            b"a.rs:1:before\na.rs:2:hit\na.rs:3:after\n"
+        );
+        let excluded = run(
+            &dir,
+            "grep",
+            &json!({"entry":"a.rs","pattern":"hit","include":"*.ts"}),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(excluded.data["matches"], 0);
+        assert!(
+            run(
+                &dir,
+                "grep",
+                &json!({"entry":"../a.rs","pattern":"hit"}),
+                None,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            run(
+                &dir,
+                "grep",
+                &json!({"entry":"a.rs","directory":"nested","pattern":"hit"}),
+                None,
+                false
+            )
+            .is_err()
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path().join("a.rs"), temp.path().join("link.rs"))
+                .unwrap();
+            assert!(
+                run(
+                    &dir,
+                    "grep",
+                    &json!({"entry":"link.rs","pattern":"hit"}),
+                    None,
+                    false
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn search_context_merges_overlaps_and_files_mode_avoids_source() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.rs"), "before\nhit\nhit again\nafter\n").unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let found = run(
+            &dir,
+            "grep",
+            &json!({"pattern":"hit","contextLines":1}),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(found.content.unwrap()).unwrap(),
+            "a.rs:1:before\na.rs:2:hit\na.rs:3:hit again\na.rs:4:after\n"
+        );
+        let found = run(
+            &dir,
+            "grep",
+            &json!({"pattern":"hit","output":"files"}),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(found.content.unwrap(), b"a.rs\n");
     }
     #[test]
     fn bounded_search_reports_truncation_and_only_matching_scoped_files() {

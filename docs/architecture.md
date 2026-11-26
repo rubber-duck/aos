@@ -8,9 +8,17 @@ This document captures the current design direction. The current implementation 
 
 ## Current implementation direction
 
-The [Cargo compiler actor](architecture/rust-compiler.md) runs native build/check/test operations with completed output replies. The [Rust LSP factory](architecture/rust-lsp.md) creates project language-server actors with bidirectional protocol forwarding. Both retain responsive inspection and separate observation feeds.
+The accepted [IPP world integration](architecture/ipp-worlds.md) adds optional registry-pinned UI packages, retained world sessions, desktop-owned attachment and explicit reload. A browser AOS adapter runs the shared Rust router and authorization core in WASM and isolated JavaScript actors in workers, mounting a native host over the existing protocol. The integration guide distinguishes supported operations and trusted development links from broader federation and browser service parity.
 
-The [Git repository actors](architecture/git.md) expose a host-configured repository factory and serialized per-repository operations through JSON control messages and named result streams.
+The accepted [native Claude actor](architecture/claude-actor.md) wraps the installed Claude Code CLI directly through process streams, with subscription authentication and only AOS tools. Claude bypasses its own approval prompts; AOS RBAC governs protected operations.
+
+The accepted [process isolation contract](architecture/os-services.md) puts portable sandbox policies in host-owned `os/process` profiles. The initial Linux backend enforces required Codex/Claude profiles; unsupported platforms fail closed. Actor tool permissions and OS containment remain separate boundaries.
+
+The accepted [OS service consolidation](architecture/os-services.md) replaces dedicated Cargo, Git and storage system actors with generic process and filesystem facilities. Processes expose stdin/stdout/stderr as named byte streams; TypeScript helpers own protocol framing. The filesystem provides standardized temporary space, while the earlier durable managed-state requirement remains. The native implementation now uses this boundary; dedicated Cargo, Git and record-storage services have been removed.
+
+The accepted [actor package and compiler direction](architecture/packages.md) introduces an AOS-owned `_packages` service with versioned manifests, dependency resolution and affected downstream rebuilds. Minor releases must pass the affected downstream build gate before publication. Running actors keep their code and dependency versions until they choose to restart through a lifecycle event. Start with the official TypeScript 6 JavaScript compiler and transition to TypeScript 7.x when its official WASM integration is ready and validated. The first implementation supplies embedded V8 actors, the shared `@aos` SDK, separate process/filesystem services and TypeScript Codex/LSP packages. See the [package guide](../packages/README.md).
+
+Cargo and Git run through configured profiles on the [generic process service](architecture/os-services.md). The retained [native Rust LSP factory](architecture/rust-lsp.md) provides regression coverage; TypeScript Rust project actors use raw process streams with package-level framing and expose rust-analyzer-specific semantic messages alongside raw LSP access. The optional native [Rust](../packages/rust/README.md), [Python](../packages/python/README.md) and [TypeScript](../packages/typescript/README.md) project packages share lifecycle and result conventions while binding directly to their own servers.
 
 The [filesystem service and common agent tools](architecture/filesystem-tools.md) extend scoped access with writes and file operations, and bind familiar text-oriented tools directly to filesystem actors while preserving named streams.
 
@@ -18,23 +26,31 @@ The approved [observable Codex actor](architecture/codex-actor.md) adds a subscr
 
 The approved [routing and discovery extension](architecture/routing-discovery.md) adds host-local aliases and host-scoped wildcard sends. Actors provide descriptions at initialization and can update host-owned records; discovery uses each host’s registry actor independently of target inboxes. This supersedes the initial actor-inbox `describe` contract.
 
-The accepted [observable filesystem MVP](architecture/filesystem-mvp.md) is the first implementation slice: three application actors across two native processes, common actor inspection and observation messages, ordinary outboxes, named binary streams and a real-process integration scenario. It supersedes the proposed initial sequence below. Browser execution and checkpoints remain later work.
+The accepted [observable filesystem MVP](architecture/filesystem-mvp.md) is the first implementation slice: three application actors across two native processes, common actor inspection and observation messages, ordinary outboxes, named binary streams and a real-process integration scenario. It supersedes the proposed initial sequence below. Browser execution and managed-state persistence were outside that initial slice and are now covered by the package and IPP integration contracts; general crash recovery remains open.
 
-The [runtime platforms and protocol direction](architecture/runtime-platforms.md) records Rust for the shared native/browser host and routing layer, smol for native async execution, and a language-independent protocol specification. On October 23, 2026, the user confirmed JSON messages between actors, with named references to binary streams transferred through separate channels, including finite file contents. The first native slice fixes its message fields and modest in-memory delivery behavior in the [MVP contract](architecture/filesystem-mvp.md); browser runtime integration and broader delivery guarantees remain open. These updates supersede the original brief's undecided host language; its other unresolved contracts remain open.
+The [runtime platforms and protocol direction](architecture/runtime-platforms.md) records Rust for the shared native/browser host and routing layer, smol for native async execution, and a language-independent protocol specification. On October 23, 2026, the user confirmed JSON messages between actors, with named references to binary streams transferred through separate channels, including finite file contents. The first native slice fixes its message fields and modest in-memory delivery behavior in the [MVP contract](architecture/filesystem-mvp.md); browser integration now follows the [IPP world contract](architecture/ipp-worlds.md), while broader delivery guarantees remain open. These updates supersede the original brief's undecided host language; its other unresolved contracts remain open.
 
-The [authorization direction](architecture/authorization.md) records a future async service for resolving actor roles by identity. Authorization is outside the MVP, including stubs; future design choices must remain compatible with that model.
+The accepted [authorization direction](architecture/authorization.md) separates actor/host action declarations from authorization-owned roles, role-to-action mappings and scoped assignments. The host provides authorization primitives through `@aos`; routers issue and attach JWT authority from RBAC policy, sharing decoded token entries locally and validating signed credentials across hosts. Action contracts evolve separately from live policy revisions. Implementation is authorized; the authorization contract and maintained integration scenarios distinguish actual enforcement from unresolved boundaries.
 
 ## Purpose and core model
 
 AOS is a technical side project exploring how a small runtime can support agents that are understandable, controllable, and composable. An actor can represent an LLM agent, a tool, an audio device, a model connection, an audit collector, or an infrastructure service.
 
-Each host runs a local actor environment. Its intended responsibilities are name resolution, message routing and queueing, authentication, and permission enforcement; authorization implementation is deferred beyond the MVP. Actors can spawn children and communicate asynchronously using hierarchical addresses such as `/assistant/researcher`.
+Each host runs a local actor environment. Its intended responsibilities are name resolution, message routing and queueing, authentication, and permission enforcement; authorization follows the accepted action/role boundary. Actors can spawn children and communicate asynchronously using hierarchical addresses such as `/assistant/researcher`.
 
-The original execution model uses subprocesses. Browser-hosted nodes are also a desired direction, so the protocol should accommodate different execution backends. Browser actors would use workers or in-process execution rather than OS subprocesses. The exact division of process lifecycle, scheduling, supervision, and persistence responsibilities between host, SDK, and actors is open.
+The original execution model used subprocesses. The host now also supports plain JavaScript in embedded V8 isolates, with actor code authored as TypeScript packages. Rust actors own OS access; TypeScript Codex and LSP actors communicate with separate native process actors. The browser host uses the shared Rust routing/authorization core, isolated actor workers and host-owned IndexedDB state. Generalized subprocess SDKs, complete platform service parity, supervision and crash recovery remain open.
 
 The guiding preference is to implement services through actor interfaces wherever practical. A gateway, attachment service, or audit collector can be an actor. This does not require bulk media to pass through ordinary actor message queues.
 
 The hierarchy provides a namespace and a way to express scoped access. Whether the same hierarchy also determines supervision, cancellation, and child lifetime must be specified separately.
+
+The accepted [media and voice contract](architecture/media-voice.md) extends named byte streams with bounded data channels and timed audio tracks, native in-memory/WebRTC backends, `os/audio` devices and a TypeScript voice coordinator observing and delegating to Codex and Claude.
+
+### Jobs as child actors
+
+To start a job, the receiving actor spawns a child for that unit of work. The child has its own address and declares the messages it accepts. For example, a reviewer can spawn one child per repository review and return its address. One authorized client can observe that review while another sends it a message to narrow the review to a particular file. A different kind of job defines the operations that make sense for it.
+
+This pattern uses ordinary actor discovery, messaging, inspection and permissions. AOS leaves the job protocol to the actor author. Clients need permission for each protected operation, including the client that initiated the job. Namespace placement alone determines neither supervision nor cancellation. The optional [agent work helper](architecture/agent-work.md) is available to actors that want to publish progress summaries.
 
 ## Messages and named byte streams
 
@@ -50,15 +66,17 @@ An illustrative actor payload can contain a stream reference:
 }
 ```
 
-The host supplies sender identity and causal context; actor-provided JSON does not establish authority. JSON Schema describes representation. Future runtime policy will enforce permissions and resource access, following the [authorization direction](architecture/authorization.md); no authorization implementation or placeholders are part of the MVP.
+The host supplies sender identity and causal context; actor-provided JSON does not establish authority. JSON Schema describes representation. The host enforces declared actor actions, scoped resource checks and live role policy through the [authorization direction](architecture/authorization.md).
 
 The stream service resolves names and transfers bytes through a separate channel. Native transport endpoints are adapter information, not portable resource identities. A finite source has an explicit end or failure; a socket closing without a terminal record does not establish successful EOF. The filesystem MVP lists scoped relative entry names but serves contents through named streams, never inline/base64 messages or local handles.
 
 For example, an audio-device actor can advertise a named stream and a model actor can open it. Audio then travels through a binary channel while coordination continues through JSON messages. Framing, buffering, copying and model-provider format conversion still exist; separate channels do not imply direct or zero-copy transfer.
 
-Immutable-content storage, retention, caching, live-source fan-out, missed-data behavior and reconnect remain future contracts. The MVP implements single-use finite file streams with bounded transfer buffers and explicit failure. A reference alone does not preserve a live source or bytes produced while a consumer is absent.
+Immutable-content storage, retention, caching and automatic reconnect remain future contracts. The [media contract](architecture/media-voice.md) defines bounded loss, explicit connections and live audio behavior. The runtime implements single-use finite file streams and bounded ongoing process stdin/stdout/stderr streams, with explicit EOF and failure. A reference alone does not preserve a live source or bytes produced while a consumer is absent.
 
 ## Observation, audit, and resumable state
+
+The accepted [agent work-view contract](architecture/agent-work.md) adds a shared `@aos` helper for compact current work and persisted per-task summaries. Codex and Claude publish those updates through the existing state-delta and activity feeds. Work history survives subsequent tasks and chosen restarts; unfinished work is marked interrupted rather than implicitly resumed.
 
 Every actor should implement standard interfaces for inspection and progress reporting. State-change events should identify their causal inputs so a UI can explain which message or operation led to a change. Observation events are themselves messages and can be consumed by an audit actor or different visualization tools.
 
@@ -70,6 +88,8 @@ Three related facilities need distinct contracts:
 - **Checkpoint state:** the serialized logical state needed to resume the actor.
 - **Audit and progress events:** records describing activity over time, with retention and reliability policies still to be defined.
 
+The accepted [`@aos` framework direction](architecture/packages.md#framework-state-and-observation) puts actor helpers in the top-level package, with defaults for persisting managed state across restarts and automatically publishing changes to its exposed view through the existing state-delta protocol. Full inspection queries and the separate activity-event feed remain available. The native implementation saves versioned records through ordinary persistent filesystem operations, restores them on chosen restart and requires explicit migration across state-schema versions. This does not persist mailboxes or recover external sessions.
+
 An actor must support suspension and resumption from serialized state. The proposed implementation model is cooperative suspension: the actor reaches a safe boundary, represents outstanding work in its checkpoint, and releases or records runtime resources as appropriate. Resumption recreates those resources and continues from the saved logical state.
 
 Checkpointing a stream reference does not preserve a live source or the audio produced while the actor was absent. Likewise, restoring a checkpoint does not undo an external effect. The protocol must define how pending messages, in-flight operations, child actors, and resource references relate to a completed suspension.
@@ -78,11 +98,11 @@ The host may know that it routed a message without knowing that an actor applied
 
 ## Delivery, authority, and federation
 
-Acknowledgment transfers responsibility: once the actor acknowledges a message, the router can stop retrying it. Acknowledgment and successful completion are separate events.
+The host authorizes each delivery once at acceptance and retains its message and resolved context through processing and completion. Acceptance and completion are separate events. Explicit revocation can remove queued work and request cancellation of running handlers; see the [delivery and cancellation contract](architecture/authorization.md#accepted-deliveries-and-cancellation). The current runtime does not automatically retry messages.
 
 The durability of that acceptance is unresolved. If accepted work must survive a crash, the actor or a supporting SDK/service must durably record responsibility before acknowledgment. If receipt into memory is sufficient, a crash can lose accepted work. Retries before acknowledgment may produce duplicates. No general exactly-once execution or external-effect guarantee has been established.
 
-Authentication and authorization belong at the routing boundary, and actors can additionally check whether a requested operation is permitted. The selected [authorization direction](architecture/authorization.md) uses an async host service to resolve roles by actor identity. Its implementation, including role lookup and permission checks, is outside the MVP. Scoped authority, inheritance or delegation, and user-approved elevation remain future design questions.
+Authentication and authorization belong at the routing boundary, and actors can additionally check whether a requested operation is permitted. The selected [authorization direction](architecture/authorization.md) has actors and the host declare actions while the authorization system manages roles, action mappings and scoped assignments, using async identity-based lookup and `@aos` primitives. Exact scope semantics, inheritance or delegation, and user-approved elevation remain future design questions.
 
 Permission to contact an actor, access its descendants, inspect its state, fetch its resources, and invoke particular operations may need distinct scopes. Authority carried in messages must have trusted provenance. Messaging permission also does not itself provide OS-level isolation for actor code.
 
@@ -92,18 +112,27 @@ A gateway actor exposes another host's available actors as a mounted subtree. It
 
 A browser node can open bidirectional WebSocket connections but cannot expose a listening WebSocket server through the standard browser API. It would participate through outbound links to native nodes or relays. Browser lifecycle restrictions also require reconnect and recovery behavior. Transport adapters should leave room for local IPC and other media transports if needed.
 
+### Browser sessions and shared server work
+
+Accepted November 22, 2026. The primary web deployment is a thin client. The host serves the static application and provides login. A browser session can run local actors and delegate work to server actors. Standalone browser builds remain useful for demos. This is the deployment direction. Login and session-resumption mechanisms remain open.
+
+Delegated server work continues by default when a browser disconnects. On reconnect, the client can resume observing and interacting with existing server work under its current permissions. Other authorized clients can inspect or edit the same work concurrently. Starting an operation confers no exclusive control. The actor handling an edit determines its concurrency behavior and can return a conflict to the sender. A client can explicitly tie selected work or resources to its connection, such as its own outbound media stream. The [cancellation contract](architecture/cancellation.md#cross-host-propagation) scopes cleanup to that connection.
+
+After a persistent server restarts, clients reauthenticate and the server rebuilds their effective permissions from current policy for their persistent identities. The [host identity contract](architecture/routing-discovery.md#host-identity-and-durability) distinguishes this from recovery of actor execution.
+
 ## Remaining design questions
 
-Resolve the questions relevant to each implementation step. The authorization model is documented for future compatibility; its detailed mechanisms are not MVP prerequisites.
+Resolve the questions relevant to each implementation step. Authorization implementation follows the accepted model; resolve remaining identity, delegation and transport details against the affected boundaries.
 
 | Decision | What needs to be established |
 | --- | --- |
-| Initial execution environments | Native host, browser host, or both in the first milestone; initial language and SDK |
-| Host/SDK/actor boundary | Ownership of spawning, supervision, queues, persistence, and resource transfer |
+| Actor execution environments | Rust native/WASM routing with V8 and isolated browser-worker actors; browser service parity and a general subprocess SDK remain open |
+| Host/SDK/actor boundary | `@aos` provides managed-state persistence and observation defaults; detailed storage, lifecycle, supervision, queue and resource responsibilities remain open |
+| Package resolution and publication | [Initial package/compiler, manifest/resolver, publication gate and chosen pinned restart](architecture/packages.md) are implemented; retention, distributed package transfer and work handoff remain open |
 | Delivery guarantees | Meaning of acceptance, retry limits, duplicate handling, and crash durability |
 | Lifecycle contract | Safe suspension, pending work, children, cancellation, and checkpoint compatibility |
 | Identity and namespace | Actor identity across restarts, path reuse, remote mounts, and naming ownership |
-| Authorization and actor trust | Async identity-based role lookup is selected for later implementation; role definitions, trust, delegation, elevation, revocation, and isolation remain open |
+| Authorization and actor trust | Native/browser scoped RBAC, router-managed JWTs, peer key proofs and tracked revocation are implemented; external identity enrollment, delegation, durable policy, other OS sandbox backends and general untrusted actor isolation remain open |
 | Audit reliability | Required records, permitted gaps, storage failure behavior, and media retention |
 | Resource semantics | Finite-content retention; stream buffering, fan-out, deadlines, and reconnection |
 | Protocol discovery and evolution | Schema publication, supported operations, versioning, and compatibility |
@@ -112,8 +141,8 @@ Automatic placement, transparent migration, replicated hosts, and cluster consen
 
 ## Proposed first implementation sequence
 
-1. **Specify the minimum contracts.** Define the message envelope, actor lifecycle, acceptance, observation events, and resource descriptors. Review compatibility with the documented future authorization model. Walk through normal delivery, a lost acknowledgment, suspension during work, and a disconnected stream.
-2. **Build a local host and inspector.** Demonstrate parent and child actors exchanging messages, publishing state, and producing a causal audit view. Begin with predictable test actors. Authorization is outside this MVP.
+1. **Specify the minimum contracts.** Define the message envelope, actor lifecycle, acceptance, observation events, and resource descriptors. Review compatibility with the documented authorization model. Walk through normal delivery, a lost acknowledgment, suspension during work, and a disconnected stream.
+2. **Build a local host and inspector.** Demonstrate parent and child actors exchanging messages, publishing state, and producing a causal audit view. Begin with predictable test actors.
 3. **Add checkpoints and resource services.** Demonstrate suspension, process recreation, and resumption; send finite file data and connect a live binary stream. Make failure and retention behavior visible in the inspector.
 4. **Connect native and browser nodes.** Expose a subtree through a gateway, resolve resources across the connection, and run an audio-device/model example. Measure audio delay and queue growth during concurrent bulk transfer.
 

@@ -4,9 +4,8 @@ use crate::{
     runtime::{Context, Host, Result, deadline},
     rust_lsp, transport,
 };
-use aos_core::{Envelope, schema};
+use aos_core::schema;
 use serde_json::{Value, json};
-use smol::channel::Receiver;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
@@ -15,7 +14,7 @@ use std::{
 
 struct Client {
     context: std::sync::Arc<Context>,
-    inbox: Receiver<Envelope>,
+    inbox: crate::delivery::Inbox,
     deferred: VecDeque<Value>,
     child: String,
 }
@@ -56,7 +55,7 @@ impl Client {
             .await?;
         Ok(())
     }
-    async fn terminal(&mut self) -> Result<Envelope> {
+    async fn terminal(&mut self) -> Result<crate::delivery::Delivery> {
         deadline(Duration::from_secs(3), async {
             loop {
                 let message = self.inbox.recv().await.map_err(|e| e.to_string())?;
@@ -129,7 +128,7 @@ impl Client {
 }
 pub async fn run(endpoint: &str, output: &Path, fixture: bool) -> Result<()> {
     // Share the server's native namespace to exercise requester alias translation.
-    let host = Host::new("/lsp");
+    let host = Host::new_trusted("/lsp");
     registry::start(&host)?;
     let mut extra = BTreeMap::new();
     for (name, entry) in rust_lsp::child_description()["messages"]

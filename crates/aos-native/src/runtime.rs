@@ -1,13 +1,13 @@
 use aos_core::{
-    ActorRecord, ActorRef, Envelope, Feed, FeedKind, MAILBOX_CAPACITY, MAX_CONTROL_BYTES, Message,
-    Pattern, Peer, Router, Selection, StateDelta, schema,
+    ActorRecord, ActorRef, Envelope, Feed, FeedKind, MAX_CONTROL_BYTES, Message, Pattern, Peer,
+    Router, Selection, StateDelta, schema,
 };
 use serde_json::{Value, json};
-use smol::channel::{Receiver, Sender, bounded};
+use smol::channel::{Sender, bounded};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ pub async fn deadline<T>(
 struct Pending {
     source: ActorRef,
     target: String,
+    target_identity: Option<String>,
     sender: Sender<Envelope>,
 }
 // Own the waiter for the entire request future, including cancellation at await.
@@ -46,16 +47,13 @@ impl Drop for PendingRequest<'_> {
         completed.push_back(self.id.clone());
     }
 }
-#[derive(Clone)]
-struct Mailbox {
-    actor: ActorRef,
-    sender: Sender<Envelope>,
-}
 pub struct Host {
+    pub authorization: crate::authorization::Service,
+    pub trusted_peers: AtomicBool,
+    trusted_subjects: Mutex<std::collections::BTreeSet<String>>,
     pub namespace: String,
     pub instance: String,
     router: Mutex<Router>,
-    mailboxes: Mutex<BTreeMap<String, Mailbox>>,
     peers: Mutex<BTreeMap<String, Sender<Envelope>>>,
     pending: Mutex<BTreeMap<String, Pending>>,
     completed_requests: Mutex<VecDeque<String>>,
@@ -65,14 +63,22 @@ pub struct Host {
 }
 impl Host {
     pub fn new(namespace: &str) -> Arc<Self> {
-        let instance = format!("{}-{}", &namespace[1..], std::process::id());
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).expect("host identity entropy unavailable");
+        let instance = format!(
+            "{}-{}",
+            &namespace[1..],
+            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         Arc::new(Self {
+            authorization: crate::authorization::Service::new(),
+            trusted_peers: AtomicBool::new(false),
+            trusted_subjects: Mutex::new(std::collections::BTreeSet::new()),
             namespace: namespace.into(),
             router: Mutex::new(
                 Router::new(namespace, &instance).expect("valid launcher host namespace"),
             ),
             instance,
-            mailboxes: Mutex::new(BTreeMap::new()),
             peers: Mutex::new(BTreeMap::new()),
             pending: Mutex::new(BTreeMap::new()),
             completed_requests: Mutex::new(VecDeque::new()),
@@ -80,6 +86,25 @@ impl Host {
             delivered: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         })
+    }
+    /// Existing developer scenarios trust the connected peer as an authority.
+    /// This is an explicit launcher policy, not authentication of hostile peers.
+    pub fn new_trusted(namespace: &str) -> Arc<Self> {
+        let host = Self::new(namespace);
+        host.trusted_peers.store(true, Ordering::Relaxed);
+        host
+    }
+    /// Remote ownership can be observed only at connection granularity today.
+    pub fn owner_present(&self, actor: &aos_core::ActorRef) -> bool {
+        let Ok(pattern) = aos_core::Pattern::parse(&actor.address) else {
+            return false;
+        };
+        if pattern.host == self.namespace {
+            self.record(&actor.address).is_ok_and(|r| r.actor == *actor)
+        } else {
+            self.peer(&pattern.host)
+                .is_ok_and(|peer| actor.id.starts_with(&format!("{}:", peer.instance)))
+        }
     }
     pub fn namespaces(&self) -> Vec<String> {
         std::iter::once(self.namespace.clone())
@@ -108,21 +133,42 @@ impl Host {
         system: bool,
         description: Value,
         state: Value,
-    ) -> Result<(Arc<Context>, Receiver<Envelope>)> {
+    ) -> Result<(Arc<Context>, crate::delivery::Inbox)> {
+        self.register_with_authority(address, system, description, state, true)
+    }
+    pub fn register_trusted(
+        self: &Arc<Self>,
+        address: &str,
+        system: bool,
+        description: Value,
+        state: Value,
+    ) -> Result<(Arc<Context>, crate::delivery::Inbox)> {
+        self.register(address, system, description, state)
+    }
+    /// Only trusted launcher code selects bootstrap authority. Actor SDK callers
+    /// cannot provide this flag through a JSON operation.
+    pub fn register_with_authority(
+        self: &Arc<Self>,
+        address: &str,
+        system: bool,
+        description: Value,
+        state: Value,
+        trusted: bool,
+    ) -> Result<(Arc<Context>, crate::delivery::Inbox)> {
         Self::validate_description(&description)?;
         if !state.is_object() {
             return Err("inspection state must be an object".into());
         }
         let mut router = self.router.lock().unwrap();
-        let actor = router.register(address, system, description)?;
-        let (tx, rx) = bounded(MAILBOX_CAPACITY);
-        self.mailboxes.lock().unwrap().insert(
-            address.into(),
-            Mailbox {
-                actor: actor.clone(),
-                sender: tx,
-            },
-        );
+        let actor = router.register(address, system, description.clone())?;
+        if let Err(error) = self
+            .authorization
+            .register_actor(&actor, &description, trusted)
+        {
+            let _ = router.remove(&actor);
+            return Err(error);
+        }
+        let rx = self.authorization.deliveries.open(actor.clone());
         drop(router);
         Ok((
             Arc::new(Context {
@@ -149,17 +195,20 @@ impl Host {
     }
     pub fn update_description(&self, actor: &ActorRef, description: Value) -> Result<()> {
         Self::validate_description(&description)?;
-        self.router
-            .lock()
-            .unwrap()
-            .update_description(actor, description)
+        let mut router = self.router.lock().unwrap();
+        if !router.is_local(actor) {
+            return Err("actor is no longer registered".into());
+        }
+        self.authorization.update_actor(actor, &description)?;
+        router.update_description(actor, description)
     }
     pub fn remove(&self, actor: &ActorRef) -> Result<()> {
+        self.remove_actor(actor, false)
+    }
+    pub fn remove_actor(&self, actor: &ActorRef, continuing: bool) -> Result<()> {
         let mut router = self.router.lock().unwrap();
         router.remove(actor)?;
-        if let Some(mailbox) = self.mailboxes.lock().unwrap().remove(&actor.address) {
-            mailbox.sender.close();
-        }
+        self.authorization.remove(actor, continuing);
         Ok(())
     }
     pub fn choose_alias(&self, preferred: &str) -> Result<String> {
@@ -167,8 +216,8 @@ impl Host {
     }
     pub fn mount(&self, peer: Peer, sender: Sender<Envelope>) -> Result<()> {
         let mut peers = self.peers.lock().unwrap();
-        if !peers.is_empty() {
-            return Err("native slice supports one direct control peer per host".into());
+        if peers.len() >= 8 {
+            return Err("host supports at most eight direct control peers".into());
         }
         self.router.lock().unwrap().mount(peer.clone())?;
         peers.insert(peer.alias, sender);
@@ -187,10 +236,31 @@ impl Host {
         if !pattern.is_exact() {
             return Err("stream name must be exact".into());
         }
+        if pattern.host == self.namespace {
+            return Ok(name.to_owned());
+        }
         self.peer(&pattern.host)?.translate(&self.namespace, name)
     }
     pub fn close_peer(&self, alias: &str) {
-        self.peers.lock().unwrap().remove(alias);
+        if let Some(sender) = self.peers.lock().unwrap().remove(alias) {
+            sender.close();
+        }
+    }
+    /// Capture the current control link for a remote consumer. An alias can be reused.
+    pub fn consumer_link(&self, actor: &ActorRef) -> Result<Option<Sender<Envelope>>> {
+        let alias = Pattern::parse(&actor.address)?.host;
+        if alias == self.namespace {
+            return Ok(None);
+        }
+        let peers = self.peers.lock().unwrap();
+        let sender = peers.get(&alias).ok_or("stream consumer disconnected")?;
+        if !actor
+            .id
+            .starts_with(&format!("{}:", self.peer(&alias)?.instance))
+        {
+            return Err("stream consumer instance changed".into());
+        }
+        Ok(Some(sender.clone()))
     }
     pub fn disconnect(&self, alias: &str) {
         self.close_peer(alias);
@@ -233,6 +303,14 @@ impl Host {
     }
     /// Core send selects/enqueues now. It never creates a waiter or gathers replies.
     pub fn route(&self, envelope: Envelope, peer: Option<&str>) -> Result<()> {
+        self.route_token(envelope, peer, None)
+    }
+    fn route_token(
+        &self,
+        envelope: Envelope,
+        peer: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<()> {
         if serde_json::to_vec(&envelope)
             .map_err(|e| e.to_string())?
             .len()
@@ -256,6 +334,10 @@ impl Host {
             selected
         };
         if let Selection::Remote(alias) = selection {
+            if envelope.reply_to.is_none() {
+                self.authorization
+                    .require_host(&envelope.from.id, "peer.send")?;
+            }
             // Translation is fallible before enqueue, so one malformed protocol
             // field cannot terminate the shared link's background writer.
             let envelope = crate::wire::encode(envelope, &self.peer(&alias)?, &self.namespace)?;
@@ -278,6 +360,17 @@ impl Host {
         let Selection::Local(recipients) = selection else {
             unreachable!()
         };
+        if peer.is_some() && self.trusted_peers.load(Ordering::Relaxed) {
+            let mut policy = self.authorization.policy.lock().unwrap();
+            if self
+                .trusted_subjects
+                .lock()
+                .unwrap()
+                .insert(envelope.from.id.clone())
+            {
+                policy.bootstrap(&envelope.from.id);
+            }
+        }
         if envelope.reply_to.is_some() && !Pattern::parse(&envelope.to)?.is_exact() {
             return Err("replies need an exact destination".into());
         }
@@ -289,9 +382,25 @@ impl Host {
                     && envelope.from.address
                         == format!("{}/_registry", Pattern::parse(&request.target)?.host);
                 if (!host_error && request.target != envelope.from.address)
+                    || (!host_error
+                        && request
+                            .target_identity
+                            .as_ref()
+                            .is_some_and(|id| id != &envelope.from.id))
                     || request.source.address != envelope.to
+                    || !self.owner_present(&request.source)
                 {
                     return Err("response does not match request participants".into());
+                }
+                if let Some(token) = token {
+                    self.validate_reply_token(&envelope, &request.source, token)?;
+                } else {
+                    self.authorization.tokens.lock().unwrap().issue_reply(
+                        &envelope.from.id,
+                        &request.source.id,
+                        reply,
+                        crate::authorization::token_time(),
+                    )?;
                 }
                 let request = pending.remove(reply).unwrap();
                 request
@@ -311,13 +420,14 @@ impl Host {
         for target in recipients {
             let mut message = envelope.clone();
             message.to = target.address.clone();
-            let mailbox = self.mailboxes.lock().unwrap().get(&target.address).cloned();
-            let result = mailbox
-                .filter(|mailbox| mailbox.actor == target)
-                .ok_or("actor removed after selection".into())
-                .and_then(|mailbox| self.enqueue(&mailbox.sender, message));
-            if let Err(error) = result {
-                failures.push(format!("{}: {error}", target.address));
+            match self.authorization.accept_token(message, &target, token) {
+                Ok(()) => {
+                    self.delivered.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    self.rejected.fetch_add(1, Ordering::Relaxed);
+                    failures.push(format!("{}: {error}", target.address));
+                }
             }
         }
         if failures.is_empty() {
@@ -339,10 +449,18 @@ impl Host {
         }
     }
     pub fn receive(&self, envelope: Envelope, alias: &str) -> Result<()> {
+        self.receive_token(envelope, alias, None)
+    }
+    pub fn receive_token(
+        &self,
+        envelope: Envelope,
+        alias: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
         if !self.router.lock().unwrap().is_remote(&envelope.from, alias) {
             return Err("sender does not belong to connected host".into());
         }
-        if let Err(error) = self.route(envelope.clone(), Some(alias)) {
+        if let Err(error) = self.route_token(envelope.clone(), Some(alias), token) {
             let registry = self.record(&self.address("_registry"))?;
             self.route(
                 self.envelope(
@@ -357,6 +475,153 @@ impl Host {
             )?;
         }
         Ok(())
+    }
+    fn validate_reply_token(
+        &self,
+        envelope: &Envelope,
+        target: &ActorRef,
+        signed: &str,
+    ) -> Result<()> {
+        let mut tokens = self.authorization.tokens.lock().unwrap();
+        let issuer = tokens.issuer.id.clone();
+        tokens.import(
+            signed,
+            &issuer,
+            &envelope.from.id,
+            &target.id,
+            envelope.reply_to.as_deref(),
+            crate::authorization::token_time(),
+        )?;
+        Ok(())
+    }
+    /// The transport acknowledges acceptance separately from completion. A
+    /// rejected credential has enqueued no work, so it can be safely refreshed.
+    pub fn accept_remote_token(&self, envelope: Envelope, alias: &str, token: &str) -> Result<()> {
+        if !self.router.lock().unwrap().is_remote(&envelope.from, alias) {
+            return Err("untrusted sender".into());
+        }
+        if !aos_core::Pattern::parse(&envelope.to)?.is_exact() {
+            return Err("token delivery requires one recipient".into());
+        }
+        self.route_token(envelope, Some(alias), Some(token))
+    }
+    /// Only the transport calls this, after attributing the request to its peer.
+    pub fn acquire_tokens(
+        &self,
+        envelope: &Envelope,
+        alias: &str,
+    ) -> Result<Vec<aos_core::tokens::Grant>> {
+        let router = self.router.lock().unwrap();
+        if !router.is_remote(&envelope.from, alias) {
+            return Err("untrusted token requester".into());
+        }
+        let Selection::Local(targets) = router.select(&envelope.to)? else {
+            return Err("token request must target this host".into());
+        };
+        drop(router);
+        if self.trusted_peers.load(Ordering::Relaxed) {
+            let mut policy = self.authorization.policy.lock().unwrap();
+            if self
+                .trusted_subjects
+                .lock()
+                .unwrap()
+                .insert(envelope.from.id.clone())
+            {
+                policy.bootstrap(&envelope.from.id);
+            }
+        }
+        if let Some(reply) = &envelope.reply_to {
+            let pending = self.pending.lock().unwrap();
+            if let Some(p) = pending.get(reply) {
+                let host_error = envelope.message.kind == "error"
+                    && envelope.message.payload["origin"] == "host"
+                    && envelope.from.address
+                        == format!("{}/_registry", Pattern::parse(&p.target)?.host);
+                if p.source.address != envelope.to
+                    || (!host_error && p.target != envelope.from.address)
+                    || (!host_error
+                        && p.target_identity
+                            .as_ref()
+                            .is_some_and(|id| id != &envelope.from.id))
+                {
+                    return Err("reply authority does not match request".into());
+                }
+                let authority = aos_core::authorization::ResolvedAuthority {
+                    administrator: false,
+                    subject: envelope.from.id.clone(),
+                    policy_version: 0,
+                    grants: BTreeMap::new(),
+                    bindings: vec![],
+                };
+                let token = self.authorization.tokens.lock().unwrap().issue(
+                    &p.source.id,
+                    authority,
+                    Some(reply.clone()),
+                    crate::authorization::token_time(),
+                )?;
+                return Ok(vec![aos_core::tokens::Grant {
+                    actor: p.source.clone(),
+                    token: token.signed().into(),
+                }]);
+            }
+            if self.completed_requests.lock().unwrap().contains(reply) {
+                return Ok(vec![]);
+            }
+        }
+        let mut grants = vec![];
+        let mut errors = vec![];
+        for target in targets {
+            match self.authorization.issue(envelope, &target) {
+                Ok(token) => grants.push(aos_core::tokens::Grant {
+                    actor: target,
+                    token,
+                }),
+                Err(error) => errors.push(error),
+            }
+        }
+        if grants.is_empty() && !errors.is_empty() {
+            return Err(errors.join(", "));
+        }
+        Ok(grants)
+    }
+    pub fn transport_error(&self, original: &Envelope, alias: &str, error: String) {
+        if let Some(pending) = self.pending.lock().unwrap().remove(&original.id) {
+            let peer = self.peer(alias).ok();
+            let envelope = Envelope {
+                id: format!("{}:denied", original.id),
+                from: ActorRef {
+                    id: format!(
+                        "{}:transport",
+                        peer.as_ref().map_or("unknown", |p| p.instance.as_str())
+                    ),
+                    address: format!("{alias}/_registry"),
+                },
+                to: pending.source.address,
+                correlation: original.correlation.clone(),
+                causation: Some(original.id.clone()),
+                reply_to: Some(original.id.clone()),
+                message: Message {
+                    kind: "error".into(),
+                    payload: json!({"code":"token-denied","origin":"host","message":error}),
+                },
+            };
+            let _ = pending.sender.try_send(envelope);
+        }
+    }
+    pub fn report_cancellations(&self) {
+        for message in self.authorization.deliveries.take_cancellations() {
+            if message.reply_to.is_some() {
+                continue;
+            }
+            if let Ok(record) = self
+                .record(&self.address("_registry"))
+                .or_else(|_| self.record(&message.to))
+            {
+                let _ = self.route(self.envelope(&record.actor, &message.from.address, "error",
+                    json!({"code":"delivery-cancelled","origin":"host","message":"DeliveryCancelled: work removed or cancellation requested; prior effects may have occurred"}),
+                    Some(&message), true), None);
+            }
+        }
     }
     pub async fn request(
         &self,
@@ -377,6 +642,7 @@ impl Host {
             Pending {
                 source: from.clone(),
                 target: to.into(),
+                target_identity: self.record(to).ok().map(|r| r.actor.id),
                 sender,
             },
         );
@@ -424,6 +690,12 @@ impl Context {
         payload: Value,
         cause: Option<&Envelope>,
     ) -> Result<()> {
+        if let Some(cause) = cause {
+            self.host
+                .authorization
+                .deliveries
+                .check_cause(&self.actor, cause)?;
+        }
         self.host.route(
             self.host
                 .envelope(&self.actor, to, kind, payload, cause, false),
@@ -431,6 +703,10 @@ impl Context {
         )
     }
     pub fn validate(&self, message: &Envelope) -> Result<()> {
+        self.host
+            .authorization
+            .deliveries
+            .ensure(&self.actor, message)?;
         let description = self.description()?;
         let entry = &description["messages"][&message.message.kind];
         let incoming = entry["directions"]
@@ -448,6 +724,12 @@ impl Context {
         Ok(())
     }
     pub fn reply(&self, request: &Envelope, kind: &str, payload: Value) -> Result<()> {
+        if kind != "error" {
+            self.host
+                .authorization
+                .deliveries
+                .check_cause(&self.actor, request)?;
+        }
         self.host.route(
             self.host.envelope(
                 &self.actor,
@@ -461,6 +743,10 @@ impl Context {
         )
     }
     pub fn error(&self, request: &Envelope, code: &str, error: impl ToString) {
+        self.host
+            .authorization
+            .deliveries
+            .failed(&self.actor, request);
         if request.reply_to.is_some() {
             return;
         }
@@ -479,6 +765,12 @@ impl Context {
         payload: Value,
         cause: Option<&Envelope>,
     ) -> Result<Envelope> {
+        if let Some(cause) = cause {
+            self.host
+                .authorization
+                .deliveries
+                .check_cause(&self.actor, cause)?;
+        }
         self.host
             .request(&self.actor, to, kind, payload, cause)
             .await
@@ -553,6 +845,19 @@ impl Context {
             "dropped":self.dropped.load(Ordering::Relaxed)}})
     }
     pub fn common(&self, request: &Envelope) -> Result<bool> {
+        if matches!(
+            request.message.kind.as_str(),
+            "health" | "get-state" | "subscribe" | "unsubscribe"
+        ) {
+            self.host
+                .authorization
+                .deliveries
+                .begin(&self.actor, request)?;
+        }
+        self.host
+            .authorization
+            .deliveries
+            .ensure(&self.actor, request)?;
         match request.message.kind.as_str() {
             "get-state" => self.reply(request, "state", self.state_view())?,
             "health" => self.reply(request, "healthy", json!({"status":if self.dropped.load(Ordering::Relaxed) == 0 && self.state.lock().unwrap()["phase"] != "failed" { "ok" } else { "degraded" }, "detail":"in-memory actor; no persistence or delivery durability"}))?,
@@ -572,7 +877,7 @@ impl Context {
     }
 }
 
-pub fn start_standard(context: Arc<Context>, inbox: Receiver<Envelope>) {
+pub fn start_standard(context: Arc<Context>, inbox: crate::delivery::Inbox) {
     smol::spawn(async move {
         while let Ok(message) = inbox.recv().await {
             let result = context
@@ -589,12 +894,12 @@ pub fn start_standard(context: Arc<Context>, inbox: Receiver<Envelope>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aos_core::schema;
+    use aos_core::{MAILBOX_CAPACITY, schema};
 
     #[test]
     fn cancelling_a_request_cleans_up_and_discards_its_late_reply() {
         smol::block_on(async {
-            let host = Host::new("/test");
+            let host = Host::new_trusted("/test");
             let description =
                 || schema::description("test", "Cancellation participant", Default::default());
             let (caller, caller_inbox) = host
@@ -630,7 +935,7 @@ mod tests {
 
     #[test]
     fn bounded_routing_rejects_forged_origins_and_discards_late_replies() {
-        let host = Host::new("/test");
+        let host = Host::new_trusted("/test");
         let description =
             || schema::description("test", "Routing boundary participant", Default::default());
         let (caller, caller_inbox) = host
@@ -659,8 +964,10 @@ mod tests {
             false,
         );
         assert!(host.route(oversized, None).is_err());
-        for _ in 0..MAILBOX_CAPACITY {
-            host.route(request.clone(), None).unwrap();
+        for i in 0..MAILBOX_CAPACITY {
+            let mut delivery = request.clone();
+            delivery.id = format!("{}:{i}", request.id);
+            host.route(delivery, None).unwrap();
         }
         assert!(host.route(request.clone(), None).is_err());
         assert_eq!(target_inbox.len(), MAILBOX_CAPACITY);
@@ -690,7 +997,7 @@ mod send_tests {
     use super::*;
     #[test]
     fn description_validation_and_address_reuse_preserve_actor_identity() {
-        let host = Host::new("/test");
+        let host = Host::new_trusted("/test");
         let description = schema::description("test", "Identity boundary", Default::default());
         let (original, _) = host
             .register("/test/actor", false, description.clone(), json!({}))
@@ -710,7 +1017,7 @@ mod send_tests {
 
     #[test]
     fn alias_expansion_respects_the_control_message_bound_before_enqueue() {
-        let host = Host::new("/test");
+        let host = Host::new_trusted("/test");
         let (caller, _) = host
             .register(
                 "/test/caller",
@@ -719,7 +1026,7 @@ mod send_tests {
                 json!({}),
             )
             .unwrap();
-        let (sender, receiver) = bounded(MAILBOX_CAPACITY);
+        let (sender, receiver) = bounded(aos_core::MAILBOX_CAPACITY);
         host.mount(
             Peer {
                 alias: "/peer".into(),
@@ -761,7 +1068,7 @@ mod send_tests {
     #[test]
     fn send_enqueues_and_optional_replies_are_ordinary_inbox_messages() {
         smol::block_on(async {
-            let host = Host::new("/test");
+            let host = Host::new_trusted("/test");
             let description = || schema::description("test", "Send boundary", Default::default());
             let (caller, inbox) = host
                 .register("/test/caller", false, description(), json!({}))

@@ -255,7 +255,7 @@ fn satisfy_waiters(
     context: &Context,
     counts: &BTreeMap<String, u64>,
     revisions: &BTreeMap<String, u64>,
-    waiters: &mut Vec<Envelope>,
+    waiters: &mut Vec<crate::delivery::Delivery>,
 ) {
     waiters.retain(|request| {
         if request.message.kind == "await-state" {
@@ -336,7 +336,7 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
                         {
                             let mut timeline = recorded.lock().unwrap();
                             if timeline.len() == 4096 { timeline.remove(0); }
-                            timeline.push(message.clone());
+                            timeline.push(message.envelope());
                             actor.change_state(json!({"watching":!sources.is_empty(),"messages":timeline.len(),"activityCounts":counts}), &message);
                         }
                         satisfy_waiters(&actor, &counts, &revisions, &mut waiters);

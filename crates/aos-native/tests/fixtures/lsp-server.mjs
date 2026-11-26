@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Supplemental protocol fixture. Real rust-analyzer has its own integration test.
+import { closeSync } from "node:fs";
 let buffer = Buffer.alloc(0);
 let shutdown = false;
 let ignoreShutdown = false;
+let exitCode = 0;
 function send(value) {
   const bytes = Buffer.from(JSON.stringify(value));
   process.stdout.write(`Content-Length: ${bytes.length}\r\n\r\n`);
@@ -41,6 +43,14 @@ function receive(message) {
     case "fixture/crash":
       process.exit(17);
       break;
+    case "fixture/closeStdout":
+      // Node uses different stdout wrappers for an OS pipe and a socketpair.
+      // Close the descriptor itself while keeping stdin/the process alive.
+      closeSync(1);
+      break;
+    case "fixture/badExit":
+      exitCode = 1;
+      break;
     case "fixture/wait":
       break;
     case "$/cancelRequest":
@@ -56,7 +66,7 @@ function receive(message) {
       send({ jsonrpc: "2.0", id: message.id, result: null });
       break;
     case "exit":
-      process.exit(shutdown ? 0 : 1);
+      process.exit(shutdown ? exitCode : 1);
       break;
     default:
       if (message.id === "server-edit" && message.result?.applied === true) {

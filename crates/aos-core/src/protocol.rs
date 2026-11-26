@@ -8,7 +8,7 @@ pub struct ActorRef {
     pub address: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
     #[serde(rename = "type")]
@@ -16,7 +16,7 @@ pub struct Message {
     pub payload: Value,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
     pub id: String,

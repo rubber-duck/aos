@@ -7,7 +7,7 @@ use crate::{
 };
 use aos_core::{Envelope, StateDelta, schema};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 fn ensure(value: bool, message: &str) -> Result<()> {
     if value { Ok(()) } else { Err(message.into()) }
 }
@@ -47,8 +47,17 @@ fn replay(initial: &Value, events: &[Envelope], address: &str, final_state: &Val
     }
     ensure(
         state == final_state["state"] && revision == final_state["revision"],
-        "observed deltas did not reconstruct the explicit final state",
+        &format!(
+            "observed deltas for {address} ended at {revision}, snapshot {}: reconstructed {state}, snapshot {}",
+            final_state["revision"], final_state["state"]
+        ),
     )
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum ToolProfile {
+    Discovery,
+    Filesystem,
+    Lsp,
 }
 pub async fn run(
     endpoint: &str,
@@ -56,11 +65,12 @@ pub async fn run(
     script: &Path,
     fixture: bool,
     failure: bool,
-    file_tools: bool,
+    tool_profile: ToolProfile,
     benchmark: bool,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let host = Host::new("/review");
+    let file_tools = tool_profile != ToolProfile::Discovery;
+    let host = Host::new_trusted("/review");
     registry::start(&host)?;
     let (_observer, timeline) = actors::start_observer(&host)?;
     let mut extra = BTreeMap::new();
@@ -101,14 +111,26 @@ pub async fn run(
     .detach();
     let connection = transport::connect(host.clone(), endpoint, "/source").await?;
     let filesystem = format!("{}/filesystem", connection.alias);
+    let lsp = if tool_profile == ToolProfile::Lsp {
+        Some(Arc::new(smol::lock::Mutex::new(
+            crate::lsp_tools::LspTools::connect(&host, &filesystem).await?,
+        )))
+    } else {
+        None
+    };
     let running = codex::start(
         &host,
         script,
         fixture,
         file_tools.then(|| filesystem.clone()),
+        lsp.clone(),
     )?;
     let codex_address = running.context.actor.address.clone();
     let observer = host.address("observer");
+    let mut targets = vec![filesystem.clone(), codex_address.clone()];
+    if let Some(helper) = &lsp {
+        targets.push(helper.lock().await.child.clone());
+    }
     let result: Result<()> = async {
         // First prove independent subscriptions: filesystem events alone activate
         // no state feed. No operation has begun, so this introduces no replay gap.
@@ -130,7 +152,7 @@ pub async fn run(
         }
         driver.call(&observer,"unwatch",json!({"source":filesystem}),None).await?;
         let mut initial=BTreeMap::new();
-        for target in [&filesystem,&codex_address] {
+        for target in &targets {
             driver.call(&observer,"watch",json!({"source":target}),None).await?;
             initial.insert(target.clone(),snapshot(&driver,target).await?);
         }
@@ -147,7 +169,7 @@ pub async fn run(
         let mut reviews=Vec::new();
         for _ in 0..expected {
             let message=deadline(Duration::from_secs(if fixture {30} else {600}),async {completed.recv().await.map_err(|e|e.to_string())}).await?;
-            reviews.push(message.message.payload);
+            reviews.push(message.message.payload.clone());
         }
         if failure {
             ensure(reviews[0]["status"]=="failed","session termination was reported as success")?;
@@ -158,25 +180,33 @@ pub async fn run(
             phase(&driver,"codex.turn-completed",expected).await?;
             phase(&driver,"stream.source-finished",expected).await?;
         }
+        // Completion and state feeds are independent; wait for the observed revision before unsubscribing.
+        for target in &targets {let current=snapshot(&driver,target).await?;if current["revision"].as_u64()>initial[target]["revision"].as_u64(){driver.call(&observer,"await-state",json!({"source":target,"revision":current["revision"]}),None).await?;}}
         driver.call(&observer,"unwatch",json!({}),None).await?;
         let mut final_states=BTreeMap::new();
-        for target in [&filesystem,&codex_address] {
+        for target in &targets {
             let state=snapshot(&driver,target).await?;
             ensure(state["observation"]["events"]==false && state["observation"]["state"]==false,"subscription cleanup left an active feed")?;
             final_states.insert(target.clone(),state);
         }
         let events=timeline.lock().unwrap().clone();
-        for target in [&filesystem,&codex_address] {replay(&initial[target],&events,target,&final_states[target])?;}
+        for target in &targets {replay(&initial[target],&events,target,&final_states[target])?;}
         if !failure {
             let requested: Vec<_>=events.iter().filter(|e|e.message.payload["phase"]=="codex.tool-requested").collect();
-            let required:&[&str]=if file_tools {&["read_file"]}else{&["aos_discover","aos_describe","aos_send","aos_read_stream"]};
+            if file_tools && !requested.iter().any(|e|["read_file","read_files"].contains(&e.message.payload["data"]["tool"].as_str().unwrap_or(""))) {return Err("review did not read source".into());}
+            let required:&[&str]=if file_tools {&[]}else{&["aos_discover","aos_describe","aos_send","aos_read_stream"]};
             for tool in required {ensure(requested.iter().any(|e|e.message.payload["data"]["tool"]==*tool),"missing expected model tool operation in trace")?;}
             if file_tools {ensure(requested.iter().any(|e|["glob_file_search","grep_files"].iter().any(|tool|e.message.payload["data"]["tool"]==*tool)),"missing file search tool")?;}
             ensure(events.iter().any(|e|e.from.address==filesystem && e.message.payload["phase"]==if file_tools{"read-lines.completed"}else{"list.completed"}),"filesystem observation missing")?;
             ensure(events.iter().any(|e|e.from.address==codex_address && e.message.payload["phase"]==if file_tools{"file-tools.completed"}else{"codex.stream-consumed"}),"Codex byte consumption observation missing")?;
         }
         smol::fs::create_dir_all(output).await.map_err(|e|e.to_string())?;
+        let lsp_stats=if let Some(helper)=&lsp {
+            if !failure {ensure(events.iter().any(|e|e.message.payload["phase"]=="lsp-tools.completed" && e.message.payload["data"]["success"]==true),"no successful semantic query")?;}
+            helper.lock().await.stats.clone()
+        }else{Value::Null};
         let report=json!({"fixture":fixture,"fileTools":file_tools,"benchmark":benchmark,"prompt":prompt,"scenarioWallMs":started.elapsed().as_secs_f64()*1000.0,"expectedFailure":failure,"model":codex::MODEL,"effort":codex::EFFORT,"initial":initial,"whileWorking":while_working,"final":final_states,"reviews":reviews,"events":events,"independentFeedsVerified":true,"deltasReconstructed":true,"cleanup":false,"toolBoundary":"External tools disabled and dynamic AOS calls allowlisted. Codex coordinator primitives remain advertised; blanket exclusivity is not established."});
+        let mut report=report;report["lspTools"]=json!(lsp.is_some());report["lspStats"]=lsp_stats;
         smol::fs::write(output.join("codex-report.json"),serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).await.map_err(|e|e.to_string())?;
         Ok(())
     }.await;
@@ -190,8 +220,16 @@ pub async fn run(
         .await;
     }
     let cleanup = running.shutdown().await;
+    let lsp_cleanup = if let Some(helper) = lsp {
+        helper.lock().await.shutdown().await
+    } else {
+        Ok(())
+    };
     let transport_cleanup = transport::shutdown(&host, connection).await;
-    result.and(cleanup).and(transport_cleanup)?;
+    result
+        .and(cleanup)
+        .and(lsp_cleanup)
+        .and(transport_cleanup)?;
     let report_path = output.join("codex-report.json");
     let mut report: Value = serde_json::from_slice(
         &smol::fs::read(&report_path)

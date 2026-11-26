@@ -19,7 +19,7 @@ async fn call(ctx: &Context, target: &str, name: &str, args: Value) -> Result<Va
         .value)
 }
 pub async fn run(endpoint: &str, output: &Path, readonly: bool) -> Result<()> {
-    let host = Host::new("/tools");
+    let host = Host::new_trusted("/tools");
     registry::start(&host)?;
     let (driver, _inbox) = host.register(
         &host.address("_file-driver"),

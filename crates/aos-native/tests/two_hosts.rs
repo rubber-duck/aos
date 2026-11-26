@@ -497,7 +497,7 @@ fn colliding_hosts_use_aliases_for_globs_registry_and_binary_streams() {
     });
 }
 
-async fn codex_fixture_scenario(failure: bool, file_tools: bool) {
+async fn codex_fixture_scenario(failure: bool, file_tools: bool, lsp: bool) {
     let fixture = Fixture::new();
     fs::create_dir(fixture.root.join("nested")).unwrap();
     fs::write(
@@ -505,11 +505,44 @@ async fn codex_fixture_scenario(failure: bool, file_tools: bool) {
         b"pub fn example() -> u8 { 7 }\n",
     )
     .unwrap();
-    let mut source = Participant::launch(
-        &fixture,
-        "source",
-        &["source", "--root", fixture.root.to_str().unwrap()],
-    );
+    fs::write(
+        fixture.root.join("nested/budget.txt"),
+        format!("{}\n", "日本語".repeat(20)).repeat(12),
+    )
+    .unwrap();
+    if lsp {
+        fs::write(fixture.root.join("Cargo.toml"), "[package]\nname=\"lsp-review\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[lib]\npath=\"nested/review.rs\"\n[workspace]\n").unwrap();
+        fs::write(
+            fixture.root.join("nested/review.rs"),
+            format!(
+                "pub fn example() -> u8 {{ 7 }}\npub fn caller() -> u8 {{ example() }}\n{}",
+                "// padding for a real side-channel didOpen\n".repeat(1000)
+            ),
+        )
+        .unwrap();
+    }
+    let server = if lsp {
+        let output = std::process::Command::new("rustup")
+            .args(["which", "rust-analyzer"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "pinned rust-analyzer component must be installed"
+        );
+        String::from_utf8(output.stdout).unwrap()
+    } else {
+        String::new()
+    };
+    let mut source_args = vec![
+        if lsp { "lsp-source" } else { "source" },
+        "--root",
+        fixture.root.to_str().unwrap(),
+    ];
+    if lsp {
+        source_args.extend(["--server", server.trim()]);
+    }
+    let mut source = Participant::launch(&fixture, "source", &source_args);
     let ready = source.event("ready").await;
     let harness = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/codex/server.mjs")
@@ -531,6 +564,9 @@ async fn codex_fixture_scenario(failure: bool, file_tools: bool) {
     if file_tools {
         args.push("--file-tools");
     }
+    if lsp {
+        args.push("--lsp-tools");
+    }
     let mut client = Participant::launch(&fixture, "codex-client", &args);
     client.event("codex-complete").await;
     client.success().await;
@@ -539,6 +575,11 @@ async fn codex_fixture_scenario(failure: bool, file_tools: bool) {
         serde_json::from_slice(&fs::read(fixture.output.join("codex-report.json")).unwrap())
             .unwrap();
     assert_eq!(report["fixture"], true);
+    assert_eq!(report["lspTools"], lsp);
+    if lsp {
+        assert!(report["lspStats"]["requests"].as_u64().unwrap() >= 5);
+        assert!(report["lspStats"]["uploads"].as_u64().unwrap() >= 1);
+    }
     assert_eq!(report["deltasReconstructed"], true);
     assert_eq!(report["independentFeedsVerified"], true);
     assert_eq!(report["cleanup"], true);
@@ -604,16 +645,16 @@ async fn codex_fixture_scenario(failure: bool, file_tools: bool) {
 }
 #[test]
 fn codex_adapter_discovers_reads_and_observes_real_actor_hosts() {
-    smol::block_on(codex_fixture_scenario(false, false));
+    smol::block_on(codex_fixture_scenario(false, false, false));
 }
 #[test]
 fn codex_adapter_reports_provider_exit_without_success() {
-    smol::block_on(codex_fixture_scenario(true, false));
+    smol::block_on(codex_fixture_scenario(true, false, false));
 }
 
 #[test]
 fn common_file_tools_drive_codex_without_model_discovery() {
-    smol::block_on(codex_fixture_scenario(false, true));
+    smol::block_on(codex_fixture_scenario(false, true, false));
 }
 
 #[test]
@@ -661,4 +702,9 @@ fn filesystem_mutations_and_upload_failures_cross_real_hosts() {
             );
         }
     });
+}
+
+#[test]
+fn codex_semantic_tools_use_real_rust_analyzer_across_hosts() {
+    smol::block_on(codex_fixture_scenario(false, true, true));
 }

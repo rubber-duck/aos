@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 pub const NAMES: &[&str] = &[
     "read_file",
+    "read_files",
     "glob_file_search",
     "grep_files",
     "write_file",
@@ -64,7 +65,13 @@ impl<'a> FilesystemTools<'a> {
             .map(str::to_owned)
             .ok_or("missing stream endpoint".into())
     }
-    pub async fn call(mut self, name: &str, args: &Value) -> Result<ToolResult> {
+    pub async fn call(self, name: &str, args: &Value) -> Result<ToolResult> {
+        if name == "read_files" {
+            return self.batch(args).await;
+        }
+        self.single(name, args).await
+    }
+    async fn single(mut self, name: &str, args: &Value) -> Result<ToolResult> {
         if !NAMES.contains(&name) {
             return Err("unknown common file tool".into());
         }
@@ -81,7 +88,7 @@ impl<'a> FilesystemTools<'a> {
             ),
             "grep_files" => (
                 "grep",
-                json!({"pattern":string("pattern")?,"directory":args.get("path").cloned().unwrap_or(json!("")),"include":args.get("include").cloned().unwrap_or(json!("**/*")),"limit":args.get("limit").cloned().unwrap_or(json!(200)),"caseSensitive":args.get("case_sensitive").cloned().unwrap_or(json!(true))}),
+                json!({"pattern":string("pattern")?,"directory":args.get("path").cloned().unwrap_or(json!("")),"include":args.get("include").cloned().unwrap_or(json!("**/*")),"limit":args.get("limit").cloned().unwrap_or(json!(200)),"caseSensitive":args.get("case_sensitive").cloned().unwrap_or(json!(true)),"contextLines":args.get("context_lines").cloned().unwrap_or(json!(0)),"output":args.get("output").cloned().unwrap_or(json!("content"))}),
             ),
             "write_file" => (
                 "write",
@@ -168,5 +175,146 @@ impl<'a> FilesystemTools<'a> {
             value,
             stats: self.stats,
         })
+    }
+    async fn batch(mut self, args: &Value) -> Result<ToolResult> {
+        let ranges = merged_ranges(args)?;
+        let budget = args
+            .get("max_bytes")
+            .map_or(Some(12 * 1024), Value::as_u64)
+            .ok_or("max_bytes must be an integer")? as usize;
+        if !(256..=24 * 1024).contains(&budget) {
+            return Err("max_bytes must be 256..24576".into());
+        }
+        let mut used = 0;
+        let mut remaining = budget;
+        let mut results = Vec::new();
+        let mut pending = Vec::new();
+        for (path, offset, limit) in ranges {
+            let request = json!({"file_path":path,"offset":offset,"limit":limit});
+            if remaining == 0 {
+                pending.push(request);
+                continue;
+            }
+            match FilesystemTools::new(self.actor, self.filesystem, self.cause)
+                .single("read_file", &request)
+                .await
+            {
+                Ok(mut r) => {
+                    self.stats.actor_calls += r.stats.actor_calls;
+                    self.stats.downloads += r.stats.downloads;
+                    self.stats.bytes_read += r.stats.bytes_read;
+                    trim_read(&mut r.value, remaining);
+                    let bytes = r.value["text"].as_str().unwrap_or("").len();
+                    used += bytes;
+                    remaining = remaining.saturating_sub(bytes);
+                    if r.value["rangeComplete"] == false {
+                        pending.push(json!({"file_path":path,"offset":r.value["nextOffset"],"limit":limit-r.value["lines"].as_u64().unwrap_or(0)}));
+                        remaining = 0;
+                    }
+                    results.push(r.value);
+                }
+                Err(e) => results.push(json!({"entry":path,"offset":offset,"error":e})),
+            }
+        }
+        Ok(ToolResult {
+            value: json!({"results":results,"pending":pending,"truncated":!pending.is_empty(),"textBytes":used}),
+            stats: self.stats,
+        })
+    }
+}
+
+// Batch ranges are validated before any I/O; overlap/adjacency merges within a file.
+fn merged_ranges(args: &Value) -> Result<Vec<(String, u64, u64)>> {
+    let reads = args["reads"]
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= 8)
+        .ok_or("reads must contain 1..8 ranges")?;
+    let mut files = std::collections::BTreeMap::<String, Vec<(u64, u64)>>::new();
+    for r in reads {
+        let path = r["file_path"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 1024)
+            .ok_or("missing file_path")?;
+        let start = r
+            .get("offset")
+            .map_or(Some(1), Value::as_u64)
+            .filter(|n| *n > 0 && *n < 1_000_000_000)
+            .ok_or("invalid offset")?;
+        let limit = r
+            .get("limit")
+            .map_or(Some(100), Value::as_u64)
+            .filter(|n| *n > 0 && *n <= 500)
+            .ok_or("invalid limit")?;
+        files
+            .entry(path.into())
+            .or_default()
+            .push((start, start + limit));
+    }
+    let mut result = Vec::new();
+    for (path, mut intervals) in files {
+        intervals.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in intervals {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        for (mut start, end) in merged {
+            while start < end {
+                let n = (end - start).min(500);
+                result.push((path.clone(), start, n));
+                start += n;
+            }
+        }
+    }
+    Ok(result)
+}
+// Never cut a UTF-8 code point or a numbered line. Metadata describes actual output.
+pub(crate) fn trim_read(value: &mut Value, budget: usize) {
+    let text = value["text"].as_str().unwrap_or("");
+    if text.len() <= budget {
+        return;
+    }
+    let mut output = String::new();
+    let mut count = 0;
+    for line in text.lines() {
+        let extra = line.len() + usize::from(!output.is_empty());
+        if output.len() + extra > budget {
+            break;
+        }
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(line);
+        count += 1;
+    }
+    let offset = value["offset"].as_u64().unwrap_or(1);
+    value["text"] = json!(output);
+    value["lines"] = json!(count);
+    value["truncated"] = json!(true);
+    value["rangeComplete"] = json!(false);
+    value["nextOffset"] = json!(offset + count);
+    value["hasMoreAfter"] = json!(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ranges_merge_and_budget_preserves_utf8_lines() {
+        let ranges=merged_ranges(&json!({"reads":[{"file_path":"a","offset":3,"limit":5},{"file_path":"a","offset":1,"limit":3},{"file_path":"a","offset":8,"limit":1}]})).unwrap();
+        assert_eq!(ranges, vec![("a".into(), 1, 8)]);
+        assert!(merged_ranges(&json!({"reads":[{"file_path":"a","limit":0}]})).is_err());
+        let mut value =
+            json!({"text":"2: 日本語\n3: last","offset":2,"lines":2,"rangeComplete":true});
+        trim_read(&mut value, 12);
+        assert_eq!(value["text"], "2: 日本語");
+        assert_eq!(value["nextOffset"], 3);
+        assert_eq!(value["lines"], 1);
+        assert_eq!(value["rangeComplete"], false);
     }
 }

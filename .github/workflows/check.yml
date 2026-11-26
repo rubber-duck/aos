@@ -11,7 +11,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -25,4 +25,28 @@ jobs:
       - name: Install the pinned Rust toolchain and targets
         run: rustup show
       - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Install the pinned WASM browser glue generator
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked --root work/build-tools
+      - name: Install the pinned Linux process sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build pkg-config libcap-dev libasound2-dev libopus-dev cmake g++
+          git init "$RUNNER_TEMP/bubblewrap-source"
+          git -C "$RUNNER_TEMP/bubblewrap-source" fetch --depth 1 https://github.com/containers/bubblewrap.git 2a76602a8c71f36c1527cf9fc3417d9149822e0c
+          git -C "$RUNNER_TEMP/bubblewrap-source" checkout --detach FETCH_HEAD
+          meson setup "$RUNNER_TEMP/bubblewrap-build" "$RUNNER_TEMP/bubblewrap-source" --prefix=/usr/local -Dman=disabled -Dtests=false -Dbash_completion=disabled -Dzsh_completion=disabled
+          meson compile -C "$RUNNER_TEMP/bubblewrap-build"
+          sudo meson install -C "$RUNNER_TEMP/bubblewrap-build"
+          if command -v apparmor_parser >/dev/null && [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+            cat > "$RUNNER_TEMP/aos-bwrap.apparmor" <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile aos-bwrap /usr/local/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -r "$RUNNER_TEMP/aos-bwrap.apparmor"
+          fi
+          bwrap --version
       - run: npm run validate

@@ -1,0 +1,211 @@
+import type { Context, Json, ObjectValue } from "@aos";
+import { Filesystem } from "@aos/filesystem";
+import { object, type LspClient } from "./client";
+export type Position = { line: number; character: number };
+export type Range = { start: Position; end: Position };
+export type Document = {
+  file: string;
+  uri: string;
+  text: string;
+  hash: string;
+  version: number;
+};
+export function relative(value: string, empty = false): string {
+  if (empty && (value === "." || value === "")) return "";
+  if (
+    !value ||
+    value.startsWith("/") ||
+    value.includes("\\") ||
+    value.includes("\0") ||
+    value.split("/").some((p) => !p || p === "." || p === "..")
+  )
+    throw new Error("Expected a project-relative path without traversal");
+  return value;
+}
+export function range(value: Json | undefined): Range {
+  const r = object(value),
+    start = object(r.start),
+    end = object(r.end);
+  for (const p of [start, end])
+    if (
+      !Number.isInteger(p.line) ||
+      !Number.isInteger(p.character) ||
+      Number(p.line) < 0 ||
+      Number(p.character) < 0
+    )
+      throw new Error("Invalid server range");
+  return { start: start as Position, end: end as Position };
+}
+export function publicRange(r: Range): ObjectValue {
+  return {
+    start: { line: r.start.line + 1, column: r.start.character + 1 },
+    end: { line: r.end.line + 1, column: r.end.character + 1 },
+  };
+}
+export class Documents {
+  readonly files = new Map<string, Document>();
+  readonly fs: Filesystem;
+  readonly project: string;
+  revision = 0;
+  constructor(
+    readonly ctx: Context,
+    readonly client: LspClient,
+  ) {
+    this.fs = new Filesystem(ctx, ctx.options.filesystem as string);
+    this.project = relative((ctx.options.project as string) || ".", true);
+  }
+  entry(file: string): string {
+    return [this.project, relative(file)].filter(Boolean).join("/");
+  }
+  uri(file: string): string {
+    return (
+      this.client.rootUri +
+      relative(file).split("/").map(encodeURIComponent).join("/")
+    );
+  }
+  path(uri: string): string | null {
+    if (!uri.startsWith(this.client.rootUri)) return null;
+    try {
+      return relative(
+        decodeURIComponent(uri.slice(this.client.rootUri.length)),
+      );
+    } catch {
+      return null;
+    }
+  }
+  async read(file: string): Promise<{ text: string; hash: string }> {
+    let text = "",
+      hash = "",
+      offset = 1;
+    for (;;) {
+      const page = await this.fs.call("read-lines", {
+        entry: this.entry(file),
+        offset,
+        limit: 500,
+      });
+      if (hash && page.sha256 !== hash)
+        throw new Error("stale: file changed while reading; retry");
+      hash = page.sha256 as string;
+      text += page.text as string;
+      if (text.length > 1024 * 1024)
+        throw new Error("Document exceeds 1 MiB text limit");
+      if (!page.hasMoreAfter) break;
+      if (!page.lines) throw new Error("File read made no progress");
+      offset += page.lines as number;
+    }
+    return { text, hash };
+  }
+  async hash(file: string): Promise<string> {
+    return (
+      await this.fs.call("read-lines", { entry: this.entry(file), limit: 1 })
+    ).sha256 as string;
+  }
+  async sync(file: string): Promise<Document> {
+    relative(file);
+    const old = this.files.get(file);
+    let hash: string;
+    try {
+      hash = await this.hash(file);
+    } catch (error) {
+      if (old) {
+        await this.client.notify("textDocument/didClose", {
+          textDocument: { uri: old.uri },
+        });
+        this.files.delete(file);
+        this.revision++;
+      }
+      throw error;
+    }
+    if (old?.hash === hash) return old;
+    if (!old && this.files.size >= 128)
+      throw new Error(
+        "Session document limit reached (128); open another project session",
+      );
+    const data = await this.read(file);
+    const total = [...this.files.values()].reduce(
+      (n, doc) => n + (doc.file === file ? 0 : doc.text.length),
+      data.text.length,
+    );
+    if (total > 16 * 1024 * 1024)
+      throw new Error("Session source cache exceeds 16 MiB");
+    const doc = {
+      file,
+      uri: this.uri(file),
+      ...data,
+      version: (old?.version ?? 0) + 1,
+    };
+    await this.client.notify(
+      old ? "textDocument/didChange" : "textDocument/didOpen",
+      old
+        ? {
+            textDocument: { uri: doc.uri, version: doc.version },
+            contentChanges: [{ text: doc.text }],
+          }
+        : {
+            textDocument: {
+              uri: doc.uri,
+              languageId: "rust",
+              version: doc.version,
+              text: doc.text,
+            },
+          },
+    );
+    this.files.set(file, doc);
+    this.revision++;
+    return doc;
+  }
+  async refresh(): Promise<void> {
+    for (const file of [...this.files.keys()]) await this.sync(file);
+  }
+  async snapshot(): Promise<Map<string, Document>> {
+    const found = await this.fs.call("glob", {
+      pattern: "**/*.rs",
+      directory: this.project,
+      limit: 129,
+    });
+    const files = String(found.text ?? "")
+      .split("\n")
+      .filter(Boolean);
+    if (found.truncated || files.length > 128)
+      throw new Error(
+        "Edit preview exceeds 128 Rust documents; narrow the project root",
+      );
+    for (const entry of files)
+      await this.sync(
+        this.project ? entry.slice(this.project.length + 1) : entry,
+      );
+    return new Map([...this.files].map(([file, doc]) => [file, { ...doc }]));
+  }
+  async assertCurrent(snapshot: Map<string, Document>): Promise<void> {
+    for (const [file, doc] of snapshot)
+      if ((await this.hash(file)) !== doc.hash)
+        throw new Error("stale: source changed during operation; retry");
+  }
+  position(doc: Document, line: number, column: number): Position {
+    const lines = doc.text.split("\n"),
+      text = lines[line - 1];
+    if (
+      !Number.isInteger(line) ||
+      !Number.isInteger(column) ||
+      line < 1 ||
+      column < 1 ||
+      text === undefined ||
+      column > text.replace(/\r$/, "").length + 1
+    )
+      throw new Error(
+        "Position is outside document (one-based UTF-16 line/column)",
+      );
+    return { line: line - 1, character: column - 1 };
+  }
+  snippet(doc: Document, r: Range, budget: number): ObjectValue {
+    const text = doc.text
+      .split("\n")
+      .slice(r.start.line, Math.min(r.end.line + 1, r.start.line + 40))
+      .join("\n");
+    return {
+      text: text.slice(0, budget),
+      startLine: r.start.line + 1,
+      truncated: text.length > budget || r.end.line - r.start.line >= 40,
+    };
+  }
+}

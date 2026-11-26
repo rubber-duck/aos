@@ -1,8 +1,13 @@
 [workspace]
-members = ["crates/aos-core", "crates/aos-native"]
+members = ["crates/aos-core", "crates/aos-native", "crates/aos-browser"]
 resolver = "3"
 
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
 publish = false
+
+# Unoptimized curve arithmetic makes browser token verification stall live I/O.
+# Keep application debug builds while compiling the signature backend normally.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
