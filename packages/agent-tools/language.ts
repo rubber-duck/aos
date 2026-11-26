@@ -22,10 +22,16 @@ export class LanguageTools {
       name: `codex-${ctx.address.split("/").at(-1)}`,
       project,
     });
-    const binding = new LanguageTools(ctx, opened.address as string);
+    const binding = new LanguageTools(
+      ctx,
+      opened.version === 2 ? factory : (opened.address as string),
+    );
     const description = (await ctx.describe(binding.address))
       .description as ObjectValue;
     const readOperations = new Set([
+      "list-modules",
+      "read-module",
+      "emit-module",
       "project-files",
       "project-info",
       "restart-project",
@@ -41,6 +47,9 @@ export class LanguageTools {
       "sync",
     ]);
     const editOperations = new Set([
+      "edit-declaration",
+      "ensure-import",
+      "preview-edit",
       "create-module",
       "insert-declaration",
       "rename",
@@ -66,7 +75,8 @@ export class LanguageTools {
         type: "function",
         name,
         description:
-          operation === "diagnostics"
+          operation === "diagnostics" &&
+          description.actorType !== "typescript-module-editor"
             ? `${spec.description} After editing several files, sync(files) once then call diagnostics without file to check all synchronized files together. Recheck only after further changes.`
             : spec.description,
         inputSchema: spec.schema,

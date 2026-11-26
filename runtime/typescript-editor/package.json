@@ -1,0 +1,10 @@
+{
+  "name": "aos-tsgo-editor",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "typescript": "7.1.0-dev.20261126.1",
+    "@typescript/typescript-wasip1-wasm": "7.1.0-dev.20261126.1"
+  }
+}

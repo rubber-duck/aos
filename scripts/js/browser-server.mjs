@@ -7,7 +7,8 @@ export async function browserServer() {
     const path = resolve(`.${req.url.split("?")[0]}`);
     if (
       path.startsWith(`${process.cwd()}/runtime/browser/`) ||
-      path.startsWith(`${process.cwd()}/work/browser/`)
+      path.startsWith(`${process.cwd()}/work/browser/`) ||
+      path === resolve("runtime/typescript-editor/protocol.mjs")
     ) {
       try {
         res.setHeader(

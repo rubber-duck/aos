@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { editorDescription } from "../../runtime/typescript-editor/protocol.mjs";
 import { configArgs, disabledFeatures, verifyConfig } from "./policy.mjs";
 
 test("explicit inherited server disables and effective policy verification", () => {
@@ -58,6 +59,24 @@ test("tool policy permits only named AOS calls and rejects malformed input", () 
     );
   }
   assert.equal(spawnSync(process.execPath, [hook], { input: "{" }).status, 2);
+});
+
+test("the live hook permits all model-facing TypeScript module editor operations", () => {
+  const hook = fileURLToPath(new URL("./deny-tools.mjs", import.meta.url));
+  for (const operation of Object.keys(editorDescription.messages).filter(
+    (name) => !name.startsWith("project."),
+  )) {
+    const name = "typescript_" + operation.replaceAll("-", "_");
+    const result = spawnSync(process.execPath, [hook], {
+      input: JSON.stringify({ tool_name: name }),
+      encoding: "utf8",
+    });
+    assert.equal(
+      JSON.parse(result.stdout).hookSpecificOutput.permissionDecision,
+      "allow",
+      name,
+    );
+  }
 });
 
 test("stopping during provider initialization exits the owned harness", async () => {

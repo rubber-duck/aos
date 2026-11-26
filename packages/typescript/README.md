@@ -27,6 +27,8 @@ The actor initializes the server, handles callbacks and synchronizes TS, TSX, JS
 
 Sessions hold at most 128 documents/16 MiB of source, with a 1 MiB per-document limit. Rename/code-action previews synchronize a bounded source snapshot and return named JSON streams in `aos.text-edits/1` format, with per-file `expectedSha256` preconditions. They do not write files. File resource operations and targets outside the synchronized project are rejected. Workspace symbol queries use the server’s bounded `navto` operation, exclude library symbols and cap results at 200 before paging; a capped result is explicitly incomplete. Other lists retain at most 2,000 items; page source has a shared 6,000-character budget.
 
+For package drafts, the [TypeScript 7.1 module editor](../../runtime/typescript-editor/README.md) supports a browser-hosted semantic actor and the shared model-tool binding.
+
 ## TypeScript editing
 
 The native syntax helper uses the distribution's official TypeScript 6 parser, including TSX/JSX parsing selected by filename. Handles expose kinds such as `FunctionDeclaration`, `MethodDeclaration`, `ArrowFunction`, `BinaryExpression` and `JsxElement`. A function item includes its JSDoc/decorators; `part: "body"` replaces a braced block. An expression-bodied arrow can be replaced as an expression or whole function at a position inside it.

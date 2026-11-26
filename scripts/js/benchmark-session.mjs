@@ -16,6 +16,7 @@ export async function runSession({
   roleScoped = false,
   provider = "codex",
   model,
+  moduleSources,
   prebindLanguages = !roleScoped,
   processProfiles = {
     node: "node",
@@ -26,15 +27,21 @@ export async function runSession({
     shell: "bash",
   },
 }) {
-  if (!["fs", "language", "language-only"].includes(profile))
+  if (!["fs", "language", "language-only", "module-editor"].includes(profile))
     throw new Error("Unknown benchmark profile");
+  if (profile === "module-editor" && (!moduleSources || roleScoped))
+    throw new Error(
+      "The native module benchmark requires a draft and its benchmark adapter",
+    );
   if (profile === "language-only" && !roleScoped)
     throw new Error("Language-only runs require scoped authorization");
   if (!["codex", "claude"].includes(provider))
     throw new Error("Unknown agent provider");
   const address = `/js/${provider}`;
   const excludedPackages =
-    profile === "fs" && !roleScoped ? ["@rust", "@python", "@typescript"] : [];
+    ["fs", "module-editor"].includes(profile) && !roleScoped
+      ? ["@rust", "@python", "@typescript"]
+      : [];
   await mkdir(output, { recursive: true });
   await writeFile(
     resolve(output, "input.json"),
@@ -94,6 +101,13 @@ export async function runSession({
       ? await reviewRoles(client, profile, { writable })
       : null;
     const languages = [];
+    const moduleBenchmark =
+      profile === "module-editor" &&
+      (await import("../benchmarks/native-editor-project.mjs"));
+    if (moduleBenchmark)
+      languages.push(
+        await moduleBenchmark.openNativeProject(client, moduleSources),
+      );
     if (
       (profile === "language" && prebindLanguages) ||
       profile === "language-only"
@@ -121,7 +135,7 @@ export async function runSession({
       ...(roles ? { authority: roles.authority, grants: roles.grants } : {}),
       options: {
         processService: "/js/os/process",
-        ...(profile === "language-only"
+        ...(["language-only", "module-editor"].includes(profile)
           ? {}
           : { filesystem: "/js/filesystem" }),
         ...(model ? { model } : {}),
@@ -190,6 +204,8 @@ export async function runSession({
           JSON.stringify(report, null, 2),
         );
         await writeFile(resolve(output, "answer.txt"), report.text ?? "");
+        if (moduleBenchmark)
+          await moduleBenchmark.captureNativeProject(client, output);
         return report;
       }
       if (!client.connected) throw new Error("AOS host connection closed");

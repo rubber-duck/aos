@@ -1,0 +1,29 @@
+---
+name: aos-typescript-editor
+description: Edit a TypeScript package draft through the AOS module editor when typescript_list_modules and typescript_preview_edit are available. Use for module discovery, semantic navigation, and checked edits across declarations and their callers.
+---
+
+# Edit an AOS TypeScript draft
+
+Start with the information you have. `typescript_find_symbol` searches qualified names across the draft. `typescript_outline` with `view: "exports"` follows re-exports. `typescript_inspect_symbol` with `includeSource: true` reads a declaration. For a small module, `typescript_read_module` returns its source directly.
+
+A module such as `core/request.ts` is an identity in the open project. Add `as: "$req"` to a read or outline to bind a short name for this session. Use that alias in subsequent tool arguments. Source imports use ordinary module specifiers. Published dependency declarations are readable.
+
+Select a declaration using its module and qualified name, such as `Request.timeout`. For overloads, select the returned candidate handle. To inspect or replace an expression inside a declaration, pass its exact source as `use` and a one-based `occurrence` if repeated. Inspection can return a contextual type and selected overload. Use `typescript_find_references` or `typescript_find_calls` when a change affects clients.
+
+For one change, use the corresponding editing tool. When a change must land together with its callers, use one `typescript_preview_edit` with ordered steps. Tool names use underscores. Step names use hyphens. For example, making a member required and updating its caller can share a preview.
+
+```json
+{
+  "edits": [
+    { "op": "edit-declaration", "module": "$req", "symbol": "Options.strict", "action": "replace", "code": "strict: boolean;" },
+    { "op": "replace-expression", "module": "client.ts", "symbol": "send", "use": "parse({})", "code": "parse({strict: true})" }
+  ]
+}
+```
+
+To add a top-level declaration, supply its module and omit `symbol`. To add a member, set `symbol` to its enclosing declaration.
+
+For a new named import, use `ensure-import` in the batch or include `imports` on a declaration edit. The `from` field takes a draft module identity, alias or accessible package export. Use `typeOnly: true` for a type. Check the returned local binding if a name is already in use. To create a module use `create-module`. For a short module that needs a complete rewrite, `replace-module` is a batch step.
+
+Read the preview result. New diagnostics identify the affected module and enclosing symbol. Adjust the proposed batch if it was rejected. A passing preview with an `edit` ticket still needs `typescript_apply_edit({"edit":"<ticket>"})`. An `unchanged` result needs no apply. After a stale ticket or handle, inspect the current draft and preview again. Applied changes are shared in memory. Use `typescript_diagnostics` for current type errors and `typescript_emit_module` when the emitted contract matters. Publication is a separate action.

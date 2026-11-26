@@ -925,6 +925,7 @@ export class BrowserHost {
   async stop(entry, continuing = false) {
     try {
       await entry.worker?.close();
+      entry.closeService?.();
     } finally {
       this.remove(entry, continuing);
     }
@@ -940,7 +941,11 @@ export class BrowserHost {
   }
   async close() {
     const failures = [];
-    for (const entry of [...this.entries.values()].filter((e) => e.worker))
+    const entries = [...this.entries.values()];
+    for (const entry of [
+      ...entries.filter((e) => e.worker),
+      ...entries.filter((e) => e.closeService),
+    ])
       try {
         await this.stop(entry);
       } catch (error) {

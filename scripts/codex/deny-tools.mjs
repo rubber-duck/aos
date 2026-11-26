@@ -25,6 +25,12 @@ const allowed = new Set([
   "lsp_query",
   "rust_expand_macro",
   ...fileToolNames,
+  "typescript_list_modules",
+  "typescript_read_module",
+  "typescript_emit_module",
+  "typescript_edit_declaration",
+  "typescript_ensure_import",
+  "typescript_preview_edit",
   ...["rust", "python", "typescript"].flatMap((language) =>
     [
       "project_files",

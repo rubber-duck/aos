@@ -46,6 +46,8 @@ Run compilation in a dedicated compiler actor or worker so compilation does not 
 
 Transition to the official TypeScript 7.x compiler when its WebAssembly support is ready for the AOS use case. Keep the AOS package/build interface independent of TypeScript's internal API so this replaces the compiler adapter rather than actor-facing package contracts. Readiness requires a supported WASM integration and validation of package imports, diagnostics, JavaScript/declaration emission and matching native/browser behavior. A TypeScript 7 release number alone does not establish browser readiness. TypeScript 7's compiler API differs from TypeScript 6's; this is an explicit migration, not a drop-in compiler-library update.
 
+The [module editor prototype](../../runtime/typescript-editor/README.md) exercises the experimental 7.1 WASI distribution in the isolated browser worker. It checks package drafts against declarations and per-package exports from an immutable registry build. The native registry continues to publish with TypeScript 6. The browser scenario compares identical inputs against the native 7.1 compiler and compares fixture output with the native registry artifact.
+
 ## Publication and downstream builds
 
 Publishing a new version starts a candidate build. `_packages` resolves its dependencies and builds the submitted TypeScript package, then determines which dependent packages would select that version under their dependency declarations and the resolver's rules. Rebuild the affected downstream graph, including transitive dependents whose build inputs change. The scope is the dependency graph managed by this AOS package manager.
