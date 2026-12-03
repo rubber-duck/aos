@@ -46,6 +46,17 @@ fn argument(args: &[String], flag: &str) -> Result<String> {
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("codex-stdio") => {
+            let repository = PathBuf::from(args.get(2).ok_or("missing repository")?)
+                .canonicalize()
+                .map_err(|e| e.to_string())?;
+            let fixture = match args.get(3).map(String::as_str) {
+                Some("live") => false,
+                Some("fixture") => true,
+                _ => return Err("missing Codex provider mode".into()),
+            };
+            process_sandbox::providers::codex_stdio(&repository, fixture, &args[4..]).await
+        }
         Some("authorization-peer") => {
             crate::authorization_scenario::peer(&argument(&args, "--connect")?).await
         }

@@ -1,6 +1,6 @@
 # Codex actor adapter
 
-The native `codex` actor wraps the installed Codex app-server through a small Node JSONL adapter. AOS owns its inbox, registry description, bounded queue, actor tools and observation. App-server owns the retained model conversation. This implements the accepted [Codex actor design](../../docs/architecture/codex-actor.md), using the [native runtime](../../crates/aos-native/README.md).
+The native `codex` actor wraps the installed Codex app-server through a small Node JSONL adapter. The harness starts the official CLI through the host's [required Codex sandbox](../../crates/aos-native/PROCESS.md). Its trace writer stays outside that sandbox. AOS owns its inbox, registry description, bounded queue, actor tools and observation. App-server owns the retained model conversation. This implements the accepted [Codex actor design](../../docs/architecture/codex-actor.md), using the [native runtime](../../crates/aos-native/README.md).
 
 ```sh
 npm ci

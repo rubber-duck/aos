@@ -212,7 +212,18 @@ impl Prepared {
             "--new-session".into(),
             "--clearenv".into(),
         ];
-        for p in ["/usr", "/lib", "/lib64"] {
+        // Expose the distribution runtime without sharing local installations,
+        // source trees, administrator configuration, or arbitrary /usr data.
+        let runtime = [
+            "/usr/bin",
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/share/nodejs",
+            "/usr/share/zoneinfo",
+            "/lib",
+            "/lib64",
+        ];
+        for p in runtime {
             if Path::new(p).exists() {
                 mount(&mut args, Path::new(p), Path::new(p), false)?;
             }
@@ -257,7 +268,7 @@ impl Prepared {
                 mount(&mut args, Path::new(p), Path::new(p), false)?;
             }
         }
-        if !program.starts_with("/usr") {
+        if !runtime.iter().any(|root| program.starts_with(root)) {
             mount(&mut args, &program, &program, false)?;
         }
         for m in &policy.mounts {

@@ -90,6 +90,7 @@ for (const profile of ["fs", "language"])
       );
   });
 for (const [prompt, expected] of [
+  ["expired-auth-fixture", /Subscription sign-in expired/],
   ["wrong-model-fixture", /Unexpected Claude model/],
   ["forbidden-tool-fixture", /Unexpected non-AOS tool/],
   ["forbidden-call-fixture", /Unexpected Claude control request/],
@@ -115,6 +116,16 @@ test("Revocation cancels retained Claude tasks and reaps the backend", {
       join(root, "state"),
       "--mode",
       "serve-fixture",
+      ...[
+        "@aos/voice",
+        "@aos/codex",
+        "@aos/acp",
+        "@aos/agy",
+        "@aos/muse",
+        "@rust",
+        "@python",
+        "@ipp",
+      ].flatMap((name) => ["--exclude-package", name]),
     ]);
     client = await connect(runtime.endpoint);
     const roles = await reviewRoles(client, "fs");

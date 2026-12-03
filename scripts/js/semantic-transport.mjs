@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
-export async function host(args) {
+export async function host(args, env = undefined) {
   const graceful =
     args[0] === "js" &&
     args.some((arg) => ["serve", "serve-fixture"].includes(arg));
@@ -9,6 +9,7 @@ export async function host(args) {
     "target/debug/aos-native",
     [...args, ...(graceful ? ["--shutdown-on-stdin"] : [])],
     {
+      env,
       stdio: [graceful ? "pipe" : "ignore", "pipe", "pipe"],
     },
   );

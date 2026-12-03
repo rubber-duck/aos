@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aos": {
+      "command": "/usr/bin/node",
+      "args": ["/opt/aos-acp/mcp.mjs"]
+    }
+  }
+}

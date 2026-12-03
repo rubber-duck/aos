@@ -96,6 +96,10 @@ fn backend(script: &Path, fixture: bool, filesystem: Option<&str>, lsp: bool) ->
     let mut command = Command::new("node");
     command
         .arg(script)
+        .env(
+            "AOS_NATIVE_LAUNCHER",
+            std::env::current_exe().map_err(|e| e.to_string())?,
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

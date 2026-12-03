@@ -10,6 +10,7 @@ AOS loads TypeScript packages, checks and emits them with official TypeScript 6,
 | `@aos/agent-tools` | Familiar text-file tools, batching, ranges, search and optional language project bindings |
 | `@aos/codex` | Subscription-backed Codex app-server actor; discovery, prebound file tools and optional language tools |
 | [`@aos/claude`](claude/README.md) | Native Claude Code actor; subscription Opus, AOS-only tools and host-managed permissions |
+| [`@aos/agy` and `@aos/muse`](acp/README.md) | Sandboxed Antigravity and Muse Code CLI actors with AOS messaging and file tools |
 | `@rust` | Rust-analyzer project actors, raw LSP sessions and semantic tool bindings |
 | `@python` | Pyright project actors, Python semantic edits and raw sessions |
 | `@typescript` | TypeScript/JavaScript and TSX/JSX project actors, semantic edits and raw sessions |
@@ -30,7 +31,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-The live demo requires existing ChatGPT subscription sign-in and `gpt-6.1-sol` with high reasoning. It does not fall back to API-key billing. It starts two AOS host processes, mounts source read-only, starts the JavaScript Codex actor, and observes both Codex and filesystem activity. The output directory contains a review report, process logs and `runtime/observations.json`. The default profile uses actor discovery; `--file-tools` prebinds the filesystem operations. The existing restriction checks remain, including the explicitly unverified coordinator-helper exclusivity boundary. The retained comparison harness is `npm run demo:codex:native`.
+The JavaScript Codex client supports the installed Codex app-server versions 0.162.1 and 0.172.0. The live demo requires existing ChatGPT subscription sign-in and `gpt-6.1-sol` with high reasoning. It does not fall back to API-key billing. It starts two AOS host processes, mounts source read-only, starts the JavaScript Codex actor, and observes both Codex and filesystem activity. The output directory contains a review report, process logs and `runtime/observations.json`. The default profile uses actor discovery; `--file-tools` prebinds the filesystem operations. The existing restriction checks remain, including the explicitly unverified coordinator-helper exclusivity boundary. The retained comparison harness is `npm run demo:codex:native`.
 
 For a persistent package host:
 

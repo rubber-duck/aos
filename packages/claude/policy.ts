@@ -5,7 +5,10 @@ export const EFFORT = "high";
 export const SERVER = "aos";
 export const PREFIX = "mcp__aos__";
 
-export function argumentsFor(instructions: string): string[] {
+export function argumentsFor(
+  instructions: string,
+  names: Set<string>,
+): string[] {
   return [
     "-p",
     "--input-format",
@@ -25,7 +28,31 @@ export function argumentsFor(instructions: string): string[] {
     "",
     "--strict-mcp-config",
     "--mcp-config",
-    JSON.stringify({ mcpServers: { [SERVER]: { type: "sdk", name: SERVER } } }),
+    JSON.stringify({
+      mcpServers: {
+        [SERVER]: {
+          type: "stdio",
+          command: "/usr/bin/node",
+          args: ["/opt/aos-acp/mcp.mjs"],
+        },
+      },
+    }),
+    "--settings",
+    JSON.stringify({
+      env: { AOS_CLAUDE_TOOLS: JSON.stringify([...names, "EndConversation"]) },
+      hooks: {
+        PreToolUse: [
+          {
+            hooks: [
+              {
+                type: "command",
+                command: "/usr/bin/node /opt/aos-acp/claude-tool-guard.mjs",
+              },
+            ],
+          },
+        ],
+      },
+    }),
     "--setting-sources",
     "",
     "--disable-slash-commands",
@@ -33,35 +60,6 @@ export function argumentsFor(instructions: string): string[] {
     "--system-prompt",
     instructions,
   ];
-}
-
-export function verifyAccount(initialized: ObjectValue): ObjectValue {
-  const account = (initialized.account ?? {}) as ObjectValue;
-  if (
-    (account.tokenSource && account.tokenSource !== "claude.ai") ||
-    (account.apiKeySource && account.apiKeySource !== "none") ||
-    (account.apiProvider && account.apiProvider !== "firstParty") ||
-    typeof account.subscriptionType !== "string" ||
-    !account.subscriptionType
-  )
-    throw new Error(
-      "Claude subscription sign-in required; run claude auth login. API-key fallback is disabled.",
-    );
-  if (initialized.current_permission_mode !== "bypassPermissions")
-    throw new Error("Claude did not honor bypassPermissions");
-  if (initialized.hooks_applied !== true)
-    throw new Error("Claude did not install the AOS tool guard");
-  if (
-    !((initialized.models ?? []) as ObjectValue[]).some(
-      (m) => m.resolvedModel === MODEL || m.value === MODEL,
-    )
-  )
-    throw new Error(`Installed Claude does not advertise ${MODEL}`);
-  // Never retain the full account record (email, organization, etc.).
-  return {
-    type: "subscription",
-    subscriptionType: account.subscriptionType ?? null,
-  };
 }
 
 export function verifyAuthStatus(status: ObjectValue): ObjectValue {

@@ -1,8 +1,6 @@
 import { appendFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -50,7 +48,7 @@ const dynamicTools = fileBinding
 const allowedTools = fileBinding
   ? new Set(dynamicTools.map((t) => t.name))
   : genericAllowedTools;
-const cwd = await mkdtemp(join(tmpdir(), "aos-codex-session-"));
+const cwd = "/work";
 const emit = (value) =>
   process.stdout.write(
     `${JSON.stringify(value.type === "activity" ? { ...value, data: { ...value.data, timestampMs: Date.now() } } : value)}\n`,
@@ -96,12 +94,15 @@ class Rpc {
     this.pending = new Map();
     this.closed = false;
     this.child = spawn(
-      fixture ? process.execPath : "codex",
-      fixture ? [join(here, "fixture.mjs")] : ["app-server", ...args],
+      process.env.AOS_NATIVE_LAUNCHER ??
+        join(here, "../../target/debug/aos-native"),
+      [
+        "codex-stdio",
+        join(here, "../.."),
+        fixture ? "fixture" : "live",
+        ...args,
+      ],
       {
-        cwd,
-        // Auth stays in Codex's supported managed store. Never copy or print it.
-        env: { ...process.env, OPENAI_API_KEY: "" },
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
@@ -182,7 +183,7 @@ class Rpc {
     this.closed = true;
     this.lines.close();
     if (this.child.exitCode === null && this.child.signalCode === null)
-      this.child.kill("SIGTERM");
+      this.child.stdin.end();
     const timer = setTimeout(() => this.child.kill("SIGKILL"), 1500);
     await this.exited.catch(() => {});
     clearTimeout(timer);
@@ -195,7 +196,6 @@ function stop() {
   clearTimeout(flushTimer);
   stopPromise = (async () => {
     await Promise.allSettled([...children].map((child) => child.close()));
-    await rm(cwd, { recursive: true, force: true });
   })();
   return stopPromise;
 }

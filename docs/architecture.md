@@ -12,7 +12,7 @@ The accepted [IPP world integration](architecture/ipp-worlds.md) adds optional r
 
 The accepted [native Claude actor](architecture/claude-actor.md) wraps the installed Claude Code CLI directly through process streams, with subscription authentication and only AOS tools. Claude bypasses its own approval prompts; AOS RBAC governs protected operations.
 
-The accepted [process isolation contract](architecture/os-services.md) puts portable sandbox policies in host-owned `os/process` profiles. The initial Linux backend enforces required Codex/Claude profiles; unsupported platforms fail closed. Actor tool permissions and OS containment remain separate boundaries.
+The accepted [process isolation contract](architecture/os-services.md) puts portable sandbox policies in host-owned `os/process` profiles. The Linux backend enforces required profiles for Codex, Claude and the [Antigravity and Muse Code CLI actors](../packages/acp/README.md); unsupported platforms fail closed. Actor tool permissions and OS containment remain separate boundaries.
 
 The accepted [OS service consolidation](architecture/os-services.md) replaces dedicated Cargo, Git and storage system actors with generic process and filesystem facilities. Processes expose stdin/stdout/stderr as named byte streams; TypeScript helpers own protocol framing. The filesystem provides standardized temporary space, while the earlier durable managed-state requirement remains. The native implementation now uses this boundary; dedicated Cargo, Git and record-storage services have been removed.
 

@@ -23,15 +23,7 @@ import {
 import { FramedProcess } from "@aos/process";
 import { subscription } from "./authentication";
 import { ClaudeConnection } from "./connection";
-import {
-  argumentsFor,
-  EFFORT,
-  MODEL,
-  PREFIX,
-  SERVER,
-  verifyAccount,
-  verifySession,
-} from "./policy";
+import { argumentsFor, EFFORT, MODEL, PREFIX, verifySession } from "./policy";
 
 type Task = { request: Message; ctx: Context };
 let root: Context;
@@ -268,38 +260,27 @@ async function callTool(
   }
 }
 
-async function control(request: ObjectValue): Promise<ObjectValue> {
-  if (request.subtype === "hook_callback") {
-    const input = request.input as ObjectValue;
-    if (
-      request.callback_id !== "aos_tool_guard" ||
-      input.hook_event_name !== "PreToolUse"
-    )
-      throw new Error("Unexpected Claude hook");
-    const name = input.tool_name as string;
-    if (!names.has(name) && name !== "EndConversation") {
-      record({ kind: "forbidden_tool", tool: name });
-      throw new Error(`Unexpected non-AOS tool: ${name}`);
-    }
-    return {
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "allow",
-      },
-    };
-  }
-  if (request.subtype !== "mcp_message" || request.server_name !== SERVER)
-    throw new Error(`Unexpected Claude control request: ${request.subtype}`);
-  const rpc = request.message as ObjectValue;
+async function mcp(rpc: ObjectValue): Promise<ObjectValue> {
   let result: ObjectValue;
   switch (rpc.method) {
-    case "initialize":
+    case "initialize": {
+      const requested = String(
+        (rpc.params as ObjectValue | undefined)?.protocolVersion,
+      );
       result = {
-        protocolVersion: "2025-11-25",
+        protocolVersion: [
+          "2025-11-25",
+          "2025-06-18",
+          "2025-03-26",
+          "2024-11-05",
+        ].includes(requested)
+          ? requested
+          : "2025-11-25",
         capabilities: { tools: {} },
         serverInfo: { name: "aos", version: "1.0.0" },
       };
       break;
+    }
     case "notifications/initialized":
     case "ping":
       result = {};
@@ -323,15 +304,9 @@ async function control(request: ObjectValue): Promise<ObjectValue> {
       break;
     }
     default:
-      throw new Error(`Unsupported AOS MCP method: ${rpc.method}`);
+      return { error: { code: -32601, message: "Method not found" } };
   }
-  return {
-    mcp_response: {
-      jsonrpc: "2.0",
-      ...(rpc.id === undefined ? {} : { id: rpc.id }),
-      result,
-    },
-  };
+  return { result };
 }
 
 function usage(frame: ObjectValue): ObjectValue {
@@ -417,6 +392,8 @@ async function receive(frame: ObjectValue): Promise<void> {
     });
   } else if (frame.type === "result") {
     if (!active) throw new Error("Claude completed without an active task");
+    if (!verified && !frame.is_error)
+      throw new Error("Claude completed before verifying its tool boundary");
     const current = active;
     await flush();
     const status =
@@ -428,7 +405,12 @@ async function receive(frame: ObjectValue): Promise<void> {
       text,
       usage: counts,
       toolCalls: metrics.toolCalls,
-      error: status === "failed" ? (frame.errors ?? frame.subtype) : null,
+      error:
+        status === "failed"
+          ? Array.isArray(frame.errors) && frame.errors.length
+            ? frame.errors
+            : text || frame.subtype
+          : null,
       provider: {
         subtype: frame.subtype,
         durationMs: frame.duration_ms ?? null,
@@ -593,53 +575,13 @@ export default defineActor({
       const process = await FramedProcess.open(
         ctx,
         ctx.options.processService as string,
-        "claude",
-        argumentsFor(instructions),
+        "claude-stream",
+        argumentsFor(instructions, names),
       );
       connection = new ClaudeConnection(process);
-      connection.control = control;
-      connection.receive = receive;
-      connection.failure = (error) => {
+      connection.pump(receive, mcp, (error) => {
         void fail(error);
-      };
-      connection.pump();
-      const initialized = await connection.request({
-        subtype: "initialize",
-        hooks: {
-          PreToolUse: [{ matcher: ".*", hookCallbackIds: ["aos_tool_guard"] }],
-        },
-        skills: [],
       });
-      verifyAccount(initialized);
-      const deadline = Date.now() + 30000;
-      // initialize can finish before the CLI has negotiated its SDK MCP server.
-      // Do not mistake an empty/pending server list for completed discovery.
-      while (true) {
-        const servers = await connection.request({ subtype: "mcp_status" });
-        const entries = servers.mcpServers as ObjectValue[];
-        if (
-          !Array.isArray(entries) ||
-          entries.some((entry) => entry.name !== SERVER)
-        )
-          throw new Error("Claude advertised an unexpected MCP server");
-        if (entries.length === 1 && entries[0].status === "connected") {
-          if (entries[0].source !== "sdk")
-            throw new Error(
-              "AOS tool server must originate in the SDK connection",
-            );
-          break;
-        }
-        if (
-          entries.some((entry) =>
-            ["failed", "needs-auth", "disabled"].includes(
-              entry.status as string,
-            ),
-          ) ||
-          Date.now() >= deadline
-        )
-          throw new Error("Claude did not connect to the AOS tool bridge");
-        await ctx.sleep(50);
-      }
       config = {
         model: MODEL,
         effort: EFFORT,

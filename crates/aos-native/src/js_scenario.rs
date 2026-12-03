@@ -28,108 +28,30 @@ pub async fn setup(
         .map_err(|e| e.to_string())?;
     let endpoint = format!("ws://{}", listener.local_addr().map_err(|e| e.to_string())?);
     let streams = filesystem::start(&host, root, endpoint.clone(), writable)?;
-    let mut profiles = BTreeMap::from([
-        (
-            "codex".into(),
-            Profile {
-                program: if fixture {
-                    "node".into()
-                } else {
-                    std::env::var_os("AOS_CODEX_BINARY")
-                        .map(Into::into)
-                        .unwrap_or_else(|| "codex".into())
-                },
-                arguments: if fixture {
-                    vec![
-                        repository
-                            .join("scripts/codex/fixture.mjs")
-                            .to_string_lossy()
-                            .into(),
-                    ]
-                } else {
-                    vec!["app-server".into()]
-                },
-                cwd: root.into(),
-                private_cwd: true,
-                sandbox: crate::process_sandbox::Sandbox::Unrestricted,
-                environment: BTreeMap::from([("OPENAI_API_KEY".into(), None)]),
-            },
-        ),
-        (
-            "rust-analyzer".into(),
-            Profile {
-                program: "rust-analyzer".into(),
-                arguments: vec![],
-                cwd: root.into(),
-                private_cwd: false,
-                sandbox: crate::process_sandbox::Sandbox::Unrestricted,
-                environment: BTreeMap::new(),
-            },
-        ),
-    ]);
-    profiles.insert(
-        "claude".into(),
+    let mut profiles = BTreeMap::from([(
+        "rust-analyzer".into(),
         Profile {
-            program: if fixture {
-                "node".into()
-            } else {
-                std::env::var_os("AOS_CLAUDE_BINARY")
-                    .map(Into::into)
-                    .unwrap_or_else(|| "claude".into())
-            },
-            arguments: if fixture {
-                vec![
-                    repository
-                        .join("scripts/claude/fixture.mjs")
-                        .to_string_lossy()
-                        .into(),
-                ]
-            } else {
-                vec![]
-            },
+            program: "rust-analyzer".into(),
+            arguments: vec![],
             cwd: root.into(),
-            private_cwd: true,
+            private_cwd: false,
             sandbox: crate::process_sandbox::Sandbox::Unrestricted,
-            environment: [
-                ("ANTHROPIC_API_KEY", None),
-                ("ANTHROPIC_AUTH_TOKEN", None),
-                ("ANTHROPIC_BASE_URL", None),
-                ("CLAUDE_CODE_OAUTH_TOKEN", None),
-                ("CLAUDE_CODE_USE_BEDROCK", None),
-                ("CLAUDE_CODE_USE_VERTEX", None),
-                ("CLAUDE_CODE_USE_FOUNDRY", None),
-                ("CLAUDECODE", None),
-                ("ENABLE_TOOL_SEARCH", Some("false")),
-                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", Some("1")),
-            ]
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.map(String::from)))
-            .collect(),
+            environment: BTreeMap::new(),
         },
-    );
-    for name in ["codex", "claude"] {
-        let profile = profiles.get_mut(name).unwrap();
-        profile.sandbox = crate::process_sandbox::Sandbox::Required(
-            crate::process_sandbox::providers::policy(repository, name, fixture, &profile.program)?,
+    )]);
+    for name in [
+        "codex",
+        "codex-voice",
+        "claude",
+        "claude-stream",
+        "agy",
+        "muse",
+    ] {
+        profiles.insert(
+            name.into(),
+            crate::process_sandbox::providers::profile(repository, root, name, fixture)?,
         );
     }
-    let mut voice = profiles["codex"].clone();
-    if fixture {
-        voice.arguments = vec![
-            repository
-                .join("scripts/codex/voice-fixture.mjs")
-                .to_string_lossy()
-                .into_owned(),
-        ];
-    } else {
-        voice.program = std::env::var_os("AOS_VOICE_CODEX_BINARY")
-            .map(Into::into)
-            .unwrap_or_else(|| "codex".into());
-    }
-    voice.sandbox = crate::process_sandbox::Sandbox::Required(
-        crate::process_sandbox::providers::policy(repository, "codex", fixture, &voice.program)?,
-    );
-    profiles.insert("codex-voice".into(), voice);
     for (name, script, arguments) in [
         (
             "pyright",

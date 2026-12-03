@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
@@ -26,9 +27,12 @@ assert.ok(args.includes("--strict-mcp-config"));
 assert.ok(args.includes("--disable-slash-commands"));
 assert.ok(args.includes("--no-chrome"));
 assert.ok(!args.includes("--bare"));
-assert.deepEqual(JSON.parse(option("--mcp-config")), {
-  mcpServers: { aos: { type: "sdk", name: "aos" } },
-});
+const { mcpServers } = JSON.parse(option("--mcp-config"));
+assert.deepEqual(Object.keys(mcpServers), ["aos"]);
+const server = mcpServers.aos;
+assert.equal(server.type, "stdio");
+assert.equal(process.cwd(), "/work");
+assert.equal(process.env.HOME, "/home/actor");
 for (const key of [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
@@ -39,39 +43,44 @@ for (const key of [
   "CLAUDE_CODE_OAUTH_TOKEN",
 ])
   assert.equal(process.env[key], undefined, key);
-const pending = new Map();
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
+const child = spawn(server.command, server.args, {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const replies = createInterface({ input: child.stdout })[
+  Symbol.asyncIterator
+]();
 let serial = 0;
-let definitions = [];
-let statusQueries = 0;
-let bridgeReady = false;
-const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`);
-const request = (request) =>
-  new Promise((resolve, reject) => {
-    const id = `fixture-${++serial}`;
-    pending.set(id, { resolve, reject });
-    send({ type: "control_request", request_id: id, request });
-  });
-const mcp = async (method, params = {}) => {
-  const result = await request({
-    subtype: "mcp_message",
-    server_name: "aos",
-    message: { jsonrpc: "2.0", id: ++serial, method, params },
-  });
-  return result.mcp_response.result;
-};
-const call = async (name, args = {}) => {
-  const guard = await request({
-    subtype: "hook_callback",
-    callback_id: "aos_tool_guard",
-    input: { hook_event_name: "PreToolUse", tool_name: `mcp__aos__${name}` },
-  });
-  assert.equal(guard.hookSpecificOutput.permissionDecision, "allow");
-  return mcp("tools/call", { name, arguments: args });
-};
+async function request(method, params = {}) {
+  const id = ++serial;
+  child.stdin.write(
+    JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
+  );
+  const { value } = await replies.next();
+  const reply = JSON.parse(value);
+  assert.equal(reply.id, id);
+  return reply;
+}
+const mcp = async (method, params) => (await request(method, params)).result;
+assert.equal((await request("server/discover")).error.code, -32601);
+await mcp("initialize", { protocolVersion: "2025-11-25" });
+const { tools: definitions } = await mcp("tools/list");
+const settings = JSON.parse(option("--settings"));
+const guard = settings.hooks.PreToolUse[0].hooks[0];
+assert.equal(guard.type, "command");
+function guardStatus(name) {
+  return spawnSync(guard.command, {
+    shell: true,
+    input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: name }),
+    env: { ...process.env, ...settings.env },
+  }).status;
+}
+assert.equal(guardStatus("Bash"), 2);
+assert.equal(guardStatus("mcp__aos__undeclared"), 2);
+assert.equal(guardStatus("mcp__aos__aos_update_work"), 0);
+const call = (name, args = {}) => mcp("tools/call", { name, arguments: args });
 const value = (result) => JSON.parse(result.content[0].text);
 async function task(prompt) {
-  assert.ok(statusQueries >= 2, "wait for the asynchronous MCP handshake");
-  assert.ok(bridgeReady);
   send({
     type: "system",
     subtype: "init",
@@ -110,16 +119,22 @@ async function task(prompt) {
     });
     return;
   }
+  if (prompt === "expired-auth-fixture") {
+    send({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      errors: [],
+      result: "Subscription sign-in expired",
+    });
+    return;
+  }
   if (prompt === "cancel-fixture") {
     setInterval(() => {}, 1000);
     return;
   }
   if (prompt === "forbidden-call-fixture") {
-    await request({
-      subtype: "mcp_message",
-      server_name: "outside",
-      message: { method: "tools/call" },
-    });
+    send({ type: "control_request", request: { subtype: "unsupported" } });
     return;
   }
   if (prompt === "language-only-fixture") {
@@ -271,56 +286,9 @@ async function task(prompt) {
     },
   });
 }
-async function handle(frame) {
-  if (frame.type === "control_response") {
-    const p = pending.get(frame.response.request_id);
-    pending.delete(frame.response.request_id);
-    if (frame.response.subtype === "error")
-      p?.reject(new Error(frame.response.error));
-    else p?.resolve(frame.response.response);
-  } else if (frame.type === "control_request") {
-    let result;
-    if (frame.request.subtype === "initialize") {
-      assert.equal(
-        frame.request.hooks.PreToolUse[0].hookCallbackIds[0],
-        "aos_tool_guard",
-      );
-      result = {
-        account: { apiProvider: "firstParty", subscriptionType: "Claude Max" },
-        current_permission_mode: "bypassPermissions",
-        hooks_applied: true,
-        models: [{ resolvedModel: "claude-opus-5-5" }],
-      };
-    } else if (frame.request.subtype === "mcp_status") {
-      statusQueries++;
-      result = {
-        mcpServers: bridgeReady
-          ? [{ name: "aos", status: "connected", source: "sdk" }]
-          : [],
-      };
-    } else
-      throw new Error(`Unexpected fixture control: ${frame.request.subtype}`);
-    send({
-      type: "control_response",
-      response: {
-        subtype: "success",
-        request_id: frame.request_id,
-        response: result,
-      },
-    });
-    // The native CLI acknowledges initialize before connecting SDK servers.
-    // Delay the handshake until the first status query to exercise that race.
-    if (frame.request.subtype === "mcp_status" && statusQueries === 1) {
-      await mcp("initialize");
-      definitions = (await mcp("tools/list")).tools;
-      bridgeReady = true;
-    }
-  } else if (frame.type === "user") await task(frame.message.content);
+for await (const line of createInterface({ input: process.stdin })) {
+  const frame = JSON.parse(line);
+  assert.equal(frame.type, "user");
+  await task(frame.message.content);
 }
-createInterface({ input: process.stdin }).on("line", (line) => {
-  void handle(JSON.parse(line)).catch((error) => {
-    console.error(error);
-    process.exitCode = 1;
-    process.stdin.destroy();
-  });
-});
+child.stdin.end();

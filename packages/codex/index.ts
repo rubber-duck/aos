@@ -536,21 +536,30 @@ export default defineActor({
         "codex",
         ctx.options.fixture
           ? []
-          : configArgs(disabled, ctx.options.hookPath as string),
+          : configArgs(
+              disabled,
+              (ctx.options.hookPath ??
+                "/opt/aos/scripts/codex/deny-tools.mjs") as string,
+            ),
       );
       const channel = new JsonRpc(process);
       channel.pump();
-      const info = await channel.request("initialize", {
-        clientInfo: { name: "aos_actor", version: "0.2" },
-        capabilities: { experimentalApi: true },
-      });
-      if (
-        !ctx.options.fixture &&
-        !(info.userAgent as string).includes("/0.162.1 ")
-      )
-        throw new Error("Adapter requires verified Codex 0.162.1");
-      await process.write({ method: "initialized" });
-      return channel;
+      try {
+        const info = await channel.request("initialize", {
+          clientInfo: { name: "aos_actor", version: "0.2" },
+          capabilities: { experimentalApi: true },
+        });
+        if (
+          !ctx.options.fixture &&
+          !/\/(0\.162\.1|0\.172\.0) /.test(String(info.userAgent))
+        )
+          throw new Error("Adapter requires Codex 0.162.1 or 0.172.0");
+        await process.write({ method: "initialized" });
+        return channel;
+      } catch (error) {
+        await channel.close();
+        throw error;
+      }
     }
     const probe = await open([]);
     let servers: string[];
