@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-async fn auth(admin: &Context, op: &str, args: Value) -> Result<Value> {
+pub(super) async fn auth(admin: &Context, op: &str, args: Value) -> Result<Value> {
     Ok(admin
         .call(
             &admin.host.address("_auth"),
@@ -27,7 +27,7 @@ async fn auth(admin: &Context, op: &str, args: Value) -> Result<Value> {
         .message
         .payload)
 }
-async fn role(admin: &Context, name: &str, permissions: Value) -> Result<String> {
+pub(super) async fn role(admin: &Context, name: &str, permissions: Value) -> Result<String> {
     let role = auth(
         admin,
         "roles.publish",
@@ -43,7 +43,12 @@ async fn role(admin: &Context, name: &str, permissions: Value) -> Result<String>
     .await?;
     Ok(id)
 }
-async fn assign(admin: &Context, subject: &str, role: &str, scope: Scope) -> Result<String> {
+pub(super) async fn assign(
+    admin: &Context,
+    subject: &str,
+    role: &str,
+    scope: Scope,
+) -> Result<String> {
     let value = auth(
         admin,
         "roles.assign",
@@ -58,7 +63,7 @@ fn denied(result: Result<aos_core::Envelope>) -> Result<()> {
         other => Err(format!("expected permission denial, received {other:?}")),
     }
 }
-fn scope(resource: &Resource) -> Scope {
+pub(super) fn scope(resource: &Resource) -> Scope {
     Scope::Resource {
         id: resource.id.clone(),
         descendants: false,

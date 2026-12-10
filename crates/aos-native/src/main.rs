@@ -13,6 +13,7 @@ mod filesystem;
 mod js_host;
 mod js_scenario;
 mod js_vm;
+mod knowledge_graph;
 mod lsp_scenario;
 mod lsp_tools;
 mod lsp_view;
@@ -94,6 +95,14 @@ async fn run() -> Result<()> {
                 args.iter().any(|arg| arg == "--writable"),
                 &profiles,
                 &excluded,
+                args.iter()
+                    .position(|s| s == "--graph-config")
+                    .map(|i| {
+                        args.get(i + 1)
+                            .map(std::path::Path::new)
+                            .ok_or("missing graph config path")
+                    })
+                    .transpose()?,
                 args.iter().any(|arg| arg == "--shutdown-on-stdin"),
             )
             .await
@@ -246,6 +255,7 @@ async fn run() -> Result<()> {
         }
         _ => Err(concat!(
             "usage: aos-native source --root FOLDER [--host /HOST] [--routing] | ",
+            "js --mode serve --root FOLDER --state PRIVATE_DIR [--graph-config FILE] | ",
             "lsp-source --root PROJECTS [--server PROGRAM] | ",
             "codex-review --connect ENDPOINT --output FOLDER --harness SCRIPT | ",
             "client --connect ws://HOST:PORT --output FOLDER [--host /HOST] ",

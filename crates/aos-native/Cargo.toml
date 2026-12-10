@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+aos-graph = { path = "../aos-graph" }
 aos-core = { path = "../aos-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -21,7 +22,7 @@ sha2 = "0.10"
 tempfile = "3"
 url = "2"
 v8 = "=152.2.0"
-semver = "1"
+semver = { version = "1", features = ["serde"] }
 getrandom = "0.3"
 webrtc = { version = "=0.21.1", default-features = false, features = ["runtime-smol", "crypto-ring"] }
 rtc = { version = "=0.21.1", default-features = false, features = ["crypto-ring"] }

@@ -75,7 +75,9 @@ export async function pipe(call, name, operation, bytes) {
     return result;
   });
 }
-export async function readStream(call, name) {
+export async function readStream(call, name, maxBytes = 16 * 1024 * 1024) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
+    throw new Error("maxBytes must be a nonnegative safe integer");
   const resolved = await call(`/${name.split("/")[1]}/_streams`, "resolve", {
     name,
   });
@@ -86,21 +88,34 @@ export async function readStream(call, name) {
       ticket: resolved.ticket,
     });
     const chunks = [];
+    let expected;
     let size = 0;
     for (;;) {
       const data = await next();
       if (typeof data !== "string") {
         const chunk = new Uint8Array(data);
-        chunks.push(chunk);
         size += chunk.length;
-        if (size > 16 * 1024 * 1024)
-          throw new Error("Finite stream exceeds 16 MiB");
+        if (expected === undefined || size > expected)
+          throw new Error("Finite stream exceeded its declared length");
+        chunks.push(chunk);
         send({ next: true });
         continue;
       }
       const value = JSON.parse(data);
-      if (value.status === "opened") send({ next: true });
-      else if (value.status === "end") {
+      if (value.status === "opened") {
+        if (
+          expected !== undefined ||
+          !Number.isSafeInteger(value.size) ||
+          value.size < 0
+        )
+          throw new Error("Invalid finite stream size or duplicate open");
+        if (value.size > maxBytes)
+          throw new Error("Stream exceeds reader byte budget");
+        expected = value.size;
+        send({ next: true });
+      } else if (value.status === "end") {
+        if (expected !== size || value.bytes !== size)
+          throw new Error("Finite stream terminal byte count mismatch");
         const bytes = new Uint8Array(size);
         let offset = 0;
         for (const chunk of chunks) {

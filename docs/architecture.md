@@ -8,6 +8,8 @@ This document captures the current design direction. The current implementation 
 
 ## Current implementation direction
 
+The [knowledge graph actor](architecture/knowledge-graph.md) embeds Grafeo for scoped embedding search, traversal, watches and read-only snapshot replicas. The native host owns delivery and checks live export grants throughout a snapshot transfer.
+
 The accepted [IPP world integration](architecture/ipp-worlds.md) adds optional registry-pinned UI packages, retained world sessions, desktop-owned attachment and explicit reload. A browser AOS adapter runs the shared Rust router and authorization core in WASM and isolated JavaScript actors in workers, mounting a native host over the existing protocol. The integration guide distinguishes supported operations and trusted development links from broader federation and browser service parity.
 
 The accepted [native Claude actor](architecture/claude-actor.md) wraps the installed Claude Code CLI directly through process streams, with subscription authentication and only AOS tools. Claude bypasses its own approval prompts; AOS RBAC governs protected operations.

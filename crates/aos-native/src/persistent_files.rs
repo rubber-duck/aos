@@ -59,7 +59,10 @@ pub async fn record_as(
             .await?
             .message
             .payload;
-        let ticket = streams.take(reference["name"].as_str().ok_or("missing state stream")?)?;
+        let ticket = streams.take(
+            reference["name"].as_str().ok_or("missing state stream")?,
+            None,
+        )?;
         let (ticket, result) = smol::unblock(move || {
             use std::io::Read;
             let mut ticket = ticket;

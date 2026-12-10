@@ -31,6 +31,7 @@ struct Upload {
 }
 
 pub struct Ticket {
+    required_scopes: Option<Arc<[String]>>,
     pub producer: Arc<Context>,
     pub file: File,
     pub size: u64,
@@ -55,6 +56,7 @@ pub struct Streams {
 
 #[derive(Clone)]
 pub struct StreamAccess {
+    required_scopes: Option<Arc<[String]>>,
     pub subject: ActorRef,
     /// Finite downloads inherit the resolving reader's control-connection lifetime.
     pub consumer_link: Option<smol::channel::Sender<Envelope>>,
@@ -97,6 +99,23 @@ impl Streams {
         {
             return Err("PermissionDenied: stream caller is no longer present".into());
         }
+        if let Some(scopes) = &access.required_scopes {
+            if !self.context.host.owner_present(&access.target) {
+                return Err("PermissionDenied: snapshot source is no longer present".into());
+            }
+            let policy = self.context.host.authorization.policy.lock().unwrap();
+            for scope in scopes.iter() {
+                policy.check(&access.subject.id, "read", scope).require()?;
+                policy
+                    .check(&access.subject.id, "replicate", scope)
+                    .require()?;
+            }
+            drop(policy);
+            self.context
+                .host
+                .authorization
+                .require_host(&access.subject.id, "stream.transfer")?;
+        }
         if access.target == access.subject {
             return Ok(());
         }
@@ -116,7 +135,12 @@ impl Streams {
             .unwrap()
             .is_admin(&subject.id);
         let mut consumer_link = None;
+        let mut required_scopes = None;
         let claim = if let Some(ticket) = self.tickets.lock().unwrap().get(name) {
+            if ticket.required_scopes.is_some() && ticket.request.from != *subject {
+                return Err("PermissionDenied: snapshot belongs to another caller".into());
+            }
+            required_scopes = ticket.required_scopes.clone();
             if !admin && ticket.request.from != *subject && ticket.producer.actor != *subject {
                 return Err("PermissionDenied: stream belongs to another request".into());
             }
@@ -141,6 +165,7 @@ impl Streams {
             return Err("unknown, expired or consumed stream".into());
         };
         let access = StreamAccess {
+            required_scopes,
             subject: subject.clone(),
             consumer_link,
             target: claim.0,
@@ -267,6 +292,26 @@ impl Streams {
             cause,
             entry,
             producer,
+            None,
+        )
+    }
+
+    /// Publish a spooled export bound to the requester and every represented scope.
+    pub fn register_snapshot(
+        &self,
+        file: std::fs::File,
+        cause: &Envelope,
+        producer: Arc<Context>,
+        resources: Vec<String>,
+    ) -> Result<StreamRef> {
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        self.register_for(
+            File::from_std(file),
+            size,
+            cause,
+            "graph snapshot",
+            producer,
+            Some(resources.into()),
         )
     }
     fn prune(tickets: &mut BTreeMap<String, Ticket>) {
@@ -280,20 +325,33 @@ impl Streams {
         request: &Envelope,
         entry: &str,
         producer: Arc<Context>,
+        required_scopes: Option<Arc<[String]>>,
     ) -> Result<StreamRef> {
         let mut tickets = self.tickets.lock().unwrap();
         Self::prune(&mut tickets);
         if tickets.len() >= TICKET_LIMIT {
             return Err("stream registry full".into());
         }
-        let name = format!(
-            "{}/{}",
-            self.context.actor.address,
-            self.next.fetch_add(1, Ordering::Relaxed)
-        );
+        let public = required_scopes.is_none();
+        let name = if public {
+            format!(
+                "{}/{}",
+                self.context.actor.address,
+                self.next.fetch_add(1, Ordering::Relaxed)
+            )
+        } else {
+            let mut nonce = [0; 16];
+            getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+            format!(
+                "{}/graph-{:032x}",
+                self.context.actor.address,
+                u128::from_le_bytes(nonce)
+            )
+        };
         tickets.insert(
             name.clone(),
             Ticket {
+                required_scopes,
                 producer,
                 file,
                 size,
@@ -302,7 +360,9 @@ impl Streams {
                 created: Instant::now(),
             },
         );
-        self.update_state(tickets.len(), request);
+        if public {
+            self.update_state(Self::public_count(&tickets), request);
+        }
         Ok(StreamRef { name })
     }
     /// Remove unconsumed streams retained for a closing producer. A transfer
@@ -311,24 +371,48 @@ impl Streams {
         let count = {
             let mut tickets = self.tickets.lock().unwrap();
             tickets.retain(|_, ticket| &ticket.producer.actor != producer);
-            tickets.len()
+            Self::public_count(&tickets)
         };
         self.update_state(count, cause);
     }
-    pub fn take(&self, name: &str) -> Result<Ticket> {
+    pub fn take(&self, name: &str, access: Option<&StreamAccess>) -> Result<Ticket> {
         let mut tickets = self.tickets.lock().unwrap();
         Self::prune(&mut tickets);
+        if let Some(ticket) = tickets.get(name)
+            && ticket.required_scopes.is_some()
+        {
+            let access = access
+                .filter(|a| {
+                    a.name == name
+                        && a.subject == ticket.request.from
+                        && a.target == ticket.producer.actor
+                        && a.required_scopes == ticket.required_scopes
+                })
+                .ok_or("PermissionDenied: snapshot transfer requires its recipient ticket")?;
+            self.authorize_access(access)?;
+        }
         let ticket = tickets
             .remove(name)
             .ok_or("unknown, expired or consumed stream")?;
-        self.update_state(tickets.len(), &ticket.request);
+        if ticket.required_scopes.is_none() {
+            self.update_state(Self::public_count(&tickets), &ticket.request);
+        }
         Ok(ticket)
+    }
+    fn public_count(tickets: &BTreeMap<String, Ticket>) -> usize {
+        tickets
+            .values()
+            .filter(|ticket| ticket.required_scopes.is_none())
+            .count()
     }
     fn update_state(&self, pending: usize, cause: &Envelope) {
         self.context
             .change_state(json!({"pending":pending,"limit":TICKET_LIMIT}), cause);
     }
     pub fn activity(&self, phase: &str, detail: &str, ticket: &Ticket) {
+        if ticket.required_scopes.is_some() {
+            return;
+        }
         activity(
             &ticket.producer,
             phase,
@@ -338,6 +422,9 @@ impl Streams {
         );
     }
     pub fn terminal(&self, ticket: &Ticket, success: bool, detail: &str) {
+        if ticket.required_scopes.is_some() {
+            return;
+        }
         ticket.producer.mutate_state(&ticket.request, |state| {
             let key = if success {
                 "sourcesFinished"
@@ -968,6 +1055,7 @@ fn run_mount(
                         &message,
                         entry.as_deref().unwrap(),
                         filesystem.clone(),
+                        None,
                     ) {
                         Ok(reference) => {
                             filesystem.mutate_state(&message, |s| {
@@ -1160,7 +1248,7 @@ mod stream_producer_tests {
         let reference = streams
             .register_bytes_for(b"output".to_vec(), &cause, "stdout", producer.clone())
             .unwrap();
-        let ticket = streams.take(&reference.name).unwrap();
+        let ticket = streams.take(&reference.name, None).unwrap();
         assert_eq!(ticket.producer.actor, producer.actor);
         assert_eq!(ticket.size, 6);
         streams.terminal(&ticket, true, "delivered");

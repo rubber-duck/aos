@@ -10,7 +10,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub async fn setup(
+#[allow(clippy::too_many_arguments)]
+async fn setup(
     repository: &Path,
     state: &Path,
     root: &Path,
@@ -18,16 +19,26 @@ pub async fn setup(
     writable: bool,
     extra_profiles: &[(String, String)],
     excluded_packages: &[String],
+    graph_config: Option<&Path>,
 ) -> Result<(Arc<JavaScript>, String, smol::Task<Result<()>>)> {
     let normalized_repository = repository.canonicalize().map_err(|e| e.to_string())?;
     let repository = normalized_repository.as_path();
-    let host = Host::new_trusted("/js");
+    let host = if graph_config.is_some() {
+        Host::new("/js")
+    } else {
+        Host::new_trusted("/js")
+    };
     registry::start(&host)?;
     let listener = smol::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| e.to_string())?;
     let endpoint = format!("ws://{}", listener.local_addr().map_err(|e| e.to_string())?);
     let streams = filesystem::start(&host, root, endpoint.clone(), writable)?;
+    let graph = graph_config
+        .map(|config| {
+            crate::knowledge_graph::start_configured(&host, streams.clone(), state, root, config)
+        })
+        .transpose()?;
     let mut profiles = BTreeMap::from([(
         "rust-analyzer".into(),
         Profile {
@@ -162,6 +173,20 @@ pub async fn setup(
         audio,
     )?;
     service.start_registry()?;
+    if let Some((graph, Some(package))) = graph {
+        // Local operator-selected package provisions roles using the existing
+        // AoS administration API. Connected peers start without bootstrap grants.
+        let build = service
+            .resolve(package.name, package.version.to_string(), ".".into())
+            .await?;
+        service
+            .spawn(
+                host.address("graph-setup"),
+                build,
+                json!({"graph":graph.actor.address}),
+            )
+            .await?;
+    }
     let task = smol::spawn(transport::serve(host, listener, streams));
     Ok((service, endpoint, task))
 }
@@ -176,6 +201,7 @@ pub async fn run(
     writable: bool,
     extra_profiles: &[(String, String)],
     excluded_packages: &[String],
+    graph_config: Option<&Path>,
     shutdown_on_stdin: bool,
 ) -> Result<()> {
     let (service, endpoint, server) = setup(
@@ -189,6 +215,7 @@ pub async fn run(
         writable,
         extra_profiles,
         excluded_packages,
+        graph_config,
     )
     .await?;
     println!("{}", json!({"event":"ready","endpoint":endpoint}));

@@ -207,3 +207,51 @@ test("browser worker executes the shared SDK, restores durable state and compile
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("browser finite reader verifies both length and explicit end before returning bytes", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const module = (await readFile("runtime/browser/streams.mjs")).toString(
+      "base64",
+    );
+    for (const [terminal, expected, maxBytes] of [
+      [{ status: "end", bytes: 2 }, "ok"],
+      [{ status: "end", bytes: 2 }, "reader byte budget", 1],
+      [{ status: "end", bytes: 1 }, "byte count mismatch"],
+      [{ status: "failed", message: "PermissionDenied" }, "PermissionDenied"],
+    ]) {
+      const endpoint = "ws://127.0.0.1/finite";
+      await page.routeWebSocket(endpoint, (socket) => {
+        let phase = 0;
+        socket.onMessage(() => {
+          if (phase++ === 0)
+            socket.send(JSON.stringify({ status: "opened", size: 2 }));
+          else if (phase === 2) socket.send(Buffer.from([1, 2]));
+          else socket.send(JSON.stringify(terminal));
+        });
+      });
+      const actual = await page.evaluate(
+        async ({ module, endpoint, maxBytes }) => {
+          const { readStream } = await import(
+            "data:text/javascript;base64," + module
+          );
+          try {
+            const data = await readStream(
+              async () => ({ endpoint, ticket: "reader" }),
+              "/test/_streams/finite",
+              maxBytes,
+            );
+            return data.length === 2 ? "ok" : "wrong length";
+          } catch (err) {
+            return String(err);
+          }
+        },
+        { module, endpoint, maxBytes },
+      );
+      assert.ok(actual.includes(expected), actual);
+    }
+  } finally {
+    await browser.close();
+  }
+});

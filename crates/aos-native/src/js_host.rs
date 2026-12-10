@@ -588,7 +588,12 @@ impl JavaScript {
                 let endpoint = resolved.message.payload["endpoint"]
                     .as_str()
                     .ok_or("missing stream endpoint")?;
-                let bytes = transport::read_stream(
+                let max_bytes = match args.get("maxBytes") {
+                    Some(v) => v.as_u64().ok_or("maxBytes must be a nonnegative integer")?,
+                    None => 2 * 1024 * 1024,
+                };
+                let mut bytes = Vec::new();
+                transport::read_stream_into(
                     endpoint,
                     &self.host.native_resource_name(name)?,
                     transport::ReadOptions {
@@ -597,12 +602,11 @@ impl JavaScript {
                             .map(String::from),
                         ..Default::default()
                     },
+                    &mut bytes,
+                    Some(max_bytes),
                     |_| {},
                 )
                 .await?;
-                if bytes.len() > 2 * 1024 * 1024 {
-                    return Err("text stream exceeds 2 MiB".into());
-                }
                 let count = bytes.len();
                 if op == "read-binary" {
                     return Ok(json!({"bytes":bytes}));

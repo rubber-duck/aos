@@ -582,12 +582,18 @@ export class Context<S extends ObjectValue = ObjectValue> {
   async closeStream(name: string): Promise<void> {
     await this.op("pipe", { name, operation: "close" });
   }
-  async readText(name: string): Promise<ObjectValue> {
-    return (await this.op("read-text", { name })) as ObjectValue;
+  async readText(
+    name: string,
+    options: { maxBytes?: number } = {},
+  ): Promise<ObjectValue> {
+    return (await this.op("read-text", { name, ...options })) as ObjectValue;
   }
   /** Consume a finite binary stream. Process pipes use readBytes instead. */
-  async readBinary(name: string): Promise<ObjectValue> {
-    return (await this.op("read-binary", { name })) as ObjectValue;
+  async readBinary(
+    name: string,
+    options: { maxBytes?: number } = {},
+  ): Promise<ObjectValue> {
+    return (await this.op("read-binary", { name, ...options })) as ObjectValue;
   }
   async consumeUpload(name: string): Promise<ObjectValue> {
     return (await this.op("consume-text", { name })) as ObjectValue;

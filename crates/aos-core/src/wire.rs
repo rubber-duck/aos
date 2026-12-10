@@ -24,6 +24,18 @@ pub fn encode(mut envelope: Envelope, peer: &Peer, local: &str) -> Result<Envelo
     let sender = suffix(&envelope.from.address);
     let destination = suffix(&envelope.to);
     match envelope.message.kind.as_str() {
+        "graph.snapshot.ready" if sender.starts_with("/graphs/") => {
+            address(
+                field(field(&mut envelope.message.payload, "stream")?, "name")?,
+                peer,
+                local,
+            )?;
+        }
+        "graph.search" if destination.starts_with("/graphs/") => {
+            if let Some(stream) = envelope.message.payload.pointer_mut("/query/stream") {
+                address(field(stream, "name")?, peer, local)?;
+            }
+        }
         "socket.opened" if sender == "/os/websocket" => {
             address(
                 field(&mut envelope.message.payload, "address")?,

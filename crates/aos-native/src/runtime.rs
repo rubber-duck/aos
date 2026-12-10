@@ -311,6 +311,19 @@ impl Host {
         peer: Option<&str>,
         token: Option<&str>,
     ) -> Result<()> {
+        self.route_selected(envelope, peer, token, None)
+    }
+    /// Enqueue to this local actor incarnation even when its address is reused.
+    pub fn route_to_instance(&self, envelope: Envelope, recipient: &ActorRef) -> Result<()> {
+        self.route_selected(envelope, None, None, Some(recipient))
+    }
+    fn route_selected(
+        &self,
+        envelope: Envelope,
+        peer: Option<&str>,
+        token: Option<&str>,
+        recipient: Option<&ActorRef>,
+    ) -> Result<()> {
         if serde_json::to_vec(&envelope)
             .map_err(|e| e.to_string())?
             .len()
@@ -328,6 +341,11 @@ impl Host {
                 return Err("unknown sender or invalid message identity".into());
             }
             let selected = router.select(&envelope.to)?;
+            if let Some(recipient) = recipient
+                && !matches!(&selected, Selection::Local(targets) if targets.as_slice() == std::slice::from_ref(recipient))
+            {
+                return Err("watch recipient is no longer registered".into());
+            }
             if peer.is_some() && matches!(selected, Selection::Remote(_)) {
                 return Err("cross-host relaying is outside this topology".into());
             }

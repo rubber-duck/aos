@@ -760,7 +760,13 @@ export class BrowserHost {
         ? "actor.spawn"
         : op === "restart"
           ? "actor.restart"
-          : ["pipe", "read-text", "publish-text", "upload-text"].includes(op)
+          : [
+                "pipe",
+                "read-text",
+                "read-binary",
+                "publish-text",
+                "upload-text",
+              ].includes(op)
             ? "stream.transfer"
             : null;
     if (action)
@@ -854,8 +860,10 @@ export class BrowserHost {
         return null;
       case "pipe":
         return pipe(call, args.name, args.operation, args.bytes);
-      case "read-text": {
-        const bytes = await readStream(call, args.name);
+      case "read-text":
+      case "read-binary": {
+        const bytes = await readStream(call, args.name, args.maxBytes);
+        if (op === "read-binary") return { bytes: Array.from(bytes) };
         return { text: new TextDecoder().decode(bytes), bytes: bytes.length };
       }
       case "publish-text":

@@ -1,0 +1,1279 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#15372f" />
+    <title>Knowledge graph actor · AoS Architecture</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --paper: #f7f7f1;
+        --ink: #192e27;
+        --muted: #54645b;
+        --line: #cbd2c6;
+        --green: #206348;
+        --forest: #15372f;
+        --amber: #f8cc8e;
+        --sans: "DM Sans", "Adwaita Sans", system-ui, sans-serif;
+        --serif: "Instrument Serif", Georgia, "Liberation Serif", serif;
+        --mono: "IBM Plex Mono", "Adwaita Mono", ui-monospace, monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-behavior: smooth;
+        scroll-padding-top: 1rem;
+      }
+      body {
+        margin: 0;
+        background: var(--paper);
+        color: var(--ink);
+        font: 16px/1.55 var(--sans);
+      }
+      h1,
+      h2,
+      h3,
+      p,
+      figure,
+      dl,
+      dd {
+        margin: 0;
+      }
+      a {
+        color: var(--green);
+        text-decoration-thickness: 1px;
+        text-underline-offset: 0.2em;
+      }
+      :focus-visible {
+        outline: 3px solid #a6581c;
+        outline-offset: 4px;
+      }
+      .skip {
+        position: absolute;
+        left: 1rem;
+        top: -5rem;
+        z-index: 5;
+        padding: 0.65rem;
+        background: white;
+      }
+      .skip:focus {
+        top: 0.5rem;
+      }
+      .shell {
+        width: min(1192px, calc(100% - 96px));
+        margin-inline: auto;
+      }
+      header {
+        border-bottom: 1px solid var(--line);
+      }
+      .mast {
+        min-height: 68px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+      .brand,
+      .nav,
+      .legend,
+      .meta-row,
+      .choices,
+      .permissions,
+      .refs {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .brand {
+        gap: 0.8rem;
+      }
+      .brand b {
+        font-size: 1.55rem;
+        line-height: 1;
+        letter-spacing: -0.065em;
+      }
+      .brand span {
+        border-left: 1px solid #aab6ac;
+        padding-left: 0.8rem;
+        color: var(--muted);
+        font-size: 0.88rem;
+      }
+      .nav {
+        gap: 1.6rem;
+      }
+      .nav a {
+        color: var(--ink);
+        text-decoration: none;
+        font-size: 0.84rem;
+      }
+      .nav a:hover,
+      .refs a:hover {
+        text-decoration: underline;
+      }
+      .intro {
+        padding: clamp(38px, 5.1vw, 74px) 0 32px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 2rem;
+        align-items: end;
+      }
+      h1,
+      h2 {
+        font-family: var(--serif);
+        font-weight: 400;
+        letter-spacing: -0.05em;
+        line-height: 1.04;
+        text-wrap: balance;
+      }
+      h1 {
+        font-size: clamp(3.5rem, 6.6vw, 6.4rem);
+      }
+      .intro p {
+        max-width: 67ch;
+        margin-top: 0.8rem;
+        color: var(--muted);
+        font-size: 1.05rem;
+      }
+      .meta {
+        font-size: 0.8rem;
+        min-width: 190px;
+        padding: 0.45rem 0 0.3rem 1.1rem;
+        border-left: 2px solid #a1b793;
+      }
+      .meta-row {
+        gap: 0.65rem;
+        justify-content: space-between;
+        align-items: baseline;
+      }
+      .meta dt {
+        color: var(--muted);
+      }
+      .meta dd {
+        font-weight: 650;
+      }
+      .meta-row + .meta-row {
+        margin-top: 0.35rem;
+      }
+      .map {
+        color: #f4f6e9;
+        border-radius: 16px;
+        overflow: hidden;
+        background-color: var(--forest);
+        background-image:
+          radial-gradient(ellipse at 84% 10%, #29514066, transparent 65%),
+          radial-gradient(#bdd6b41c 0.8px, transparent 0.8px);
+        background-size:
+          auto,
+          15px 15px;
+        padding: clamp(20px, 3.3vw, 44px);
+      }
+      .map-head,
+      .section-head {
+        display: flex;
+        justify-content: space-between;
+        gap: 1rem;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .map h2 {
+        font-size: clamp(1.8rem, 3vw, 2.6rem);
+      }
+      .legend {
+        gap: 1.1rem;
+        color: #d7e3d6;
+        font: 0.71rem var(--mono);
+      }
+      .legend span {
+        display: inline-flex;
+        gap: 0.45rem;
+        align-items: center;
+      }
+      .legend i {
+        width: 22px;
+        border-top: 2px solid #aed196;
+      }
+      .legend .bytes-key {
+        border-top: 2px dashed var(--amber);
+      }
+      .diagram {
+        margin: 28px 0 24px;
+        display: grid;
+        align-items: center;
+        row-gap: 14px;
+        grid-template-columns:
+          1fr minmax(36px, 0.32fr) 1.13fr minmax(36px, 0.32fr)
+          1.5fr;
+        grid-template-areas: "caller send host call graph" ". . replica bytes graph";
+      }
+      .part {
+        min-width: 0;
+        padding: 14px 17px;
+        border: 1px solid #739280;
+        border-radius: 9px;
+        background: #214539;
+      }
+      .part h3 {
+        font-size: 1.08rem;
+        font-weight: 650;
+        letter-spacing: -0.025em;
+      }
+      .part p {
+        color: #d6e2d6;
+        line-height: 1.4;
+        font-size: 0.83rem;
+        margin-top: 0.25rem;
+      }
+      .caller {
+        grid-area: caller;
+      }
+      .host {
+        grid-area: host;
+      }
+      .replica {
+        grid-area: replica;
+        background: #243d32;
+        border-color: #ad916a;
+      }
+      .replica p {
+        color: #e6deca;
+      }
+      .graph-box {
+        grid-area: graph;
+        background: #e6efcd;
+        color: #1a3829;
+        border-color: #ddecbd;
+        padding: 17px 19px;
+      }
+      .graph-box h3 {
+        font: 400 1.85rem/1.1 var(--serif);
+        letter-spacing: -0.03em;
+      }
+      .graph-box code {
+        display: block;
+        color: #526848;
+        font-size: 0.73rem;
+        margin: 0.22rem 0 0.7rem;
+      }
+      .graph-box ul {
+        padding: 0.55rem 0 0;
+        margin: 0;
+        border-top: 1px solid #b5c6a5;
+        list-style: none;
+        font-size: 0.84rem;
+      }
+      .graph-box li {
+        display: flex;
+        gap: 0.55rem;
+        align-items: baseline;
+        margin: 0.2rem 0;
+      }
+      .graph-box li::before {
+        content: "";
+        flex: none;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: #447046;
+        align-self: center;
+      }
+      .graph-box strong {
+        font-weight: 700;
+      }
+      code {
+        font-family: var(--mono);
+      }
+      .actor-address {
+        display: block;
+        font: 0.77rem/1.7 var(--mono);
+        color: #e1eacf;
+      }
+      .caller h3 {
+        margin-bottom: 0.4rem;
+      }
+      .wire {
+        display: block;
+        border-top: 2px solid #aed196;
+        position: relative;
+      }
+      .wire::after {
+        content: "";
+        width: 7px;
+        height: 7px;
+        position: absolute;
+        top: -5px;
+        right: 2px;
+        border-right: 2px solid #aed196;
+        border-top: 2px solid #aed196;
+        transform: rotate(45deg);
+      }
+      .send {
+        grid-area: send;
+      }
+      .call {
+        grid-area: call;
+      }
+      .bytes {
+        grid-area: bytes;
+        border-top: 2px dashed var(--amber);
+      }
+      .bytes::after {
+        left: 2px;
+        right: auto;
+        border-color: var(--amber);
+        transform: rotate(225deg);
+      }
+      figcaption {
+        font-size: 0.85rem;
+        line-height: 1.5;
+        color: #d7e3d6;
+        padding-top: 14px;
+        border-top: 1px solid #537360;
+      }
+      .main-section {
+        padding-top: clamp(44px, 5vw, 66px);
+      }
+      .section-head {
+        align-items: end;
+        margin-bottom: 22px;
+      }
+      .section-head h2,
+      .fit h2 {
+        font-size: clamp(2.3rem, 4.3vw, 3.7rem);
+      }
+      .lede {
+        margin-top: 0.55rem;
+        max-width: 78ch;
+        color: var(--muted);
+      }
+      .explorer {
+        background: #fdfdf8;
+        border: 1px solid #c0cbbf;
+        border-radius: 13px;
+        overflow: clip;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.1rem 2rem;
+        align-items: end;
+        justify-content: space-between;
+        padding: 18px 24px;
+        border-bottom: 1px solid var(--line);
+      }
+      fieldset {
+        min-inline-size: 0;
+        border: 0;
+        margin: 0;
+        padding: 0;
+      }
+      legend {
+        padding: 0;
+        display: block;
+        font-size: 0.7rem;
+        font-weight: 720;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.09em;
+        margin-bottom: 6px;
+      }
+      .choices {
+        background: #edf0e8;
+        padding: 3px;
+        gap: 2px;
+        border: 1px solid #dce2d6;
+        border-radius: 7px;
+      }
+      .choices label {
+        position: relative;
+        cursor: pointer;
+      }
+      .choices input {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+      }
+      .choices label span {
+        display: block;
+        padding: 6px 13px;
+        color: #47594d;
+        border-radius: 4px;
+        font-size: 0.86rem;
+        font-weight: 600;
+      }
+      .choices input:checked + span {
+        color: #fff;
+        background: var(--forest);
+      }
+      .choices input:focus-visible + span {
+        outline: 3px solid #b5642b;
+        outline-offset: 2px;
+      }
+      .permissions {
+        gap: 0.45rem 0.8rem;
+        padding: 10px 24px;
+        background: #f3f5ed;
+        border-bottom: 1px solid #dde3d6;
+        font-size: 0.82rem;
+        color: #435547;
+      }
+      .permissions code {
+        font-size: 0.76rem;
+        color: var(--green);
+        font-weight: 650;
+      }
+      .explore-body {
+        display: grid;
+        grid-template-columns: 1.08fr 1fr;
+      }
+      .view,
+      .readout {
+        min-width: 0;
+        padding: clamp(19px, 2.4vw, 34px);
+      }
+      .view {
+        border-right: 1px solid var(--line);
+        background: radial-gradient(#9aafa04d 0.8px, transparent 0.8px);
+        background-size: 12px 12px;
+      }
+      .view h3,
+      .readout h3,
+      .note h3,
+      .fit-item h3 {
+        font-size: 1.03rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .tree {
+        display: grid;
+        grid-template-columns: minmax(80px, 0.74fr) 1.6fr;
+        align-items: center;
+        margin: 18px 0;
+        min-height: 130px;
+      }
+      .tree-root,
+      .fact {
+        border: 1px solid #9fb99b;
+        border-radius: 7px;
+        background: #f1f5e8;
+        padding: 9px 13px;
+        line-height: 1.32;
+      }
+      .tree-root {
+        justify-self: stretch;
+        background: #e4efcc;
+      }
+      .tree-root strong {
+        font: 400 1.65rem/1 var(--serif);
+      }
+      .tree-root small,
+      .fact small {
+        display: block;
+        font: 0.68rem/1.5 var(--mono);
+        color: #526647;
+        margin-top: 0.2rem;
+      }
+      .tree ol {
+        list-style: none;
+        padding: 0 0 0 22px;
+        margin: 0;
+        position: relative;
+      }
+      .tree ol::before {
+        content: "";
+        position: absolute;
+        width: 22px;
+        top: 50%;
+        left: 0;
+        border-top: 1px solid #819e80;
+      }
+      .tree li {
+        padding: 4px 0 4px 19px;
+        position: relative;
+      }
+      .tree li::before,
+      .tree li::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        width: 19px;
+        height: 50%;
+      }
+      .tree li::before {
+        top: 0;
+        border-left: 1px solid #819e80;
+        border-bottom: 1px solid #819e80;
+      }
+      .tree li::after {
+        bottom: 0;
+        border-left: 1px solid #819e80;
+      }
+      .tree li:first-child::before {
+        border-left: 0;
+      }
+      .tree li:last-child::after {
+        border-left: 0;
+      }
+      .fact {
+        position: relative;
+        background: #fefff8;
+        font-size: 0.88rem;
+        font-weight: 650;
+      }
+      .graph-note {
+        font-size: 0.79rem;
+        color: var(--muted);
+      }
+      .readout p {
+        font-size: 0.94rem;
+        margin-top: 0.35rem;
+        color: #415448;
+      }
+      .readout pre {
+        margin: 1rem 0 0.55rem;
+        padding: 12px 14px;
+        border: 1px solid #dbe2d5;
+        border-radius: 6px;
+        color: #2c533e;
+        background: #f0f3eb;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font: 0.76rem/1.55 var(--mono);
+      }
+      .readout .result {
+        font-size: 0.84rem;
+        color: #2d4334;
+      }
+      #watch-controls {
+        display: flex;
+        gap: 0.65rem 1.15rem;
+        padding: 12px 24px;
+        align-items: center;
+        flex-wrap: wrap;
+        border-bottom: 1px solid var(--line);
+      }
+      #watch-controls label {
+        font-size: 0.82rem;
+        color: var(--muted);
+      }
+      select {
+        font: inherit;
+        margin-left: 0.35rem;
+        background: #fff;
+        color: var(--ink);
+        border: 1px solid #a6b3a5;
+        padding: 4px 7px;
+        border-radius: 4px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      .notes {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        border-block: 1px solid var(--line);
+      }
+      .note {
+        padding: 20px 24px 22px 0;
+      }
+      .note + .note {
+        padding-left: 24px;
+        border-left: 1px solid var(--line);
+      }
+      .note code {
+        display: inline-block;
+        color: var(--green);
+        font-size: 0.75rem;
+        margin-bottom: 0.5rem;
+      }
+      .note p,
+      .fit-item p {
+        font-size: 0.92rem;
+        color: var(--muted);
+        margin-top: 0.45rem;
+      }
+      .fit {
+        display: grid;
+        grid-template-columns: 0.95fr 1.4fr;
+        gap: clamp(30px, 6vw, 80px);
+        padding: 38px;
+        background: #e9efdf;
+        border-radius: 13px;
+        border: 1px solid #c6d4bc;
+      }
+      .fit h2 {
+        font-size: clamp(2.1rem, 3.7vw, 3.2rem);
+      }
+      .fit-intro {
+        margin-top: 1rem;
+        color: #354c37;
+      }
+      .fit-item + .fit-item {
+        border-top: 1px solid #c4d0b9;
+        padding-top: 0.85rem;
+        margin-top: 0.85rem;
+      }
+      .refs {
+        justify-content: space-between;
+        gap: 0.8rem 1.4rem;
+        margin: 24px 0 42px;
+        color: var(--muted);
+        font-size: 0.8rem;
+      }
+      .refs div {
+        display: flex;
+        gap: 1rem;
+        flex-wrap: wrap;
+      }
+      @media (max-width: 900px) {
+        .shell {
+          width: calc(100% - 48px);
+        }
+        .intro {
+          grid-template-columns: 1fr;
+          gap: 14px;
+        }
+        .meta {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 0.25rem 1.2rem;
+          min-width: 0;
+          border: 0;
+          padding: 0;
+        }
+        .meta-row + .meta-row {
+          margin: 0;
+        }
+        .map {
+          padding: 24px;
+        }
+        .diagram {
+          grid-template-columns: 1fr 25px 1.08fr 25px 1.35fr;
+        }
+        .part {
+          padding: 12px;
+        }
+        .fit {
+          padding: 25px;
+          gap: 24px;
+        }
+      }
+      @media (max-width: 680px) {
+        .shell {
+          width: calc(100% - 32px);
+        }
+        .mast {
+          min-height: 56px;
+        }
+        .brand {
+          gap: 0.5rem;
+        }
+        .brand span {
+          display: none;
+        }
+        .nav {
+          gap: 0.85rem;
+        }
+        .nav a {
+          font-size: 0.78rem;
+        }
+        h1 {
+          font-size: clamp(3rem, 11vw, 4.8rem);
+        }
+        .intro {
+          padding: 32px 0 22px;
+        }
+        .map {
+          padding: 20px 17px;
+        }
+        .map-head {
+          align-items: start;
+        }
+        .legend {
+          gap: 0.45rem 0.8rem;
+          font-size: 0.64rem;
+        }
+        .diagram {
+          grid-template-columns: 1fr;
+          grid-template-areas: "caller" "send" "host" "call" "graph" "bytes" "replica";
+          gap: 0;
+          margin: 18px 0;
+        }
+        .wire {
+          justify-self: center;
+          width: 0;
+          height: 22px;
+          border: 0;
+          border-left: 2px solid #aed196;
+        }
+        .wire::after,
+        .bytes::after {
+          width: 6px;
+          height: 6px;
+          top: auto;
+          bottom: 3px;
+          left: -5px;
+          right: auto;
+          transform: rotate(135deg);
+        }
+        .bytes {
+          border-left: 2px dashed var(--amber);
+        }
+        .caller .actor-address {
+          display: inline;
+          margin-right: 0.65rem;
+        }
+        .part {
+          padding: 10px 14px;
+        }
+        .controls {
+          padding: 14px;
+          gap: 12px;
+        }
+        .choices label span {
+          padding: 6px 9px;
+        }
+        .permissions,
+        #watch-controls {
+          padding: 10px 14px;
+        }
+        .explore-body,
+        .notes,
+        .fit {
+          grid-template-columns: 1fr;
+        }
+        .view {
+          border: 0;
+          border-bottom: 1px solid var(--line);
+        }
+        .tree {
+          min-height: 90px;
+        }
+        .note,
+        .note + .note {
+          border-left: 0;
+          padding: 15px 0;
+        }
+        .note + .note {
+          border-top: 1px solid var(--line);
+        }
+        .fit {
+          padding: 20px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+      }
+      @media print {
+        body {
+          background: white;
+          font-size: 11pt;
+        }
+        .shell {
+          width: 100%;
+        }
+        .nav,
+        .skip {
+          display: none;
+        }
+        .map,
+        .explorer,
+        .fit,
+        .notes {
+          break-inside: avoid;
+          print-color-adjust: exact;
+        }
+        .main-section {
+          padding-top: 20px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to document</a>
+    <header>
+      <div class="shell mast">
+        <div class="brand"><b>AoS</b><span>Architecture</span></div>
+        <nav class="nav" aria-label="Document sections">
+          <a href="#system">System map</a><a href="#views">Caller views</a
+          ><a href="#fit">Suitability</a>
+        </nav>
+      </div>
+    </header>
+    <main class="shell" id="main">
+      <div class="intro">
+        <div>
+          <h1>Knowledge graph actor</h1>
+          <p>
+            One actor owns a graph. Other actors can search its assertions,
+            follow relationships and keep a local copy of the facts they may
+            replicate.
+          </p>
+        </div>
+        <dl class="meta">
+          <div class="meta-row">
+            <dt>Selected store</dt>
+            <dd>Grafeo</dd>
+          </div>
+          <div class="meta-row">
+            <dt>Actor protocol</dt>
+            <dd>Implemented</dd>
+          </div>
+        </dl>
+      </div>
+      <figure id="system" class="map" aria-labelledby="map-title">
+        <div class="map-head">
+          <h2 id="map-title">System map</h2>
+          <div class="legend" aria-label="Connection types">
+            <span><i></i>JSON message</span
+            ><span><i class="bytes-key"></i>Finite stream</span>
+          </div>
+        </div>
+        <div class="diagram">
+          <div class="part caller">
+            <h3>Caller actors</h3>
+            <span class="actor-address">/lab/support</span
+            ><span class="actor-address">/lab/release</span>
+          </div>
+          <i class="wire send" aria-hidden="true"></i>
+          <div class="part host">
+            <h3>AoS host</h3>
+            <p>
+              The router authenticates the sender and checks the message against
+              AoS policy.
+            </p>
+          </div>
+          <i class="wire call" aria-hidden="true"></i>
+          <div class="part graph-box">
+            <h3>Graph actor</h3>
+            <code>/lab/graphs/atlas</code>
+            <ul>
+              <li>Check scopes on assertions and endpoints</li>
+              <li>
+                <span
+                  ><strong>Grafeo</strong> · entities, edges, vector index</span
+                >
+              </li>
+              <li>Register watches and filter notifications</li>
+              <li>Build a caller-specific snapshot</li>
+            </ul>
+          </div>
+          <i class="wire bytes" aria-hidden="true"></i>
+          <div class="part replica">
+            <h3>Read-only replica</h3>
+            <p>
+              The receiver installs a complete snapshot and rebuilds its local
+              indexes.
+            </p>
+          </div>
+        </div>
+        <figcaption>
+          AoS owns role assignments. The graph actor enforces them on records. A
+          snapshot reply names a stream whose bytes can be opened by the
+          authorized recipient.
+        </figcaption>
+      </figure>
+
+      <section class="main-section" id="views" aria-labelledby="views-title">
+        <div class="section-head">
+          <div>
+            <h2 id="views-title">One graph, two callers</h2>
+            <p class="lede">
+              Atlas requires an operator guide, a soak test and a vendor waiver.
+              Switch callers and operations to inspect the visible facts on
+              these three assertions.
+            </p>
+          </div>
+        </div>
+        <div class="explorer">
+          <div class="controls">
+            <fieldset>
+              <legend>Caller</legend>
+              <div class="choices">
+                <label
+                  ><input
+                    type="radio"
+                    name="caller"
+                    value="release"
+                    checked
+                  /><span>Release</span></label
+                >
+                <label
+                  ><input type="radio" name="caller" value="support" /><span
+                    >Support</span
+                  ></label
+                >
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>Operation</legend>
+              <div class="choices">
+                <label
+                  ><input
+                    type="radio"
+                    name="operation"
+                    value="search"
+                    checked
+                  /><span>Search</span></label
+                >
+                <label
+                  ><input type="radio" name="operation" value="traverse" /><span
+                    >Traverse</span
+                  ></label
+                >
+                <label
+                  ><input type="radio" name="operation" value="snapshot" /><span
+                    >Snapshot</span
+                  ></label
+                >
+                <label
+                  ><input type="radio" name="operation" value="watch" /><span
+                    >Watch</span
+                  ></label
+                >
+              </div>
+            </fieldset>
+          </div>
+          <p class="permissions">
+            <code id="caller-address">/lab/release</code
+            ><span id="grants"
+              >Read and replicate shared and engineering. Read commercial
+              online.</span
+            >
+          </p>
+          <div id="watch-controls" hidden>
+            <label
+              >Watch view
+              <select id="watch-view">
+                <option value="read">Online read</option>
+                <option value="replica">Replica</option>
+              </select></label
+            >
+            <label
+              >Simulated writer update
+              <select id="change">
+                <option value="a3">Vendor waiver</option>
+                <option value="a2">Soak test</option>
+                <option value="a1">Operator guide</option>
+              </select></label
+            >
+          </div>
+          <div class="explore-body" aria-live="polite" aria-atomic="true">
+            <section class="view" aria-label="Graph result">
+              <h3 id="view-title">Top matching assertions</h3>
+              <div class="tree">
+                <div class="tree-root">
+                  <strong>Atlas</strong><small>entity</small>
+                </div>
+                <ol id="facts">
+                  <li>
+                    <div class="fact">
+                      Vendor waiver<small>commercial · 1.00</small>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="fact">
+                      Soak test<small>engineering · 0.80</small>
+                    </div>
+                  </li>
+                </ol>
+              </div>
+              <p class="graph-note" id="graph-note">
+                Each branch is a REQUIRES assertion. Scores are fixture cosine
+                similarities.
+              </p>
+            </section>
+            <section class="readout" aria-label="Actor request and outcome">
+              <h3 id="action-title">Search by meaning</h3>
+              <p id="action-detail">
+                Rank readable assertions for “What does Atlas need to launch?”
+                and return the two closest matches.
+              </p>
+              <pre id="request">
+graph.search
+{"query":{"text":"What does Atlas need to launch?"},"model":"demo-v1","k":2}</pre>
+              <p class="result" id="outcome">
+                Release can read the commercial waiver online, so it ranks
+                first.
+              </p>
+            </section>
+          </div>
+          <noscript
+            ><p>
+              The initial example shows Release searching. Switching caller or
+              operation requires JavaScript.
+              <a href="architecture/knowledge-graph.md"
+                >Read the static two-caller example.</a
+              >
+            </p></noscript
+          >
+        </div>
+      </section>
+
+      <section class="main-section" aria-labelledby="lifetime-title">
+        <div class="section-head">
+          <h2 id="lifetime-title">From write to replica</h2>
+        </div>
+        <div class="notes">
+          <article class="note">
+            <code>graph.apply</code>
+            <h3>Commit the assertion</h3>
+            <p>
+              The writer needs access to the endpoints and write permission on
+              the record. An atomic batch carries stable IDs and expected
+              versions. Each embedding derives from the text of its own scoped
+              assertion.
+            </p>
+          </article>
+          <article class="note">
+            <code>graph.watch → graph.changed</code>
+            <h3>Notify a listener</h3>
+            <p>
+              After a commit, check each listener’s current grants. A message
+              containing its watch ID signals that its view may have changed.
+              Unwatch or lease expiry releases the registration. On reconnect,
+              register first and then read a fresh view.
+            </p>
+          </article>
+          <article class="note">
+            <code>graph.snapshot</code>
+            <h3>Replace the local view</h3>
+            <p>
+              Recheck read and export grants at stream open, before each chunk
+              and before the end frame. Install only after a successful end. A narrowed grant requires a fresh
+              authorized view. Bytes already delivered can remain on an offline
+              device.
+            </p>
+          </article>
+        </div>
+        <p class="lede">
+          An ordinary listener is already an actor. An independently managed
+          replica can be a child actor when it needs its own storage, refresh
+          work and lifetime.
+        </p>
+      </section>
+
+      <section class="main-section" id="fit" aria-labelledby="fit-title">
+        <div class="fit">
+          <div>
+            <h2 id="fit-title">Fit as a knowledge store</h2>
+            <p class="fit-intro">
+              <strong
+                >Yes, for shared facts and relationships with one authoritative
+                writer per graph.</strong
+              >
+              An actor can discover a fact by meaning, follow its evidence and
+              cache the subset it may take offline.
+            </p>
+          </div>
+          <div>
+            <div class="fit-item">
+              <h3>What the storage probe established</h3>
+              <p>
+                Grafeo 0.5.44 passed graph traversal and filtered vector search
+                on Linux and in Chromium with AoS’s Rust 1.98.1. Native storage
+                reopened from disk. A browser snapshot restored from IndexedDB
+                after reload.
+              </p>
+            </div>
+            <div class="fit-item">
+              <h3>What the Atlas scenario verifies</h3>
+              <p>
+                Support and Release search and replicate with different grants.
+                Revoking a grant changes the affected watch and interrupts an
+                active snapshot transfer. The release benchmark measures search,
+                updates and replica refresh at 100,000 records.
+              </p>
+            </div>
+            <div class="fit-item">
+              <h3>What counts as knowledge</h3>
+              <p>
+                Store source, observation time and provenance as scoped
+                assertions when actors must judge a claim. Similarity ranks
+                relevance. Independent offline writes, conflict resolution and
+                durable change replay need further contracts.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+      <footer class="refs">
+        <span>AoS architecture references</span>
+        <div>
+          <a href="architecture/knowledge-graph.md">Actor API and benchmarks</a
+          ><a href="architecture/authorization.md">Authorization</a
+          ><a href="architecture.md">Runtime architecture</a>
+        </div>
+      </footer>
+    </main>
+    <script>
+      "use strict";
+      const facts = [
+        {
+          id: "a1",
+          name: "Operator guide",
+          target: "guide",
+          scope: "shared",
+          score: 0.6,
+        },
+        {
+          id: "a2",
+          name: "Soak test",
+          target: "soak",
+          scope: "engineering",
+          score: 0.8,
+        },
+        {
+          id: "a3",
+          name: "Vendor waiver",
+          target: "waiver",
+          scope: "commercial",
+          score: 1.0,
+        },
+      ];
+      const grants = {
+        release: {
+          read: ["shared", "engineering", "commercial"],
+          replicate: ["shared", "engineering"],
+          description:
+            "Read and replicate shared and engineering. Read commercial online.",
+        },
+        support: {
+          read: ["shared"],
+          replicate: ["shared"],
+          description: "Read and replicate shared only.",
+        },
+      };
+      const byId = (id) => document.getElementById(id);
+      const selected = (name) =>
+        document.querySelector('input[name="' + name + '"]:checked').value;
+      function render() {
+        const caller = selected("caller");
+        const operation = selected("operation");
+        const policy = grants[caller];
+        const watching = operation === "watch";
+        const watchView = byId("watch-view").value;
+        const exporting =
+          operation === "snapshot" || (watching && watchView === "replica");
+        // The root entity is shared. Each assertion and its target share a scope in this fixture.
+        const requiredScopes = (fact) => ["shared", fact.scope];
+        let visible = facts.filter((fact) =>
+          requiredScopes(fact).every(
+            (scope) =>
+              policy.read.includes(scope) &&
+              (!exporting || policy.replicate.includes(scope)),
+          ),
+        );
+        let title, action, detail, note, outcome, payload;
+        switch (operation) {
+          case "search":
+            visible = visible.sort((a, b) => b.score - a.score).slice(0, 2);
+            title = "Top matching assertions";
+            action = "Search by meaning";
+            detail =
+              "Rank readable assertions for “What does Atlas need to launch?” and return the two closest matches.";
+            note =
+              "Each branch is a REQUIRES assertion. Scores are fixture cosine similarities.";
+            outcome =
+              caller === "release"
+                ? "Release can read the commercial waiver online, so it ranks first."
+                : "The guide ranks first for Support, even though two restricted facts have higher global scores.";
+            payload = {
+              query: { text: "What does Atlas need to launch?" },
+              model: "demo-v1",
+              k: 2,
+            };
+            break;
+          case "traverse":
+            title = "Visible paths";
+            action = "Follow a relationship";
+            detail =
+              "Follow outgoing REQUIRES edges one hop from Atlas. Check the assertion and both endpoint entities at every step.";
+            note =
+              "Each branch shows the assertion ID and scope of one readable edge.";
+            outcome =
+              visible.length +
+              (visible.length === 1
+                ? " path reaches a readable requirement."
+                : " paths reach readable requirements.");
+            payload = {
+              start: "atlas",
+              direction: "out",
+              predicates: ["REQUIRES"],
+              maxDepth: 1,
+              limit: 10,
+            };
+            break;
+          case "snapshot":
+            title = "Exportable subgraph";
+            action = "Open a scoped snapshot";
+            detail =
+              "Export readable entities, assertions and their model-tagged embeddings when every record on the path also grants replicate.";
+            note =
+              "The receiver rebuilds the vector index from the exported assertions.";
+            outcome =
+              "Snapshot contents include " +
+              ["atlas", ...visible.map((f) => f.target)].join(", ") +
+              " and " +
+              visible.map((f) => f.id).join(", ") +
+              ".";
+            payload = {};
+            break;
+          case "watch": {
+            const change = facts.find((f) => f.id === byId("change").value);
+            const notify = visible.some((f) => f.id === change.id);
+            title =
+              watchView === "read"
+                ? "Online watch coverage"
+                : "Replica watch coverage";
+            action = notify
+              ? "Listener receives a hint"
+              : "Listener stays quiet";
+            detail =
+              "The writer changes the " +
+              change.name.toLowerCase() +
+              ". Check the listener’s current grants against the view it watches.";
+            note = "Each branch is in this listener’s watched view of Atlas.";
+            outcome = notify
+              ? "The graph actor sends graph.changed with the listener’s watch ID. The listener can fetch a fresh view."
+              : "This update falls outside the watched view. Sending a hint would disclose that a restricted fact changed.";
+            payload = { target: { entity: "atlas" }, view: watchView };
+            break;
+          }
+        }
+        byId("watch-controls").hidden = !watching;
+        byId("caller-address").textContent = "/lab/" + caller;
+        byId("grants").textContent = policy.description;
+        byId("view-title").textContent = title;
+        byId("action-title").textContent = action;
+        byId("action-detail").textContent = detail;
+        byId("graph-note").textContent = note;
+        byId("outcome").textContent = outcome;
+        byId("request").textContent =
+          "graph." + operation + "\n" + JSON.stringify(payload);
+        byId("facts").replaceChildren(
+          ...visible.map((fact) => {
+            const item = document.createElement("li");
+            const box = document.createElement("div");
+            const caption = document.createElement("small");
+            box.className = "fact";
+            box.textContent = fact.name;
+            caption.textContent =
+              operation === "search"
+                ? fact.scope + " · " + fact.score.toFixed(2)
+                : fact.id + " · " + fact.scope;
+            box.append(caption);
+            item.append(box);
+            return item;
+          }),
+        );
+      }
+      document.querySelector(".explorer").addEventListener("change", render);
+      render();
+    </script>
+  </body>
+</html>

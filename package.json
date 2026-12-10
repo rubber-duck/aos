@@ -12,7 +12,7 @@
     "build": "cargo build --workspace --locked",
     "check": "npm run format:check && npm run lint && npm run check:rust && npm run check:wasm",
     "check:rust": "cargo check --workspace --all-targets --locked",
-    "check:wasm": "cargo check -p aos-core --target wasm32-unknown-unknown --locked",
+    "check:wasm": "cargo check -p aos-core -p aos-graph --target wasm32-unknown-unknown --locked",
     "format": "cargo fmt --all && biome format --write . && npm run format:docs",
     "format:check": "cargo fmt --all --check && biome format . && npm run format:docs:check",
     "format:docs": "prettier --write --ignore-path .gitignore --ignore-path .prettierignore \"**/*.{md,yml,yaml}\"",

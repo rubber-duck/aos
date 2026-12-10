@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smol::{
     channel::bounded,
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 use std::sync::Arc;
@@ -570,7 +570,10 @@ pub async fn serve(host: Arc<Host>, listener: TcpListener, streams: Arc<Streams>
                         let _ = start_control(host, socket, peer, alias)?;
                     }
                     Hello::Stream { name, ticket } => {
-                        let access = streams.claim_access(&name, ticket.as_deref())?;
+                        let access = match streams.claim_access(&name, ticket.as_deref()) {
+                            Ok(access) => access,
+                            Err(error) => return send_json(&mut socket, &json!({"status":"failed","message":error})).await,
+                        };
                         // Transfer has a deadline per credit/chunk, not a total file duration.
                         smol::spawn(async move {
                             if let Err(error) =
@@ -771,7 +774,7 @@ async fn send_stream(
     name: &str,
     access: Option<&crate::filesystem::StreamAccess>,
 ) -> Result<()> {
-    let ticket = streams.take(name)?;
+    let ticket = streams.take(name, access)?;
     streams.activity(
         "stream.opened",
         "Stream service opened the separate binary channel",
@@ -851,8 +854,31 @@ pub async fn read_stream(
     endpoint: &str,
     name: &str,
     options: ReadOptions,
-    mut progress: impl FnMut(u64),
+    progress: impl FnMut(u64),
 ) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_stream_into(
+        endpoint,
+        name,
+        options,
+        &mut bytes,
+        Some(16 * 1024 * 1024),
+        progress,
+    )
+    .await?;
+    Ok(bytes)
+}
+
+/// Write a credited transfer to a caller-owned sink. Only a verified end frame
+/// completes the transfer. The caller discards partial output on error.
+pub async fn read_stream_into(
+    endpoint: &str,
+    name: &str,
+    options: ReadOptions,
+    mut sink: impl AsyncWrite + Unpin,
+    max_bytes: Option<u64>,
+    mut progress: impl FnMut(u64),
+) -> Result<u64> {
     let mut socket = deadline(IO_TIMEOUT, dial(endpoint)).await?;
     send_json(
         &mut socket,
@@ -867,11 +893,10 @@ pub async fn read_stream(
         return Err(format!("stream unavailable: {opened}"));
     }
     let size = opened["size"].as_u64().ok_or("missing stream size")?;
-    // The demo reader collects at most 16 MiB. Transfer itself is chunked.
-    if size > 16 * 1024 * 1024 {
-        return Err("demo reader limit is 16 MiB".into());
+    if max_bytes.is_some_and(|max| size > max) {
+        return Err("stream exceeds reader byte budget".into());
     }
-    let mut bytes = Vec::new();
+    let mut received = 0_u64;
     let mut first = true;
     loop {
         send_json(&mut socket, &json!({"next":true}))
@@ -879,11 +904,14 @@ pub async fn read_stream(
             .map_err(|e| format!("stream interrupted: {e}"))?;
         match next(&mut socket).await? {
             Message::Binary(chunk) => {
-                bytes.extend_from_slice(&chunk);
-                if bytes.len() as u64 > size {
+                received = received
+                    .checked_add(chunk.len() as u64)
+                    .ok_or("stream length overflow")?;
+                if received > size {
                     return Err("stream exceeded declared length".into());
                 }
-                progress(bytes.len() as u64);
+                sink.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                progress(received);
                 if let Some(barrier) = options.first_chunk_barrier.as_ref().filter(|_| first) {
                     barrier.send(()).await.map_err(|e| e.to_string())?;
                     smol::unblock(|| {
@@ -905,12 +933,11 @@ pub async fn read_stream(
                 if terminal["status"] != "end" {
                     return Err(format!("stream failed: {terminal}"));
                 }
-                if terminal["bytes"].as_u64() != Some(bytes.len() as u64)
-                    || bytes.len() as u64 != size
-                {
+                if terminal["bytes"].as_u64() != Some(received) || received != size {
                     return Err("terminal byte count mismatch".into());
                 }
-                return Ok(bytes);
+                sink.flush().await.map_err(|e| e.to_string())?;
+                return Ok(received);
             }
             _ => return Err("stream interrupted before explicit end".into()),
         }
