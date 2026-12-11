@@ -36,9 +36,11 @@ export {
 export type ObjectValue = { [key: string]: Json };
 export interface Message {
   id: string;
+  to: string;
   from: { id: string; address: string };
   message: { type: string; payload: ObjectValue };
   correlation: string;
+  reply_to?: string | null;
   causation: string | null;
 }
 export interface Description {
@@ -543,6 +545,13 @@ export class Context<S extends ObjectValue = ObjectValue> {
     payload: ObjectValue = {},
   ): Promise<ObjectValue> {
     return (await this.op("request", { to, type, payload })) as ObjectValue;
+  }
+  async sendTracked(
+    to: string,
+    type: string,
+    payload: ObjectValue = {},
+  ): Promise<string> {
+    return (await this.op("send", { to, type, payload })) as string;
   }
   async send(
     to: string,

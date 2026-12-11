@@ -4,7 +4,7 @@
   "mcpServers": {
     "aos": {
       "command": "/usr/bin/node",
-      "args": ["/opt/aos-acp/mcp.mjs"],
+      "args": ["/opt/aos-agent/mcp.mjs"],
       "type": "stdio",
       "required": true
     }

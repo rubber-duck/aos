@@ -1,6 +1,6 @@
 # Native Claude actor
 
-Accepted November 4, 2026. The `@aos/claude` actor uses an installed, unmodified native Claude Code executable through the [process service](os-services.md). The TypeScript actor exchanges user messages and public events with Anthropic's documented headless CLI using newline-delimited JSON. A sandbox-local Node bridge carries the CLI stream and the independent stdio MCP connection on the AOS process streams.
+Accepted November 4, 2026. The `@aos/claude` actor uses an installed, unmodified native Claude Code executable through the [process service](os-services.md). The shared agent runtime drives Claude Code’s streaming user messages and interrupt controls directly. A sandbox-local Node bridge carries the CLI stream and its independent stdio MCP requests.
 
 Claude uses its own subscription login. The adapter requires subscription authentication, requests `claude-opus-5-5` explicitly, and fails on an unavailable account or unexpected model instead of falling back to API billing. It does not read, publish or forward credentials. The process profile strips alternate API/provider authentication overrides while preserving Claude's native login store. Bare mode is not used because it disables subscription authentication.
 

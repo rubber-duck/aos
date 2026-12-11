@@ -41,7 +41,9 @@ For data use `kind: "data"`, explicit `ordered`, `reliability`, `maxMessageBytes
 
 ## Voice package
 
-Spawn `@aos/voice` using the package actor with options `processService`, `streamService`, `audioService`, `hookPath` and optional `hosts`. Service paths are ordinary actor addresses. The process service needs the host-owned `codex-voice` profile. Configure `AOS_VOICE_CODEX_BINARY` if the installed Codex 0.167.0 executable is not on PATH. It remains separate from `AOS_CODEX_BINARY` for the worker adapter. Subscription credentials are mounted through the existing process sandbox; no API key is substituted.
+For voice on an individual text agent, set the [optional voice binding](../../packages/agent-runtime/README.md#optional-voice) and send voice controls to its address.
+
+For the standalone coordinator, spawn `@aos/voice` using the package actor with options `processService`, `streamService`, `audioService`, `hookPath` and optional `hosts`. Service paths are ordinary actor addresses. The process service needs the host-owned `codex-voice` profile. Configure `AOS_VOICE_CODEX_BINARY` if the installed Codex 0.167.0 executable is not on PATH. It remains separate from `AOS_CODEX_BINARY` for the worker adapter. Subscription credentials are mounted through the existing process sandbox; no API key is substituted.
 
 `voice.discover` refreshes the worker catalog. `voice.delegate {address,prompt}` queues work; `voice.status {refresh?}` returns compact work views. `voice.history {address,workId?}` queries retained outcomes; `voice.reply {address,workId,text}` queues a correlated follow-up. `voice.start {device,captureChannels?,playbackChannels?,channels?}` starts audio connection setup. `voice.text {text}` supplies text input, `voice.interrupt` flushes playback, and `voice.stop` ends the conversation. Grant the coordinator only its intended worker observation/review/history actions, process profile access, audio operations and stream operations. It is not a bypass of AOS roles.
 

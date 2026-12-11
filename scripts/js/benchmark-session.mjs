@@ -147,6 +147,8 @@ export async function runSession({
         hookPath: resolve("scripts/codex/deny-tools.mjs"),
       },
     });
+    if (roles && profile !== "language-only")
+      await roles.grantInboxRegistration(spawned.actor);
     const authorization = roles ? await roles.inspect(spawned.actor) : null;
     if (authorization)
       await writeFile(

@@ -8,9 +8,10 @@ AOS loads TypeScript packages, checks and emits them with official TypeScript 6,
 | `@aos/process` | Raw process stdin/stdout/stderr plus separate JSONL/LSP framing and JSON-RPC helpers |
 | `@aos/filesystem` | Scoped filesystem messages and named stream transfers |
 | `@aos/agent-tools` | Familiar text-file tools, batching, ranges, search and optional language project bindings |
-| `@aos/codex` | Subscription-backed Codex app-server actor; discovery, prebound file tools and optional language tools |
+| [`@aos/agent-runtime`](agent-runtime/README.md) | Native text sessions, asynchronous worker inbox and optional Opus/WebRTC voice |
+| `@aos/codex` | Subscription-backed Codex text actor with discovery, prebound file tools and optional language tools |
 | [`@aos/claude`](claude/README.md) | Native Claude Code actor; subscription Opus, AOS-only tools and host-managed permissions |
-| [`@aos/agy` and `@aos/muse`](acp/README.md) | Sandboxed Antigravity and Muse Code CLI actors with AOS messaging and file tools |
+| [`@aos/agy` and `@aos/muse`](agent-runtime/README.md) | Sandboxed Antigravity and Muse Code CLI actors with AOS messaging and file tools |
 | `@rust` | Rust-analyzer project actors, raw LSP sessions and semantic tool bindings |
 | `@python` | Pyright project actors, Python semantic edits and raw sessions |
 | `@typescript` | TypeScript/JavaScript and TSX/JSX project actors, semantic edits and raw sessions |
@@ -31,7 +32,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-The JavaScript Codex client supports the installed Codex app-server versions 0.162.1 and 0.172.0. The live demo requires existing ChatGPT subscription sign-in and `gpt-6.1-sol` with high reasoning. It does not fall back to API-key billing. It starts two AOS host processes, mounts source read-only, starts the JavaScript Codex actor, and observes both Codex and filesystem activity. The output directory contains a review report, process logs and `runtime/observations.json`. The default profile uses actor discovery; `--file-tools` prebinds the filesystem operations. The existing restriction checks remain, including the explicitly unverified coordinator-helper exclusivity boundary. The retained comparison harness is `npm run demo:codex:native`.
+The native Codex text adapter supports app-server versions 0.162.1, 0.172.0 and 0.177.1. The live demo requires existing ChatGPT subscription sign-in and `gpt-6.1-sol` with high reasoning. It does not fall back to API-key billing. It starts two AOS host processes, mounts source read-only, starts the JavaScript Codex actor, and observes both Codex and filesystem activity. The output directory contains a review report, process logs and `runtime/observations.json`. The default profile uses actor discovery; `--file-tools` prebinds the filesystem operations. The existing restriction checks remain, including the explicitly unverified coordinator-helper exclusivity boundary. The retained comparison harness is `npm run demo:codex:native`.
 
 For a persistent package host:
 
@@ -128,4 +129,4 @@ File bindings default to read-only. Writable implementation sessions require a w
 
 `new Filesystem(ctx, address).temporary()` returns a separate writable scoped filesystem client. Its `closeTemporary()` removes the temporary mount. Managed state uses the persistent filesystem, independently of tmp. See the [concrete OS protocols](../runtime/README.md).
 
-The framework/filesystem/Codex packages are 1.1.0; the Rust, Python and TypeScript project packages are 1.0.0 and process helpers are 2.1.0. Existing published versions and pinned builds remain immutable. The native service ABI changed: old process/storage adapters are not supported by the new host. This migration does not promise live host-binary upgrades or resumption of old subprocess sessions.
+Each package manifest declares its version and dependency ranges. Existing published versions and pinned builds remain immutable. The native service ABI changed: old process/storage adapters are not supported by the new host. This migration does not promise live host-binary upgrades or resumption of old subprocess sessions.

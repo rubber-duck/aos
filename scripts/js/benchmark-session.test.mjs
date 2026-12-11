@@ -85,8 +85,12 @@ test("Both benchmark variants expose the same full harness, differing only in la
         ),
       );
       const actors = report.trace
-        .filter((t) => t.kind === "tool_result" && t.tool === "aos_receive")
-        .flatMap((t) => t.result.messages);
+        .filter(
+          (t) =>
+            t.kind === "inbox_message" &&
+            t.envelope.sender.address.endsWith("/_events"),
+        )
+        .map((t) => t.envelope);
       assert.ok(actors.length > 0);
       const remaining = report.trace
         .filter((t) => t.kind === "tool_result" && t.tool === "process_start")

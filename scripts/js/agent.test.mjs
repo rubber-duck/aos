@@ -15,11 +15,11 @@ const profiles = [
   "agy",
   "muse",
 ];
-const live = process.env.AOS_ACP_LIVE === "1";
+const live = process.env.AOS_AGENT_LIVE === "1";
 test(`AGY and Muse complete ${live ? "live" : "fixture"} reviews through the sandboxed AOS MCP bridge`, {
   timeout: live ? 420000 : 120000,
 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "aos-acp-"));
+  const directory = await mkdtemp(join(tmpdir(), "aos-agent-"));
   let runtime, client;
   try {
     const canary = join(directory, "canary.txt");
@@ -33,6 +33,9 @@ test(`AGY and Muse complete ${live ? "live" : "fixture"} reviews through the san
       join(directory, "state"),
       "--mode",
       live ? "serve" : "serve-fixture",
+      ...["@rust", "@python", "@ipp", "@typescript", "@aos/voice"].flatMap(
+        (n) => ["--exclude-package", n],
+      ),
     ]);
     client = await connect(runtime.endpoint);
     const caps = await client.call("/js/os/process", "process.capabilities");
@@ -122,6 +125,9 @@ test("every agent process profile requires isolation at launch", {
     join(root, "state"),
     "--mode",
     "serve-fixture",
+    ...["@rust", "@python", "@ipp", "@typescript", "@aos/voice"].flatMap(
+      (n) => ["--exclude-package", n],
+    ),
   ];
   try {
     for (const available of [true, false]) {

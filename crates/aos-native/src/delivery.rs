@@ -199,9 +199,17 @@ impl Deliveries {
     pub fn take_cancellations(&self) -> Vec<Envelope> {
         std::mem::take(&mut self.state.lock().unwrap().cancellations)
     }
-    pub async fn cancelled(&self, actor: &ActorRef, message: &Envelope) {
-        if let Ok(record) = self.record(actor, message) {
-            let _ = record.cancel_rx.recv().await;
+    pub async fn cancelled(&self, actor: &ActorRef, message: &Envelope) -> Result<()> {
+        // Subscribe without owning the record that keeps the signal open.
+        let receiver = self.record(actor, message)?.cancel_rx.clone();
+        let _ = receiver.recv().await;
+        if self
+            .record(actor, message)
+            .is_ok_and(|r| r.cancelled.load(Ordering::Acquire))
+        {
+            Ok(())
+        } else {
+            Err("Delivery completed before cancellation".into())
         }
     }
     fn remember(state: &mut State, record: &Record) {
@@ -551,6 +559,30 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(f.inbox.len(), MAILBOX_CAPACITY);
+    }
+    #[test]
+    fn cancellation_subscription_does_not_retain_finished_work() {
+        let f = fixture();
+        f.send();
+        let delivery = f.inbox.try_recv().unwrap();
+        let message = (*delivery).clone();
+        let signal = f
+            .host
+            .authorization
+            .deliveries
+            .cancelled(&f.target.actor, &message);
+        let mut signal = std::pin::pin!(signal);
+        smol::block_on(async {
+            assert!(smol::future::poll_once(signal.as_mut()).await.is_none());
+            drop(delivery);
+            assert!(
+                smol::future::poll_once(signal)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("completed")
+            );
+        });
     }
     #[test]
     fn running_cancellation_is_requested_until_execution_releases_its_lease() {

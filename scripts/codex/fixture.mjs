@@ -2,7 +2,28 @@
 import { createInterface } from "node:readline";
 import { disabledFeatures, EFFORT, MODEL } from "./policy.mjs";
 
-const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+import { ModelInbox } from "../agents/model-inbox-fixture.mjs";
+let activeTurn;
+const send = (value) => {
+  if (activeTurn && value.params?.turnId) value.params.turnId = activeTurn;
+  if (activeTurn && value.method === "turn/completed")
+    value.params.turn.id = activeTurn;
+  process.stdout.write(JSON.stringify(value) + "\n");
+};
+const inbox = new ModelInbox((text) =>
+  send({
+    method: "turn/completed",
+    params: {
+      threadId,
+      turn: {
+        id: activeTurn,
+        status: "completed",
+        items: [{ type: "agentMessage", phase: "final_answer", text }],
+      },
+    },
+  }),
+);
+
 const pending = new Map();
 let serial = 1000;
 let turns = 0;
@@ -15,6 +36,8 @@ async function call(
   expectError = false,
   imageBytes = null,
 ) {
+  if (tool === "aos_receive" && !tools.some((t) => t.name === tool))
+    return { messages: inbox.messages.splice(0) };
   if (!tools.some((t) => t.name === tool))
     throw new Error("fixture tool not declared");
   const id = ++serial;
@@ -45,6 +68,19 @@ async function call(
   });
   if (!result.success && !expectError)
     throw new Error(result.contentItems[0].text);
+  const receipt = JSON.parse(result.contentItems[0].text);
+  if (
+    tool === "aos_send" &&
+    receipt.enqueued &&
+    receipt.messageId &&
+    args.expectReply &&
+    !["review", "block", "compute"].includes(args.type)
+  ) {
+    const reply = await inbox.response(receipt.messageId);
+    if (expectError && reply.type !== "error")
+      throw Error("expected operation denial");
+    return reply;
+  }
   if (result.success && expectError) throw new Error("expected a tool failure");
   if (imageBytes) {
     const image = result.contentItems.find(
@@ -594,7 +630,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   const { id, method, params = {} } = message;
   let result;
-  if (method === "initialize") result = { userAgent: "aos-fixture" };
+  if (method === "initialize") result = { userAgent: "codex/0.177.1 fixture" };
   else if (method === "initialized") continue;
   else if (method === "config/read")
     result = {
@@ -624,27 +660,43 @@ for await (const line of createInterface({ input: process.stdin })) {
       reasoningEffort: EFFORT,
       instructionSources: [],
     };
+  } else if (method === "turn/interrupt") {
+    send({ id, result: {} });
+    send({
+      method: "turn/completed",
+      params: {
+        threadId,
+        turn: { id: params.turnId, status: "interrupted", items: [] },
+      },
+    });
+    continue;
   } else if (method === "turn/start") {
     const turnId = `fixture-turn-${++turns}`;
+    activeTurn = turnId;
     send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
     send({
       method: "turn/started",
       params: { threadId, turn: { id: turnId } },
     });
-    void review(turnId, params.input[0].text).catch((error) =>
-      send({
-        method: "turn/completed",
-        params: {
-          threadId,
-          turn: {
-            id: turnId,
-            status: "failed",
-            items: [],
-            error: { message: error.message },
+    if (inbox.deliver(params.input)) continue;
+    const prompt = params.input[0].text;
+    void inbox
+      .start(prompt, (args) => call(turnId, "aos_send", args))
+      .then((handled) => handled || review(turnId, prompt))
+      .catch((error) =>
+        send({
+          method: "turn/completed",
+          params: {
+            threadId,
+            turn: {
+              id: turnId,
+              status: "failed",
+              items: [],
+              error: { message: error.message },
+            },
           },
-        },
-      }),
-    );
+        }),
+      );
     continue;
   } else {
     send({

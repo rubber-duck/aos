@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ModelInbox } from "../agents/model-inbox-fixture.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -80,6 +81,15 @@ assert.equal(guardStatus("mcp__aos__undeclared"), 2);
 assert.equal(guardStatus("mcp__aos__aos_update_work"), 0);
 const call = (name, args = {}) => mcp("tools/call", { name, arguments: args });
 const value = (result) => JSON.parse(result.content[0].text);
+const inbox = new ModelInbox((text) =>
+  send({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: text,
+    usage: {},
+  }),
+);
 async function task(prompt) {
   send({
     type: "system",
@@ -95,6 +105,12 @@ async function task(prompt) {
     ],
     mcp_servers: [{ name: "aos", status: "connected" }],
   });
+  if (
+    await inbox.start(prompt, async (args) =>
+      value(await call("aos_send", args)),
+    )
+  )
+    return;
   if (["wrong-model-fixture", "forbidden-tool-fixture"].includes(prompt))
     return;
   if (prompt.includes("work-fixture")) {
@@ -228,7 +244,8 @@ async function task(prompt) {
       expectReply: true,
     }),
   );
-  const viewed = await call("aos_view_image", { name: image.payload.name });
+  const opened = image.enqueued ? await inbox.response(image.messageId) : image;
+  const viewed = await call("aos_view_image", { name: opened.payload.name });
   assert.equal(viewed.content[1].type, "image");
   const processResult = await call("process_start", {
     profile: "node",
@@ -288,7 +305,27 @@ async function task(prompt) {
 }
 for await (const line of createInterface({ input: process.stdin })) {
   const frame = JSON.parse(line);
+  if (
+    frame.type === "control_request" &&
+    frame.request.subtype === "interrupt"
+  ) {
+    send({
+      type: "control_response",
+      response: { subtype: "success", request_id: frame.request_id },
+    });
+    send({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: "Interrupted",
+    });
+    continue;
+  }
   assert.equal(frame.type, "user");
-  await task(frame.message.content);
+  if (!inbox.deliver(frame.message.content))
+    void task(frame.message.content).catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
 }
 child.stdin.end();

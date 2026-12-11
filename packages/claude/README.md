@@ -1,10 +1,10 @@
 # Claude actor
 
-`@aos/claude` runs the installed native Claude Code through `os/process`. Its sandbox-local bridge uses Node.js. The package shares discovery, file, process, stream and language tools with the Codex actor and publishes compact state deltas separately from public activity events.
+`@aos/claude` runs the installed native Claude Code through the shared agent runtime and the sandboxed `claude-stream` process profile. A sandbox-local Node.js bridge carries stdio MCP alongside native JSON events. The package shares discovery, file, process, stream and language tools with the Codex actor and publishes compact state deltas separately from public activity events.
 
 Install Claude Code and sign in through `claude auth login` using a subscription. Run the host as a non-root user. The actor checks subscription sign-in with `claude auth status`, then starts the installed CLI with `-p --input-format stream-json --output-format stream-json`, the requested model `claude-opus-5-5` and high effort. The CLI runs with private settings and its existing login file mounted read-only.
 
-Claude starts one stdio MCP server with the AOS tool definitions. A PreToolUse command checks the allowed names, and the actor checks Claude's reported model, mode, connected server and effective tools before accepting calls. A sandbox-local bridge carries MCP requests and public CLI messages over the AOS process streams. Tool calls use the active delivery's AOS permissions. The CLI, its hook, and the MCP server run under the same required [Linux sandbox](../../crates/aos-native/PROCESS.md).
+Claude starts one stdio MCP server with the AOS tool definitions. A PreToolUse command checks the allowed names, and the native driver checks Claude's reported model, mode, connected server and effective tools before accepting calls. A sandbox-local bridge carries MCP requests and public CLI messages over the AOS process streams. Tool calls use the active delivery's AOS permissions. The CLI, its hook, and the MCP server run under the same required [Linux sandbox](../../crates/aos-native/PROCESS.md).
 
 ```sh
 npm run demo:claude -- --root /path/to/source --output /path/to/evidence

@@ -119,7 +119,6 @@ test("Revocation cancels retained Claude tasks and reaps the backend", {
       ...[
         "@aos/voice",
         "@aos/codex",
-        "@aos/acp",
         "@aos/agy",
         "@aos/muse",
         "@rust",

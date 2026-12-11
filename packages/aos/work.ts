@@ -269,6 +269,11 @@ export class Work {
       count: unfinished.length,
     });
   }
+  /** Same selection as the current work record in the inspection view. */
+  current(): WorkRecord | null {
+    const store = this.read();
+    return store.records.find((record) => record.id === store.current) ?? null;
+  }
   get(id: string): WorkRecord {
     const record = this.read().records.find((r) => r.id === id);
     if (!record) throw new Error("Unknown or no longer retained work ID");

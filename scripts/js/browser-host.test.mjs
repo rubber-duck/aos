@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { browserServer } from "./browser-server.mjs";
 import { test } from "node:test";
 import { chromium } from "@playwright/test";
-import { host, connect } from "./semantic-transport.mjs";
+import { browserServer } from "./browser-server.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 test("browser Rust host mounts native host, owns actors and routes both ways with aliases", {
   timeout: 120000,
@@ -30,12 +30,34 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
         version: "1.0.0",
         description: "Host integration actor",
         exports: { ".": "./index.ts" },
-        dependencies: { "@aos": "^1.5.0" },
+        dependencies: { "@aos": "^1.7.0" },
       },
       modules: {
         "./index.ts": `
       import {defineActor,message} from "@aos";
-      export default defineActor({description:{actorType:"probe",description:"Probe actor",messages:{echo:message(["incoming"],"Echo",{type:"object",properties:{text:{type:"string"}},required:["text"],additionalProperties:false}),relay:message(["incoming"],"Ask another actor"),changed:message(["incoming"],"Update and query the other registry"),result:message(["outgoing"],"Reply")}},initialState:{count:0},async receive(m,ctx){await ctx.update(s=>{s.count++;});const p=m.message.payload;const value=m.message.type==="relay"?await ctx.call(p.address as string,"echo",{text:p.text}):m.message.type==="changed"?await ctx.describe(p.address as string):{text:p.text};await ctx.reply(m,"result",value);}});
+      export default defineActor({
+        description: {actorType: "probe", description: "Probe actor", messages: {
+          echo: message(["incoming"], "Echo", {type:"object", properties:{text:{type:"string"}}, required:["text"], additionalProperties:false}),
+          relay: message(["incoming"], "Ask another actor"),
+          changed: message(["incoming"], "Update and query the other registry"),
+          track: message(["incoming"], "Send to another actor and return the message ID"),
+          record: message(["incoming", "outgoing"], "Record the received message ID"),
+          result: message(["outgoing"], "Reply"),
+        }},
+        initialState: {count: 0, recorded: ""},
+        async receive(m, ctx) {
+          await ctx.update(s => {s.count++;});
+          const p = m.message.payload;
+          if (m.message.type === "record") {
+            await ctx.update(s => {s.recorded = m.id;});
+            return;
+          }
+          const value = m.message.type === "track" ? {id: await ctx.sendTracked(p.address as string, "record")} :
+            m.message.type === "relay" ? await ctx.call(p.address as string, "echo", {text:p.text}) :
+            m.message.type === "changed" ? await ctx.describe(p.address as string) : {text:p.text};
+          await ctx.reply(m, "result", value);
+        }
+      });
     `,
       },
     };
@@ -80,6 +102,16 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
         const discovery = await h.call(`${alias}/probe`, "changed", {
           address: "/js-2/probe",
         });
+        const tracked = await h.call("/js/probe", "track", {
+          address: `${alias}/probe`,
+        });
+        // Dispatch returns before the remote actor finishes updating its state.
+        let receiver = await h.call(`${alias}/probe`, "get-state");
+        const deadline = performance.now() + 5000;
+        while (!receiver.state.recorded && performance.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          receiver = await h.call(`${alias}/probe`, "get-state");
+        }
         const local = await h.call("/js/_registry", "registry.list");
         const distant = await h.call(`${alias}/_registry`, "registry.list");
         let malformed = false;
@@ -108,6 +140,8 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
           relay,
           largeBytes: large.text.length,
           discovery,
+          sentId: tracked.id,
+          receivedId: receiver.state.recorded,
           local,
           distant,
           malformed,
@@ -129,6 +163,8 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
     assert.equal(result.remote.text, "from browser");
     assert.equal(result.relay.text, "back to browser");
     assert.equal(result.largeBytes, 64000);
+    assert.ok(result.sentId);
+    assert.equal(result.sentId, result.receivedId);
     // The relay wraps this in an application payload: addresses inside that
     // payload retain the native actor's view. Direct registry results translate.
     assert.equal(result.discovery.actor.address, "/js-2/probe");

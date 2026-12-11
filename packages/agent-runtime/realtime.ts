@@ -1,0 +1,502 @@
+import {
+  Audio,
+  type Context,
+  type Json,
+  message,
+  type ObjectValue,
+  opusContract,
+  type StreamRef,
+  Streams,
+} from "@aos";
+import { configArgs, verifyConfig } from "./codex-policy";
+import { FramedProcess, JsonRpc } from "@aos/process";
+const object = (properties: ObjectValue = {}, required: string[] = []) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
+const text = { type: "string", minLength: 1, maxLength: 8192 };
+export const voiceControls = {
+  "voice.start": message(
+    ["incoming"],
+    "Start subscription-backed voice over native Opus/WebRTC",
+    object(
+      {
+        device: text,
+        channels: { type: "integer", minimum: 1, maximum: 2 },
+        captureChannels: { type: "array", items: { type: "integer" } },
+        playbackChannels: { type: "array", items: { type: "integer" } },
+      },
+      ["device"],
+    ),
+  ),
+  "voice.text": message(
+    ["incoming"],
+    "Send user text to an active voice session",
+    object({ text }, ["text"]),
+  ),
+  "voice.interrupt": message(
+    ["incoming"],
+    "Flush playback; workers continue",
+    object(),
+  ),
+  "voice.stop": message(
+    ["incoming"],
+    "Stop conversation/audio; workers continue",
+    object(),
+  ),
+  "voice.result": message(["outgoing"], "Voice control result"),
+};
+
+export function realtime(
+  root: Context,
+  binding: ObjectValue,
+  tools: ObjectValue[],
+  invoke: (name: string, args: ObjectValue) => Promise<Json>,
+  status: () => Promise<ObjectValue>,
+  update: (change: (s: ObjectValue) => void) => Promise<void>,
+) {
+  const streamService = binding.streamService;
+  const audioService = binding.audioService as string;
+  if (typeof streamService !== "string" || typeof audioService !== "string")
+    throw Error("Voice requires streamService and audioService");
+  const streams = new Streams(root, streamService);
+  let rpc: JsonRpc | undefined;
+  let threadId = "";
+
+  let audio: ObjectValue | undefined;
+  let rtc: ObjectValue | undefined;
+
+  let live = false;
+  let refreshPending = false;
+  const links: string[] = [];
+  let deliveries: Promise<void> = Promise.resolve();
+  async function contextualize(): Promise<void> {
+    const provider = rpc;
+    if (!live || !provider || refreshPending) return;
+    refreshPending = true;
+    try {
+      await root.sleep(400);
+      if (!live || rpc !== provider) return;
+      await provider.request("thread/realtime/appendText", {
+        threadId,
+        role: "developer",
+        text: `AOS work update (reported state, not independent verification). Use quietly unless a result or question matters to the user:\n${JSON.stringify(await status())}`,
+      });
+    } catch (error) {
+      if (live && rpc === provider) await fail(String(error));
+    } finally {
+      refreshPending = false;
+    }
+  }
+  async function notification(
+    provider: JsonRpc,
+    frame: ObjectValue,
+  ): Promise<void> {
+    const params = (frame.params ?? {}) as ObjectValue;
+    if (frame.id !== undefined && frame.method) {
+      if (!live || (params.threadId !== threadId && params.threadId))
+        throw Error("Voice request outside active thread");
+      if (frame.method !== "item/tool/call") {
+        await provider.process.write({
+          id: frame.id,
+          error: { code: -32601, message: "Only AOS voice tools supported" },
+        });
+        return;
+      }
+      let result: Json;
+      let success = true;
+      try {
+        if (params.namespace) throw new Error("Tool namespace forbidden");
+        result = await invoke(
+          params.tool as string,
+          params.arguments as ObjectValue,
+        );
+      } catch (error) {
+        success = false;
+        result = { error: String(error) };
+      }
+      await provider.process.write({
+        id: frame.id,
+        result: {
+          success,
+          contentItems: [{ type: "inputText", text: JSON.stringify(result) }],
+        },
+      });
+      return;
+    }
+    if (params.threadId && params.threadId !== threadId) return;
+    if (frame.method === "thread/realtime/sdp") {
+      if (!rtc) throw new Error("SDP without media session");
+      const session = rtc.session as string;
+      await streams.answer(session, params.sdp as string);
+      const deadline = Date.now() + 15000;
+      while (live && rtc?.session === session) {
+        const status = await root.call(
+          streams.service,
+          "stream.webrtc.status",
+          {
+            session,
+          },
+        );
+        if (status.connected) {
+          if (audio) await root.call(audio.address as string, "audio.start");
+          await update((s) => {
+            s.phase = "listening";
+          });
+          void monitorMedia(session);
+          break;
+        }
+        if (Date.now() > deadline)
+          throw new Error("Voice WebRTC connection timed out");
+        await root.sleep(50);
+      }
+    } else if (frame.method === "thread/realtime/error") {
+      await fail(JSON.stringify(params));
+    } else if (frame.method === "thread/realtime/closed") {
+      live = false;
+      await update((s) => {
+        s.phase = "idle";
+      });
+      await closeMedia();
+    } else if (frame.method === "thread/realtime/item/completed") {
+      const item = params.item as ObjectValue;
+      if (item.type === "transcriptSegment")
+        await root.emit("voice.transcript", "Public conversation transcript", {
+          role: item.role,
+          text: String(item.text).slice(0, 8000),
+          itemId: item.id ?? null,
+          final: true,
+        });
+    } else if (frame.method === "thread/realtime/transcript/done") {
+      await root.emit("voice.transcript", "Public conversation transcript", {
+        role: params.role,
+        text: String(params.text).slice(0, 8000),
+        final: true,
+      });
+    }
+  }
+  async function openProvider(): Promise<void> {
+    if (rpc) return;
+    const open = async (disabled: string[]) => {
+      const process = await FramedProcess.open(
+        root,
+        root.options.processService as string,
+        "codex-voice",
+        root.options.fixture
+          ? []
+          : configArgs(
+              disabled,
+              (root.options.hookPath ??
+                "/opt/aos/scripts/codex/deny-tools.mjs") as string,
+              true,
+            ),
+      );
+      const channel = new JsonRpc(process);
+      channel.pump();
+      try {
+        const info = await channel.request("initialize", {
+          clientInfo: { name: "aos_voice", version: "1.0" },
+          capabilities: { experimentalApi: true },
+        });
+        if (!/\/(0\.167\.0|0\.177\.1) /.test(String(info.userAgent)))
+          throw new Error("Unsupported Codex realtime version");
+        await process.write({ method: "initialized" });
+        return channel;
+      } catch (error) {
+        await channel.close();
+        throw error;
+      }
+    };
+    const probe = await open([]);
+    let servers: string[];
+    try {
+      const config = await probe.request("config/read", {
+        includeLayers: false,
+      });
+      servers = Object.keys((config.config as ObjectValue).mcp_servers ?? {});
+    } finally {
+      await probe.close();
+    }
+    const provider = await open(servers);
+    rpc = provider;
+    provider.receive = (frame) => {
+      const result = deliveries.then(() => {
+        if (rpc === provider) return notification(provider, frame);
+      });
+      deliveries = result.catch((e) => {
+        if (rpc === provider) return fail(String(e));
+      });
+      return result;
+    };
+    provider.failure = (error) => {
+      if (rpc === provider) void fail(String(error));
+    };
+    const account = await rpc.request("account/read");
+    if ((account.account as ObjectValue)?.type !== "chatgpt")
+      throw new Error("ChatGPT subscription login required");
+    const config = await rpc.request("config/read", { includeLayers: false });
+    verifyConfig(config.config as Parameters<typeof verifyConfig>[0], true);
+    const instructions =
+      "You are the AOS voice interface. Delegate work through the AOS tools to the configured text agent; do not do worker tasks yourself. Explain current work, accomplishments, and requests for user input using compact work summaries. Distinguish queued acceptance from completion, actor-reported outcomes from verified facts, and stale cached status from fresh data. Do not read hidden reasoning. Do not interrupt the user with routine tool activity. Speaking interruption does not cancel workers. User replies become correlated follow-up tasks; no implicit provider resume.";
+    const thread = await rpc.request("thread/start", {
+      model: "gpt-6.1-sol",
+      allowProviderModelFallback: false,
+      config: { model_reasoning_effort: "high" },
+      runtimeWorkspaceRoots: [],
+      environments: [],
+      ephemeral: true,
+      sandbox: "read-only",
+      approvalPolicy: "never",
+      dynamicTools: tools,
+      baseInstructions: instructions,
+    });
+    if ((thread.instructionSources as Json[] | undefined)?.length)
+      throw new Error("Unexpected inherited instructions");
+    threadId = (thread.thread as ObjectValue).id as string;
+    await update((s) => {
+      s.threadId = threadId;
+    });
+  }
+  let closingMedia: Promise<void> | undefined;
+  async function monitorMedia(session: string): Promise<void> {
+    while (live && rtc?.session === session) {
+      await root.sleep(1000);
+      if (!live || rtc?.session !== session) return;
+      try {
+        const connection = await root.call(
+          streams.service,
+          "stream.webrtc.status",
+          { session },
+        );
+        if (!connection.connected)
+          throw new Error("Voice WebRTC connection lost");
+        if (audio) {
+          const device = await root.call(audio.address as string, "get-state");
+          const state = device.state as ObjectValue;
+          if (state.error || state.phase === "closed")
+            throw new Error(
+              `Audio device unavailable: ${state.error ?? state.phase}`,
+            );
+        }
+      } catch (error) {
+        if (live && rtc?.session === session) await fail(String(error));
+        return;
+      }
+    }
+  }
+  async function closeMedia(): Promise<void> {
+    if (closingMedia) return closingMedia;
+    const device = audio,
+      connection = rtc,
+      connections = links.splice(0);
+    audio = undefined;
+    rtc = undefined;
+    closingMedia = (async () => {
+      if (device) {
+        await root.call(device.address as string, "audio.stop").catch(() => {});
+        await root
+          .call(device.address as string, "audio.flush")
+          .catch(() => {});
+      }
+      for (const link of connections) await streams.close(link).catch(() => {});
+      if (connection)
+        await streams.close(connection.session as string).catch(() => {});
+      if (device)
+        await root
+          .call(device.address as string, "audio.close")
+          .catch(() => {});
+    })();
+    try {
+      await closingMedia;
+    } finally {
+      closingMedia = undefined;
+      await update((s) => {
+        s.media = null;
+      });
+    }
+  }
+  let failing: Promise<void> | undefined;
+  async function fail(error: string): Promise<void> {
+    if (failing) return failing;
+    live = false;
+    const provider = rpc;
+    rpc = undefined;
+    failing = (async () => {
+      if (provider) {
+        provider.failure = () => {};
+        await provider.close().catch(() => {});
+      }
+      await closeMedia();
+      await update((s) => {
+        s.phase = "failed";
+        s.error = error.slice(0, 2000);
+      });
+      await root.emit(
+        "voice.failed",
+        "Voice session failed; worker tasks continue",
+        { error: error.slice(0, 2000) },
+      );
+    })();
+    try {
+      await failing;
+    } finally {
+      failing = undefined;
+    }
+  }
+  async function startAudio(args: ObjectValue): Promise<void> {
+    if (live) throw new Error("Voice session already active");
+    try {
+      await openProvider();
+      const contract = opusContract((args.channels as number) ?? 1);
+      const devices = new Audio(root, audioService);
+      audio = await devices.open(args.device as string, {
+        capture: {
+          channels: (args.captureChannels as number[]) ?? [0],
+          format: contract.format,
+        },
+        playback: {
+          channels: (args.playbackChannels as number[]) ?? [0],
+          format: contract.format,
+        },
+      });
+      rtc = await streams.webrtc(contract);
+      for (const [source, sink] of [
+        [audio.capture, rtc.sink],
+        [rtc.source, audio.playback],
+      ]) {
+        const link = await streams.connect(
+          source as StreamRef,
+          sink as StreamRef,
+        );
+        links.push(link.connection as string);
+      }
+      live = true;
+      await update((s) => {
+        s.phase = "connecting";
+        s.media = {
+          audio: audio?.address ?? null,
+          session: rtc?.session ?? null,
+          contract: contract as Json,
+        };
+        s.error = null;
+      });
+      await rpc?.request("thread/realtime/start", {
+        threadId,
+        outputModality: "audio",
+        version: "v3",
+        transport: { type: "webrtc", sdp: (rtc.sdp as ObjectValue).sdp },
+        backendReasoningStatus: false,
+        prompt:
+          "Act as the voice interface to AOS. Use the backing Codex AOS tools to delegate and inspect work. Let the user finish speaking before responding.",
+      });
+      await contextualize();
+    } catch (error) {
+      await fail(String(error));
+      throw error;
+    }
+  }
+
+  async function stop() {
+    live = false;
+    const provider = rpc;
+    rpc = undefined;
+    if (provider) {
+      provider.failure = () => {};
+      await provider
+        .request("thread/realtime/stop", { threadId })
+        .catch(() => {});
+      await provider.close().catch(() => {});
+    }
+    await closeMedia();
+    await update((s) => {
+      s.phase = "idle";
+      s.threadId = null;
+    });
+  }
+  async function control(type: string, args: ObjectValue, ctx: Context) {
+    switch (type) {
+      case "voice.start":
+        await startAudio(args);
+        break;
+      case "voice.text":
+        if (!live || !rpc) throw new Error("Voice session not active");
+        await rpc.request("thread/realtime/appendText", {
+          threadId,
+          role: "user",
+          text: args.text,
+        });
+        break;
+      case "voice.interrupt":
+        if (audio) await ctx.call(audio.address as string, "audio.flush");
+        await ctx.emit(
+          "voice.interrupted",
+          "Queued audio discarded; worker tasks continue",
+        );
+        break;
+
+      case "voice.stop":
+        await stop();
+        break;
+      default:
+        throw Error("Unknown voice control");
+    }
+  }
+  return { control, stop, contextualize };
+}
+
+// A bound voice conversation can inspect and dispatch work only on its own actor.
+// The host still checks the self-addressed review and assigns its real message ID.
+export function agentVoice(root: Context, binding: ObjectValue) {
+  const tools = [
+    {
+      name: "aos_delegate",
+      description: "Send work to this text agent. Dispatch is not completion.",
+      inputSchema: object({ prompt: text }, ["prompt"]),
+    },
+    {
+      name: "aos_work_status",
+      description: "Read the current text task.",
+      inputSchema: object(),
+    },
+    {
+      name: "aos_work_history",
+      description: "Read recent work or a specific task.",
+      inputSchema: object({ workId: text }),
+    },
+  ];
+  const status = async (): Promise<ObjectValue> => ({
+    ...(root.state.voice as ObjectValue),
+    work: root.work.current(),
+  });
+  const update = (change: (s: ObjectValue) => void) =>
+    root.update((s) => {
+      const current = (s.voice ?? {}) as ObjectValue;
+      change(current);
+      s.voice = current;
+    });
+  const invoke = async (name: string, args: ObjectValue): Promise<Json> => {
+    if (name === "aos_work_status") return status();
+    if (name === "aos_work_history")
+      return args.workId
+        ? (root.work.get(String(args.workId)) as unknown as Json)
+        : root.work.list();
+    if (
+      name !== "aos_delegate" ||
+      typeof args.prompt !== "string" ||
+      !args.prompt.trim() ||
+      args.prompt.length > 8192
+    )
+      throw Error("Invalid voice tool call");
+    const workId = await root.sendTracked(root.address, "review", {
+      prompt: args.prompt,
+    });
+    await root.emit("voice.delegated", "Dispatched a text task", {
+      workId,
+      address: root.address,
+    });
+    return { enqueued: true, workId, address: root.address };
+  };
+  return { ...realtime(root, binding, tools, invoke, status, update), status };
+}

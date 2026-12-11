@@ -25,7 +25,7 @@ const server = createServer((socket) => {
   });
 });
 server.maxConnections = 4;
-server.listen("/tmp/aos-acp-mcp.sock");
+server.listen("/tmp/aos-agent-mcp.sock");
 await once(server, "listening");
 const child = spawn(process.argv[2], process.argv.slice(3), {
   stdio: ["pipe", "pipe", "inherit"],

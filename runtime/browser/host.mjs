@@ -844,11 +844,17 @@ export class BrowserHost {
         return null;
       case "call":
         return call(args.to, args.type, args.payload);
-      case "send":
-        await this.route(
-          this.envelope(entry, args.to, args.type, args.payload, request),
+      case "send": {
+        const envelope = this.envelope(
+          entry,
+          args.to,
+          args.type,
+          args.payload,
+          request,
         );
-        return null;
+        await this.route(envelope);
+        return envelope.id;
+      }
       case "reply":
         if (!request) throw new Error("Reply needs an accepted request");
         await this.reply(entry, request, args.type, args.payload);

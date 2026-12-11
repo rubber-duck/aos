@@ -307,10 +307,12 @@ impl JavaScript {
                         },
                         _=>{
                             let actor=ctx.clone();let service=self.clone();let completed=completed.clone();let name=op.to_owned();let args=operation["args"].clone();
+                            // A cancellation subscription must allow the final delivery lease to close.
+                            let delivery = delivery.filter(|_| !matches!(op, "cancellation-wait" | "cancellation-status"));
                             jobs.push(smol::spawn(async move {
                                 let work=service.operation(&actor,&name,args,&cause);
                                 let result=if let Some(delivery)=delivery {
-                                    if matches!(name.as_str(),"cancellation-wait"|"cancellation-status") {work.await} else {delivery.run(work).await}
+                                    delivery.run(work).await
                                 } else {work.await};
                                 let reply=match result{Ok(value)=>json!({"id":id,"value":value}),Err(error)=>json!({"id":id,"error":error})};let _=completed.send(reply).await;
                             }));
@@ -414,7 +416,7 @@ impl JavaScript {
                     .authorization
                     .deliveries
                     .cancelled(&actor.actor, cause)
-                    .await;
+                    .await?;
                 Ok(Value::Null)
             }
             "auth" => {
@@ -483,13 +485,13 @@ impl JavaScript {
                 )
             }
             "send" => {
-                actor.send(
+                let id = actor.send_tracked(
                     text("to")?,
                     text("type")?,
                     args["payload"].clone(),
                     Some(cause),
                 )?;
-                Ok(Value::Null)
+                Ok(json!(id))
             }
             "reply" => {
                 actor.reply(cause, text("type")?, args["payload"].clone())?;

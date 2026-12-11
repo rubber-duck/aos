@@ -146,3 +146,101 @@ test("voice discovers Codex/Claude, delegates, observes summaries, preserves his
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("Voice is opt-in on each native agent and stopping WebRTC leaves a delegated review running", {
+  timeout: 240000,
+}, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "aos-bound-voice-"));
+  let runtime, client;
+  try {
+    await writeFile(
+      join(directory, "main.ts"),
+      "export function answer() { return 42; }\n",
+    );
+    runtime = await host([
+      "js",
+      "--root",
+      directory,
+      "--state",
+      join(directory, "state"),
+      "--mode",
+      "serve-fixture",
+      ...["@rust", "@python", "@ipp", "@typescript"].flatMap((n) => [
+        "--exclude-package",
+        n,
+      ]),
+    ]);
+    client = await connect(runtime.endpoint);
+    const device = "/js/os/audio/virtual";
+    const voice = {
+      audioService: "/js/os/audio",
+      streamService: "/js/_streams",
+    };
+    const spawn = async (provider, address, binding) => {
+      await client.call("/js/_packages", "packages.spawn", {
+        name: "@aos/" + provider,
+        version: "^1.0.0",
+        address,
+        options: {
+          fixture: true,
+          processService: "/js/os/process",
+          filesystem: "/js/filesystem",
+          voice: binding,
+        },
+      });
+    };
+    await spawn("agy", "/js/text");
+    await assert.rejects(
+      client.call("/js/text", "voice.start", { device }),
+      /Voice is disabled/,
+    );
+    for (const provider of ["codex", "claude", "agy", "muse"]) {
+      const address = "/js/" + provider;
+      await spawn(provider, address, voice);
+      await client.call(address + "/_events", "subscribe");
+      const status = () => client.call(address, "voice.status");
+      assert.equal((await status()).phase, "idle");
+      await client.call(address, "voice.start", { device });
+      assert.ok((await status()).media.session);
+      const params =
+        provider === "codex"
+          ? {
+              tool: "aos_delegate",
+              arguments: { prompt: "hold-work-fixture:voice-bound" },
+            }
+          : { tool: "aos_work_status", arguments: {} };
+      await client.call(address, "voice.text", {
+        text: JSON.stringify(params),
+      });
+      const transcript = await until(() =>
+        client.events.find(
+          (e) =>
+            e.from.address.endsWith("/" + provider) &&
+            e.message.payload.phase === "voice.transcript",
+        ),
+      );
+      assert.equal(
+        JSON.parse(transcript.message.payload.data.text).success,
+        true,
+      );
+      if (provider === "codex")
+        await until(async () => (await status()).work?.status === "running");
+      await client.call(address, "voice.interrupt");
+      await client.call(address, "voice.stop");
+      const state = await status();
+      assert.equal(state.phase, "idle");
+      assert.equal(state.media, null);
+      if (provider === "codex") {
+        assert.equal(state.work.status, "running");
+        assert.equal(
+          (await client.call(address, "get-state")).state.phase,
+          "running",
+        );
+      }
+    }
+  } finally {
+    client?.close();
+    await runtime?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -708,17 +708,27 @@ impl Context {
         payload: Value,
         cause: Option<&Envelope>,
     ) -> Result<()> {
+        self.send_tracked(to, kind, payload, cause).map(|_| ())
+    }
+    pub fn send_tracked(
+        &self,
+        to: &str,
+        kind: &str,
+        payload: Value,
+        cause: Option<&Envelope>,
+    ) -> Result<String> {
         if let Some(cause) = cause {
             self.host
                 .authorization
                 .deliveries
                 .check_cause(&self.actor, cause)?;
         }
-        self.host.route(
-            self.host
-                .envelope(&self.actor, to, kind, payload, cause, false),
-            None,
-        )
+        let envelope = self
+            .host
+            .envelope(&self.actor, to, kind, payload, cause, false);
+        let id = envelope.id.clone();
+        self.host.route(envelope, None)?;
+        Ok(id)
     }
     pub fn validate(&self, message: &Envelope) -> Result<()> {
         self.host

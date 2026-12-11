@@ -132,6 +132,25 @@ export async function reviewRoles(client, profile, { writable = false } = {}) {
       ...(languageEnabled ? [language] : []),
       ...(backend ? [backend] : []),
     ].map((role) => ({ role, scope: { kind: "all" } })),
+    async grantInboxRegistration(actor) {
+      // aos_accept_messages reads the worker's own current message contracts.
+      const { authorization } = await client.call(
+        "/js/_registry",
+        "registry.describe",
+        {
+          address: actor.address,
+        },
+      );
+      const resource = authorization.resource;
+      const role = await publish("review-inbox", [
+        { resourceType: resource.resourceType, action: "describe" },
+      ]);
+      await client.call("/js/_auth", "auth.roles.assign", {
+        role,
+        subject: actor.id,
+        scope: { kind: "resource", id: resource.id, descendants: false },
+      });
+    },
     checkLanguageAccess,
     ...(languageOnly ? { checkRestrictedAccess } : {}),
     async inspect(actor) {

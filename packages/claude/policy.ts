@@ -33,7 +33,7 @@ export function argumentsFor(
         [SERVER]: {
           type: "stdio",
           command: "/usr/bin/node",
-          args: ["/opt/aos-acp/mcp.mjs"],
+          args: ["/opt/aos-agent/mcp.mjs"],
         },
       },
     }),
@@ -46,7 +46,7 @@ export function argumentsFor(
             hooks: [
               {
                 type: "command",
-                command: "/usr/bin/node /opt/aos-acp/claude-tool-guard.mjs",
+                command: "/usr/bin/node /opt/aos-agent/claude-tool-guard.mjs",
               },
             ],
           },

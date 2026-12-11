@@ -15,31 +15,38 @@ fn policy(repository: &Path, name: &str, fixture: bool, program: &Path) -> Resul
     let fixture_files: &[&str] = match name {
         "codex" => &[
             "scripts/codex/fixture.mjs",
+            "scripts/agents/model-inbox-fixture.mjs",
             "scripts/codex/voice-fixture.mjs",
             "scripts/codex/policy.mjs",
             "scripts/agent-tools/filesystem.mjs",
         ],
-        "claude" => &["scripts/claude/fixture.mjs"],
-        "agy" | "muse" => &["scripts/acp/fixture.mjs"],
+        "claude" => &[
+            "scripts/claude/fixture.mjs",
+            "scripts/agents/model-inbox-fixture.mjs",
+        ],
+        "agy" | "muse" => &[
+            "scripts/agents/fixture.mjs",
+            "scripts/agents/model-inbox-fixture.mjs",
+        ],
         _ => return Err(format!("Unknown provider profile: {name}")),
     };
     if name == "muse" {
         readonly(
-            repository.join("scripts/acp/muse-settings.json"),
+            repository.join("scripts/agents/muse-settings.json"),
             PathBuf::from("/home/actor/.config/muse/settings.json"),
         );
     }
     if name == "agy" {
         readonly(
-            repository.join("scripts/acp/aos-agent.md"),
+            repository.join("scripts/agents/aos-agent.md"),
             PathBuf::from("/home/actor/.gemini/config/agents/aos.md"),
         );
         readonly(
-            repository.join("scripts/acp/agy-mcp.json"),
+            repository.join("scripts/agents/agy-mcp.json"),
             PathBuf::from("/home/actor/.gemini/config/mcp_config.json"),
         );
         readonly(
-            repository.join("scripts/acp/agy-settings.json"),
+            repository.join("scripts/agents/agy-settings.json"),
             PathBuf::from("/home/actor/.gemini/antigravity-cli/settings.json"),
         );
     }
@@ -114,7 +121,11 @@ fn policy(repository: &Path, name: &str, fixture: bool, program: &Path) -> Resul
                 "console.anthropic.com",
                 "platform.claude.com",
             ],
-            "agy" => vec!["daily-cloudcode-pa.googleapis.com", "oauth2.googleapis.com"],
+            "agy" => vec![
+                "daily-cloudcode-pa.googleapis.com",
+                "oauth2.googleapis.com",
+                "www.googleapis.com",
+            ],
             "muse" => vec!["api.meta.ai", "auth.meta.com"],
             _ => unreachable!(),
         }
@@ -156,19 +167,19 @@ fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
     let mut sandbox = policy(repository, name, fixture, &node)?;
     for file in ["bridge.mjs", "mcp.mjs"] {
         sandbox.mounts.push(Mount {
-            source: repository.join("scripts/acp").join(file),
-            target: Path::new("/opt/aos-acp").join(file),
+            source: repository.join("scripts/agents").join(file),
+            target: Path::new("/opt/aos-agent").join(file),
             writable: false,
         });
     }
     if name == "claude" {
         sandbox.mounts.push(Mount {
             source: repository.join("scripts/claude/tool-guard.mjs"),
-            target: PathBuf::from("/opt/aos-acp/claude-tool-guard.mjs"),
+            target: PathBuf::from("/opt/aos-agent/claude-tool-guard.mjs"),
             writable: false,
         });
     }
-    let mut arguments = vec!["/opt/aos-acp/bridge.mjs".to_owned()];
+    let mut arguments = vec!["/opt/aos-agent/bridge.mjs".to_owned()];
     if fixture {
         arguments.push("/usr/bin/node".into());
         if name == "claude" {
@@ -181,7 +192,7 @@ fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
         } else {
             arguments.push(
                 repository
-                    .join("scripts/acp/fixture.mjs")
+                    .join("scripts/agents/fixture.mjs")
                     .display()
                     .to_string(),
             );
@@ -206,7 +217,7 @@ fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
         } else {
             executable
         };
-        let target = Path::new("/opt/aos-acp").join(name);
+        let target = Path::new("/opt/aos-agent").join(name);
         sandbox.mounts.push(Mount {
             source,
             target: target.clone(),
@@ -215,14 +226,16 @@ fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
         arguments.push(target.display().to_string());
         let flags: &[&str] = match name {
             "agy" => &[
-                "acp",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
                 "--agent",
                 "aos",
-                "--disable-telemetry",
-                "--include-default-customizations=false",
+                "--disable-slash-commands",
             ],
             "muse" => &[
-                "acp",
+                "serve",
                 "--provider",
                 "meta",
                 "--trust-workspace",
@@ -231,7 +244,6 @@ fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
                 "--no-session-log",
                 "--disable-write",
                 "--disable-shell",
-                "--disable-request-user-input",
             ],
             _ => &[],
         };

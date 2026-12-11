@@ -1,0 +1,209 @@
+// Native streaming JSON and Muse Session Protocol peers sharing a real MCP child.
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { ModelInbox } from "./model-inbox-fixture.mjs";
+
+const agy = process.argv[2] === "agy";
+const sessionId = "fixture-session";
+assert.equal(process.cwd(), "/work");
+assert.equal(process.env.HOME, "/home/actor");
+const file = agy
+  ? "/home/actor/.gemini/config/mcp_config.json"
+  : "/home/actor/.config/muse/settings.json";
+const server = JSON.parse(readFileSync(file, "utf8")).mcpServers.aos;
+const mcp = spawn(server.command, server.args, {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const lines = createInterface({ input: mcp.stdout })[Symbol.asyncIterator]();
+let serial = 0,
+  turnId;
+const emit = (frame) =>
+  process.stdout.write(
+    JSON.stringify(agy ? frame : { jsonrpc: "2.0", ...frame }) + "\n",
+  );
+async function request(method, params = {}) {
+  const id = ++serial;
+  mcp.stdin.write(
+    JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
+  );
+  const { value } = await lines.next();
+  const reply = JSON.parse(value);
+  assert.equal(reply.id, id);
+  assert.ok(reply.result, JSON.stringify(reply.error));
+  return reply.result;
+}
+await request("initialize", { protocolVersion: "2025-03-26" });
+const menu = await request("tools/list");
+assert.ok(menu.tools.some((t) => t.name === "aos_send"));
+const call = async (name, args) => {
+  const result = await request("tools/call", { name, arguments: args });
+  assert.ok(!result.isError, JSON.stringify(result.content));
+  return JSON.parse(result.content[0].text);
+};
+function finish(text, terminal = "completed") {
+  if (agy) {
+    emit({
+      event: "result",
+      result: {
+        conversation_id: sessionId,
+        status: terminal === "completed" ? "SUCCESS" : "ERROR",
+        response: text,
+        ...(terminal === "cancelled" ? { finished_reason: "interrupted" } : {}),
+      },
+    });
+  } else {
+    if (text)
+      emit({
+        method: "item/completed",
+        params: {
+          sessionId,
+          item: {
+            turnId,
+            kind: "agentMessage",
+            messagePhase: "finalAnswer",
+            text,
+          },
+        },
+      });
+    emit({ method: "turn/completed", params: { sessionId, turnId, terminal } });
+  }
+  turnId = undefined;
+}
+const inbox = new ModelInbox(finish);
+if (agy) {
+  emit({ event: "init", conversation_id: sessionId, init: { agent: "aos" } });
+}
+async function readFileTurn() {
+  const { text } = await call("read_file", { file_path: "canary.txt" });
+  if (!agy) {
+    emit({ id: "denied", method: "fs/read", params: { sessionId } });
+    emit({
+      method: "item/completed",
+      params: {
+        sessionId,
+        item: { turnId, kind: "reasoning", text: "private" },
+      },
+    });
+  } else
+    emit({
+      event: "step_update",
+      step_update: { conversation_id: sessionId, text: "private" },
+    });
+  finish(text);
+}
+function askPermission(approvalId) {
+  const toolName = "mcp__aos__read_file";
+  emit({
+    id: approvalId,
+    method: "approval/request",
+    params: {
+      approvalId,
+      sessionId,
+      turnId,
+      toolName,
+      currentRequirementId: { approvalId, sourceIndex: 0 },
+      subject: {
+        kind: "tool",
+        toolName: approvalId === "unknown" ? "shell" : toolName,
+      },
+      availableChoices: [
+        { scope: "session", decision: "approvedForSession", choiceId: "keep" },
+        { scope: "once", decision: "approved", choiceId: "allow" },
+        { scope: "once", decision: "abort", choiceId: "deny" },
+      ],
+    },
+  });
+}
+const ids = new Set();
+for await (const line of createInterface({ input: process.stdin })) {
+  const { event, message, id, method, params, error } = JSON.parse(line);
+  let blocks;
+  if (agy) {
+    assert.equal(event, "user");
+    blocks = message.content;
+    turnId = 1;
+  } else {
+    if (method === "initialize") {
+      emit({ id, result: { serverInfo: { name: "muse" } } });
+      continue;
+    }
+    if (method === "initialized") continue;
+    if (id === "unknown" || id === "read") {
+      assert.equal(error, undefined);
+      continue;
+    }
+    if (id === "denied") {
+      assert.equal(error.code, -32601);
+      continue;
+    }
+    assert.match(
+      params.commandId,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    assert.ok(!ids.has(params.commandId));
+    ids.add(params.commandId);
+    if (method === "session/start") {
+      assert.equal(params.approvalMode, "onRequest");
+      emit({ id, result: { session: { sessionId } } });
+      continue;
+    }
+    assert.equal(params.sessionId, sessionId);
+    if (method === "approval/decide") {
+      assert.deepEqual(params.requirementId, {
+        approvalId: params.approvalId,
+        sourceIndex: 0,
+      });
+      emit({ id, result: { status: "accepted" } });
+      if (params.approvalId === "unknown") {
+        assert.equal(params.choiceId, "deny");
+        askPermission("read");
+      } else {
+        assert.equal(params.approvalId, "read");
+        assert.equal(params.choiceId, "allow");
+        await readFileTurn();
+      }
+      continue;
+    }
+    if (method === "turn/interrupt") {
+      assert.equal(params.turnId, turnId);
+      emit({ id, result: { status: "accepted" } });
+      finish("", "cancelled");
+      continue;
+    }
+    assert.equal(method, "turn/start");
+    turnId = params.commandId;
+    emit({ id, result: { turnId, status: "accepted" } });
+    blocks = params.input;
+  }
+  if (inbox.deliver(blocks)) continue;
+  const prompt = blocks[0].text;
+  const send = (args) => call("aos_send", args);
+  if (prompt.startsWith("bench-delegation ")) {
+    // The benchmark continues across prompts. Keep reading the next turn
+    // while the simulated model waits for a worker's reply.
+    void inbox.start(prompt, send);
+    continue;
+  }
+  if (await inbox.start(prompt, send)) {
+    if (agy && prompt === "delegate-active") {
+      // Hold generation open long enough to queue both worker replies.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      finish("");
+    }
+    continue;
+  }
+  assert.equal(
+    existsSync(prompt),
+    false,
+    "host canary visible inside provider",
+  );
+  if (prompt === "fail") {
+    finish("", "failed");
+    continue;
+  }
+  if (agy) await readFileTurn();
+  else askPermission("unknown");
+}
+mcp.stdin.end();
