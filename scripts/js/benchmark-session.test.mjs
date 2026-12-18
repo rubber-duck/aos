@@ -6,6 +6,54 @@ import { test } from "node:test";
 import { runSession } from "./benchmark-session.mjs";
 import { connect, host } from "./semantic-transport.mjs";
 
+test("completion timestamps survive early arrival and waiters match their own request", async (t) => {
+  let wire;
+  class Socket extends EventTarget {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() {
+      super();
+      wire = this;
+      queueMicrotask(() => this.onopen());
+    }
+    send() {
+      this.onmessage({
+        data: JSON.stringify({ channel: "control", namespace: "/js" }),
+      });
+    }
+    complete(request) {
+      this.onmessage({
+        data: JSON.stringify({
+          message: { type: "review-complete", payload: { request } },
+        }),
+      });
+    }
+    close() {
+      this.readyState = 3;
+      this.dispatchEvent(new Event("close"));
+    }
+  }
+  const original = globalThis.WebSocket;
+  t.after(() => {
+    globalThis.WebSocket = original;
+  });
+  globalThis.WebSocket = Socket;
+  const peer = await connect("ws://localhost");
+  wire.complete("early");
+  const beforeWait = performance.now();
+  const event = await peer.waitForCompletion("early");
+  assert.ok(peer.receivedAt(event) <= beforeWait);
+  const late = peer.waitForCompletion("late");
+  wire.complete("unrelated");
+  wire.complete("late");
+  assert.equal(await late, peer.events[2]);
+  await assert.rejects(
+    peer.waitForCompletion("early", { since: 1, timeoutMs: 1 }),
+    /deadline/,
+  );
+  peer.close();
+});
+
 test("The session transport reports host disconnection without a task deadline", {
   timeout: 90000,
 }, async () => {
@@ -23,9 +71,12 @@ test("The session transport reports host disconnection without a task deadline",
     ]);
     client = await connect(runtime.endpoint);
     assert.equal(client.connected, true);
+    const disconnected = assert.rejects(
+      client.waitForCompletion("never-started"),
+      /connection closed/,
+    );
     await runtime.close();
-    for (let i = 0; i < 100 && client.connected; i++)
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    await disconnected;
     assert.equal(client.connected, false);
   } finally {
     client?.close();

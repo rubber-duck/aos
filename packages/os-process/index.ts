@@ -1,4 +1,7 @@
 import type { Context, Json, ObjectValue } from "@aos";
+declare function setTimeout(callback: () => void, delay: number): number;
+declare function clearTimeout(timer: number): void;
+
 export type Stream = { name: string };
 export class Process {
   private closing?: Promise<void>;
@@ -36,18 +39,23 @@ export class Process {
   async closeInput(): Promise<void> {
     await this.ctx.closeStream(this.stdin.name);
   }
-  async read(output: "stdout" | "stderr" = "stdout"): Promise<ObjectValue> {
-    return this.ctx.readBytes(this[output].name);
+  async read(
+    output: "stdout" | "stderr" = "stdout",
+    options: { wait?: boolean } = {},
+  ): Promise<ObjectValue> {
+    return this.ctx.readBytes(this[output].name, options);
   }
   async status(): Promise<ObjectValue> {
     return this.ctx.call(this.address, "process.status");
   }
-  async wait(): Promise<ObjectValue> {
-    let result: ObjectValue;
-    do {
-      result = await this.ctx.call(this.address, "process.wait");
-    } while (result.running);
-    return result;
+  /** One cancellable wait. Leave room for delivery of the terminal reply. */
+  async wait(timeoutMs = 86400000): Promise<ObjectValue> {
+    return this.ctx.call(
+      this.address,
+      "process.wait",
+      { timeoutMs },
+      { timeoutMs: timeoutMs + 10000 },
+    );
   }
   async terminate(): Promise<ObjectValue> {
     return this.ctx.call(this.address, "process.terminate");
@@ -115,7 +123,7 @@ export class FramedProcess {
   private async drainErrors(): Promise<void> {
     try {
       while (!this.stopped) {
-        const value = await this.raw.read("stderr");
+        const value = await this.raw.read("stderr", { wait: true });
         if (value.bytes)
           this.stderr = this.stderr
             .concat(value.bytes as number[])
@@ -178,26 +186,20 @@ export class FramedProcess {
     return { frame: JSON.parse(decodeText(bytes)) };
   }
   async read(): Promise<ObjectValue> {
-    const ready = this.extract();
-    if (ready) return ready;
-    if (this.ended) {
-      if (this.buffer.length) throw new Error("truncated process frame");
-      const status = await this.raw.status();
-      return status.exit ? { exit: status.exit } : { closed: true };
-    }
-    const value = await this.raw.read();
-    if (value.bytes) {
-      this.buffer = this.buffer.concat(value.bytes as number[]);
+    for (;;) {
       const ready = this.extract();
       if (ready) return ready;
       if (this.buffer.length > 2097152 + 8192)
         throw new Error("process frame exceeds 2 MiB");
+      if (this.ended) {
+        if (this.buffer.length) throw new Error("truncated process frame");
+        return { closed: true };
+      }
+      const value = await this.raw.read("stdout", { wait: true });
+      if (value.bytes)
+        this.buffer = this.buffer.concat(value.bytes as number[]);
+      if (value.eof) this.ended = true;
     }
-    if (value.eof) {
-      this.ended = true;
-      return this.read();
-    }
-    return { pending: true };
   }
   async close(): Promise<void> {
     this.stopped = true;
@@ -211,8 +213,6 @@ export class JsonRpc {
     {
       resolve(value: ObjectValue): void;
       reject(error: Error): void;
-      deadline: number;
-      method: string;
     }
   >();
   private stopped = false;
@@ -226,46 +226,34 @@ export class JsonRpc {
     if (this.stopped) throw new Error("RPC session closed");
     if (this.pending.size >= 128) throw new Error("RPC pending request limit");
     const id = ++this.next;
-    const result = new Promise<ObjectValue>((resolve, reject) =>
-      this.pending.set(id, {
-        resolve,
-        reject,
-        deadline: Date.now() + (this.options.timeoutMs ?? 20000),
-        method,
-      }),
-    );
+    // A quiet server may never produce another byte. Time requests from
+    // submission independently of the reader, including backpressured writes.
+    let timer: number | undefined;
     try {
-      await this.process.write({
-        ...(this.options.version ? { jsonrpc: this.options.version } : {}),
-        id,
-        method,
-        params,
+      return await new Promise<ObjectValue>((resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`RPC timeout: ${method}`));
+        }, this.options.timeoutMs ?? 20000);
+        this.pending.set(id, { resolve, reject });
+        this.process
+          .write({
+            ...(this.options.version ? { jsonrpc: this.options.version } : {}),
+            id,
+            method,
+            params,
+          })
+          .catch(reject);
       });
-    } catch (error) {
-      this.pending.get(id)?.reject(error as Error);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
       this.pending.delete(id);
     }
-    return result;
   }
   async pump(): Promise<void> {
     try {
       while (!this.stopped) {
-        // process.read polls with a bounded wait. Sweep only live requests here;
-        // completed requests leave no host timers or outstanding bridge calls.
-        for (const [id, waiter] of this.pending) {
-          if (Date.now() >= waiter.deadline) {
-            this.pending.delete(id);
-            waiter.reject(new Error(`RPC timeout: ${waiter.method}`));
-          }
-        }
         const value = await this.process.read();
-        if (value.exit)
-          throw new Error(`Process exited: ${JSON.stringify(value.exit)}`);
         if (value.closed) throw new Error("Process stdout closed");
-        if (!value.frame) {
-          await this.process.ctx.sleep(5);
-          continue;
-        }
         const frame = value.frame as ObjectValue;
         const waiter = this.pending.get(frame.id as string | number);
         if (waiter && !frame.method) {

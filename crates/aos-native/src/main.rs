@@ -1,4 +1,11 @@
 mod actors;
+mod app;
+mod app_chat;
+mod app_launch;
+mod app_server;
+mod app_shell;
+mod app_state;
+mod app_voice;
 mod audio;
 mod authorization;
 mod authorization_scenario;
@@ -50,6 +57,25 @@ fn argument(args: &[String], flag: &str) -> Result<String> {
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("app-build") => app::build(
+            &argument(&args, "--platform")?,
+            &argument(&args, "--export").unwrap_or_else(|_| ".".into()),
+            args.iter().any(|arg| arg == "--catalog"),
+        ),
+        Some("app-host") => app::run(&PathBuf::from(argument(&args, "--bundle")?), argument(&args,"--state").ok()).await,
+        Some("app-serve") => {
+            app_server::serve(
+                argument(&args,"--state").ok(),
+                PathBuf::from(argument(&args, "--bundle")?),
+                argument(&args, "--voice-bundle").ok().map(PathBuf::from),
+                argument(&args, "--chat-bundle").ok().map(PathBuf::from),
+                args.iter().any(|arg| arg == "--chat-fixture"),
+                argument(&args, "--port")?
+                    .parse()
+                    .map_err(|_| "invalid app port")?,
+            )
+            .await
+        }
         Some("codex-stdio") => {
             let repository = PathBuf::from(args.get(2).ok_or("missing repository")?)
                 .canonicalize()

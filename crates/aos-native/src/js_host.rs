@@ -12,32 +12,85 @@ use crate::{
 use aos_core::{Envelope, schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use smol::channel::{Receiver, Sender, bounded};
 use std::{
     collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+enum Input {
+    Message(crate::delivery::Delivery),
+    Result(Value),
+    Stop,
+    Timer,
+}
+
+async fn next_input(
+    inbox: &crate::delivery::Inbox,
+    results: &Receiver<Value>,
+    stopping: &Receiver<()>,
+    stopping_at: Option<Instant>,
+    delay: Option<u64>,
+) -> Input {
+    use smol::future::race;
+    let timer = delay.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let limit = stopping_at.map(|start| start + Duration::from_secs(5));
+    let wake = limit.into_iter().chain(timer).min();
+    let lifecycle = async {
+        if stopping_at.is_some() {
+            std::future::pending::<()>().await;
+        }
+        let _ = stopping.recv().await;
+        Input::Stop
+    };
+    let message = async {
+        match inbox.recv_queued().await {
+            Ok(message) => Input::Message(message),
+            Err(_) if stopping_at.is_some() => std::future::pending().await,
+            Err(_) => Input::Stop,
+        }
+    };
+    let result = async { Input::Result(results.recv().await.expect("actor holds result sender")) };
+    let timer = async {
+        crate::runtime::wait_until(wake).await;
+        Input::Timer
+    };
+    race(race(message, result), race(lifecycle, timer)).await
+}
+
 struct Running {
+    provider: bool,
+    managed: Option<crate::app_state::ManagedRecord>,
     stop: Sender<()>,
     done: Receiver<()>,
     context: Arc<Context>,
     package: String,
 }
+/// Launcher-owned message handlers sharing a JS actor's identity and mailbox.
+/// These cannot be installed by a package, actor message or launch options.
+pub(crate) struct NativeProtocol {
+    pub managed: crate::app_state::ManagedRecord,
+    pub messages: BTreeMap<String, Value>,
+    pub inbox: Sender<crate::delivery::Delivery>,
+}
 #[derive(Default)]
 struct InitialAuthority {
+    native: Option<NativeProtocol>,
+    profiles: Option<Vec<String>>,
     trusted: bool,
     grants: Vec<InitialGrant>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InitialGrant {
-    role: String,
-    scope: aos_core::authorization::Scope,
+pub(crate) struct InitialGrant {
+    pub role: String,
+    pub scope: aos_core::authorization::Scope,
 }
 pub struct JavaScript {
+    provider_dir: std::path::PathBuf,
     pub audio: Arc<crate::audio::Audio>,
     pub host: Arc<Host>,
     pub packages: Mutex<Packages>,
@@ -54,6 +107,7 @@ impl JavaScript {
         processes: Arc<Processes>,
         streams: Arc<crate::filesystem::Streams>,
         repository: &Path,
+        state: &Path,
         audio: Arc<crate::audio::Audio>,
     ) -> Result<Arc<Self>> {
         let (storage, inbox) = host.register_trusted(
@@ -68,6 +122,7 @@ impl JavaScript {
         )?;
         crate::runtime::start_standard(storage.clone(), inbox);
         Ok(Arc::new(Self {
+            provider_dir: state.join("providers"),
             audio,
             host,
             packages: Mutex::new(packages),
@@ -117,7 +172,30 @@ impl JavaScript {
             options,
             InitialAuthority {
                 trusted,
-                grants: vec![],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+    }
+    pub(crate) async fn spawn_scoped(
+        self: &Arc<Self>,
+        address: String,
+        build: Build,
+        options: Value,
+        grants: Vec<InitialGrant>,
+        profiles: Vec<String>,
+        native: Option<NativeProtocol>,
+    ) -> Result<String> {
+        self.launch(
+            address,
+            build,
+            options,
+            InitialAuthority {
+                trusted: false,
+                grants,
+                profiles: Some(profiles),
+                native,
             },
             None,
         )
@@ -179,7 +257,7 @@ impl JavaScript {
         self: Arc<Self>,
         address: String,
         build: Build,
-        options: Value,
+        mut options: Value,
         authority: InitialAuthority,
         previous_subject: Option<String>,
         stop: Sender<()>,
@@ -194,10 +272,36 @@ impl JavaScript {
             serde_json::to_string(&build).unwrap()
         ))?)
         .map_err(|e| e.to_string())?;
-        let description = description(&metadata["description"])?;
+        let mut description = description(&metadata["description"])?;
+        if let Some(native) = &authority.native {
+            for (name, definition) in &native.messages {
+                if !description["messages"][name].is_null() {
+                    return Err(format!("Duplicate native handler: {name}"));
+                }
+                description["messages"][name] = definition.clone();
+            }
+        }
         if !metadata["state"].is_object() {
             return Err("actor inspection view must be an object".into());
         }
+        // The operator launches a session at a stable managed-state slot.
+        // Chat supplies a separate workspace-scoped slot for its children.
+        // Catalog probes and other exports must never inherit these mounts.
+        let provider = matches!(
+            build.package.as_str(),
+            "@aos/codex" | "@aos/claude" | "@aos/agy" | "@aos/muse"
+        ) && build.entry == format!("/{}@{}/index.ts", build.package, build.version);
+        let mount = if provider && authority.native.is_none() && options["persistent"] != false {
+            let key = Sha256::digest(format!("{address}\0package:{}", build.package));
+            let home = self.provider_dir.join(format!("actor-{key:x}"));
+            options["nativeStorage"] = json!(true);
+            Some(crate::process_sandbox::providers::session_mount(
+                &build.package,
+                &home,
+            )?)
+        } else {
+            None
+        };
         let (ctx, inbox) = self.host.register_with_authority(
             &address,
             false,
@@ -232,9 +336,14 @@ impl JavaScript {
                 return Err(error);
             }
         };
+        if let Some(profiles) = authority.profiles {
+            self.processes.restrict_profiles(&ctx.actor, profiles);
+        }
         self.actors.lock().unwrap().insert(
             address.clone(),
             Running {
+                provider,
+                managed: authority.native.as_ref().map(|n| n.managed.clone()),
                 stop,
                 done,
                 context: ctx.clone(),
@@ -260,6 +369,9 @@ impl JavaScript {
         let mut restart: Option<Build> = None;
         let mut stopping_at = None;
         let result:Result<()> = async {
+            if let Some((profile, mount)) = mount {
+                self.processes.bind_journal(&ctx.actor, profile, mount)?;
+            }
             vm.eval(&format!("__aosStart({},{});'ok'",json!(address),options))?;
             loop {
                 let operations:Vec<Value>=serde_json::from_str(&vm.eval("JSON.stringify(__aosDrain())")?).map_err(|e|e.to_string())?;
@@ -320,11 +432,10 @@ impl JavaScript {
                     }
                 }
                 jobs.retain(|job|!job.is_finished());
-                if stopping.try_recv().is_ok() && stopping_at.is_none() {vm.eval("__aosStop();'ok'")?;stopping_at=Some(std::time::Instant::now());}
-                if stopping_at.is_some_and(|at|at.elapsed()>Duration::from_secs(5)){return Err("actor shutdown deadline expired".into());}
-                enum Input { Message(crate::delivery::Delivery), Result(Value), Tick }
-                let input=smol::future::race(async {match inbox.recv_queued().await{Ok(m)=>Input::Message(m),Err(_)=>Input::Tick}},smol::future::race(async {match results.recv().await{Ok(r)=>Input::Result(r),Err(_)=>Input::Tick}},async {smol::Timer::after(Duration::from_millis(5)).await;Input::Tick})).await;
-                match input {
+                if stopping_at.is_some_and(|at|at.elapsed()>=Duration::from_secs(5)){return Err("actor shutdown deadline expired".into());}
+                let delay = serde_json::from_str(&vm.eval("__aosDelay()")?).map_err(|e| e.to_string())?;
+                match next_input(&inbox, &results, &stopping, stopping_at, delay).await {
+                    Input::Stop => {vm.eval("__aosStop();'ok'")?;stopping_at=Some(Instant::now());},
                     Input::Result(reply)=>{vm.eval(&format!("__aosComplete({reply});'ok'"))?;},
                     Input::Message(message)=>{
                         let handled=ctx.validate(&message).and_then(|()|{
@@ -332,23 +443,33 @@ impl JavaScript {
                         });
                         match handled {Ok(true)=>continue,Err(e)=>{ctx.error(&message,"invalid-message",e);continue;},Ok(false)=>{}}
                         if stopping_at.is_some() {ctx.error(&message,"actor-stopping","Actor is stopping");continue;}
+                        if let Some(native) = &authority.native
+                            && native.messages.contains_key(&message.message.kind)
+                        {
+                            if ctx.host.authorization.deliveries.begin(&ctx.actor, &message).is_ok()
+                                && let Err(error) = native.inbox.try_send(message)
+                            {
+                                ctx.error(&error.into_inner(), "handler-unavailable", "Native handler unavailable");
+                            }
+                            continue;
+                        }
                         if causes.len()>=1024 {return Err("actor causal context capacity reached; restart required".into());}
                         causes.insert(message.id.clone(),message.envelope());
                         deliveries.insert(message.id.clone(),message.clone());
                         references.insert(message.id.clone(),1);
                         vm.eval(&format!("__aosReceive({});'ok'",serde_json::to_string(&message).unwrap()))?;
-                    },Input::Tick=>{}
+                    },Input::Timer=>{}
                 }
             }
         }.await;
         drop(jobs);
-        self.processes.stop_owner(&ctx.actor);
         self.streams.revoke_producer(&ctx.actor, &init);
         for feed in feeds {
             let _ = self.host.remove(&feed.actor);
         }
         let continuing = restart.is_some() && result.is_ok();
         let _ = self.host.remove_actor(&ctx.actor, continuing);
+        self.processes.stop_owner(&ctx.actor);
         self.actors.lock().unwrap().remove(&address);
         if let Some(build) = restart
             && result.is_ok()
@@ -388,12 +509,19 @@ impl JavaScript {
         cause: &Envelope,
     ) -> Result<Value> {
         let text = |key: &str| args[key].as_str().ok_or_else(|| format!("missing {key}"));
-        let storage_slot = || {
+        let storage = || {
             self.actors
                 .lock()
                 .unwrap()
                 .get(&actor.actor.address)
-                .map(|running| format!("package:{}", running.package))
+                .filter(|running| running.context.actor.id == actor.actor.id)
+                .map(|running| {
+                    (
+                        format!("package:{}", running.package),
+                        running.managed.clone(),
+                        running.provider,
+                    )
+                })
                 .ok_or_else(|| "actor is no longer running".to_owned())
         };
         match op {
@@ -462,11 +590,20 @@ impl JavaScript {
                 result
             }
             "call" => Ok(actor
-                .call(
-                    text("to")?,
+                .call_with_timeout(
+                    crate::runtime::Target::parse(&args["to"])?,
                     text("type")?,
                     args["payload"].clone(),
                     Some(cause),
+                    match args.get("timeoutMs") {
+                        None => crate::runtime::REQUEST_TIMEOUT,
+                        Some(value) => Duration::from_millis(
+                            value
+                                .as_u64()
+                                .filter(|ms| (1..=86_410_000).contains(ms))
+                                .ok_or("invalid call deadline")?,
+                        ),
+                    },
                 )
                 .await?
                 .message
@@ -474,7 +611,7 @@ impl JavaScript {
             "request" => {
                 let reply = actor
                     .request(
-                        text("to")?,
+                        crate::runtime::Target::parse(&args["to"])?,
                         text("type")?,
                         args["payload"].clone(),
                         Some(cause),
@@ -485,12 +622,14 @@ impl JavaScript {
                 )
             }
             "send" => {
-                let id = actor.send_tracked(
-                    text("to")?,
-                    text("type")?,
-                    args["payload"].clone(),
-                    Some(cause),
-                )?;
+                let id = actor
+                    .send_tracked(
+                        crate::runtime::Target::parse(&args["to"])?,
+                        text("type")?,
+                        args["payload"].clone(),
+                        Some(cause),
+                    )
+                    .await?;
                 Ok(json!(id))
             }
             "reply" => {
@@ -513,32 +652,33 @@ impl JavaScript {
                 actor.change_state(args["state"].clone(), cause);
                 Ok(Value::Null)
             }
-            "restore" => {
-                crate::persistent_files::record_as(
-                    actor,
-                    &self.storage,
-                    &self.streams,
-                    &storage_slot()?,
-                    None,
-                    cause,
-                )
-                .await
-            }
-            "checkpoint" => {
-                if !args["view"].is_object() {
+            "restore" | "checkpoint" => {
+                let update = (op == "checkpoint").then_some(&args);
+                if update.is_some() && !args["view"].is_object() {
                     return Err("actor inspection view must be an object".into());
                 }
-                let saved = crate::persistent_files::record_as(
-                    actor,
-                    &self.storage,
-                    &self.streams,
-                    &storage_slot()?,
-                    Some(&args),
-                    cause,
-                )
-                .await?;
-                actor.change_state(args["view"].clone(), cause);
-                Ok(saved)
+                let (slot, managed, provider) = storage()?;
+                let compact = update
+                    .filter(|_| provider || managed.is_some())
+                    .map(|args| crate::app_state::agent_checkpoint(args, managed.is_none()));
+                let update = compact.as_ref().or(update);
+                let record = if let Some(managed) = managed {
+                    managed.record(update)?
+                } else {
+                    crate::persistent_files::record_as(
+                        actor,
+                        &self.storage,
+                        &self.streams,
+                        &slot,
+                        update,
+                        cause,
+                    )
+                    .await?
+                };
+                if update.is_some() {
+                    actor.change_state(args["view"].clone(), cause);
+                }
+                Ok(record)
             }
             "pipe" => {
                 self.host
@@ -757,7 +897,10 @@ impl JavaScript {
             .map(|h| h.context.clone())
             .ok_or_else(|| "JS actor not running".into())
     }
-    pub fn start_registry(self: &Arc<Self>) -> Result<()> {
+    pub fn start_registry(
+        self: &Arc<Self>,
+        launches: Option<Arc<crate::app_launch::Launches>>,
+    ) -> Result<Arc<Context>> {
         let mut messages = BTreeMap::new();
         for kind in [
             "packages.list",
@@ -774,6 +917,13 @@ impl JavaScript {
                     "AOS package operation",
                 ),
             );
+        }
+        if launches.is_some() {
+            messages.insert("packages.launch".into(), schema::definition(
+                &["incoming"],
+                json!({"type":"object","properties":{"name":{"type":"string"},"version":{"type":"string"}},"required":["name","version"],"additionalProperties":false}),
+                "Start a scoped actor from an exact package version in the requesting browser. The actor requests its own roles.",
+            ));
         }
         messages.insert(
             "packages.result".into(),
@@ -794,6 +944,7 @@ impl JavaScript {
             json!({}),
         )?;
         outbox::start(&self.host, &ctx)?;
+        let registry = ctx.clone();
         let service = self.clone();
         smol::spawn(async move {
             while let Ok(message) = inbox.recv().await {
@@ -802,6 +953,7 @@ impl JavaScript {
                 }
                 let service = service.clone();
                 let actor = ctx.clone();
+                let launches = launches.clone();
                 smol::spawn(async move {
                     let result: Result<Value> = async {
                         actor.validate(&message)?;
@@ -855,6 +1007,13 @@ impl JavaScript {
                                 })
                                 .await
                             }
+                            "packages.launch" => {
+                                let launches = launches.ok_or("No browser package destination")?;
+                                let name = p["name"].as_str().ok_or("package name required")?.to_owned();
+                                let version = p["version"].as_str().ok_or("version required")?.to_owned();
+                                let build = smol::unblock(move || service.packages.lock().unwrap().published_browser(&name, &version)).await?;
+                                launches.deliver(&actor,&message,build).await
+                            }
                             "packages.artifact" => {
                                 let build = service.packages.lock().unwrap().artifact(p["build"].as_str().ok_or("build required")?)?;
                                 let bytes = serde_json::to_vec(&build).map_err(|e|e.to_string())?;
@@ -895,7 +1054,7 @@ impl JavaScript {
                                             address.clone(),
                                             build,
                                             p.get("options").cloned().unwrap_or(json!({})),
-                                            InitialAuthority { trusted, grants },
+                                            InitialAuthority { trusted, grants, ..Default::default() },
                                             None,
                                         )
                                         .await?;
@@ -921,7 +1080,7 @@ impl JavaScript {
             }
         })
         .detach();
-        Ok(())
+        Ok(registry)
     }
 }
 pub fn description(value: &Value) -> Result<Value> {

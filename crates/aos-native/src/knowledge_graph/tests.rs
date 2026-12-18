@@ -334,7 +334,6 @@ async fn atlas(case: AtlasCase) -> Result<()> {
         "graph.traverse",
         "graph.snapshot",
         "graph.watch",
-        "graph.watch.poll",
         "graph.watch.renew",
         "graph.unwatch",
         "graph.apply",
@@ -605,7 +604,7 @@ async fn atlas(case: AtlasCase) -> Result<()> {
     release_credit.send(()).await.unwrap();
     let failed = copying.await.unwrap_err();
     assert!(failed.contains("PermissionDenied"), "{failed}");
-    // No graph mutation follows the revoke. A watch tick must discover it.
+    // The policy change alone must wake the watch after revocation.
     let state_after = deadline(Duration::from_secs(4), async {
         loop {
             let status = exercise(&admin, &release, "inspect", json!({})).await?;
@@ -755,7 +754,7 @@ fn search_schema_advertises_only_enabled_query_types() {
 }
 
 #[test]
-fn remote_replica_poll_and_embedding_upload_through_a_mount() -> Result<()> {
+fn remote_replica_push_and_embedding_upload_through_a_mount() -> Result<()> {
     smol::block_on(async {
         let host = Host::new("/lab");
         registry::start(&host)?;
@@ -790,10 +789,17 @@ fn remote_replica_poll_and_embedding_upload_through_a_mount() -> Result<()> {
         let (user, inbox) = remote.register(
             "/desk/reader",
             false,
-            participant_description("reader", &[]),
+            participant_description("reader", &["graph.changed"]),
             json!({}),
         )?;
-        crate::runtime::start_standard(user.clone(), inbox);
+        grant(
+            &user,
+            &source.actor.id,
+            &remote.authorization.resource(&user.actor),
+            "remote-notices",
+            &["graph.changed"],
+        )
+        .await?;
         let link = transport::connect(remote.clone(), &endpoint, "/mounted").await?;
         let graph = format!("{}/graphs/atlas", link.alias);
         let registry = format!("{}/_streams", link.alias);
@@ -805,7 +811,6 @@ fn remote_replica_poll_and_embedding_upload_through_a_mount() -> Result<()> {
             "remote-query",
             &[
                 "graph.watch",
-                "graph.watch.poll",
                 "graph.watch.renew",
                 "graph.unwatch",
                 "graph.snapshot",
@@ -843,6 +848,14 @@ fn remote_replica_poll_and_embedding_upload_through_a_mount() -> Result<()> {
             &["stream.transfer"],
         )
         .await?;
+        grant(
+            &admin,
+            &source.actor.id,
+            &transport_resource,
+            "notify-peer",
+            &["peer.send"],
+        )
+        .await?;
         let watch = call(
             &user,
             &graph,
@@ -850,13 +863,21 @@ fn remote_replica_poll_and_embedding_upload_through_a_mount() -> Result<()> {
             json!({"target":{"graph":true},"view":"replica","scopes":["shared"]}),
         )
         .await?;
-        assert_eq!(watch["delivery"], "poll");
+        assert_eq!(watch["delivery"], "push");
         let handle = json!({"watchId":watch["watchId"]});
-        let status = || call(&user, &graph, "graph.watch.poll", handle.clone());
-        assert_eq!(status().await?["changed"], false);
+        let notice = || async {
+            let event = deadline(Duration::from_secs(3), async { inbox.recv().await }).await?;
+            user.validate(&event)?;
+            assert_eq!(event.from.address, graph);
+            assert_eq!(event.from.id, source.actor.id);
+            assert_eq!(event.to_id.as_deref(), Some(user.actor.id.as_str()));
+            assert_eq!(event.message.kind, "graph.changed");
+            assert_eq!(event.message.payload, handle);
+            assert!(event.causation.is_none());
+            Ok::<_, String>(())
+        };
         call(&admin,ATLAS,"graph.apply",json!({"puts":[entity("atlas","shared"),entity("guide","shared"),assertion("a1","shared","guide",[0.6,0.8])]})).await?;
-        assert_eq!(status().await?["changed"], true);
-        assert_eq!(status().await?["changed"], false);
+        notice().await?;
         let upload = call(&user, &registry, "create-upload", json!({"size":8})).await?;
         let resolved = call(&user, &registry, "resolve", upload.clone()).await?;
         transport::upload_stream_authorized(
@@ -891,10 +912,45 @@ fn remote_replica_poll_and_embedding_upload_through_a_mount() -> Result<()> {
             json!(["a1", "atlas", "guide"])
         );
         auth(&admin, "roles.revoke", json!({"binding":binding})).await?;
-        assert_eq!(status().await?["changed"], true);
-        assert_eq!(status().await?["changed"], false);
+        notice().await?;
         call(&user, &graph, "graph.unwatch", handle.clone()).await?;
-        assert!(status().await.is_err());
+        assert!(
+            call(&user, &graph, "graph.watch.renew", handle.clone())
+                .await
+                .is_err()
+        );
+        let pinned = ActorRef {
+            id: user.actor.id.clone(),
+            address: "/desk/reader".into(),
+        };
+        let send = || source.send_tracked(&pinned, "graph.changed", handle.clone(), None);
+        // Exercise cached token delivery followed by a fresh acquisition.
+        send().await?;
+        notice().await?;
+        remote.remove(&user.actor)?;
+        let (replacement, other) = remote.register(
+            &user.actor.address,
+            false,
+            participant_description("reader", &["graph.changed"]),
+            json!({}),
+        )?;
+        grant(
+            &replacement,
+            &source.actor.id,
+            &remote.authorization.resource(&replacement.actor),
+            "replacement-notices",
+            &["graph.changed"],
+        )
+        .await?;
+        assert_eq!(send().await.unwrap_err(), aos_core::ACTOR_GONE);
+        assert_eq!(
+            source
+                .call(&pinned, "health", json!({}), None)
+                .await
+                .unwrap_err(),
+            aos_core::ACTOR_GONE
+        );
+        assert!(other.try_recv().is_err());
         remote.close_peer(&link.alias);
         server.cancel().await;
         Ok(())

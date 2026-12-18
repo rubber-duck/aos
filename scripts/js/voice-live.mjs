@@ -39,24 +39,32 @@ try {
       voice: { audioService: "/js/os/audio", streamService: "/js/_streams" },
     },
   });
+  await c.call(address + "/_state-changes", "subscribe");
+  const since = c.events.length;
   await c.call(address, "voice.start", { device: "/js/os/audio/virtual" });
-  let ready = false;
-  for (let i = 0; i < 130; i++) {
-    const { phase, error } = await c.call(address, "voice.status");
-    if (phase === "listening") {
-      ready = true;
-      console.log("Opus/WebRTC ready");
-      break;
-    }
-    if (error || phase !== "connecting") throw Error(error ?? phase);
-    await new Promise((r) => setTimeout(r, 200));
+  let voice = await c.call(address, "voice.status");
+  if (voice.phase === "connecting") {
+    const event = await c.waitForEvent(
+      (e) => {
+        if (
+          e.message.type !== "state-changed" ||
+          !e.from.address.endsWith("/voice-agent")
+        )
+          return false;
+        const state = e.message.payload.set.voice;
+        return state && state.phase !== "connecting";
+      },
+      { since, timeoutMs: 26000 },
+    );
+    voice = event.message.payload.set.voice;
   }
+  if (voice.phase !== "listening") throw Error(voice.error ?? voice.phase);
+  console.log("Opus/WebRTC ready");
   await c.call(address, "voice.interrupt");
   await c.call(address, "voice.stop");
   const final = await c.call(address, "voice.status");
   if (final.phase !== "idle" || final.media !== null)
     throw Error("Voice failed to release media");
-  if (!ready) throw Error("No WebRTC connection");
 } finally {
   c?.close();
   await h?.close();

@@ -126,6 +126,9 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
         } catch {
           wildcard = true;
         }
+        // Some recipients reject echo. Their unhandled replies must not
+        // prevent the matching probe from receiving its copy.
+        const before = await h.call("/js/probe", "get-state");
         await h.route(
           h.envelope(h.driver, "/js/*", "echo", { text: "fanout" }),
         );
@@ -146,6 +149,7 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
           distant,
           malformed,
           wildcard,
+          before,
           current,
           restored,
           localId,
@@ -172,6 +176,7 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
     assert.ok(result.distant.actors.some((a) => a.address === "/js-2/probe"));
     assert.ok(result.malformed);
     assert.ok(result.wildcard);
+    assert.equal(result.current.state.count, result.before.state.count + 1);
     assert.equal(result.restored.state.count, result.current.state.count);
     assert.notEqual(result.localId, result.nextId);
     assert.deepEqual(result.errors, []);

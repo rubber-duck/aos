@@ -73,7 +73,9 @@ export default defineActor({
 
 Agent actors can opt into the [shared work helper](aos/README.md) with `work: {}`. It adds compact current work to inspection, persists bounded task summaries and provides `work.list`/`work.get` without involving the model. Codex and Claude use this convention and expose the same `aos_update_work` progress tool.
 
-Use `ctx.send` for exact or host-scoped wildcard sends, `ctx.call` for an exact-target request that rejects error replies, and `ctx.request` when the caller needs the reply type/source and handles errors itself. Calls keep the existing native request deadline; timeout does not cancel the receiver. Standard `get-state` returns the exposed snapshot, `_state-changes` carries revisioned deltas, and `_events` carries independent activity. Observers resynchronize after gaps or restarts.
+Use `ctx.send` for exact or host-scoped wildcard sends, `ctx.call` for an exact-target request that rejects error replies, and `ctx.request` when the caller needs the reply type/source and handles errors itself. Calls keep the default reply deadline (10 s native, 30 s browser) unless the caller supplies `ctx.call(to, type, payload, {timeoutMs})` (1–86,410,000 ms). Expiry stops waiting without cancelling the receiver. Standard `get-state` returns the exposed snapshot, `_state-changes` carries revisioned deltas, and `_events` carries independent activity. Observers resynchronize after gaps or restarts.
+
+For a subscription, retain the [`ActorRef`](../docs/architecture/routing-discovery.md#names-aliases-and-sends) from the incoming message or the `ctx.request` reply. Pass it directly to `ctx.send`, `ctx.sendTracked`, `ctx.call` or `ctx.request` to reach that registration on either host. For example, `await ctx.send(observer, "counter.changed", { count })` confirms mailbox acceptance. Remove the subscription on `error.message === "ActorGone"`. An actor that later takes the same address needs a fresh subscription. A timeout or disconnect leaves delivery uncertain.
 
 The `receive` callback runs serially. To launch work that continues after it returns, retain the message context with `await ctx.retain()`, then release it in the background operation's `finally` block. That preserves causal attribution without retaining every historical message. Startup work uses the lifecycle context. Native health and inspection remain available while JavaScript awaits an OS operation.
 
@@ -109,6 +111,7 @@ The package actor accepts these messages:
 | `packages.list` | `{}` → `{packages: [manifest, ...]}` |
 | `packages.publish` | `{package: {manifest, modules}}` or `{stream: {name}}` → checked publication result |
 | `packages.build` | `{name, version, export?}` → immutable `build` ID and dependency `graph` |
+| `packages.launch` ([Web Chat](../apps/ipp/ACCESS.md#run-a-published-browser-actor)) | `{name, version}` with an exact version → `{browserAddress, id, build, status}` for a scoped browser actor in the requesting tab |
 | `packages.spawn` | `{name, version, export?, address, options?, authority?, grants?}` or `{build, address, options?, authority?, grants?}` → actor `address`, `build`, identity and authorization resource |
 
 The SDK sends large publication source through a named stream. Compilation failure rejects the candidate without publishing it. Exact, caret and tilde versions require all three numeric components. All retained affected downstream source versions are checked before publication; cycles are rejected. The first catalog keeps all source versions and build artifacts.
@@ -125,7 +128,7 @@ File bindings default to read-only. Writable implementation sessions require a w
 
 ## Process and temporary filesystem helpers
 
-`@aos/process@2` exports raw `Process.open(ctx, service, profile, args?, directory?, timeoutMs?)`. Use `write(bytes)`, `closeInput()`, `read("stdout" | "stderr")`, `status()`, `wait()`, `terminate()` and `close()`. Reads return `bytes`, `pending` or `eof`. Drain both outputs concurrently before waiting on a command that may fill its pipes. `FramedProcess` provides JSONL/LSP on top; `JsonRpc` consumes that framed client. `encodeText` and `decodeText` handle complete UTF-8 values without Node globals.
+`@aos/process@2` exports raw `Process.open(ctx, service, profile, args?, directory?, timeoutMs?)`. Use `write(bytes)`, `closeInput()`, `read("stdout" | "stderr")`, `status()`, `wait()`, `terminate()` and `close()`. Reads return `bytes`, `pending` or `eof`. For a streaming consumer, `read("stdout", {wait:true})` waits for data or EOF and surfaces failures. `wait(timeoutMs?)` observes a single child exit for up to the requested budget (default one day) and returns `running` if it expires. Drain both outputs concurrently before waiting on a command that may fill its pipes. `FramedProcess` provides JSONL/LSP on top; `JsonRpc` consumes that framed client. `encodeText` and `decodeText` handle complete UTF-8 values without Node globals.
 
 `new Filesystem(ctx, address).temporary()` returns a separate writable scoped filesystem client. Its `closeTemporary()` removes the temporary mount. Managed state uses the persistent filesystem, independently of tmp. See the [concrete OS protocols](../runtime/README.md).
 

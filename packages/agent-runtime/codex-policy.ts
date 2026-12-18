@@ -32,6 +32,7 @@ export function configArgs(
   disabledServers: string[],
   hookPath: string,
   realtime = false,
+  effort = EFFORT,
 ) {
   for (const name of disabledServers)
     if (!/^[A-Za-z0-9_-]+$/.test(name))
@@ -52,7 +53,7 @@ export function configArgs(
     "-c",
     "project_doc_max_bytes=0",
     "-c",
-    `model_reasoning_effort=${quote(EFFORT)}`,
+    `model_reasoning_effort=${quote(effort)}`,
     "-c",
     "analytics.enabled=false",
     ...disabledServers.flatMap((name) => [

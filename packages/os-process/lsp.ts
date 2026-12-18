@@ -130,20 +130,12 @@ async function pump(ctx: Context): Promise<void> {
   try {
     while (!stopped) {
       const value = await process.read();
-      if (value.exit) {
-        finishExit?.(value.exit as ObjectValue);
-        if (closing) return;
-        throw new Error("Language server exited");
-      }
       if (value.closed) {
         if (!closing) throw new Error("Language server stdout closed");
-        // EOF may precede process reaping during an orderly shutdown.
-        await ctx.sleep(5);
-        continue;
-      }
-      if (!value.frame) {
-        await ctx.sleep(5);
-        continue;
+        // EOF can precede exit during an orderly shutdown.
+        const { exit } = await process.raw.wait(1500);
+        if (exit) finishExit?.(exit as ObjectValue);
+        return;
       }
       const frame = value.frame as ObjectValue;
       if (closing && frame.id === shutdownId && !frame.method) {

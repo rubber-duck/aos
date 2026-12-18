@@ -4,10 +4,11 @@ use crate::{
     filesystem::Streams,
     js_scenario::SetupPackage,
     outbox,
-    runtime::{Context, Host, Result},
+    runtime::{Context, Host, Receipts, Result},
 };
 use aos_core::{ActorRef, Pattern, schema};
 use aos_graph::{Batch, Direction, FORMAT, Graph, Scopes};
+use futures_util::FutureExt;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -108,12 +109,6 @@ fn description() -> Value {
             json!({"target":target,"view":{"enum":["read","replica"]},"leaseSeconds":lease,"scopes":scopes}),
             vec!["target", "view"],
             "Watch an authorized graph projection or one entity and its incident facts",
-        ),
-        (
-            "graph.watch.poll",
-            json!({"watchId":string}),
-            vec!["watchId"],
-            "Consume a pending invalidation for a polling watch",
         ),
         (
             "graph.watch.renew",
@@ -226,7 +221,8 @@ struct Watch {
     target: Option<String>,
     selection: Option<Scopes>,
     replica: bool,
-    push: bool,
+    pending: bool,
+    retry: Option<Instant>,
     expires: Instant,
     allowed: Scopes,
     view: BTreeMap<String, String>,
@@ -239,7 +235,24 @@ struct Actor {
     resources: BTreeMap<String, String>,
     models: BTreeMap<String, String>,
     watches: BTreeMap<String, Watch>,
+    receipts: Receipts<String>,
     policy_revision: u64,
+}
+impl Watch {
+    fn delivered(&mut self, result: Result<()>) -> bool {
+        self.pending = false;
+        match result {
+            Ok(()) => (),
+            Err(e) if e == aos_core::ACTOR_GONE || e.starts_with("PermissionDenied") => {
+                return false;
+            }
+            Err(_) => {
+                self.dirty = true;
+                self.retry = Some(Instant::now() + Duration::from_millis(100));
+            }
+        }
+        true
+    }
 }
 impl Actor {
     fn refresh_watches(&mut self, touched: &[String]) {
@@ -287,17 +300,26 @@ impl Actor {
                     watch.dirty |= graph.update_graph_watch(&mut watch.view, &scopes, touched);
                 }
             }
-            if watch.push && watch.dirty {
+            if watch.dirty && !watch.pending && watch.retry.is_none_or(|at| Instant::now() >= at) {
                 let env = self.ctx.host.envelope(
                     &self.ctx.actor,
-                    &watch.owner.address,
+                    &watch.owner,
                     "graph.changed",
                     json!({"watchId":id}),
                     None,
                     false,
                 );
-                if self.ctx.host.route_to_instance(env, &watch.owner).is_ok() {
-                    watch.dirty = false;
+                // Keep at most one acceptance in flight per watch. Changes
+                // during the round trip set dirty again for the next notice.
+                watch.dirty = false;
+                watch.retry = None;
+                match self.ctx.host.begin_delivery(env) {
+                    Ok(None) => (),
+                    Err(error) => return watch.delivered(Err(error)),
+                    Ok(Some(receipt)) => {
+                        watch.pending = true;
+                        self.receipts.track(id.clone(), receipt);
+                    }
                 }
             }
             true
@@ -423,13 +445,17 @@ impl Actor {
                 let mut nonce = [0u8; 16];
                 getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
                 let id = u128::from_le_bytes(nonce).to_string();
-                let push = Pattern::parse(&m.from.address)?.host == self.ctx.host.namespace;
-                if push {
+                if Pattern::parse(&m.from.address)?.host == self.ctx.host.namespace {
                     self.ctx.host.authorization.require_message(
                         &self.ctx.actor.id,
                         &m.from,
                         "graph.changed",
                     )?;
+                } else {
+                    self.ctx
+                        .host
+                        .authorization
+                        .require_host(&self.ctx.actor.id, "peer.send")?;
                 }
                 self.policy_revision = 0;
                 self.watches.insert(
@@ -439,7 +465,8 @@ impl Actor {
                         target: target.map(String::from),
                         selection,
                         replica,
-                        push,
+                        pending: false,
+                        retry: None,
                         expires: expiry(payload)?,
                         view: graph.lock().unwrap().watch_view(target, &allowed),
                         allowed,
@@ -448,10 +475,10 @@ impl Actor {
                 );
                 (
                     "graph.watched",
-                    json!({"watchId":id,"delivery":if push{"push"}else{"poll"},"leaseSeconds":lease(payload)?}),
+                    json!({"watchId":id,"delivery":"push","leaseSeconds":lease(payload)?}),
                 )
             }
-            kind @ ("graph.unwatch" | "graph.watch.renew" | "graph.watch.poll") => {
+            kind @ ("graph.unwatch" | "graph.watch.renew") => {
                 let id = payload["watchId"].as_str().unwrap();
                 let w = self
                     .watches
@@ -463,17 +490,13 @@ impl Actor {
                         self.watches.remove(id);
                         ("graph.unwatched", json!({"watchId":id}))
                     }
-                    "graph.watch.renew" => {
+                    _ => {
                         w.expires = expiry(payload)?;
                         (
                             "graph.watch.status",
                             json!({"watchId":id,"leaseSeconds":lease(payload)?}),
                         )
                     }
-                    _ => (
-                        "graph.watch.status",
-                        json!({"watchId":id,"changed":std::mem::take(&mut w.dirty)}),
-                    ),
                 }
             }
             _ => return Err("unsupported graph operation".into()),
@@ -497,8 +520,36 @@ pub fn start_configured(
     root: &Path,
     config: &Path,
 ) -> Result<(Arc<Context>, Option<SetupPackage>)> {
-    let mut config: Config =
+    let config: Config =
         serde_json::from_slice(&fs::read(config).map_err(io)?).map_err(|e| e.to_string())?;
+    configured(host, streams, state, root, config)
+}
+pub fn start_default(
+    host: &Arc<Host>,
+    streams: Arc<Streams>,
+    state: &Path,
+    root: &Path,
+) -> Result<(Arc<Context>, Option<SetupPackage>)> {
+    configured(
+        host,
+        streams,
+        state,
+        root,
+        Config {
+            name: "knowledge".into(),
+            scopes: Scopes::from(["shared".into()]),
+            models: BTreeMap::new(),
+            setup_package: None,
+        },
+    )
+}
+fn configured(
+    host: &Arc<Host>,
+    streams: Arc<Streams>,
+    state: &Path,
+    root: &Path,
+    mut config: Config,
+) -> Result<(Arc<Context>, Option<SetupPackage>)> {
     let dir = state.join("graphs");
     fs::create_dir_all(&dir).map_err(io)?;
     if dir
@@ -584,6 +635,7 @@ fn start(
         }
     };
     let mut actor = Actor {
+        receipts: Receipts::new(),
         ctx: ctx.clone(),
         store,
         streams,
@@ -594,24 +646,34 @@ fn start(
     };
     smol::spawn(async move {
         loop {
-            let delivery = if actor.watches.is_empty() {
-                Some(inbox.recv().await)
+            let delivery = if actor.watches.is_empty() && actor.receipts.is_empty() {
+                inbox.recv().await
             } else {
-                smol::future::race(async { Some(inbox.recv().await) }, async {
-                    smol::Timer::after(Duration::from_millis(100)).await;
-                    None
-                })
-                .await
-            };
-            actor.refresh_watches(&[]);
-            match delivery {
-                None => continue,
-                Some(Err(_)) => break,
-                Some(Ok(m)) => {
-                    if let Err(error) = actor.handle(&m).await {
-                        actor.ctx.error(&m, "graph-failed", error)
+                let changed = actor.ctx.host.authorization.policy.listen();
+                actor.refresh_watches(&[]);
+                let wake = actor
+                    .watches
+                    .values()
+                    .map(|w| w.retry.unwrap_or(w.expires).min(w.expires))
+                    .min();
+                let delivery = futures_util::select! {
+                    message = inbox.recv().fuse() => message,
+                    _ = changed.fuse() => continue,
+                    _ = crate::runtime::wait_until(wake).fuse() => continue,
+                    (id, result) = actor.receipts.next().fuse() => {
+                        if let Some(watch) = actor.watches.get_mut(&id) && !watch.delivered(result) {
+                            actor.watches.remove(&id);
+                        }
+                        continue;
                     }
-                }
+                };
+                // Policy could have changed in the same turn as a request.
+                actor.refresh_watches(&[]);
+                delivery
+            };
+            let Ok(m) = delivery else { break };
+            if let Err(error) = actor.handle(&m).await {
+                actor.ctx.error(&m, "graph-failed", error)
             }
         }
     })

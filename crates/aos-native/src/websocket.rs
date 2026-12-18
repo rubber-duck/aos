@@ -216,7 +216,7 @@ async fn open(
         if !buffer.is_empty() {
             return Err("closed during an incomplete socket frame".into());
         }
-        sink.close(None).await.map_err(|e| e.to_string())
+        Ok(())
     };
     let reader = async {
         while let Some(frame) = source.next().await {
@@ -240,12 +240,22 @@ async fn open(
     };
     let controls = async {
         loop {
-            let next = smol::future::race(async { inbox.recv().await.ok() }, async {
-                smol::Timer::after(Duration::from_millis(250)).await;
+            let changed = factory.host.authorization.policy.listen();
+            if !factory.host.owner_present(&request.from) {
+                return Ok(());
+            }
+            factory.host.authorization.require_message(
+                &request.from.id,
+                &factory.actor,
+                "socket.open",
+            )?;
+            if let Some(next) = smol::future::race(async { Some(inbox.recv().await) }, async {
+                changed.await;
                 None
             })
-            .await;
-            if let Some(message) = next {
+            .await
+            {
+                let Ok(message) = next else { return Ok(()) };
                 if let Err(error) = actor.validate(&message) {
                     actor.error(&message, "socket-invalid", error);
                     continue;
@@ -256,20 +266,18 @@ async fn open(
                 actor.reply(&message, "socket.closed", json!({"closed":true}))?;
                 return Ok(());
             }
-            if !factory.host.owner_present(&request.from) {
-                return Ok(());
-            }
-            factory.host.authorization.require_message(
-                &request.from.id,
-                &factory.actor,
-                "socket.open",
-            )?;
         }
     };
     let result: Result<()> = smol::future::race(smol::future::race(writer, reader), controls).await;
     if let Err(error) = result {
         let _ = outgoing.try_send(Err(error));
     }
+    // Explicit socket.close and owner shutdown also cancel the writer.
+    // Send a close frame before dropping the split connection in those paths.
+    let _ = deadline(Duration::from_secs(2), async {
+        sink.close(None).await.map_err(|e| e.to_string())
+    })
+    .await;
     drop(resources);
     Ok(())
 }
@@ -290,9 +298,10 @@ mod tests {
                     if let Message::Binary(bytes) = message {
                         socket.send(Message::Binary(bytes)).await.unwrap();
                     } else if matches!(message, Message::Close(_)) {
-                        break;
+                        return;
                     }
                 }
+                panic!("connection ended without a close frame");
             });
             let host = Host::new_trusted("/test");
             crate::registry::start(&host).unwrap();
@@ -379,7 +388,7 @@ mod tests {
                     .unwrap()
                     .contains_key(opened["input"]["name"].as_str().unwrap())
             );
-            echo.cancel().await;
+            echo.await;
         });
     }
 }

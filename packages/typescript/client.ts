@@ -179,21 +179,8 @@ export class LspClient {
     try {
       await this.request("shutdown", null);
       await this.notify("exit");
-      const deadline = Date.now() + 1500;
-      for (;;) {
-        const status = await this.process.ctx.call(
-          this.process.address,
-          "process.wait",
-        );
-        if (status.exit) {
-          forced = object(status.exit).success !== true;
-          break;
-        }
-        if (Date.now() > deadline) {
-          forced = true;
-          break;
-        }
-      }
+      const { exit } = await this.process.raw.wait(1500);
+      forced = object(exit).success !== true;
     } catch {
       forced = true;
     }

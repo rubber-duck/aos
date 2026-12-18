@@ -91,6 +91,17 @@ test("named binary channels negotiate, preserve messages, drain explicit EOF and
       join(directory, "state"),
       "--mode",
       "serve-fixture",
+      ...[
+        "@rust",
+        "@python",
+        "@ipp",
+        "@typescript",
+        "@aos/voice",
+        "@aos/agy",
+        "@aos/muse",
+        "@aos/codex",
+        "@aos/claude",
+      ].flatMap((n) => ["--exclude-package", n]),
     ]);
     client = await connect(runtime.endpoint);
     const c = contract();
@@ -148,6 +159,10 @@ test("named binary channels negotiate, preserve messages, drain explicit EOF and
             ordered: true,
             ...(reliable ? {} : { maxRetransmits: 0 }),
           });
+          globalThis.opened = new Promise((resolve) => {
+            channel.onopen = () => resolve(true);
+            channel.onclose = () => resolve(false);
+          });
           channel.binaryType = "arraybuffer";
           channel.onmessage = ({ data }) => channel.send(data);
           await pc.setRemoteDescription(offer);
@@ -166,14 +181,7 @@ test("named binary channels negotiate, preserve messages, drain explicit EOF and
         session: rtc.session,
         sdp: answer,
       });
-      await until(
-        async () =>
-          (
-            await client.call("/js/_streams", "stream.webrtc.status", {
-              session: rtc.session,
-            })
-          ).connected,
-      );
+      assert.equal(await page.evaluate(() => globalThis.opened), true);
       const body = Buffer.from(`native/browser ${reliable}`);
       await packet(client, rtc.sink.name, "write", c, body);
       const received = await until(async () => {
@@ -229,10 +237,16 @@ test("named binary channels negotiate, preserve messages, drain explicit EOF and
       [rtc.source.name, audio.playback.name],
     ])
       await client.call("/js/_streams", "stream.connect", { source, sink });
+    await client.call(audio.address + "/_state-changes", "subscribe");
     await client.call(audio.address, "audio.start");
-    await until(
-      async () =>
-        (await client.call(audio.address, "get-state")).state.playedFrames > 2,
+    await client.waitForEvent(
+      (e) =>
+        e.from.address.endsWith(
+          audio.address.slice(audio.address.lastIndexOf("/audio/")),
+        ) &&
+        e.message.type === "state-changed" &&
+        e.message.payload.set.playedFrames > 2,
+      { timeoutMs: 10000 },
     );
     const received = await until(() =>
       page.evaluate(async () => {

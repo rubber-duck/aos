@@ -5,6 +5,7 @@
   "description": "Observable subscription-backed Codex actor in plain JavaScript",
   "exports": {
     ".": "./index.ts",
+    "./catalog": "./catalog.ts",
     "./policy": "./policy.ts"
   },
   "dependencies": {

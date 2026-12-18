@@ -1,13 +1,16 @@
 {
   "manifestVersion": 1,
   "name": "@aos/agent-runtime",
-  "version": "1.0.0",
+  "version": "1.2.1",
   "description": "Native agent sessions, asynchronous inbox and optional realtime voice",
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./factory": {
+      "native": "./factory.ts"
+    }
   },
   "dependencies": {
-    "@aos": "^1.7.0",
+    "@aos": "^1.8.0",
     "@aos/process": "^2.1.0",
     "@aos/agent-tools": "^1.1.0"
   }

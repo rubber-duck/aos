@@ -34,10 +34,14 @@ export {
   Streams,
 } from "./media";
 export type ObjectValue = { [key: string]: Json };
+/** One registration, including on a mounted host. Addresses alone follow name reuse. */
+export type ActorRef = { id: string; address: string };
+export type ActorReply = { from: ActorRef; type: string; payload: ObjectValue };
 export interface Message {
   id: string;
   to: string;
-  from: { id: string; address: string };
+  to_id?: string;
+  from: ActorRef;
   message: { type: string; payload: ObjectValue };
   correlation: string;
   reply_to?: string | null;
@@ -532,29 +536,40 @@ export class Context<S extends ObjectValue = ObjectValue> {
     this.managed.serial = next.catch(() => {});
     return next;
   }
+  /** A caller deadline limits waiting for a reply. Expiry cannot undo effects. */
   async call(
-    to: string,
+    to: string | ActorRef,
     type: string,
     payload: ObjectValue = {},
+    options: { timeoutMs?: number } = {},
   ): Promise<ObjectValue> {
-    return (await this.op("call", { to, type, payload })) as ObjectValue;
+    return (await this.op("call", {
+      to,
+      type,
+      payload,
+      ...(options.timeoutMs !== undefined
+        ? { timeoutMs: options.timeoutMs }
+        : {}),
+    })) as ObjectValue;
   }
   async request(
-    to: string,
+    to: string | ActorRef,
     type: string,
     payload: ObjectValue = {},
-  ): Promise<ObjectValue> {
-    return (await this.op("request", { to, type, payload })) as ObjectValue;
+  ): Promise<ActorReply> {
+    return (await this.op("request", { to, type, payload })) as ActorReply;
   }
+  /** Sending to an ActorRef confirms mailbox acceptance. ActorGone means the
+   * original registration has retired, even if its address is in use again. */
   async sendTracked(
-    to: string,
+    to: string | ActorRef,
     type: string,
     payload: ObjectValue = {},
   ): Promise<string> {
     return (await this.op("send", { to, type, payload })) as string;
   }
   async send(
-    to: string,
+    to: string | ActorRef,
     type: string,
     payload: ObjectValue = {},
   ): Promise<void> {
@@ -582,8 +597,16 @@ export class Context<S extends ObjectValue = ObjectValue> {
       description: description as unknown as Json,
     });
   }
-  async readBytes(name: string): Promise<ObjectValue> {
-    return (await this.op("pipe", { name, operation: "read" })) as ObjectValue;
+  /** Long-lived consumers wait for bytes, EOF or failure. Interactive reads
+   * return pending after 250 ms unless wait is requested. */
+  async readBytes(
+    name: string,
+    options: { wait?: boolean } = {},
+  ): Promise<ObjectValue> {
+    return (await this.op("pipe", {
+      name,
+      operation: options.wait ? "read-wait" : "read",
+    })) as ObjectValue;
   }
   async writeBytes(name: string, bytes: number[]): Promise<void> {
     await this.op("pipe", { name, operation: "write", bytes });

@@ -1,4 +1,5 @@
 //! Host-owned action catalog, policy administration and trusted SDK boundary.
+pub(crate) mod access;
 use crate::{
     outbox,
     runtime::{Context, Host, Result},
@@ -11,11 +12,61 @@ use aos_core::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    ops::{Deref, DerefMut},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
+/// Notify once per committed policy change, including writes from trusted
+/// factories and restores. Editing a candidate policy alone must not wake users.
+pub struct Policy {
+    current: Mutex<Authorization>,
+    changed: event_listener::Event,
+}
+pub struct PolicyGuard<'a> {
+    guard: MutexGuard<'a, Authorization>,
+    revision: u64,
+    policy: &'a Policy,
+}
+impl Policy {
+    pub fn lock(&self) -> Result<PolicyGuard<'_>> {
+        let guard = self.current.lock().map_err(|_| "policy lock poisoned")?;
+        Ok(PolicyGuard {
+            revision: guard.revision,
+            guard,
+            policy: self,
+        })
+    }
+    /// Register before checking authority or ownership. This is a coalescing
+    /// invalidation signal. Only the authoritative check can allow an action.
+    pub fn listen(&self) -> event_listener::EventListener {
+        self.changed.listen()
+    }
+    pub fn invalidate(&self) {
+        self.changed.notify(usize::MAX);
+    }
+}
+impl Deref for PolicyGuard<'_> {
+    type Target = Authorization;
+    fn deref(&self) -> &Authorization {
+        &self.guard
+    }
+}
+impl DerefMut for PolicyGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Authorization {
+        &mut self.guard
+    }
+}
+impl Drop for PolicyGuard<'_> {
+    fn drop(&mut self) {
+        if self.revision != self.guard.revision {
+            self.policy.invalidate();
+        }
+    }
+}
+
 pub struct Service {
-    pub policy: Mutex<Authorization>,
+    pub(crate) access: std::sync::OnceLock<access::Manager>,
+    pub policy: Policy,
     pub tokens: Mutex<aos_core::tokens::TokenStore>,
     pub deliveries: Arc<crate::delivery::Deliveries>,
     guards: Mutex<BTreeMap<(String, String), (String, String)>>,
@@ -29,6 +80,26 @@ struct Observation {
     kinds: BTreeSet<String>,
 }
 impl Service {
+    fn revoke_binding(
+        &self,
+        policy: &mut Authorization,
+        caller: &str,
+        binding: &str,
+        mode: crate::delivery::RevokeMode,
+        reason: &str,
+        administrator: bool,
+    ) -> Result<Value> {
+        let mut candidate = policy.clone();
+        candidate.revoke_authorized(caller, binding, administrator)?;
+        self.tokens.lock().unwrap().revoke(
+            aos_core::tokens::Selector::Binding(binding.into()),
+            mode,
+            reason,
+            token_time(),
+        )?;
+        *policy = candidate;
+        Ok(self.deliveries.revoke(binding, mode))
+    }
     pub fn token_snapshot(&self) -> Result<String> {
         let policy = self.policy.lock().unwrap();
         let mut tokens = self.tokens.lock().unwrap();
@@ -56,7 +127,11 @@ impl Service {
             .register_resource("$host", "host", &ty.id, &ty.version, None)
             .unwrap();
         Self {
-            policy: Mutex::new(policy),
+            policy: Policy {
+                current: Mutex::new(policy),
+                changed: Default::default(),
+            },
+            access: Default::default(),
             tokens: Mutex::new(aos_core::tokens::TokenStore::new(
                 seed,
                 format!("{:x}", u128::from_le_bytes(seed[..16].try_into().unwrap())),
@@ -348,6 +423,8 @@ impl Service {
             .retain(|o| o.source != actor.id && o.target != actor.id && o.feed.id != actor.id);
         if !continuing {
             self.policy.lock().unwrap().remove_subject(&actor.id);
+        } else {
+            self.policy.invalidate();
         }
     }
     pub async fn dispatch(
@@ -428,6 +505,7 @@ impl Service {
                 (caller.id.clone(), message.into()),
                 (action.into(), resource.into()),
             );
+            self.policy.invalidate();
             return Ok(Value::Null);
         }
         let mut policy = self.policy.lock().unwrap();
@@ -438,16 +516,14 @@ impl Service {
                     args.get("mode").cloned().unwrap_or(json!("future")),
                 )
                 .map_err(|e| e.to_string())?;
-                let mut candidate = policy.clone();
-                candidate.revoke_authorized(&caller.id, text("binding")?, administrator)?;
-                self.tokens.lock().unwrap().revoke(
-                    aos_core::tokens::Selector::Binding(text("binding")?.into()),
+                self.revoke_binding(
+                    &mut policy,
+                    &caller.id,
+                    text("binding")?,
                     mode,
                     args["reason"].as_str().unwrap_or("Role assignment revoked"),
-                    token_time(),
-                )?;
-                *policy = candidate;
-                Ok(self.deliveries.revoke(text("binding")?, mode))
+                    administrator,
+                )
             }
             "deliveries" => {
                 let all = args["all"].as_bool().unwrap_or(false);
@@ -541,6 +617,11 @@ pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
                 ctx.validate(&request)?;
                 if ctx.common(&request)? { return Ok(()); }
                 let op = request.message.kind.strip_prefix("auth.").ok_or("invalid authorization request")?;
+                if let Some(operation) = op.strip_prefix("access.") {
+                    let access = ctx.host.authorization.access.get().ok_or("Operator service unavailable")?;
+                    let reply = access.handle(&ctx.host, &request.from, operation, &request.message.payload)?;
+                    return ctx.reply(&request, "auth.result", reply);
+                }
                 let subject = request.message.payload["subject"].as_str().unwrap_or(&request.from.id);
                 let authority = ctx.host.authorization.deliveries.authority(&ctx.actor,&request)?;
                 let result = ctx.host.authorization.dispatch_accepted(&request.from, subject, op, &request.message.payload, &authority).await?;

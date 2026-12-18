@@ -10,7 +10,7 @@ export async function createIsolatedWorker(source) {
     const worker = new Worker(URL.createObjectURL(new Blob([${sourceLiteral}], {type:'text/javascript'})));
     worker.onmessage = event => parent.postMessage({aosWorker:true,value:event.data}, '*');
     worker.onerror = event => parent.postMessage({aosWorker:true,value:{kind:'failed',error:event.message}}, '*');
-    onmessage = event => {if(event.source===parent) worker.postMessage(event.data);};
+    onmessage = event => {if(event.source===parent) worker.postMessage(event.data,event.ports);};
     parent.postMessage({aosWorkerReady:true}, '*');
   </script>`;
   let resolveReady;
@@ -46,9 +46,9 @@ export async function createIsolatedWorker(source) {
   }
   let closed = false;
   return {
-    send(value) {
+    send(value, transfer = []) {
       if (closed) return;
-      frame.contentWindow.postMessage(value, "*");
+      frame.contentWindow.postMessage(value, "*", transfer);
     },
     onMessage(callback) {
       receive = callback;
@@ -68,8 +68,15 @@ export async function startActor({
   options = {},
   dispatch,
   metadata,
+  createWorker = createIsolatedWorker,
 }) {
-  const worker = await createIsolatedWorker(`${bridge}\n
+  const worker = await createWorker(`
+    globalThis.__aosWake = () => {
+      try {
+        for (const value of __aosDrain()) postMessage({kind:'operation', value});
+      } catch(error) {postMessage({kind:'failed',error:String(error)});}
+    };
+    ${bridge}\n
     onmessage = event => {
       try {
         const m=event.data;
@@ -79,7 +86,6 @@ export async function startActor({
         else if(m.kind==='stop') __aosStop();
       } catch(error) {postMessage({kind:'failed',error:String(error)});}
     };
-    setInterval(()=>{for(const operation of __aosDrain()) postMessage({kind:'operation',value:operation});},1);
   `);
   let resolveReady, rejectReady, resolveStopped;
   const ready = new Promise((yes, no) => {
@@ -125,7 +131,10 @@ export async function startActor({
     } catch (error) {
       worker.send({
         kind: "result",
-        value: { id: operation.id, error: String(error) },
+        value: {
+          id: operation.id,
+          error: error instanceof Error ? error.message : String(error),
+        },
       });
     }
   });

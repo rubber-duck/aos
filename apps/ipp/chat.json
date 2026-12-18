@@ -1,0 +1,33 @@
+[
+  {
+    "id": "codex",
+    "label": "Codex",
+    "package": "codex",
+    "profiles": ["codex"],
+    "discover": true
+  },
+  {
+    "id": "claude",
+    "label": "Claude",
+    "package": "claude",
+    "profiles": ["claude", "claude-stream"],
+    "models": ["claude-opus-5-5"],
+    "efforts": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+    "id": "agy",
+    "label": "Antigravity",
+    "package": "agy",
+    "profiles": ["agy"],
+    "models": ["default"],
+    "efforts": ["default"]
+  },
+  {
+    "id": "muse",
+    "label": "Muse",
+    "package": "muse",
+    "profiles": ["muse"],
+    "models": ["default"],
+    "efforts": ["default"]
+  }
+]

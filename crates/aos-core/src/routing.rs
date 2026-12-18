@@ -2,7 +2,7 @@
 use crate::{ActorRef, schema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn valid_segment(segment: &str) -> bool {
     !segment.is_empty()
@@ -106,6 +106,8 @@ impl Peer {
     }
 }
 
+pub const ACTOR_GONE: &str = "ActorGone";
+
 pub enum Selection {
     Local(Vec<ActorRef>),
     Remote(String),
@@ -115,7 +117,9 @@ pub struct Router {
     namespace: String,
     instance: String,
     next_id: u64,
+    registration_limit: usize,
     local: BTreeMap<String, ActorRecord>,
+    local_roots: BTreeSet<String>,
     peers: BTreeMap<String, Peer>,
 }
 impl Router {
@@ -127,9 +131,33 @@ impl Router {
             namespace: namespace.into(),
             instance: instance.into(),
             next_id: 0,
+            registration_limit: 256,
             local: BTreeMap::new(),
+            local_roots: BTreeSet::new(),
             peers: BTreeMap::new(),
         })
+    }
+    /// Launcher capacity for a shared service host with many actor-owned feeds.
+    pub fn with_registration_limit(mut self, limit: usize) -> Self {
+        self.registration_limit = limit;
+        self
+    }
+    /// Opt in before mounting peers. Local roots are reserved names, never
+    /// aliases for this host on the wire.
+    pub fn reserve_local_root(&mut self, root: &str) -> Result<(), String> {
+        if !valid_host(root)
+            || root.starts_with("/_")
+            || root.len() > 512
+            || self.is_local_root(root)
+            || self.peers.contains_key(root)
+        {
+            return Err("invalid or colliding local root".into());
+        }
+        self.local_roots.insert(root.to_owned());
+        Ok(())
+    }
+    fn is_local_root(&self, root: &str) -> bool {
+        root == self.namespace || self.local_roots.contains(root)
     }
     pub fn register(
         &mut self,
@@ -138,8 +166,12 @@ impl Router {
         description: Value,
     ) -> Result<ActorRef, String> {
         schema::validate_description(&description)?;
-        if !valid_address(address)
-            || !address.starts_with(&format!("{}/", self.namespace))
+        let local = self.local_roots.contains(address)
+            || (valid_address(address)
+                && address[1..]
+                    .find('/')
+                    .is_some_and(|end| self.is_local_root(&address[..=end])));
+        if !local
             || (!system && address[1..].split('/').any(|p| p.starts_with('_')))
             || self.local.contains_key(address)
         {
@@ -147,7 +179,7 @@ impl Router {
                 "invalid, reserved or duplicate registration: {address}"
             ));
         }
-        if self.local.len() >= 256 {
+        if self.local.len() >= self.registration_limit {
             return Err("host registration limit reached".into());
         }
         self.next_id += 1;
@@ -212,7 +244,7 @@ impl Router {
         }
         let mut alias = preferred.to_owned();
         let mut suffix = 2;
-        while alias == self.namespace || self.peers.contains_key(&alias) {
+        while self.is_local_root(&alias) || self.peers.contains_key(&alias) {
             alias = format!("{preferred}-{suffix}");
             suffix += 1;
         }
@@ -222,7 +254,7 @@ impl Router {
         if !valid_host(&peer.namespace)
             || !valid_host(&peer.alias)
             || !valid_host(&peer.remote_alias)
-            || peer.alias == self.namespace
+            || self.is_local_root(&peer.alias)
             || peer.remote_alias == peer.namespace
             || peer.instance.is_empty()
             || peer.instance == self.instance
@@ -239,9 +271,43 @@ impl Router {
     pub fn peer(&self, alias: &str) -> Option<&Peer> {
         self.peers.get(alias)
     }
+    /// Resolve a name or pin one exact registration. Only the owning host
+    /// can verify a remote registration, including on a cached grant.
+    pub fn select_target(&self, address: &str, id: Option<&str>) -> Result<Selection, String> {
+        let Some(id) = id else {
+            return self.select(address);
+        };
+        if id.is_empty() || address.contains('*') {
+            return Err("ActorRef requires one exact address and a nonempty ID".into());
+        }
+        if !self.local_roots.contains(address) {
+            let host = Pattern::parse(address)?.host;
+            if !self.is_local_root(&host) {
+                let peer = self.peers.get(&host).ok_or("unknown host alias")?;
+                if !id.starts_with(&format!("{}:", peer.instance)) {
+                    return Err(ACTOR_GONE.into());
+                }
+                return Ok(Selection::Remote(host));
+            }
+        }
+        let record = self
+            .local
+            .get(address)
+            .filter(|r| r.actor.id == id)
+            .ok_or(ACTOR_GONE)?;
+        Ok(Selection::Local(vec![record.actor.clone()]))
+    }
+
     pub fn select(&self, address: &str) -> Result<Selection, String> {
+        if self.local_roots.contains(address) {
+            let actor = self
+                .local
+                .get(address)
+                .ok_or_else(|| format!("unknown actor: {address}"))?;
+            return Ok(Selection::Local(vec![actor.actor.clone()]));
+        }
         let pattern = Pattern::parse(address)?;
-        if pattern.host != self.namespace {
+        if !self.is_local_root(&pattern.host) {
             return if self.peers.contains_key(&pattern.host) {
                 Ok(Selection::Remote(pattern.host))
             } else {
@@ -273,6 +339,60 @@ mod tests {
             panic!("not local")
         };
         actors.into_iter().map(|a| a.address).collect()
+    }
+    #[test]
+    fn exact_references_survive_neither_removal_nor_name_reuse() {
+        let mut router = Router::new("/one", "boot").unwrap();
+        router.reserve_local_root("/world").unwrap();
+        for address in ["/one/actor", "/world", "/world/shell"] {
+            let actor = router.register(address, false, description()).unwrap();
+            let id = Some(actor.id.as_str());
+            assert!(matches!(
+                router.select_target(address, id),
+                Ok(Selection::Local(_))
+            ));
+            router.remove(&actor).unwrap();
+            assert_eq!(router.select_target(address, id).err().unwrap(), ACTOR_GONE);
+            router.register(address, false, description()).unwrap();
+            assert_eq!(router.select_target(address, id).err().unwrap(), ACTOR_GONE);
+            assert!(router.select_target(address, None).is_ok());
+            assert!(router.select_target("/one/*", id).is_err());
+        }
+    }
+
+    #[test]
+    fn local_roots_are_explicit_and_exclude_peer_aliases() {
+        let mut router = Router::new("/one", "boot").unwrap();
+        assert!(router.register("/world", false, description()).is_err());
+        assert!(
+            router
+                .register("/world/shell", false, description())
+                .is_err()
+        );
+        router.reserve_local_root("/world").unwrap();
+        router.register("/world", false, description()).unwrap();
+        router
+            .register("/world/shell", false, description())
+            .unwrap();
+        assert_eq!(recipients(&router, "/world"), ["/world"]);
+        assert_eq!(recipients(&router, "/world/*"), ["/world/shell"]);
+        assert!(router.register("/worldly/x", false, description()).is_err());
+        assert!(
+            router
+                .register("/world/_auth", false, description())
+                .is_err()
+        );
+        assert_eq!(router.choose_alias("/world").unwrap(), "/world-2");
+        let mut peer = Peer {
+            alias: "/world".into(),
+            namespace: "/other".into(),
+            instance: "other".into(),
+            remote_alias: "/one".into(),
+        };
+        assert!(router.mount(peer.clone()).is_err());
+        peer.alias = "/apps".into();
+        router.mount(peer).unwrap();
+        assert!(router.reserve_local_root("/apps").is_err());
     }
     #[test]
     fn host_owns_names_descriptions_and_identity() {
@@ -362,5 +482,16 @@ mod tests {
             peer.translate("/worker", "/worker/jobs/a").unwrap(),
             "/home/jobs/a"
         );
+        let resolve = |r: &Router| r.select_target("/worker-2/jobs/a", Some("remote:1"));
+        assert!(matches!(resolve(&router), Ok(Selection::Remote(_))));
+        router.unmount("/worker-2");
+        assert_eq!(resolve(&router).err().unwrap(), "unknown host alias");
+        router
+            .mount(Peer {
+                instance: "replacement".into(),
+                ..peer
+            })
+            .unwrap();
+        assert_eq!(resolve(&router).err().unwrap(), ACTOR_GONE);
     }
 }

@@ -16,6 +16,8 @@ import {
   selectTools,
   utf8Length,
 } from "@aos/agent-tools";
+import { chatTools, chatInstructions, chatTool } from "./chat";
+import { Skills } from "./skills";
 import { ReplyInbox, inboxTools } from "./inbox";
 
 export type Provider = "agy" | "muse" | "codex" | "claude";
@@ -30,8 +32,9 @@ const metrics = () => ({
 });
 
 export class Review {
+  skills = new Skills([]);
   readonly inbox = new ReplyInbox();
-  readonly persistent: boolean;
+  readonly hasDeveloperTools: boolean;
   menu: ObjectValue[] = [];
   config: ObjectValue = {};
   result: ObjectValue = {};
@@ -46,7 +49,7 @@ export class Review {
   private dropped = 0;
   private metrics = metrics();
   constructor(readonly provider: Provider) {
-    this.persistent = provider === "codex" || provider === "claude";
+    this.hasDeveloperTools = provider === "codex" || provider === "claude";
   }
   async open(ctx: Context) {
     this.binding = ctx.options.filesystem as string | undefined;
@@ -57,7 +60,21 @@ export class Review {
       : [];
     this.fileNames = new Set(files.map((t) => t.name));
     this.menu = [...inboxTools(this.provider !== "agy"), ...files];
-    if (!this.persistent) return;
+    const chat = ctx.options.toolProfile === "chat";
+    this.skills = new Skills(
+      ctx.options.toolProfile === "language-only" ? [] : ctx.options.skills,
+    );
+    if (!this.hasDeveloperTools) {
+      if (chat) this.menu = chatTools(ctx);
+      this.menu.push(...this.skills.tools);
+      this.config.instructions = [
+        chat ? chatInstructions(ctx) : "",
+        this.skills.instructions,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      return;
+    }
     this.processes = new ProcessTools(
       ctx,
       ctx.options.processService as string,
@@ -78,21 +95,36 @@ export class Review {
       this.menu.push(...language.definitions);
     }
     this.menu = [
-      ...selectTools(this.menu, ctx.options.toolProfile),
+      ...(chat
+        ? chatTools(ctx)
+        : selectTools(this.menu, ctx.options.toolProfile)),
+      ...this.skills.tools,
       workProgressTool,
     ];
     const model =
       ctx.options.model ??
       (this.provider === "codex" ? "gpt-6.1-sol" : "claude-opus-5-5");
-    const instructions = `You are a software engineering agent running in AOS. Use the available AOS tools and actors to complete the user's task. File tool paths are relative to the project root. Read and follow the project's contributor instructions. ${this.readOnly ? "Do not modify the project's source files." : "You may edit the project's files to carry out the task."} Verify your work and report results accurately. Stop processes you start once they are no longer needed. ${workInstructions} Actor replies arrive in the conversation as sender/message envelopes. You may stop generating while waiting for dispatched work.`;
+    const instructions = chat
+      ? chatInstructions(ctx) + " " + workInstructions
+      : `You are a software engineering agent running in AOS. Use the available AOS tools and actors to complete the user's task. File tool paths are relative to the project root. Read and follow the project's contributor instructions. ${this.readOnly ? "Do not modify the project's source files." : "You may edit the project's files to carry out the task."} Verify your work and report results accurately. Stop processes you start once they are no longer needed. ${workInstructions} Actor replies arrive in the conversation as sender/message envelopes. You may stop generating while waiting for dispatched work.`;
+    const effort = ctx.options.effort ?? "high";
+    if (
+      typeof effort !== "string" ||
+      (this.provider === "codex"
+        ? !/^[a-z0-9_-]{1,24}$/.test(effort)
+        : !["low", "medium", "high", "xhigh", "max"].includes(effort))
+    )
+      throw Error("Unsupported reasoning effort");
     this.config = {
       model,
-      effort: "high",
+      effort,
       tools: this.menu,
       readOnly: this.readOnly,
       captureTrace: this.capture,
       toolProfile: ctx.options.toolProfile ?? "full",
-      instructions,
+      instructions: [instructions, this.skills.instructions]
+        .filter(Boolean)
+        .join("\n"),
       transport: this.provider === "codex" ? "app-server" : "stream-json",
     };
   }
@@ -143,7 +175,7 @@ export class Review {
     let result: Json,
       image: ObjectValue | undefined,
       success = true;
-    const track = this.persistent && name !== "aos_update_work";
+    const track = this.hasDeveloperTools && name !== "aos_update_work";
     try {
       if (track) await ctx.work.operation(workId, name, callId, "running");
       await ctx.emit(this.provider + ".tool-request", "Requested " + name, {
@@ -154,6 +186,10 @@ export class Review {
       if (name === "aos_update_work") {
         await ctx.work.progress(workId, args);
         result = { updated: true, workId };
+      } else if (name === "aos_list_skills" || name === "aos_read_skill") {
+        result = this.skills.call(name, args);
+      } else if (ctx.options.toolProfile === "chat") {
+        result = await chatTool(ctx, name, args);
       } else if (name === "aos_view_image") {
         const { bytes } = await ctx.readBinary(args.name as string);
         const data = imageData(bytes as number[]);
@@ -176,7 +212,10 @@ export class Review {
       else if (this.processes && processTools.some((t) => t.name === name))
         result = await this.processes.call(name, args);
       else result = await this.inbox.call(ctx, name, args);
-      if (!this.persistent && utf8Length(JSON.stringify(result)) > 1024 * 1024)
+      if (
+        !this.hasDeveloperTools &&
+        utf8Length(JSON.stringify(result)) > 1024 * 1024
+      )
         throw Error("Tool result exceeds 1 MiB");
     } catch (error) {
       success = false;
@@ -215,7 +254,7 @@ export class Review {
       resultBytes,
       ...(image ? { imageBytes: (result as ObjectValue).bytes } : {}),
     });
-    if (this.persistent) {
+    if (this.hasDeveloperTools) {
       await ctx.update((s) => {
         s.tools = Number(s.tools ?? 0) + 1;
         if (name === "aos_read_stream" && success)
@@ -223,12 +262,20 @@ export class Review {
             Number(s.bytesRead ?? 0) +
             Number((result as ObjectValue).bytes ?? 0);
       });
-      await ctx.emit(
-        this.provider + ".tool-result",
-        name + (success ? " completed" : " failed"),
-        { tool: name, callId, workId, success },
-      );
     }
+    await ctx.emit(
+      this.provider + ".tool-result",
+      name + (bad ? " failed" : " completed"),
+      {
+        tool: name,
+        callId,
+        workId,
+        success,
+        operationFailed: bad,
+        elapsedMs,
+        resultBytes,
+      },
+    );
     return {
       isError: !success,
       content: [{ type: "text", text }, ...(image ? [image] : [])],

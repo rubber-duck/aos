@@ -43,11 +43,17 @@ impl Drop for Lease {
 type Link = (ActorRef, smol::Task<()>, Arc<Queue>, Arc<Queue>);
 #[derive(Default)]
 pub struct Media {
+    cleanup: Arc<event_listener::Event>,
     pub resources: Mutex<BTreeMap<String, Arc<Resource>>>,
     rtc: Mutex<BTreeMap<String, (ActorRef, Arc<webrtc::Rtc>)>>,
     links: Mutex<BTreeMap<String, Link>>,
     next: AtomicU64,
     creating: smol::lock::Mutex<()>,
+}
+impl Drop for Media {
+    fn drop(&mut self) {
+        self.cleanup.notify(usize::MAX);
+    }
 }
 impl Media {
     pub fn register_many(
@@ -64,6 +70,7 @@ impl Media {
         }
         let mut names = Vec::new();
         for (queue, access) in endpoints {
+            queue.on_end(self.cleanup.clone());
             let name = ctx.host.address(&format!(
                 "_streams/media-{}",
                 self.next.fetch_add(1, Ordering::Relaxed)
@@ -81,6 +88,7 @@ impl Media {
             );
             names.push(name);
         }
+        self.cleanup.notify(usize::MAX);
         Ok(names)
     }
     pub fn resource(&self, name: &str) -> Result<Arc<Resource>> {
@@ -139,10 +147,13 @@ impl Media {
         let weak = Arc::downgrade(streams);
         smol::spawn(async move {
             loop {
-                smol::Timer::after(std::time::Duration::from_millis(50)).await;
                 let Some(streams) = weak.upgrade() else {
                     break;
                 };
+                // Arm both listeners before the scan so a concurrent close,
+                // registration or revocation always triggers another pass.
+                let resources = streams.media.cleanup.listen();
+                let policy = streams.context.host.authorization.policy.listen();
                 let invalid: Vec<_> = streams
                     .media
                     .resources
@@ -205,18 +216,64 @@ impl Media {
                         let _ = rtc.close().await;
                     }
                 }
-                streams
-                    .media
-                    .links
-                    .lock()
-                    .unwrap()
-                    .retain(|_, (_, task, _, _)| !task.is_finished());
+                drop(streams);
+                smol::future::race(resources, policy).await;
             }
+        })
+        .detach();
+    }
+    /// A peer has one local owner. The first loss after connection is terminal
+    /// for the watched voice transport. Queue failure also ends a pending setup.
+    fn watch_peer(ctx: Arc<Context>, owner: ActorRef, session: String, peer: Arc<webrtc::Rtc>) {
+        smol::spawn(async move {
+            let publish = |connected: bool| {
+                // Withdraw readiness on revocation. A terminal invalidation contains
+                // only the owner's original session ID and clears the local device.
+                if connected {
+                    ctx.host
+                        .authorization
+                        .require_host(&owner.id, "stream.transfer")?;
+                    ctx.host.authorization.require_message(
+                        &owner.id,
+                        &ctx.actor,
+                        "stream.webrtc.open",
+                    )?;
+                }
+                let message = ctx.host.envelope(
+                    &ctx.actor,
+                    &owner,
+                    "stream.webrtc.changed",
+                    json!({"session":session,"connected":connected}),
+                    None,
+                    false,
+                );
+                ctx.host.route(message, None)
+            };
+            if peer.wait_connected().await.is_ok() {
+                if publish(true).is_err() {
+                    let _ = peer.close().await;
+                    let _ = publish(false);
+                    return;
+                }
+                peer.wait_disconnected().await;
+            }
+            let _ = publish(false);
         })
         .detach();
     }
     pub fn descriptions() -> BTreeMap<String, Value> {
         let mut result = BTreeMap::new();
+        result.insert(
+            "stream.webrtc.changed".into(),
+            aos_core::schema::definition(
+                &["outgoing"],
+                aos_core::schema::object(
+                    json!({"session":{"type":"string"},"connected":{"type":"boolean"}}),
+                    &["session", "connected"],
+                ),
+                "Local peer readiness or terminal loss, only for the opening actor instance",
+            ),
+        );
         result.insert(
             "activity".into(),
             aos_core::schema::definition(
@@ -275,7 +332,7 @@ impl Media {
                 "stream.connect" => (json!({"source":string,"sink":string}), &["source", "sink"]),
                 "stream.close" => (json!({"name":string,"connection":string}), &[]),
                 "stream.webrtc.open" => (
-                    json!({"contract":contract,"offer":sdp("offer")}),
+                    json!({"contract":contract,"offer":sdp("offer"),"watch":{"type":"boolean"}}),
                     &["contract"],
                 ),
                 "stream.webrtc.answer" => (
@@ -392,6 +449,8 @@ impl Media {
                 let queue_a = a.queue.clone();
                 let queue_b = b.queue.clone();
                 let who = caller.clone();
+                let completed_id = id.clone();
+                let mut links = media.links.lock().unwrap();
                 let task = smol::spawn(async move {
                     let (_first, _second) = (first, second);
                     let result: Result<()> = async {
@@ -411,8 +470,10 @@ impl Media {
                                 return Ok(());
                             }
                             drop(streams);
+                            let readable = a.queue.listen();
                             if let Some(frame) = a.queue.read()? {
                                 loop {
+                                    let writable = b.queue.listen();
                                     if b.queue.try_send(frame.clone())? {
                                         break;
                                     }
@@ -421,13 +482,35 @@ impl Media {
                                     } else {
                                         return Err("stream service closed".into());
                                     }
-                                    b.queue.wait().await;
+                                    if let Some(end) = smol::future::race(
+                                        async {
+                                            writable.await;
+                                            None
+                                        },
+                                        async { Some(a.queue.aborted().await) },
+                                    )
+                                    .await
+                                    {
+                                        b.queue.end(end);
+                                        return Ok(());
+                                    }
                                 }
                             } else if let Some(end) = a.queue.terminal() {
                                 b.queue.end(end);
                                 return Ok(());
                             } else {
-                                a.queue.wait().await;
+                                if let Some(end) = smol::future::race(
+                                    async {
+                                        readable.await;
+                                        None
+                                    },
+                                    async { Some(b.queue.ended().await) },
+                                )
+                                .await
+                                {
+                                    a.queue.end(end);
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -435,15 +518,33 @@ impl Media {
                     if let Err(error) = result {
                         b.queue.end(End::Failed(error));
                     }
+                    if let Some(streams) = weak.upgrade()
+                        && let Some((_, task, _, _)) =
+                            streams.media.links.lock().unwrap().remove(&completed_id)
+                    {
+                        task.detach();
+                    }
                 });
-                media
-                    .links
-                    .lock()
-                    .unwrap()
-                    .insert(id.clone(), (who, task, queue_a, queue_b));
+                links.insert(id.clone(), (who, task, queue_a, queue_b));
                 Ok(json!({"connection":id}))
             }
             "stream.webrtc.open" => {
+                let watch = args["watch"] == true;
+                if watch {
+                    let owner = ctx.host.record(&caller.address)?;
+                    if owner.actor != *caller
+                        || !owner.description["messages"]["stream.webrtc.changed"]["directions"]
+                            .as_array()
+                            .is_some_and(|directions| directions.iter().any(|d| d == "incoming"))
+                    {
+                        return Err("WebRTC watch requires a local receiver".into());
+                    }
+                    ctx.host.authorization.require_message(
+                        &ctx.actor.id,
+                        caller,
+                        "stream.webrtc.changed",
+                    )?;
+                }
                 // Reserve creation before awaiting ICE gathering. Concurrent callers
                 // cannot each pass the capacity check and allocate unbounded peers.
                 let _creation = media.creating.lock().await;
@@ -487,10 +588,14 @@ impl Media {
                     .rtc
                     .lock()
                     .unwrap()
-                    .insert(id.clone(), (caller.clone(), rtc));
-                Ok(
-                    json!({"session":id,"source":{"name":source},"sink":{"name":sink},"contract":contract,"sdp":sdp}),
-                )
+                    .insert(id.clone(), (caller.clone(), rtc.clone()));
+                media.cleanup.notify(usize::MAX);
+                let mut reply = json!({"session":id,"source":{"name":source},"sink":{"name":sink},"contract":contract,"sdp":sdp});
+                if watch {
+                    reply["watcher"] = json!(ctx.actor.id);
+                    Self::watch_peer(ctx.clone(), caller.clone(), id, rtc);
+                }
+                Ok(reply)
             }
             "stream.webrtc.status" => {
                 let (owner, rtc) = media
@@ -527,31 +632,46 @@ impl Media {
                     media.remove(name, End::Closed);
                 } else {
                     let id = text("connection")?;
+                    // Closing a connected device can retire the pump and peer
+                    // before this request arrives. IDs are never reused. An
+                    // absent handle needs no work or retained session history.
+                    let (kind, serial) = id.split_once('-').ok_or("unknown connection")?;
+                    if !serial
+                        .parse::<u64>()
+                        .is_ok_and(|n| n < media.next.load(Ordering::Relaxed))
                     {
-                        let links = media.links.lock().unwrap();
-                        if links.get(id).is_some_and(|(owner, ..)| owner != caller) {
-                            return Err("PermissionDenied: connection owner required".into());
-                        }
+                        return Err("unknown connection".into());
                     }
-                    let link = media.links.lock().unwrap().remove(id);
-                    if let Some((_, task, a, b)) = link {
-                        task.cancel().await;
-                        a.end(End::Closed);
-                        b.end(End::Closed);
-                    } else {
-                        {
-                            let sessions = media.rtc.lock().unwrap();
-                            if sessions.get(id).is_some_and(|(owner, _)| owner != caller) {
-                                return Err("PermissionDenied: session owner required".into());
+                    match kind {
+                        "connection" => {
+                            let link = {
+                                let mut links = media.links.lock().unwrap();
+                                if links.get(id).is_some_and(|(owner, ..)| owner != caller) {
+                                    return Err(
+                                        "PermissionDenied: connection owner required".into()
+                                    );
+                                }
+                                links.remove(id)
+                            };
+                            if let Some((_, task, a, b)) = link {
+                                task.cancel().await;
+                                a.end(End::Closed);
+                                b.end(End::Closed);
                             }
                         }
-                        let session = media
-                            .rtc
-                            .lock()
-                            .unwrap()
-                            .remove(id)
-                            .ok_or("unknown connection")?;
-                        session.1.close().await?;
+                        "webrtc" => {
+                            let session = {
+                                let mut sessions = media.rtc.lock().unwrap();
+                                if sessions.get(id).is_some_and(|(owner, _)| owner != caller) {
+                                    return Err("PermissionDenied: session owner required".into());
+                                }
+                                sessions.remove(id)
+                            };
+                            if let Some((_, rtc)) = session {
+                                rtc.close().await?;
+                            }
+                        }
+                        _ => return Err("unknown connection".into()),
                     }
                 }
                 Ok(json!({"closed":true}))

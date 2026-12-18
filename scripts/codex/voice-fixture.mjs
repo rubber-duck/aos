@@ -6,6 +6,7 @@ const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let tools = [],
   next = 1000;
 const pending = new Map();
+let closeAfterConnect = false;
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line),
     { id, method, params = {} } = request;
@@ -41,6 +42,28 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({
       method: "thread/realtime/started",
       params: { threadId: "voice-fixture", version: "v3" },
+    });
+    closeAfterConnect = params.transport.sdp.includes(
+      "s=browser-fixture-close",
+    );
+    // Test the browser signaling exchange only. This is not a media peer.
+    if (params.transport.sdp.includes("s=browser-fixture"))
+      send({
+        method: "thread/realtime/sdp",
+        params: {
+          threadId: "voice-fixture",
+          sdp: "v=0\r\ns=fixture-answer\r\n",
+        },
+      });
+  } else if (
+    method === "thread/realtime/appendText" &&
+    params.role === "developer" &&
+    closeAfterConnect
+  ) {
+    // Drop the provider while the browser's peer and microphone are still live.
+    send({
+      method: "thread/realtime/error",
+      params: { threadId: "voice-fixture", message: "Lost provider" },
     });
   } else if (
     method === "thread/realtime/appendText" &&

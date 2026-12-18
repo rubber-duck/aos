@@ -255,3 +255,63 @@ test("browser finite reader verifies both length and explicit end before returni
     await browser.close();
   }
 });
+
+test("browser waiting pipe reads release their socket on cancellation", {
+  timeout: 15000,
+}, async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const module = (await readFile("runtime/browser/streams.mjs")).toString(
+      "base64",
+    );
+    const endpoint = "ws://127.0.0.1/wait";
+    let acknowledge, disconnected;
+    const ready = new Promise((resolve) => {
+      acknowledge = resolve;
+    });
+    const closed = new Promise((resolve) => {
+      disconnected = resolve;
+    });
+    await page.routeWebSocket(endpoint, (socket) => {
+      socket.onClose(async () => {
+        await socket.close();
+        disconnected();
+      });
+      socket.onMessage((frame) => {
+        const hello = JSON.parse(frame);
+        socket.send(JSON.stringify({ ready: true }));
+        acknowledge(hello);
+      });
+    });
+    const read = page.evaluate(
+      async ({ module, endpoint }) => {
+        const { pipe } = await import("data:text/javascript;base64," + module);
+        window.controller = new AbortController();
+        try {
+          return await pipe(
+            async () => ({ endpoint, ticket: "ticket" }),
+            "/test/child/stdout",
+            "read-wait",
+            undefined,
+            window.controller.signal,
+          );
+        } catch (error) {
+          return String(error);
+        }
+      },
+      { module, endpoint },
+    );
+    assert.deepEqual(await ready, {
+      channel: "pipe",
+      name: "/test/child/stdout",
+      operation: "read-wait",
+      ticket: "ticket",
+    });
+    await page.evaluate(() => window.controller.abort());
+    assert.match(await read, /abort/i);
+    await closed;
+  } finally {
+    await browser.close();
+  }
+});

@@ -13,7 +13,7 @@ pub mod observation;
 pub mod routing;
 pub use observation::{FeedKind, StateDelta};
 pub use protocol::{ActorRef, Envelope, Message, StreamRef};
-pub use routing::{ActorRecord, Pattern, Peer, Router, Selection, valid_address};
+pub use routing::{ACTOR_GONE, ActorRecord, Pattern, Peer, Router, Selection, valid_address};
 use std::collections::BTreeMap;
 pub const PROTOCOL_VERSION: &str = "aos/0.3";
 pub const MAILBOX_CAPACITY: usize = 128;

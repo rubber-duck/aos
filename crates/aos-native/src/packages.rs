@@ -130,6 +130,38 @@ impl Packages {
             .cloned()
             .ok_or_else(|| "unknown pinned build".into())
     }
+    /// Publishing already checks every export for the affected dependency
+    /// graphs. A launch selects that artifact without running the compiler
+    /// or giving the caller authority to write to the build catalog.
+    pub fn published_browser(&self, name: &str, version: &str) -> Result<Build> {
+        semver::Version::parse(version).map_err(|_| "exact version required")?;
+        let root = key(name, version);
+        let package = self
+            .catalog
+            .packages
+            .get(&root)
+            .ok_or("unknown package version")?;
+        let export = package
+            .manifest
+            .exports
+            .get(".")
+            .ok_or("missing package export")?;
+        let entry = module_path(&root, &selected_export(export, "browser")?);
+        let mut graph = BTreeMap::new();
+        Self::graph(&self.catalog, package, &mut graph, &mut Vec::new())?;
+        self.catalog
+            .builds
+            .values()
+            .find(|build| {
+                build.package == name
+                    && build.version == version
+                    && build.platform == "browser"
+                    && build.entry == entry
+                    && build.graph == graph
+            })
+            .cloned()
+            .ok_or_else(|| "no checked browser build for the current graph".into())
+    }
     fn select<'a>(catalog: &'a Catalog, name: &str, requirement: &str) -> Result<&'a Package> {
         let requirement = range(requirement)?;
         catalog
@@ -487,6 +519,9 @@ mod tests {
                 json!({"@test/middle":"^1.0.0"}),
             ))
             .unwrap();
+        assert!(registry.published_browser("@test/top", "^1.0.0").is_err());
+        let original = registry.published_browser("@test/top", "1.0.0").unwrap();
+        assert_eq!(original.platform, "browser");
         let old = registry.build("@test/top", "1.0.0", ".", "native").unwrap();
         let failure = registry
             .publish(package(
@@ -508,6 +543,10 @@ mod tests {
             .unwrap();
         let new = registry.build("@test/top", "1.0.0", ".", "native").unwrap();
         assert_ne!(new.id, old.id);
+        let current = registry.published_browser("@test/top", "1.0.0").unwrap();
+        assert_ne!(original.id, current.id);
+        assert_eq!(current.graph, new.graph);
+        assert_eq!(registry.artifact(&original.id).unwrap().graph, old.graph);
         assert_eq!(
             old.graph["@test/middle@1.0.0"]["@test/base"],
             "@test/base@1.0.0"

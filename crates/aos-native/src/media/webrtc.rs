@@ -3,6 +3,7 @@ use super::queue::{End, Queue};
 use crate::runtime::{Result, deadline};
 use aos_core::media::{Contract, Frame, Reliability};
 use bytes::BytesMut;
+use event_listener::Event;
 use rtc::{
     media_stream::MediaStreamTrack,
     rtp_transceiver::rtp_sender::{
@@ -19,7 +20,7 @@ use std::{
     time::Duration,
 };
 use webrtc::{
-    data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit, RTCDataChannelState},
+    data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit},
     media_stream::{
         track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
         track_remote::{TrackRemote, TrackRemoteEvent},
@@ -27,12 +28,38 @@ use webrtc::{
     peer_connection::*,
 };
 
+#[derive(Default)]
+struct Connection {
+    connected: AtomicBool,
+    channel_open: AtomicBool,
+    changed: Event,
+}
+impl Connection {
+    fn is_ready(&self) -> bool {
+        self.connected.load(Ordering::Acquire) && self.channel_open.load(Ordering::Acquire)
+    }
+    fn set(&self, connected: bool) {
+        if self.connected.swap(connected, Ordering::AcqRel) != connected {
+            self.changed.notify(usize::MAX);
+        }
+    }
+    async fn wait(&self, expected: bool) {
+        loop {
+            let changed = self.changed.listen();
+            if self.is_ready() == expected {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
 pub struct Rtc {
     pub peer: Arc<dyn PeerConnection>,
     pub incoming: Arc<Queue>,
     pub outgoing: Arc<Queue>,
     gathered: Receiver<()>,
-    ready: Arc<AtomicBool>,
+    ready: Arc<Connection>,
     tasks: Arc<Mutex<Vec<smol::Task<()>>>>,
 }
 struct Handler {
@@ -40,7 +67,7 @@ struct Handler {
     incoming: Arc<Queue>,
     outgoing: Arc<Queue>,
     gathered: Sender<()>,
-    ready: Arc<AtomicBool>,
+    ready: Arc<Connection>,
     tasks: Arc<Mutex<Vec<smol::Task<()>>>>,
 }
 fn data_pump(
@@ -48,22 +75,27 @@ fn data_pump(
     incoming: Arc<Queue>,
     outgoing: Arc<Queue>,
     tasks: &Mutex<Vec<smol::Task<()>>>,
+    ready: Arc<Connection>,
 ) {
+    let send_ready = ready.clone();
     let send_channel = channel.clone();
     let closed = incoming.clone();
     let outgoing_fail = outgoing.clone();
     tasks.lock().unwrap().push(smol::spawn(async move {
         let result: Result<()> = async {
+            smol::future::race(
+                async {
+                    send_ready.wait(true).await;
+                    Ok(())
+                },
+                async {
+                    outgoing.aborted().await;
+                    Err("stream aborted before opening")
+                },
+            )
+            .await?;
             loop {
-                if send_channel
-                    .ready_state()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    != RTCDataChannelState::Open
-                {
-                    smol::Timer::after(Duration::from_millis(5)).await;
-                    continue;
-                }
+                let readable = outgoing.listen();
                 match outgoing.read()? {
                     Some(frame) => {
                         let mut bytes = BytesMut::with_capacity(frame.data.len() + 1);
@@ -79,7 +111,7 @@ fn data_pump(
                                 .map_err(|e| e.to_string())?;
                             return Ok(());
                         }
-                        outgoing.wait().await;
+                        readable.await;
                     }
                 }
             }
@@ -93,6 +125,10 @@ fn data_pump(
         let mut finished = false;
         while let Some(event) = channel.poll().await {
             match event {
+                DataChannelEvent::OnOpen => {
+                    ready.channel_open.store(true, Ordering::Release);
+                    ready.changed.notify(usize::MAX);
+                }
                 DataChannelEvent::OnMessage(msg) => {
                     if msg.data.as_ref() == [1] {
                         incoming.end(End::Finished);
@@ -135,10 +171,7 @@ impl PeerConnectionEventHandler for Handler {
         }
     }
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        self.ready.store(
-            state == RTCPeerConnectionState::Connected,
-            Ordering::Release,
-        );
+        self.ready.set(state == RTCPeerConnectionState::Connected);
         if matches!(
             state,
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
@@ -218,7 +251,11 @@ impl Rtc {
         let incoming = Queue::new(contract.clone())?;
         let outgoing = Queue::new(contract.clone())?;
         let (gathered, rx) = bounded(1);
-        let ready = Arc::new(AtomicBool::new(false));
+        // SCTP readiness can follow the peer's connected callback.
+        let ready = Arc::new(Connection {
+            channel_open: AtomicBool::new(matches!(contract, Contract::Media { .. })),
+            ..Connection::default()
+        });
         let shared_tasks = Arc::new(Mutex::new(vec![]));
         let mut engine = MediaEngine::default();
         engine
@@ -290,6 +327,7 @@ impl Rtc {
                     result.incoming.clone(),
                     result.outgoing.clone(),
                     &shared_tasks,
+                    result.ready.clone(),
                 );
             }
             Contract::Media { .. } => {
@@ -327,11 +365,12 @@ impl Rtc {
                     let result: Result<()> = async {
                         let mut sequence = 0u16;
                         loop {
+                            let readable = queue.listen();
                             if queue.terminal().is_some() {
                                 return Ok(());
                             }
-                            if !ready.load(Ordering::Acquire) {
-                                smol::Timer::after(Duration::from_millis(5)).await;
+                            if !ready.is_ready() {
+                                smol::future::race(ready.wait(true), readable).await;
                                 continue;
                             }
                             if let Some(frame) = queue.read()? {
@@ -363,7 +402,7 @@ impl Rtc {
                                 sequence = sequence.wrapping_add(1);
                                 track.write_rtp(packet).await.map_err(|e| e.to_string())?;
                             } else {
-                                queue.wait().await;
+                                readable.await;
                             }
                         }
                     }
@@ -418,7 +457,26 @@ impl Rtc {
             .map_err(|e| e.to_string())
     }
     pub fn connected(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.ready.is_ready()
+    }
+    pub async fn wait_connected(&self) -> Result<()> {
+        smol::future::race(
+            async {
+                self.ready.wait(true).await;
+                Ok(())
+            },
+            async {
+                self.wait_closed().await;
+                Err("WebRTC closed before connecting".into())
+            },
+        )
+        .await
+    }
+    async fn wait_closed(&self) {
+        smol::future::race(self.incoming.aborted(), self.outgoing.aborted()).await;
+    }
+    pub async fn wait_disconnected(&self) {
+        smol::future::race(self.ready.wait(false), self.wait_closed()).await;
     }
     pub async fn close(&self) -> Result<()> {
         self.incoming.end(End::Closed);

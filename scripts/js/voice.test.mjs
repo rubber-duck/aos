@@ -6,13 +6,8 @@ import { test } from "node:test";
 import { reviewRoles } from "./review-roles.mjs";
 import { connect, host } from "./semantic-transport.mjs";
 
-async function until(check) {
-  for (let i = 0; i < 250; i++) {
-    const result = await check();
-    if (result) return result;
-    await new Promise((r) => setTimeout(r, 30));
-  }
-  throw new Error("Voice condition timed out");
+function observe(client, matches) {
+  return client.waitForEvent(matches, { timeoutMs: 15000 });
 }
 test("voice discovers Codex/Claude, delegates, observes summaries, preserves history and keeps workers running on interruption", {
   timeout: 240000,
@@ -32,6 +27,10 @@ test("voice discovers Codex/Claude, delegates, observes summaries, preserves his
       join(directory, "state"),
       "--mode",
       "serve-fixture",
+      ...["@rust", "@python", "@ipp", "@aos/agy", "@aos/muse"].flatMap((n) => [
+        "--exclude-package",
+        n,
+      ]),
     ]);
     client = await connect(runtime.endpoint);
     const roles = await reviewRoles(client, "fs");
@@ -72,10 +71,12 @@ test("voice discovers Codex/Claude, delegates, observes summaries, preserves his
           prompt: "work-fixture:voice-review",
         }),
       );
-    await until(async () => {
-      const state = await client.call("/js/voice", "voice.status");
+    await observe(client, (e) => {
+      const workers = e.message?.payload?.set?.workers;
       return (
-        state.workers.every((w) => w.work?.status === "completed") && state
+        e.from?.address.endsWith("/voice") &&
+        workers?.length === 2 &&
+        workers.every((w) => w.work?.status === "completed")
       );
     });
     for (const task of delegated) {
@@ -98,10 +99,13 @@ test("voice discovers Codex/Claude, delegates, observes summaries, preserves his
       address: "/js/codex",
       prompt: "hold-work-fixture:voice-held",
     });
-    await until(
-      async () =>
-        (await client.call("/js/codex", "work.get", { id: held.workId }))
-          .status === "running",
+    await observe(
+      client,
+      (e) =>
+        e.from?.address.endsWith("/voice") &&
+        e.message?.payload?.set?.workers?.some(
+          (w) => w.work?.id === held.workId && w.work?.status === "running",
+        ),
     );
     await client.call("/js/voice", "voice.interrupt");
     assert.equal(
@@ -128,12 +132,11 @@ test("voice discovers Codex/Claude, delegates, observes summaries, preserves his
         arguments: { refresh: true },
       }),
     });
-    await until(() =>
-      client.events.some(
-        (e) =>
-          e.from?.address.endsWith("/voice") &&
-          e.message?.payload?.phase === "voice.transcript",
-      ),
+    await observe(
+      client,
+      (e) =>
+        e.from?.address.endsWith("/voice") &&
+        e.message?.payload?.phase === "voice.transcript",
     );
     await client.call("/js/voice", "voice.stop");
     assert.equal(
@@ -194,12 +197,48 @@ test("Voice is opt-in on each native agent and stopping WebRTC leaves a delegate
       client.call("/js/text", "voice.start", { device }),
       /Voice is disabled/,
     );
+    const offer = {
+      sdp: "v=0\r\ns=browser-fixture\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n",
+    };
+    const browser = "/js/browser-voice";
+    await spawn("codex", browser, { ...voice, browser: true });
+    await assert.rejects(
+      client.call(browser, "voice.connected"),
+      /No browser voice session/,
+    );
+    await assert.rejects(
+      client.call(browser, "voice.offer", {
+        sdp: offer.sdp + "m=video 9 RTP/AVP 96\r\n",
+      }),
+      /Expected one browser Opus audio track/,
+    );
+    const answer = await client.call(browser, "voice.offer", offer);
+    assert.equal(answer.sdp, "v=0\r\ns=fixture-answer\r\n");
+    const connecting = await client.call(browser, "voice.status");
+    assert.equal(connecting.phase, "connecting");
+    assert.equal(connecting.media.transport, "browser-webrtc");
+    assert.doesNotMatch(
+      JSON.stringify(connecting),
+      /fixture-answer|browser-fixture/,
+    );
+    await client.call(browser, "voice.connected");
+    assert.equal(
+      (await client.call(browser, "voice.status")).phase,
+      "listening",
+    );
+    await client.call(browser, "voice.stop");
+    assert.equal((await client.call(browser, "voice.status")).media, null);
     for (const provider of ["codex", "claude", "agy", "muse"]) {
       const address = "/js/" + provider;
       await spawn(provider, address, voice);
       await client.call(address + "/_events", "subscribe");
+      await client.call(address + "/_state-changes", "subscribe");
       const status = () => client.call(address, "voice.status");
       assert.equal((await status()).phase, "idle");
+      await assert.rejects(
+        client.call(address, "voice.offer", offer),
+        /Browser audio is disabled/,
+      );
       await client.call(address, "voice.start", { device });
       assert.ok((await status()).media.session);
       const params =
@@ -212,19 +251,23 @@ test("Voice is opt-in on each native agent and stopping WebRTC leaves a delegate
       await client.call(address, "voice.text", {
         text: JSON.stringify(params),
       });
-      const transcript = await until(() =>
-        client.events.find(
-          (e) =>
-            e.from.address.endsWith("/" + provider) &&
-            e.message.payload.phase === "voice.transcript",
-        ),
+      const transcript = await observe(
+        client,
+        (e) =>
+          e.from.address.endsWith("/" + provider) &&
+          e.message.payload.phase === "voice.transcript",
       );
       assert.equal(
         JSON.parse(transcript.message.payload.data.text).success,
         true,
       );
       if (provider === "codex")
-        await until(async () => (await status()).work?.status === "running");
+        await observe(
+          client,
+          (e) =>
+            e.from.address.endsWith("/codex") &&
+            e.message.payload.set?.work?.status === "running",
+        );
       await client.call(address, "voice.interrupt");
       await client.call(address, "voice.stop");
       const state = await status();

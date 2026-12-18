@@ -1,4 +1,5 @@
 import {
+  type ActorRef,
   type Context,
   defineActor,
   type Json,
@@ -18,6 +19,7 @@ type Worker = {
   stale: boolean;
 };
 const workers = new Map<string, Worker>();
+const feeds = new Map<string, ActorRef>();
 let root: Context;
 let voice: ReturnType<typeof realtime>;
 const object = (properties: ObjectValue = {}, required: string[] = []) => ({
@@ -65,10 +67,7 @@ async function publish(): Promise<void> {
 }
 async function snapshot(worker: Worker): Promise<void> {
   try {
-    const description = await root.describe(worker.address);
-    if ((description.actor as ObjectValue).id !== worker.id)
-      throw new Error("Worker instance changed; rediscover before delegation");
-    const state = await root.call(worker.address, "get-state");
+    const state = await root.call(worker, "get-state");
     if ((state.revision as number) < worker.revision) return;
     worker.revision = state.revision as number;
     worker.work = ((state.state as ObjectValue).work ??
@@ -113,8 +112,13 @@ async function discover(): Promise<void> {
           stale: true,
         };
         workers.set(address, worker);
-        for (const suffix of ["_state-changes", "_events"])
-          await root.call(`${address}/${suffix}`, "subscribe");
+        for (const suffix of ["_state-changes", "_events"]) {
+          const endpoint = `${address}/${suffix}`;
+          const reply = await root.request(endpoint, "subscribe");
+          if (reply.type !== "subscribed")
+            throw new Error("Worker subscription failed");
+          feeds.set(endpoint, reply.from);
+        }
         await snapshot(worker);
       }
     } catch (error) {
@@ -156,7 +160,7 @@ async function delegate(
   parent?: string,
 ): Promise<ObjectValue> {
   const worker = workerAt(address);
-  const accepted = await ctx.call(address, "review", { prompt });
+  const accepted = await ctx.call(worker, "review", { prompt });
   const task = {
     address,
     workerId: worker.id,
@@ -272,6 +276,10 @@ export default defineActor({
   async receive(request: Message, ctx: Context) {
     const type = request.message.type;
     const args = request.message.payload;
+    if (type === "stream.webrtc.changed") {
+      await voice.mediaChanged(request.from, args);
+      return;
+    }
     if (["state-changed", "activity", "review-complete"].includes(type)) {
       const worker = workers.get(request.from.address);
       if (!worker || worker.id !== request.from.id) return;
@@ -326,10 +334,8 @@ export default defineActor({
   },
   async stop() {
     await voice.stop();
-    for (const w of workers.values())
-      for (const suffix of ["_state-changes", "_events"])
-        await root
-          .call(`${w.address}/${suffix}`, "unsubscribe")
-          .catch(() => {});
+    for (const feed of feeds.values())
+      await root.call(feed, "unsubscribe").catch(() => {});
+    feeds.clear();
   },
 });

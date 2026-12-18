@@ -1,0 +1,248 @@
+function cells(axis, dx, dy) {
+  return axis[0] * dx + axis[1] * dy;
+}
+
+// Intersect the viewing ray with the shelf box. The ray is parameterized by
+// height above its midplane, so the highest intersection is nearest the eye.
+function shelfHit({ axisX, axisZ, w, h, d, elevation }, dx, dy) {
+  let low = -h / 2,
+    high = h / 2;
+  for (const [axis, span] of [
+    [axisX, w],
+    [axisZ, d],
+  ]) {
+    const offset = cells(axis, dx, dy);
+    if (axis[2] === 0) {
+      if (Math.abs(offset) > span / 2) return -Infinity;
+      continue;
+    }
+    const a = (-span / 2 - offset) / axis[2];
+    const b = (span / 2 - offset) / axis[2];
+    low = Math.max(low, Math.min(a, b));
+    high = Math.min(high, Math.max(a, b));
+  }
+  return high >= low ? elevation - h / 2 + high : -Infinity;
+}
+
+// Use the same pick for initial pointer capture and the worker's press check.
+export function pickControl(controls, x, y) {
+  let shelf,
+    nearest = -Infinity;
+  for (let i = controls.length - 1; i >= 0; i--) {
+    const c = controls[i];
+    const dx = x - c.x - c.width / 2;
+    const dy = y - c.y - c.height / 2 - dx * (c.slope ?? 0);
+    if (Math.abs(dx) > c.width / 2 || Math.abs(dy) > c.height / 2) continue;
+    if (!c.shelf) return c;
+    const height = shelfHit(c.shelf, dx, dy);
+    if (height > nearest) {
+      nearest = height;
+      shelf = c;
+    }
+  }
+  return shelf;
+}
+
+// Pick a gesture owner on pointerdown. A captured pane retains the pointer
+// past its bounds, even if a repaint replaces every projected control.
+export function navigation(
+  canvas,
+  { move, activate, controlAt, scroll, reposition },
+) {
+  const pointers = new Map();
+  let dragged, owner, dragScroll, dragShelf, blocked;
+  canvas.style.touchAction = "none";
+  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+
+  function beginShelf({ address, shelf }, start) {
+    // Measure from the original grab, even after a blocked move or a repaint.
+    let { x, z } = shelf;
+    return (event) => {
+      const dx = event.clientX - start.clientX,
+        dy = event.clientY - start.clientY;
+      if (!dragged && Math.hypot(dx, dy) < 5) return;
+      dragged = true;
+      const nextX = shelf.x + Math.round(cells(shelf.axisX, dx, dy));
+      const nextZ = shelf.z + Math.round(cells(shelf.axisZ, dx, dy));
+      if (x === nextX && z === nextZ) return;
+      x = nextX;
+      z = nextZ;
+      reposition({ address, x, z });
+    };
+  }
+
+  function beginScroll(target, event) {
+    const { thumb, step, position, max } = target.scroll;
+    const origin = event.clientY;
+    if (!thumb) {
+      // Pull the document with the pointer (opposite to the thumb).
+      return (y) =>
+        scroll(target, { position: position - (y - origin) / step });
+    }
+    const travel = target.height - thumb;
+    const localY =
+      event.offsetY -
+      target.y -
+      (event.offsetX - target.x - target.width / 2) * target.slope;
+    const top = (travel * position) / max;
+    // Keep the grab point fixed inside the thumb. A press on the rest of
+    // the track centres the thumb at the pointer and can continue dragging.
+    const inside = localY >= top && localY <= top + thumb;
+    const initial = inside ? top : localY - thumb / 2;
+    const update = (y) =>
+      scroll(target, { position: (max * (initial + y - origin)) / travel });
+    if (!inside) update(origin);
+    return update;
+  }
+  canvas.addEventListener("pointerdown", (event) => {
+    const target = controlAt(event.offsetX, event.offsetY);
+    if (target?.editor) return;
+    if (!pointers.size) {
+      owner = target;
+      blocked = !!owner;
+      dragged = event.button !== 0;
+      dragScroll =
+        owner?.scroll && !dragged ? beginScroll(owner, event) : undefined;
+      dragShelf =
+        owner?.shelf && !dragged ? beginShelf(owner, event) : undefined;
+      if (owner?.scroll?.thumb) dragged = true;
+    } else {
+      dragged = true;
+      blocked ||= !!target;
+      dragScroll = undefined;
+      dragShelf = undefined;
+    }
+    canvas.setPointerCapture(event.pointerId);
+    pointers.set(event.pointerId, event);
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    const before = pointers.get(event.pointerId);
+    const target = controlAt(event.offsetX, event.offsetY);
+    if (!before) {
+      canvas.style.cursor = target?.editor
+        ? "text"
+        : target?.scroll?.thumb
+          ? "ns-resize"
+          : target?.shelf
+            ? "move"
+            : target && (!target.scroll || target.scroll.click)
+              ? "pointer"
+              : "grab";
+      return;
+    }
+    const dx = event.clientX - before.clientX,
+      dy = event.clientY - before.clientY;
+    if (!dragged && Math.hypot(dx, dy) < 5) return;
+    dragged = true;
+    pointers.set(event.pointerId, event);
+    if (dragScroll) {
+      canvas.style.cursor = owner.scroll.thumb ? "ns-resize" : "grabbing";
+      dragScroll(event.clientY);
+      return;
+    }
+    if (dragShelf) {
+      canvas.style.cursor = "grabbing";
+      dragShelf(event);
+      return;
+    }
+    // Never let a GUI drag turn into an orbit. While moving across a GUI
+    // from the grid, consume motion there without accumulating a jump.
+    if (blocked || target) return;
+    canvas.style.cursor = "grabbing";
+    if (pointers.size === 2) {
+      const other = Array.from(pointers.values()).find(
+        (p) => p.pointerId !== event.pointerId,
+      );
+      const distance = (p) =>
+        Math.max(
+          8,
+          Math.hypot(p.clientX - other.clientX, p.clientY - other.clientY),
+        );
+      move([
+        0,
+        0,
+        dx / 2,
+        dy / 2,
+        Math.log(distance(before) / distance(event)),
+      ]);
+    } else if (pointers.size === 1) {
+      move(
+        event.shiftKey || event.buttons & 6
+          ? [0, 0, dx, dy, 0]
+          : [dx, dy, 0, 0, 0],
+      );
+    }
+  });
+  function release(event) {
+    if (!pointers.delete(event.pointerId)) return;
+    if (!pointers.size) {
+      canvas.style.cursor = "grab";
+      if (event.type === "pointerup") dragShelf?.(event);
+      const target = controlAt(event.offsetX, event.offsetY);
+      if (
+        !dragged &&
+        event.type === "pointerup" &&
+        target?.action === owner?.action &&
+        target?.address === owner?.address &&
+        target?.owner === owner?.owner
+      )
+        activate(event.offsetX, event.offsetY);
+      owner = undefined;
+      dragScroll = undefined;
+      dragShelf = undefined;
+    }
+  }
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"])
+    canvas.addEventListener(name, release);
+  canvas.addEventListener(
+    "wheel",
+    (event) => {
+      event.preventDefault();
+      if (pointers.size) return;
+      const target = controlAt(event.offsetX, event.offsetY);
+      if (target?.scroll) {
+        const scale =
+          event.deltaMode === 1
+            ? 1
+            : event.deltaMode === 2
+              ? target.height / target.scroll.step
+              : 1 / target.scroll.step;
+        scroll(target, { delta: event.deltaY * scale });
+        return;
+      }
+      if (target) return;
+      const scale =
+        event.deltaMode === 1
+          ? 16
+          : event.deltaMode === 2
+            ? canvas.clientHeight
+            : 1;
+      const zoom = event.deltaY * scale * (event.ctrlKey ? 0.009 : 0.0015);
+      move([0, 0, 0, 0, Math.min(0.6, Math.max(-0.6, zoom))]);
+    },
+    { passive: false },
+  );
+  addEventListener("keydown", (event) => {
+    if (
+      event.defaultPrevented ||
+      event.target.dataset?.ippNativeText ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    )
+      return;
+    const delta = {
+      ArrowLeft: [0, 0, 52, 0, 0],
+      ArrowRight: [0, 0, -52, 0, 0],
+      ArrowUp: [0, 0, 0, 52, 0],
+      ArrowDown: [0, 0, 0, -52, 0],
+      "+": [0, 0, 0, 0, -0.16],
+      "=": [0, 0, 0, 0, -0.16],
+      "-": [0, 0, 0, 0, 0.16],
+    }[event.key];
+    if (Array.isArray(delta)) {
+      event.preventDefault();
+      move(delta);
+    }
+  });
+}

@@ -94,12 +94,20 @@ export default defineWorldActor<Model, IppClient>({
         },
       ]);
       if (!result.ok) throw new Error(`Detach failed: ${result.error.reason}`);
+      // IPP exposes retirement only as a receipt query. Back off from one
+      // frame to 250 ms and stop before the caller's control deadline.
+      const deadline = Date.now() + 8000;
+      let delay = 16;
       while (
         (await s.world.attachmentRetirement(
           BigInt(record.receipt as string),
         )) !== "retired"
-      )
-        await s.ctx.sleep(16);
+      ) {
+        if (Date.now() >= deadline)
+          throw new Error("Attachment retirement timed out");
+        await s.ctx.sleep(delay);
+        delay = Math.min(delay * 2, 250);
+      }
       await s.world.batch([
         Entity.delete(Entity.symbol(record.symbol as string)),
       ]);

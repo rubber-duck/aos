@@ -20,6 +20,7 @@ async function check(provider, mode) {
   const agent = "/js/" + provider,
     worker = "/js/worker-" + provider;
   const before = (await client.call(worker, "get-state")).state.count;
+  let since = client.events.length;
   const answer = randomUUID();
   const args = {
     to: worker,
@@ -40,15 +41,25 @@ async function check(provider, mode) {
     prompt: instruction,
   });
   const deadline = Date.now() + 150000;
-  let released = false;
+  let released = false,
+    started = false,
+    waiting = mode === "active";
   while (Date.now() < deadline && client.connected) {
-    const events = client.events.filter((e) => e.causation === request);
-    const completion = client.events.find(
+    const event = await client.waitForEvent(
       (e) =>
-        e.message.type === "review-complete" &&
-        e.message.payload.request === request,
-    )?.message.payload;
-    if (completion) {
+        (e.message.type === "review-complete" &&
+          e.message.payload.request === request) ||
+        (e.causation === request &&
+          e.message.payload.phase === provider + ".waiting") ||
+        (e.message.type === "state-changed" &&
+          e.from.address.endsWith("/worker-" + provider) &&
+          e.message.payload.set.count > before),
+      { since, timeoutMs: deadline - Date.now() },
+    );
+    since = client.events.indexOf(event, since) + 1;
+    if (event.message.type === "review-complete") {
+      const completion = event.message.payload;
+      const events = client.events.filter((e) => e.causation === request);
       assert.equal(completion.status, "completed", completion.error);
       assert.equal(
         completion.text.trim(),
@@ -68,18 +79,12 @@ async function check(provider, mode) {
       console.log(JSON.stringify({ provider, mode, verified: true, resumes }));
       return;
     }
-    const waiting = events.some(
-      (e) => e.message.payload.phase === provider + ".waiting",
-    );
-    if (
-      !released &&
-      (mode === "active" || waiting) &&
-      (await client.call(worker, "get-state")).state.count > before
-    ) {
+    if (event.message.type === "state-changed") started = true;
+    else waiting = true;
+    if (!released && started && waiting) {
       await client.call(worker, "release", { answer });
       released = true;
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw Error(provider + " " + mode + " did not complete");
 }
@@ -118,6 +123,10 @@ try {
       });
     }
     await client.call("/js/" + provider + "/_events", "subscribe");
+    await client.call(
+      "/js/worker-" + provider + "/_state-changes",
+      "subscribe",
+    );
     for (const mode of ["active", "idle"]) await check(provider, mode);
   }
 } finally {

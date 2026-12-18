@@ -45,6 +45,8 @@ pub struct Audio {
     sessions: Mutex<Vec<Arc<Session>>>,
 }
 struct Session {
+    worker: std::sync::OnceLock<std::thread::Thread>,
+    stats: event_listener::Event,
     stop: AtomicBool,
     active: AtomicBool,
     flush: AtomicBool,
@@ -54,6 +56,18 @@ struct Session {
     overruns: Arc<AtomicU64>,
     error: Mutex<Option<String>>,
     done: smol::channel::Receiver<()>,
+}
+impl Session {
+    fn wake(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+
+    fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake();
+    }
 }
 // Failed registration must release a device which already passed its startup probe.
 struct Opening<'a> {
@@ -68,7 +82,7 @@ impl Drop for Opening<'_> {
         if self.committed {
             return;
         }
-        self.session.stop.store(true, Ordering::Release);
+        self.session.close();
         for name in &self.names {
             self.streams.media.remove(name, End::Closed);
         }
@@ -242,6 +256,8 @@ impl Audio {
         let playback = queue(&spec.playback)?;
         let (done, finished) = smol::channel::bounded(1);
         let session = Arc::new(Session {
+            worker: Default::default(),
+            stats: Default::default(),
             stop: AtomicBool::new(false),
             active: AtomicBool::new(false),
             flush: AtomicBool::new(false),
@@ -266,6 +282,7 @@ impl Audio {
         std::thread::Builder::new()
             .name("aos-audio".into())
             .spawn(move || {
+                let _ = control.worker.set(std::thread::current());
                 let result = run(
                     device,
                     spec,
@@ -290,7 +307,7 @@ impl Audio {
         })
         .await
         {
-            session.stop.store(true, Ordering::Release);
+            session.close();
             return Err(error);
         }
         let address = format!("{}/_session-{serial}", device_actor.actor.address);
@@ -342,12 +359,32 @@ impl Audio {
         let cause = request.clone();
         smol::spawn(async move {
             loop {
-                let message=smol::future::race(async{inbox.recv().await.ok()},async{smol::Timer::after(Duration::from_millis(100)).await;None}).await;
-                if !actor.host.owner_present(&owner)||actor.host.authorization.require_message(&owner.id,&factory,"audio.open").is_err(){session.stop.store(true,Ordering::Release);for q in [&capture,&playback].into_iter().flatten(){q.end(End::Revoked);}}
+                let policy = actor.host.authorization.policy.listen();
+                let message = if !actor.host.owner_present(&owner)
+                    || actor.host.authorization.require_message(&owner.id,&factory,"audio.open").is_err()
+                {
+                    session.close();
+                    for q in [&capture,&playback].into_iter().flatten(){q.end(End::Revoked);}
+                    None
+                } else {
+                    let changed = smol::future::race(policy, session.stats.listen());
+                    let ended = async { let _ = session.done.recv().await; };
+                    smol::future::race(
+                        async { smol::future::race(changed, ended).await; None },
+                        async {
+                            match inbox.recv().await {
+                                Ok(m) => Some(m),
+                                Err(_) => { session.close(); None }
+                            }
+                        },
+                    ).await
+                };
                 if let Some(request)=message {
                     let result=(||->Result<()>{actor.validate(&request)?;if actor.common(&request)?{return Ok(());}
                         if request.from!=owner{return Err("PermissionDenied: audio session belongs to its opener".into());}
-                        match request.message.kind.as_str(){"audio.start"=>{session.active.store(true,Ordering::Release);},"audio.stop"=>{session.active.store(false,Ordering::Release);},"audio.flush"=>{if let Some(p)=&playback{p.flush();}session.flush.store(true,Ordering::Release);},"audio.close"=>{session.stop.store(true,Ordering::Release);},_=>return Err("unknown audio session operation".into())}
+                        actor.host.authorization.require_message(&owner.id,&factory,"audio.open")?;
+                        match request.message.kind.as_str(){"audio.start"=>{session.active.store(true,Ordering::Release);},"audio.stop"=>{session.active.store(false,Ordering::Release);},"audio.flush"=>{if let Some(p)=&playback{p.flush();}session.flush.store(true,Ordering::Release);},"audio.close"=>{session.close();},_=>return Err("unknown audio session operation".into())}
+                        session.wake();
                         crate::filesystem::activity(&actor,&request.message.kind,"Audio operation accepted",&request,None);
                         actor.reply(&request,"audio.result",json!({"accepted":true}))
                     })();if let Err(e)=result{actor.error(&request,"audio-failed",e);}
@@ -365,7 +402,7 @@ impl Audio {
     pub async fn shutdown(&self) {
         let sessions = self.sessions.lock().unwrap().clone();
         for s in &sessions {
-            s.stop.store(true, Ordering::Release);
+            s.close();
         }
         for s in sessions {
             let _ = s.done.recv().await;
@@ -588,7 +625,7 @@ fn run(
             };
             let stream = build_input(device, config, format, callback, move |e| {
                 *error_session.error.lock().unwrap() = Some(e.to_string());
-                error_session.stop.store(true, Ordering::Release);
+                error_session.close();
             })?;
             native.push(stream);
         }
@@ -624,7 +661,7 @@ fn run(
             };
             let stream = build_output(device, config, format, callback, move |e| {
                 *error_session.error.lock().unwrap() = Some(e.to_string());
-                error_session.stop.store(true, Ordering::Release);
+                error_session.close();
             })?;
             native.push(stream);
         }
@@ -644,6 +681,8 @@ fn run(
     let mut pending_playback = std::collections::VecDeque::new();
     let mut started = false;
     let mut next = std::time::Instant::now();
+    let mut last_stats = next;
+    let mut reported = (0, 0, 0, 0);
     let virtual_device = matches!(device, Device::Virtual);
     if virtual_device
         && [&spec.capture, &spec.playback]
@@ -735,7 +774,26 @@ fn run(
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(2));
+        if active {
+            // Sample live audio counters at most ten times per second. The
+            // device pump paces frames, the actor never polls a silent device.
+            if last_stats.elapsed() >= Duration::from_millis(100) {
+                let counts = (
+                    session.captured.load(Ordering::Relaxed),
+                    session.played.load(Ordering::Relaxed),
+                    session.underruns.load(Ordering::Relaxed),
+                    session.overruns.load(Ordering::Relaxed),
+                );
+                if counts != reported {
+                    reported = counts;
+                    session.stats.notify(usize::MAX);
+                }
+                last_stats = std::time::Instant::now();
+            }
+            std::thread::park_timeout(Duration::from_millis(2));
+        } else {
+            std::thread::park();
+        }
     }
     drop(native);
     for q in [capture, playback].into_iter().flatten() {

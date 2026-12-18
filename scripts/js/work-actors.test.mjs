@@ -30,6 +30,10 @@ test("Codex and Claude persist work across tasks and host restart through real o
       join(directory, "state"),
       "--mode",
       "serve-fixture",
+      ...["@rust", "@python", "@ipp", "@aos/voice"].flatMap((n) => [
+        "--exclude-package",
+        n,
+      ]),
     ]);
     client = await connect(runtime.endpoint);
     const roles = await reviewRoles(client, "fs");
@@ -176,7 +180,8 @@ test("Codex and Claude persist work across tasks and host restart through real o
         first: first.request,
         held: held.request,
         queued: queued.request,
-        summary: done.summary,
+        nativeSession: (await client.call(address, "get-state")).state
+          .nativeSession,
       });
     }
     client.close();
@@ -186,9 +191,14 @@ test("Codex and Claude persist work across tasks and host restart through real o
     await setup();
     for (const [provider, saved] of ids) {
       const address = `/js/${provider}`;
-      assert.equal(
-        (await client.call(address, "work.get", { id: saved.first })).summary,
-        saved.summary,
+      const restored = await client.call(address, "work.get", {
+        id: saved.first,
+      });
+      assert.equal(restored.status, "completed");
+      assert.equal(restored.summarySource, "harness");
+      assert.doesNotMatch(
+        JSON.stringify(restored),
+        /work-fixture:first|returns 42/,
       );
       for (const id of [saved.held, saved.queued]) {
         const record = await client.call(address, "work.get", { id });
@@ -196,6 +206,8 @@ test("Codex and Claude persist work across tasks and host restart through real o
         assert.match(record.error, /not completed|not resumed/);
       }
       const state = await client.call(address, "get-state");
+      assert.ok(saved.nativeSession);
+      assert.equal(state.state.nativeSession, saved.nativeSession);
       assert.equal(state.state.workHistory.active, 0);
       assert.equal(state.state.phase, "idle");
     }

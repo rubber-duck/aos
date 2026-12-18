@@ -45,6 +45,7 @@ export async function tokenFrame(host, peer, frame) {
         issuer: peer.issuer,
         snapshot: frame.snapshot,
       });
+      peer.onSnapshot?.();
       return;
     case "acquire": {
       let grants = [],
@@ -56,7 +57,7 @@ export async function tokenFrame(host, peer, frame) {
           peer: peer.alias,
         });
       } catch (e) {
-        error = String(e);
+        error = e.message ?? String(e);
       }
       const reply = {
         auth: "granted",
@@ -95,7 +96,7 @@ export async function tokenFrame(host, peer, frame) {
       try {
         await host.deliver(frame.envelope, peer.alias, frame.token);
       } catch (e) {
-        error = String(e);
+        error = e.message ?? String(e);
       }
       send(peer, {
         auth: "accepted",
@@ -117,6 +118,7 @@ export async function sendTokenMessage(host, peer, envelope) {
   const key = JSON.stringify([
     envelope.from.id,
     envelope.to,
+    envelope.to_id,
     envelope.message.type,
   ]);
   const exact = !envelope.to.includes("*") && !envelope.reply_to;
@@ -154,7 +156,6 @@ export async function sendTokenMessage(host, peer, envelope) {
       e.id,
     );
     if (response.error) throw new Error(response.error);
-    for (const g of response.grants) validate(g);
     return response.grants;
   };
   let grants = exact && peer.tokenCache.get(key);
@@ -166,13 +167,32 @@ export async function sendTokenMessage(host, peer, envelope) {
     }
   }
   if (!grants) grants = await acquire(envelope);
+  if (
+    envelope.to_id &&
+    !envelope.reply_to &&
+    (grants.length !== 1 ||
+      grants[0].actor.id !== envelope.to_id ||
+      grants[0].actor.address !== envelope.to)
+  )
+    throw new Error("Invalid grant for ActorRef");
   for (let grant of grants) {
     const delivery = { ...envelope, to: grant.actor.address };
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await exchange(
-        { auth: "delivery", token: grant.token, envelope: delivery },
-        `${delivery.id}|${delivery.to}`,
-      );
+    // A provider launch registers multiple actors. Each policy revision
+    // can stale a grant between acquisition, snapshot import and acceptance.
+    for (let attempt = 0; ; attempt++) {
+      let stale;
+      try {
+        validate(grant);
+      } catch (error) {
+        if (!/token revoked|token expired/.test(String(error))) throw error;
+        stale = String(error);
+      }
+      const response = stale
+        ? { error: stale, retry: true }
+        : await exchange(
+            { auth: "delivery", token: grant.token, envelope: delivery },
+            `${delivery.id}|${delivery.to}`,
+          );
       if (!response.error) {
         if (exact) {
           if (peer.tokenCache.size >= 1024) peer.tokenCache.clear();
@@ -180,11 +200,17 @@ export async function sendTokenMessage(host, peer, envelope) {
         }
         break;
       }
-      if (!response.retry || attempt) throw new Error(response.error);
+      if (!response.retry || attempt >= 4) throw new Error(response.error);
       // Only an explicit pre-acceptance credential rejection can be retried.
       peer.tokenCache.delete(key);
+      if (attempt)
+        await new Promise((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
       const renewed = await acquire(delivery);
-      if (renewed.length !== 1)
+      if (
+        renewed.length !== 1 ||
+        renewed[0].actor.id !== grant.actor.id ||
+        renewed[0].actor.address !== delivery.to
+      )
         throw new Error("Recipient changed during token renewal");
       grant = renewed[0];
     }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/aos-graph", "crates/aos-core", "crates/aos-native", "crates/aos-browser"]
+members = ["crates/aos-graph", "crates/aos-core", "crates/aos-native", "crates/aos-browser", "apps/ipp/grid"]
 resolver = "3"
 
 [workspace.package]

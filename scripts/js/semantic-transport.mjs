@@ -5,6 +5,17 @@ export async function host(args, env = undefined) {
   const graceful =
     args[0] === "js" &&
     args.some((arg) => ["serve", "serve-fixture"].includes(arg));
+  // The trusted integration harness drives disposable hosts with a synthetic
+  // peer. A normal persistent server never grants that peer administration.
+  const mode = args.indexOf("--mode");
+  if (
+    graceful &&
+    mode !== -1 &&
+    args[mode + 1] === "serve" &&
+    !args.some((arg) => ["--graph-config", "--turso-config"].includes(arg))
+  ) {
+    args = args.with(mode + 1, "serve-harness");
+  }
   const process = spawn(
     "target/debug/aos-native",
     [...args, ...(graceful ? ["--shutdown-on-stdin"] : [])],
@@ -52,10 +63,40 @@ export async function host(args, env = undefined) {
     },
   };
 }
-export async function connect(endpoint) {
+export async function connect(endpoint, { onEvent } = {}) {
   const ws = new WebSocket(endpoint),
     pending = new Map(),
-    events = [];
+    events = [],
+    arrivals = new WeakMap(),
+    waiters = new Set();
+  // The host can complete before the acknowledgement's promise resumes.
+  // Search the existing prefix and register synchronously in one JS turn.
+  function waitForEvent(matches, { since = 0, timeoutMs } = {}) {
+    return new Promise((resolve, reject) => {
+      for (let i = since; i < events.length; ++i)
+        if (matches(events[i])) return resolve(events[i]);
+      if (ws.readyState !== WebSocket.OPEN)
+        return reject(new Error("AOS host connection closed"));
+      let timer;
+      const finish = (error, event) => {
+        clearTimeout(timer);
+        waiters.delete(waiter);
+        if (error) reject(error);
+        else resolve(event);
+      };
+      const waiter = { matches, finish };
+      waiters.add(waiter);
+      if (timeoutMs !== undefined)
+        timer = setTimeout(
+          () => finish(new Error("AOS event deadline expired")),
+          Math.max(0, timeoutMs),
+        );
+    });
+  }
+  ws.addEventListener("close", () => {
+    for (const waiter of waiters)
+      waiter.finish(new Error("AOS host connection closed"));
+  });
   let serial = 0,
     greet;
   const greeting = new Promise((r) => {
@@ -63,6 +104,24 @@ export async function connect(endpoint) {
   });
   ws.onmessage = ({ data }) => {
     const value = JSON.parse(data);
+    // The test controller owns one actor plus its registry. A pinned
+    // publication must match the registration before entering the event log.
+    if (value.to_id && !value.reply_to) {
+      const known =
+        (value.to === "/tester/driver" && value.to_id === "semantic-test:1") ||
+        (value.to === "/tester/_registry" &&
+          value.to_id === "semantic-test:registry");
+      ws.send(
+        JSON.stringify({
+          auth: "accepted",
+          id: value.id,
+          target: value.to,
+          error: known ? null : "ActorGone",
+          retry: false,
+        }),
+      );
+      if (!known) return;
+    }
     if (value.channel) greet(value);
     else if (pending.has(value.reply_to)) {
       pending.get(value.reply_to)(value);
@@ -92,7 +151,18 @@ export async function connect(endpoint) {
               },
         }),
       );
-    } else events.push(value);
+    } else {
+      arrivals.set(value, performance.now());
+      events.push(value);
+      for (const waiter of waiters) {
+        try {
+          if (waiter.matches(value)) waiter.finish(null, value);
+        } catch (error) {
+          waiter.finish(error);
+        }
+      }
+      onEvent?.();
+    }
   };
   await new Promise((resolve, reject) => {
     ws.onopen = resolve;
@@ -182,6 +252,15 @@ export async function connect(endpoint) {
     call,
     stream,
     events,
+    waitForEvent,
+    receivedAt: (event) => arrivals.get(event),
+    waitForCompletion: (request, options) =>
+      waitForEvent(
+        (e) =>
+          e.message?.type === "review-complete" &&
+          e.message.payload.request === request,
+        options,
+      ),
     get connected() {
       return ws.readyState === WebSocket.OPEN;
     },

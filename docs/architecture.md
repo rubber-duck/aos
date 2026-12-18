@@ -2,6 +2,8 @@
 
 Working system-design brief · September 22, 2026
 
+[Interactive architecture guide](architecture.html) · [Actor explorer](actor-explorer.html)
+
 AOS is an actor runtime for autonomous, multimodal agents. It combines hierarchical messaging, permission-aware communication, inspectable state, detailed audit histories, and suspension/resumption from serialized state. Finite media and live byte streams travel through separate data channels referenced by name in ordinary JSON messages.
 
 This document captures the current design direction. The current implementation direction below records selected platforms and message encoding; remaining recommendations and unresolved guarantees are identified explicitly.
@@ -78,6 +80,12 @@ Immutable-content storage, retention, caching and automatic reconnect remain fut
 
 ## Observation, audit, and resumable state
 
+Design the owning actor’s protocol first. Creation allocates an actor. A viewer that creates, opens or reconnects to an actor follows the same observation path. Keep commands separate from observation so attaching a viewer never repeats a command. Prefer push subscriptions with resumable cursors for observable state. Document why any polling fallback is necessary, how often it runs and when it stops.
+
+Keep the subscriber’s [full actor reference](architecture/routing-discovery.md) for callbacks, whether local or mounted. An `ActorGone` delivery error retires that registration. A replacement at the same address must subscribe explicitly.
+
+Use the [state and activity outboxes](architecture/codex-actor.md#independent-observation-feeds) where their contracts fit. State observers subscribe, read a snapshot and reconcile subsequent revisions. On a gap or actor replacement, resynchronize. A [domain feed such as Chat](architecture/ipp-worlds.md) can retain updates and accept a cursor scoped to its actor incarnation. If the cursor expires, supply a fresh snapshot. The standard outboxes do not guarantee replay.
+
 The accepted [agent work-view contract](architecture/agent-work.md) adds a shared `@aos` helper for compact current work and persisted per-task summaries. Codex and Claude publish those updates through the existing state-delta and activity feeds. Work history survives subsequent tasks and chosen restarts; unfinished work is marked interrupted rather than implicitly resumed.
 
 Every actor should implement standard interfaces for inspection and progress reporting. State-change events should identify their causal inputs so a UI can explain which message or operation led to a change. Observation events are themselves messages and can be consumed by an audit actor or different visualization tools.
@@ -90,7 +98,7 @@ Three related facilities need distinct contracts:
 - **Checkpoint state:** the serialized logical state needed to resume the actor.
 - **Audit and progress events:** records describing activity over time, with retention and reliability policies still to be defined.
 
-The accepted [`@aos` framework direction](architecture/packages.md#framework-state-and-observation) puts actor helpers in the top-level package, with defaults for persisting managed state across restarts and automatically publishing changes to its exposed view through the existing state-delta protocol. Full inspection queries and the separate activity-event feed remain available. The native implementation saves versioned records through ordinary persistent filesystem operations, restores them on chosen restart and requires explicit migration across state-schema versions. This does not persist mailboxes or recover external sessions.
+The accepted [`@aos` framework direction](architecture/packages.md#framework-state-and-observation) puts actor helpers in the top-level package, with defaults for persisting managed state across restarts and automatically publishing changes to its exposed view through the existing state-delta protocol. Full inspection queries and the separate activity-event feed remain available. The native implementation saves versioned records through ordinary persistent filesystem operations, restores them on chosen restart and requires explicit migration across state-schema versions. Mailbox contents remain transient. [External text agent sessions](architecture/agent-work.md) use provider-native storage and separate session identifiers.
 
 An actor must support suspension and resumption from serialized state. The proposed implementation model is cooperative suspension: the actor reaches a safe boundary, represents outstanding work in its checkpoint, and releases or records runtime resources as appropriate. Resumption recreates those resources and continues from the saved logical state.
 

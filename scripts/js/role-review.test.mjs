@@ -101,3 +101,115 @@ test("Scoped review roles control discovery, child access and actual denied call
     else console.error(`Role review evidence: ${output}`);
   }
 });
+
+test("chat rechecks the server's publish grant inside a read-only provider sandbox", {
+  timeout: 120000,
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), "aos-chat-grant-"));
+  let runtime, client;
+  try {
+    runtime = await host([
+      "js",
+      "--root",
+      root,
+      "--state",
+      join(root, "state"),
+      "--mode",
+      "serve-fixture",
+      ...[
+        "@rust",
+        "@python",
+        "@ipp",
+        "@typescript",
+        "@aos/voice",
+        "@aos/claude",
+        "@aos/agy",
+        "@aos/muse",
+      ].flatMap((name) => ["--exclude-package", name]),
+    ]);
+    client = await connect(runtime.endpoint);
+    const auth = (action, data) =>
+      client.call("/js/_auth", "auth." + action, data);
+    const resource = async (address) =>
+      (await client.call("/js/_registry", "registry.describe", { address }))
+        .authorization.resource;
+    const permissions = (target, ...actions) =>
+      actions.map((action) => ({ resourceType: target.resourceType, action }));
+    async function role(name, permissions) {
+      const { id } = await auth("roles.publish", {
+        name,
+        permissions,
+        expectedRevision: 0,
+      });
+      await auth("roles.activate", { role: id, revision: 1 });
+      return id;
+    }
+    const server = (await auth("catalog", {})).resources.find(
+      (r) => r.owner === "$host" && r.key === "host",
+    );
+    const packages = await resource("/js/_packages");
+    const backend = await role("chat-runtime", [
+      ...permissions(server, "stream.transfer", "peer.send"),
+      ...permissions(await resource("/js/os/process"), "process.open"),
+      ...permissions(await resource("/js/_streams"), "resolve"),
+      ...permissions(await resource("/js/_registry"), "registry.describe"),
+      ...permissions(packages, "describe", "packages.list"),
+    ]);
+    const publisher = await role(
+      "chat-publish",
+      permissions(packages, "packages.publish"),
+    );
+    const address = "/js/codex/chat";
+    const { actor } = await client.call("/js/_packages", "packages.spawn", {
+      name: "@aos/codex",
+      version: "^1.0.0",
+      address,
+      authority: "scoped",
+      grants: [{ role: backend, scope: { kind: "all" } }],
+      options: {
+        processService: "/js/os/process",
+        toolProfile: "chat",
+        readOnly: true,
+        fixture: true,
+      },
+    });
+    async function attempt() {
+      const { request } = await client.call(address, "review", {
+        prompt: "chat-fixture: publish",
+      });
+      for (let i = 0; i < 600; i++) {
+        const outcome = client.events.find(
+          (e) =>
+            e.message.type === "review-complete" &&
+            e.message.payload.request === request,
+        )?.message.payload;
+        if (outcome) {
+          assert.equal(outcome.status, "completed", JSON.stringify(outcome));
+          return JSON.parse(outcome.text.slice("Codex received ".length));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      assert.fail("Missing chat completion");
+    }
+    const denied = { allowed: false, denied: true };
+    assert.deepEqual(await attempt(), denied);
+    const binding = await auth("roles.assign", {
+      role: publisher,
+      subject: actor.id,
+      scope: { kind: "resource", id: packages.id, descendants: false },
+    });
+    assert.deepEqual(await attempt(), {
+      allowed: true,
+      denied: false,
+      published: "@chat-fixture@1.0.0",
+    });
+    await auth("roles.revoke", { binding: binding.id });
+    assert.deepEqual(await attempt(), denied);
+    const listing = await client.call("/js/_packages", "packages.list");
+    assert.ok(listing.packages.some((p) => p.name === "@chat-fixture"));
+  } finally {
+    client?.close();
+    if (runtime) await runtime.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

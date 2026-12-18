@@ -1,8 +1,10 @@
-use crate::runtime::{Context, Host, Result};
-use aos_core::{FeedKind, Observers, schema};
+use crate::runtime::{Context, Host, Receipts, Result};
+use aos_core::{ActorRef, FeedKind, Observers, schema};
+use futures_util::FutureExt;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// An ordinary actor. Publications are accepted only from its registered source.
 pub fn start(host: &Arc<Host>, source: &Arc<Context>) -> Result<Vec<Arc<Context>>> {
@@ -70,60 +72,185 @@ fn start_feed(host: &Arc<Host>, source: &Arc<Context>, kind: FeedKind) -> Result
         &context.actor,
         publication_kinds.clone(),
     );
-    let retained = context.clone();
-    smol::spawn(async move {
-        let mut observers = Observers::default();
-        let mut dropped = 0u64;
-        while let Ok(message) = inbox.recv().await {
-            if let Err(error) = context.validate(&message) {
-                context.error(&message, "invalid-message", error);
-                continue;
-            }
-            if message.from == source_actor && message.reply_to.is_none() && !matches!(message.message.kind.as_str(), "get-state" | "health" | "subscribe" | "unsubscribe") {
-                for observer in observers.members() {
-                    if context.host.authorization.require_message(&observer.id, &context.actor, "subscribe").is_err() {
-                        observers.remove(&observer);
-                        context.host.authorization.unobserve(&observer, &context.actor);
-                        continue;
-                    }
-                    let mut forwarded = message.envelope();
-                    forwarded.to = observer.address;
-                    if context.host.route(forwarded, None).is_err() { dropped += 1; context.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-                }
-                if observers.is_empty() {
-                    let _ = context.call(&source_actor.address, "unsubscribe", json!({}), Some(&message)).await;
-                }
-                context.change_state(json!({"observers":observers.len(),"upstreamActive":!observers.is_empty(),"dropped":dropped}), &message);
-                continue;
-            }
-            let result: Result<()> = async {
-                match message.message.kind.as_str() {
-                    "subscribe" => {
-                        if observers.is_empty() {
-                            context.call(&source_actor.address, "subscribe", json!({}), Some(&message)).await?;
-                        }
-                        observers.add(message.from.clone());
-                        context.host.authorization.observe(&source_actor, &message.from, &context.actor, publication_kinds.clone());
-                        context.change_state(json!({"observers":observers.len(),"upstreamActive":true,"dropped":dropped}), &message);
-                        context.reply(&message, "subscribed", json!({"active":true}))?;
-                    }
-                    "unsubscribe" => {
-                        let was_active = !observers.is_empty();
-                        observers.remove(&message.from);
-                        context.host.authorization.unobserve(&message.from, &context.actor);
-                        if was_active && observers.is_empty() {
-                            context.call(&source_actor.address, "unsubscribe", json!({}), Some(&message)).await?;
-                        }
-                        context.change_state(json!({"observers":observers.len(),"upstreamActive":!observers.is_empty(),"dropped":dropped}), &message);
-                        context.reply(&message, "unsubscribed", json!({"active":false}))?;
-                    }
-                    "get-state" | "health" => { context.common(&message)?; }
-                    _ => return Err("publication must come from this outbox's source".into()),
-                }
-                Ok(())
-            }.await;
-            if let Err(error) = result { context.error(&message, "outbox-failed", error); }
+    smol::spawn(run(context.clone(), inbox, source_actor, publication_kinds)).detach();
+    Ok(context)
+}
+
+async fn run(
+    context: Arc<Context>,
+    inbox: crate::delivery::Inbox,
+    source_actor: ActorRef,
+    publication_kinds: std::collections::BTreeSet<String>,
+) {
+    let mut observers = Observers::default();
+    let mut receipts = Receipts::<ActorRef>::new();
+    let remove = |observers: &mut Observers, observer: &ActorRef| {
+        observers.remove(observer);
+        context
+            .host
+            .authorization
+            .unobserve(observer, &context.actor);
+    };
+    let failed = |observers: &mut Observers, observer: &ActorRef, error: String| {
+        if error == aos_core::ACTOR_GONE {
+            remove(observers, observer);
+        } else {
+            context.dropped.fetch_add(1, Ordering::Relaxed);
         }
-    }).detach();
-    Ok(retained)
+    };
+    let authorized = |observer: &ActorRef| {
+        context.host.owner_present(observer)
+            && context
+                .host
+                .authorization
+                .require_message(&observer.id, &context.actor, "subscribe")
+                .is_ok()
+    };
+    let mut upstream = false;
+    loop {
+        // Register before checking so a concurrent revocation also wakes
+        // this loop. Inactive outboxes need no policy listener.
+        let policy = context.host.authorization.policy.listen();
+        for observer in observers.members() {
+            if !authorized(&observer) {
+                remove(&mut observers, &observer);
+            }
+        }
+        if upstream && observers.is_empty() {
+            let _ = context
+                .call(&source_actor, "unsubscribe", json!({}), None)
+                .await;
+            upstream = false;
+        }
+        // Outboxes have no outbox of their own. Retirements also update
+        // inspection state when no publication caused the change.
+        {
+            let mut state = context.state.lock().unwrap();
+            let next = json!({"observers":observers.len(),"upstreamActive":upstream,"dropped":context.dropped.load(Ordering::Relaxed)});
+            if *state != next {
+                *state = next;
+                context.revision.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let message = if observers.is_empty() && receipts.is_empty() {
+            drop(policy);
+            inbox.recv().await
+        } else {
+            futures_util::select! {
+                message = inbox.recv().fuse() => message,
+                _ = policy.fuse() => continue,
+                (observer, result) = receipts.next().fuse() => {
+                    if let Err(error) = result {
+                        failed(&mut observers, &observer, error);
+                    }
+                    continue;
+                }
+            }
+        };
+        let Ok(message) = message else { break };
+        if let Err(error) = context.validate(&message) {
+            context.error(&message, "invalid-message", error);
+            continue;
+        }
+        if message.from == source_actor
+            && message.reply_to.is_none()
+            && !matches!(
+                message.message.kind.as_str(),
+                "get-state" | "health" | "subscribe" | "unsubscribe"
+            )
+        {
+            for observer in observers.members() {
+                if !authorized(&observer) {
+                    remove(&mut observers, &observer);
+                    continue;
+                }
+                let forwarded = message.envelope().for_actor(&observer);
+                match context.host.begin_delivery(forwarded) {
+                    Ok(None) => (),
+                    Ok(Some(receipt)) => receipts.track(observer, receipt),
+                    Err(error) => failed(&mut observers, &observer, error),
+                }
+            }
+            continue;
+        }
+        let result: Result<()> = async {
+            match message.message.kind.as_str() {
+                "subscribe" => {
+                    if observers.is_empty() {
+                        context
+                            .call(&source_actor, "subscribe", json!({}), Some(&message))
+                            .await?;
+                        upstream = true;
+                    }
+                    observers.add(message.from.clone());
+                    context.host.authorization.observe(
+                        &source_actor,
+                        &message.from,
+                        &context.actor,
+                        publication_kinds.clone(),
+                    );
+                    context.reply(&message, "subscribed", json!({"active":true}))?;
+                }
+                "unsubscribe" => {
+                    remove(&mut observers, &message.from);
+                    if upstream && observers.is_empty() {
+                        context
+                            .call(&source_actor, "unsubscribe", json!({}), Some(&message))
+                            .await?;
+                        upstream = false;
+                    }
+                    context.reply(&message, "unsubscribed", json!({"active":false}))?;
+                }
+                "get-state" | "health" => {
+                    context.common(&message)?;
+                }
+                _ => return Err("publication must come from this outbox's source".into()),
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            context.error(&message, "outbox-failed", error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::deadline;
+    use std::time::Duration;
+
+    #[test]
+    fn idle_subscription_ends_when_the_local_observer_retires() -> Result<()> {
+        smol::block_on(deadline(Duration::from_secs(3), async {
+            let host = Host::new("/local");
+            let description =
+                schema::description("test", "Subscription lifecycle", Default::default());
+            let (source, inbox) =
+                host.register("/local/source", false, description.clone(), json!({}))?;
+            let feeds = start(&host, &source)?;
+            let (observer, _observer_inbox) =
+                host.register("/local/observer", false, description.clone(), json!({}))?;
+            let caller = observer.clone();
+            let feed = feeds[0].actor.clone();
+            let subscribe =
+                smol::spawn(async move { caller.call(&feed, "subscribe", json!({}), None).await });
+            let attach = inbox.recv().await?;
+            assert_eq!(attach.message.kind, "subscribe");
+            assert_eq!(attach.to_id.as_ref(), Some(&source.actor.id));
+            source.common(&attach)?;
+            subscribe.await?;
+            host.remove(&observer.actor)?;
+            let (_replacement, replacement_inbox) =
+                host.register("/local/observer", false, description, json!({}))?;
+            let detach = inbox.recv().await?;
+            assert_eq!(detach.message.kind, "unsubscribe");
+            assert_eq!(detach.from, attach.from);
+            source.common(&detach)?;
+            assert_eq!(source.state_view()["observation"]["state"], false);
+            assert!(replacement_inbox.try_recv().is_err());
+            Ok(())
+        }))
+    }
 }

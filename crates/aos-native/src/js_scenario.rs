@@ -33,6 +33,7 @@ async fn setup(
     extra_profiles: &[(String, String)],
     excluded_packages: &[String],
     databases: Databases<'_>,
+    persistent: bool,
 ) -> Result<(Arc<JavaScript>, String, smol::Task<Result<()>>)> {
     #[cfg(not(all(feature = "graph", not(target_family = "wasm"))))]
     if databases.graph.is_some() {
@@ -44,7 +45,7 @@ async fn setup(
     }
     let normalized_repository = repository.canonicalize().map_err(|e| e.to_string())?;
     let repository = normalized_repository.as_path();
-    let host = if databases.graph.is_some() || databases.turso.is_some() {
+    let host = if persistent || databases.graph.is_some() || databases.turso.is_some() {
         Host::new("/js")
     } else {
         Host::new_trusted("/js")
@@ -56,17 +57,28 @@ async fn setup(
     let endpoint = format!("ws://{}", listener.local_addr().map_err(|e| e.to_string())?);
     let streams = filesystem::start(&host, root, endpoint.clone(), writable)?;
     #[cfg(all(feature = "graph", not(target_family = "wasm")))]
-    let graph = databases
-        .graph
-        .map(|config| {
-            crate::knowledge_graph::start_configured(&host, streams.clone(), state, root, config)
-        })
-        .transpose()?;
+    let graph = match databases.graph {
+        Some(config) => Some(crate::knowledge_graph::start_configured(
+            &host,
+            streams.clone(),
+            state,
+            root,
+            config,
+        )?),
+        None if persistent => Some(crate::knowledge_graph::start_default(
+            &host,
+            streams.clone(),
+            state,
+            root,
+        )?),
+        None => None,
+    };
     #[cfg(all(feature = "turso", not(target_family = "wasm")))]
     let turso = match databases.turso {
         Some(config) => {
             Some(crate::turso_actor::start_configured(&host, state, root, config).await?)
         }
+        None if persistent => Some(crate::turso_actor::start_default(&host, state, root).await?),
         None => None,
     };
     let mut profiles = BTreeMap::from([(
@@ -186,6 +198,7 @@ async fn setup(
     )?;
     let repository = repository.to_owned();
     let state = state.to_owned();
+    let state_root = state.canonicalize().map_err(|e| e.to_string())?;
     let repo = repository.clone();
     let excluded_packages = excluded_packages.to_vec();
     let packages = smol::unblock(move || {
@@ -200,9 +213,10 @@ async fn setup(
         processes,
         streams.clone(),
         &repository,
+        &state_root,
         audio,
     )?;
-    service.start_registry()?;
+    service.start_registry(None)?;
     #[cfg(all(any(feature = "graph", feature = "turso"), not(target_family = "wasm")))]
     for (kind, database) in [
         #[cfg(all(feature = "graph", not(target_family = "wasm")))]
@@ -255,6 +269,7 @@ pub async fn run(
         extra_profiles,
         excluded_packages,
         databases,
+        mode == "serve",
     )
     .await?;
     println!("{}", json!({"event":"ready","endpoint":endpoint}));
@@ -263,7 +278,7 @@ pub async fn run(
     } else {
         None
     };
-    if mode == "serve" || mode == "serve-fixture" {
+    if matches!(mode, "serve" | "serve-fixture" | "serve-harness") {
         if shutdown_on_stdin {
             smol::unblock(|| {
                 let mut line = String::new();
@@ -794,6 +809,18 @@ export default defineActor({
         const reply = await rpc.request('fixture/echo', { n });
         if (reply.n !== n) throw new Error('RPC response mismatch');
       }
+      // No further frame will arrive while this request is outstanding.
+      // Its own deadline must fire, and the same reader must remain usable.
+      rpc.options.timeoutMs = 100;
+      try {
+        await rpc.request('fixture/wait', {});
+        throw new Error('RPC failed to time out');
+      } catch (error) {
+        if (!String(error).includes('RPC timeout: fixture/wait')) throw error;
+      }
+      rpc.options.timeoutMs = 20000;
+      const after = await rpc.request('fixture/echo', { n: 300 });
+      if (after.n !== 300) throw new Error('RPC reader did not recover');
       await ctx.reply(request, 'result', { count: 300 });
     } finally { await rpc.close(); await pump; }
   }

@@ -69,6 +69,156 @@ fn memory_limits_terminal_and_independent_connections() {
 }
 
 #[test]
+fn media_waiters_wake_on_capacity_flush_abort_and_preexisting_close() {
+    smol::block_on(async {
+        let q = Queue::new(data(true)).unwrap();
+        let cleanup = Arc::new(event_listener::Event::new());
+        q.on_end(cleanup.clone());
+        q.send(frame(1)).await.unwrap();
+        q.send(frame(2)).await.unwrap();
+        let mut a = Box::pin(q.send(frame(3)));
+        let mut b = Box::pin(q.send(frame(4)));
+        assert!(smol::future::poll_once(&mut a).await.is_none());
+        assert!(smol::future::poll_once(&mut b).await.is_none());
+        q.flush();
+        assert_eq!(smol::future::poll_once(&mut a).await, Some(Ok(())));
+        assert_eq!(smol::future::poll_once(&mut b).await, Some(Ok(())));
+        let mut writer = Box::pin(q.send(frame(5)));
+        let mut closed = Box::pin(q.aborted());
+        let mut cleanup_event = Box::pin(cleanup.listen());
+        assert!(smol::future::poll_once(&mut writer).await.is_none());
+        assert!(smol::future::poll_once(&mut closed).await.is_none());
+        q.end(End::Revoked);
+        assert!(smol::future::poll_once(&mut writer).await.unwrap().is_err());
+        assert_eq!(
+            smol::future::poll_once(&mut closed).await,
+            Some(End::Revoked)
+        );
+        assert_eq!(smol::future::poll_once(&mut cleanup_event).await, Some(()));
+        assert_eq!(smol::future::poll_once(q.ended()).await, Some(End::Revoked));
+    });
+}
+
+#[test]
+fn peer_owner_receives_readiness_and_terminal_events_including_close_during_setup() {
+    smol::block_on(async {
+        let host = crate::runtime::Host::new("/rtc-watch");
+        let directory = tempfile::tempdir().unwrap();
+        let streams =
+            crate::filesystem::start(&host, directory.path(), "ws://127.0.0.1:1".into(), false)
+                .unwrap();
+        let (owner, inbox) = host
+            .register(
+                "/rtc-watch/owner",
+                false,
+                aos_core::schema::description(
+                    "test",
+                    "voice watcher",
+                    BTreeMap::from([(
+                        "stream.webrtc.changed".into(),
+                        aos_core::schema::definition(
+                            &["incoming"],
+                            json!({"type":"object"}),
+                            "peer event",
+                        ),
+                    )]),
+                ),
+                json!({}),
+            )
+            .unwrap();
+        let service = &streams.context.actor;
+        let (other, _inbox) = host
+            .register(
+                "/rtc-watch/other",
+                false,
+                aos_core::schema::description("test", "Other caller", BTreeMap::new()),
+                json!({}),
+            )
+            .unwrap();
+        let receive = async |session: Value, connected: bool| {
+            let notice = deadline(Duration::from_secs(8), inbox.recv())
+                .await
+                .unwrap();
+            owner.validate(&notice).unwrap();
+            assert_eq!(notice.from, *service);
+            assert_eq!(notice.message.kind, "stream.webrtc.changed");
+            assert_eq!(
+                notice.message.payload,
+                json!({"session":session,"connected":connected})
+            );
+        };
+        for connect in [false, true] {
+            let offer = owner
+                .call(
+                    &service.address,
+                    "stream.webrtc.open",
+                    json!({"contract":data(true),"watch":true}),
+                    None,
+                )
+                .await
+                .unwrap()
+                .message
+                .payload;
+            assert_eq!(offer["watcher"], service.id);
+            let session = offer["session"].clone();
+            let denied = other
+                .call(
+                    &service.address,
+                    "stream.close",
+                    json!({"connection":session}),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(denied.contains("session owner required"), "{denied}");
+            let remote = if connect {
+                let remote = webrtc::Rtc::new(data(true), false, "127.0.0.1:0")
+                    .await
+                    .unwrap();
+                let answer = remote.answer(offer["sdp"].clone()).await.unwrap();
+                owner
+                    .call(
+                        &service.address,
+                        "stream.webrtc.answer",
+                        json!({"session":session,"sdp":answer}),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                receive(session.clone(), true).await;
+                Some(remote)
+            } else {
+                None
+            };
+            owner
+                .call(
+                    &service.address,
+                    "stream.close",
+                    json!({"connection":session}),
+                    None,
+                )
+                .await
+                .unwrap();
+            receive(session.clone(), false).await;
+            let repeated = owner
+                .call(
+                    &service.address,
+                    "stream.close",
+                    json!({"connection":session}),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(repeated.message.payload["closed"], true);
+            if let Some(remote) = remote {
+                remote.close().await.unwrap();
+            }
+        }
+        streams.media.shutdown().await;
+    });
+}
+
+#[test]
 fn endpoint_pair_allocation_is_atomic_at_capacity() {
     let host = crate::runtime::Host::new("/capacity");
     let (ctx, _) = host
@@ -141,9 +291,8 @@ async fn pair(contract: Contract) -> (Arc<webrtc::Rtc>, Arc<webrtc::Rtc>) {
     let answer = b.answer(offer).await.unwrap();
     a.remote(answer).await.unwrap();
     deadline(Duration::from_secs(10), async {
-        while !a.connected() || !b.connected() {
-            smol::Timer::after(Duration::from_millis(10)).await;
-        }
+        a.wait_connected().await?;
+        b.wait_connected().await?;
         Ok(())
     })
     .await
@@ -153,10 +302,11 @@ async fn pair(contract: Contract) -> (Arc<webrtc::Rtc>, Arc<webrtc::Rtc>) {
 async fn receive(queue: &Queue) -> aos_core::media::Frame {
     deadline(Duration::from_secs(5), async {
         loop {
+            let readable = queue.listen();
             if let Some(f) = queue.read()? {
                 return Ok(f);
             }
-            queue.wait().await;
+            readable.await;
         }
     })
     .await
@@ -373,9 +523,7 @@ fn stream_tickets_and_revocation_stop_resources() {
             .unwrap();
         assert!(streams.authorize_access(&access).is_err());
         deadline(Duration::from_secs(2), async {
-            while r.queue.terminal() != Some(End::Revoked) {
-                smol::Timer::after(Duration::from_millis(20)).await;
-            }
+            assert_eq!(r.queue.ended().await, End::Revoked);
             Ok(())
         })
         .await

@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { ModelInbox } from "../agents/model-inbox-fixture.mjs";
+import { ModelInbox, skillFixture } from "../agents/model-inbox-fixture.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -90,11 +92,29 @@ const inbox = new ModelInbox((text) =>
     usage: {},
   }),
 );
-async function task(prompt) {
+const projects = "/home/actor/.claude/projects";
+const sessionId = args.includes("--resume") ? option("--resume") : randomUUID();
+async function task(content) {
+  const blocks = Array.isArray(content) ? content : [{ text: content }];
+  let prompt = blocks[0].text;
+  if (prompt === "chat-fixture: append" && args.includes("--resume")) {
+    const journal =
+      "/home/actor/.claude/projects/-work/" + sessionId + ".jsonl";
+    assert.ok(readFileSync(journal, "utf8").includes("Saved answer"));
+    for (const [type, content] of [
+      ["user", prompt],
+      ["assistant", "Claude received " + prompt],
+    ]) {
+      appendFileSync(
+        journal,
+        JSON.stringify({ sessionId, type, message: { content } }) + "\n",
+      );
+    }
+  }
   send({
     type: "system",
     subtype: "init",
-    session_id: "fixture-session",
+    session_id: sessionId,
     model: prompt === "wrong-model-fixture" ? "other-model" : "claude-opus-5-5",
     permissionMode: "bypassPermissions",
     claude_code_version: "fixture",
@@ -113,6 +133,50 @@ async function task(prompt) {
     return;
   if (["wrong-model-fixture", "forbidden-tool-fixture"].includes(prompt))
     return;
+  if (prompt.startsWith("chat-fixture:")) {
+    if (prompt === "chat-fixture: skills $aos-build-actor")
+      prompt = await skillFixture(
+        blocks,
+        option("--system-prompt"),
+        async (name, args) => value(await call(name, args)),
+      );
+    const file = projects + "/-work/" + sessionId + ".jsonl";
+    if (prompt === "chat-fixture: native") {
+      assert.ok(args.includes("--resume"));
+      assert.ok(readFileSync(file, "utf8").includes("Saved answer"));
+      assert.ok(!JSON.stringify(blocks).includes("Saved answer"));
+      prompt = "native continuation";
+    }
+    const result =
+      "Claude received " +
+      (prompt === "chat-fixture: settings"
+        ? option("--model") + " / " + option("--effort")
+        : prompt);
+    if (
+      existsSync(projects) &&
+      !args.includes("--no-session-persistence") &&
+      prompt !== "chat-fixture: append"
+    ) {
+      mkdirSync(projects + "/-work", { recursive: true });
+      for (const [type, content] of [
+        ["user", blocks[0].text],
+        ["assistant", result],
+      ]) {
+        appendFileSync(
+          file,
+          JSON.stringify({ sessionId, type, message: { content } }) + "\n",
+        );
+      }
+    }
+    send({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result,
+      usage: {},
+    });
+    return;
+  }
   if (prompt.includes("work-fixture")) {
     await call("aos_update_work", {
       summary: "Located the answer function; checking its source.",

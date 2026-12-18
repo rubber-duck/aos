@@ -8,12 +8,16 @@ import { chromium } from "@playwright/test";
 import { host, connect } from "./semantic-transport.mjs";
 
 const source = `
-import {defineActor,message,type ResourceRef} from "@aos";
+import {defineActor,message,type ActorRef,type ResourceRef} from "@aos";
 let resource:ResourceRef, cancelled=false, blocked=false;
-export default defineActor({description:{actorType:"token-probe",description:"Cross-host token integration fixture",messages:Object.fromEntries(["forward","hold","increment","status"].map(k=>[k,message(["incoming"],k)]).concat([["result",message(["outgoing"],"Result")]]))},initialState:{holding:false as boolean,count:0,accepted:false as boolean,outcomes:[] as string[]},
+export default defineActor({description:{actorType:"token-probe",description:"Cross-host token integration fixture",messages:Object.fromEntries(["forward","hold","increment","status","try-send"].map(k=>[k,message(["incoming"],k)]).concat([["result",message(["outgoing"],"Result")]]))},initialState:{holding:false as boolean,count:0,accepted:false as boolean,outcomes:[] as string[]},
 async start(ctx){resource=(await ctx.auth.identity()).resource;},
 async receive(m,ctx){const p=m.message.payload;
-if(m.message.type==="forward"){
+if(m.message.type==="try-send"){
+ let error="";
+ try { await ctx.send(p.to as ActorRef,"health"); } catch (e) { error=(e as Error).message; }
+ await ctx.reply(m,"result",{error});
+}else if(m.message.type==="forward"){
  await ctx.retain();
  void ctx.call(p.to as string,p.type as string,p.payload as {}).then(()=>ctx.update(s=>{s.outcomes.push("completed");})).catch(e=>ctx.update(s=>{s.outcomes.push(String(e));})).finally(()=>ctx.release());
  await ctx.reply(m,"result",{started:true});
@@ -46,9 +50,7 @@ const until = async (fn, predicate) => {
   }
 };
 
-test("JWT permissions and queued/running revocation across native and browser hosts", {
-  timeout: 180000,
-}, async () => {
+async function withTokenHosts(run) {
   const state = await mkdtemp(join(tmpdir(), "aos-tokens-"));
   let native, peer, server, browser, page;
   try {
@@ -60,6 +62,24 @@ test("JWT permissions and queued/running revocation across native and browser ho
       process.cwd(),
       "--mode",
       "serve-fixture",
+      // Both token probes import only @aos. Keep unrelated providers and
+      // language servers out of the host's cold-start deadline.
+      ...[
+        "@rust",
+        "@python",
+        "@typescript",
+        "@ipp",
+        "@aos/voice",
+        "@aos/agy",
+        "@aos/muse",
+        "@aos/codex",
+        "@aos/claude",
+        "@aos/agent-runtime",
+        "@aos/agent-tools",
+        "@aos/filesystem",
+        "@aos/process",
+        "@aos/counter",
+      ].flatMap((name) => ["--exclude-package", name]),
     ]);
     peer = await connect(native.endpoint);
     await peer.call("/js/_packages", "packages.publish", { package: pkg });
@@ -125,6 +145,22 @@ test("JWT permissions and queued/running revocation across native and browser ho
       );
     const nativeCall = (address, type, payload = {}) =>
       peer.call(address, type, payload);
+    await run({ page, web, nativeCall, nativeSource, browserIdentity });
+  } finally {
+    await page?.evaluate(() => window.aos?.close());
+    await browser?.close();
+    await new Promise((r) => (server ? server.close(r) : r()));
+    peer?.close();
+    await native?.close();
+    await rm(state, { recursive: true, force: true });
+  }
+}
+
+test("JWT permissions and queued/running revocation across native and browser hosts", {
+  timeout: 180000,
+}, async () => {
+  await withTokenHosts(async (hosts) => {
+    const { page, web, nativeCall, nativeSource, browserIdentity } = hosts;
     // The development launcher bootstraps connected controllers. Explicitly remove
     // that bootstrap grant from the browser caller before measuring scoped access.
     const boot = (
@@ -295,12 +331,192 @@ test("JWT permissions and queued/running revocation across native and browser ho
     assert.equal(reports.length, 6);
     const errors = await page.evaluate(() => window.aos.errors);
     assert.deepEqual(errors, []);
-  } finally {
-    await page?.evaluate(() => window.aos?.close());
-    await browser?.close();
-    await new Promise((r) => (server ? server.close(r) : r()));
-    peer?.close();
-    await native?.close();
-    await rm(state, { recursive: true, force: true });
+  });
+});
+
+test("ActorRef routes across a mount and retired subscribers do not follow reused names", {
+  timeout: 100000,
+}, async () => {
+  await withTokenHosts(async (hosts) => {
+    const { page, web, nativeCall, nativeSource } = hosts;
+    const source = { ...nativeSource, address: "/native/source" };
+    assert.equal((await web(source, "health")).status, "ok");
+    await assert.rejects(
+      web({ ...source, address: "/native/target" }, "health"),
+      /ActorGone/,
+    );
+    await assert.rejects(
+      web({ ...source, address: "/native/*" }, "health"),
+      /exact address/,
+    );
+    const register = () =>
+      page.evaluate(async (subject) => {
+        const h = window.aos;
+        const address = "/web/watch";
+        const watcher = h.register(
+          address,
+          {
+            actorType: "watcher",
+            description: "Observe one mounted actor",
+            messages: {
+              "state-changed": {
+                directions: ["incoming"],
+                description: "Receive updates",
+                schema: { type: "object" },
+              },
+            },
+          },
+          async (notice) => window.notices.push(notice),
+          true,
+        );
+        const resource = (
+          await h.call("/web/_registry", "registry.describe", { address })
+        ).authorization.resource;
+        const role = await h.call("/web/_auth", "auth.roles.publish", {
+          name: "observe-" + watcher.actor.id.split(":").at(-1),
+          expectedRevision: 0,
+          permissions: [
+            { resourceType: resource.resourceType, action: "state-changed" },
+          ],
+        });
+        await h.call("/web/_auth", "auth.roles.activate", {
+          role: role.id,
+          revision: 1,
+        });
+        await h.call("/web/_auth", "auth.roles.assign", {
+          subject,
+          role: role.id,
+          scope: { kind: "resource", id: resource.id, descendants: false },
+        });
+        return watcher.actor;
+      }, nativeSource.id);
+    const first = await register();
+    await page.evaluate(async () => {
+      window.notices = [];
+      const h = window.aos;
+      await h.rpc(
+        h.entries.get("/web/watch"),
+        "/native/source/_state-changes",
+        "subscribe",
+      );
+    });
+    await nativeCall("/js/source", "increment");
+    await page.waitForFunction(() => window.notices.length === 1, undefined, {
+      timeout: 5000,
+    });
+    const event = await page.evaluate(() => window.notices[0]);
+    assert.equal(event.to_id, first.id);
+    assert.deepEqual(event.from, source);
+    await page.evaluate(() => {
+      const h = window.aos;
+      h.remove(h.entries.get("/web/watch"));
+    });
+    const replacement = await register();
+    assert.notEqual(first.id, replacement.id);
+    await assert.rejects(web(first, "health"), /ActorGone/);
+    for (const [caller, address] of [
+      [web, "/web/target"],
+      [nativeCall, "/js/source"],
+    ])
+      assert.deepEqual(await caller(address, "try-send", { to: first }), {
+        error: "ActorGone",
+      });
+    await nativeCall("/js/source", "increment");
+    const retired = await until(
+      () => nativeCall("/js/source/_state-changes", "get-state"),
+      (view) => view.state.observers === 0,
+    );
+    assert.equal(retired.state.upstreamActive, false);
+    assert.equal(
+      (await nativeCall("/js/source", "get-state")).observation.state,
+      false,
+    );
+    assert.equal(await page.evaluate(() => window.notices.length), 1);
+    assert.deepEqual(await page.evaluate(() => window.aos.errors), []);
+  });
+});
+
+test("policy churn renews only rejected deliveries to the original actor", async () => {
+  const { sendTokenMessage, tokenFrame } = await import(
+    "../../runtime/browser/token-link.mjs"
+  );
+  const envelope = {
+    id: "m1",
+    from: { id: "browser:1" },
+    to: "/local/codex/session",
+    message: { type: "chat.send" },
+  };
+  for (const scenario of ["renew", "changed", "denied", "stale", "exhausted"]) {
+    let acquisitions = 0,
+      deliveries = 0;
+    const host = {
+      core(op) {
+        if (
+          scenario === "stale" &&
+          op.op === "tokens.import" &&
+          op.token === "token1"
+        )
+          throw Error("PermissionDenied: token revoked");
+      },
+    };
+    const peer = {
+      issuer: "issuer",
+      tokenCache: new Map(),
+      tokenRequests: new Map(),
+      ws: {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        send(text) {
+          const {
+            auth,
+            envelope: { id },
+          } = JSON.parse(text);
+          if (auth === "acquire") {
+            acquisitions++;
+            const actor = {
+              id:
+                scenario === "changed" && acquisitions > 1
+                  ? "replacement"
+                  : "original",
+              address: envelope.to,
+            };
+            void tokenFrame(host, peer, {
+              auth: "granted",
+              id,
+              grants: [{ actor, token: "token" + acquisitions }],
+            });
+          } else {
+            assert.equal(auth, "delivery");
+            deliveries++;
+            const retry =
+              scenario !== "denied" &&
+              (scenario === "exhausted" || deliveries < 3);
+            void tokenFrame(host, peer, {
+              auth: "accepted",
+              id,
+              target: envelope.to,
+              error: retry
+                ? "token revoked"
+                : scenario === "denied"
+                  ? "PermissionDenied"
+                  : null,
+              retry,
+            });
+          }
+        },
+      },
+    };
+    const result = sendTokenMessage(host, peer, envelope);
+    if (scenario === "changed" || scenario === "denied") {
+      await assert.rejects(result, /Recipient changed|PermissionDenied/);
+      assert.equal(deliveries, 1);
+    } else if (scenario === "exhausted") {
+      await assert.rejects(result, /token revoked/);
+      assert.equal(deliveries, 5);
+    } else {
+      await result;
+      assert.equal(deliveries, 3);
+      assert.equal(acquisitions, scenario === "stale" ? 4 : 3);
+    }
   }
 });

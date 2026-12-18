@@ -1,6 +1,8 @@
 import type { Context, ObjectValue } from "@aos";
 import { decodeText, encodeText, Process } from "@aos/process";
 
+declare function setTimeout(callback: () => void, delay: number): number;
+declare function clearTimeout(timer: number): void;
 const object = (properties: ObjectValue, required: string[]) => ({
   type: "object",
   properties,
@@ -110,7 +112,7 @@ export class ProcessTools {
     const output = session.output[pipe];
     try {
       while (!session.closing) {
-        const chunk = await session.process.read(pipe);
+        const chunk = await session.process.read(pipe, { wait: true });
         if (chunk.bytes) {
           output.bytes.push(...(chunk.bytes as number[]));
           const excess = Math.max(0, output.bytes.length - 65536);
@@ -142,18 +144,25 @@ export class ProcessTools {
     if (!Number.isInteger(ms) || ms < 0 || ms > 10000)
       throw new Error("yield_ms must be 0..10000");
     const until = Date.now() + ms;
-    let status: ObjectValue;
-    do {
-      status = await session.process.status();
-      if (
-        (status.exit &&
-          session.output.stdout.eof &&
-          session.output.stderr.eof) ||
-        Date.now() >= until
-      )
-        break;
-      await this.ctx.sleep(Math.max(0, Math.min(25, until - Date.now())));
-    } while (Date.now() < until);
+    const status = ms
+      ? await session.process.wait(ms)
+      : await session.process.status();
+    // Exit and both EOFs are independent. Wait only for what remains of
+    // this yield window, even if a descendant holds a pipe open.
+    const left = until - Date.now();
+    if (status.exit && left > 0) {
+      let timer: number | undefined;
+      try {
+        await Promise.race([
+          Promise.all(session.drains),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, left);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
     return {
       session: session.process.address,
       ...status,

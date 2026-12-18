@@ -31,37 +31,27 @@ async function review(address, prompt) {
   const start = performance.now();
   const since = client.events.length;
   const accepted = await client.call(address, "review", { prompt });
-  for (;;) {
-    const events = client.events.slice(since);
-    const done = events.find(
-      (e) =>
-        e.message.type === "review-complete" &&
-        e.message.payload.request === accepted.request,
-    );
-    if (done) {
-      const elapsedMs = performance.now() - start;
-      assert.equal(
-        done.message.payload.status,
-        "completed",
-        JSON.stringify(done.message.payload),
-      );
-      const phases = events.map((e) => e.message.payload.phase);
-      const provider = address.split("/").at(-1);
-      return {
-        text: done.message.payload.text,
-        elapsedMs,
-        toolCalls: phases.filter((p) => p === provider + ".tool-request")
-          .length,
-        generations: phases.filter(
-          (p) =>
-            p === provider + ".turn-started" || p === provider + ".resumed",
-        ).length,
-      };
-    }
-    if (!client.connected || performance.now() - start > 60000)
-      throw new Error("Missing benchmark completion: " + prompt);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
+  const done = await client.waitForCompletion(accepted.request, {
+    since,
+    timeoutMs: 60000 - (performance.now() - start),
+  });
+  const events = client.events.slice(since);
+  const elapsedMs = client.receivedAt(done) - start;
+  assert.equal(
+    done.message.payload.status,
+    "completed",
+    JSON.stringify(done.message.payload),
+  );
+  const phases = events.map((e) => e.message.payload.phase);
+  const provider = address.split("/").at(-1);
+  return {
+    text: done.message.payload.text,
+    elapsedMs,
+    toolCalls: phases.filter((p) => p === provider + ".tool-request").length,
+    generations: phases.filter(
+      (p) => p === provider + ".turn-started" || p === provider + ".resumed",
+    ).length,
+  };
 }
 function peakOverlap(answers) {
   const edges = answers

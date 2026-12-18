@@ -2,11 +2,102 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { ModelInbox } from "./model-inbox-fixture.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { ModelInbox, skillFixture } from "./model-inbox-fixture.mjs";
 
 const agy = process.argv[2] === "agy";
-const sessionId = "fixture-session";
+const root = agy
+  ? "/home/actor/.gemini/antigravity-cli"
+  : "/home/actor/.local/share/muse";
+let resumed = agy && process.argv.includes("--conversation");
+let sessionId = resumed
+  ? process.argv[process.argv.indexOf("--conversation") + 1]
+  : randomUUID();
+
+function journal(prompt, blocks) {
+  const title = agy ? "Antigravity" : "Muse";
+  const answer =
+    title +
+    " received " +
+    (prompt === "chat-fixture: native" ? "native continuation" : prompt);
+  if (!existsSync(root)) return answer;
+  const db = new DatabaseSync(
+    root + (agy ? "/conversation_summaries.db" : "/session-index.db"),
+  );
+  try {
+    if (prompt === "chat-fixture: native") {
+      assert.ok(resumed);
+      assert.ok(!JSON.stringify(blocks).includes("Saved answer"));
+      const prior = agy
+        ? db
+            .prepare(
+              "SELECT agent_body FROM conversations_fts WHERE conversation_id=?",
+            )
+            .get(sessionId)?.agent_body
+        : readFileSync(
+            db
+              .prepare(
+                "SELECT session_log_path FROM sessions WHERE session_id=?",
+              )
+              .get(sessionId).session_log_path,
+            "utf8",
+          );
+      assert.ok(prior.includes("Saved answer"));
+    }
+    if (agy) {
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id PRIMARY KEY,title,preview,last_modified_time,step_count);CREATE TABLE IF NOT EXISTS conversations_fts(conversation_id,user_body,agent_body,user_step_byte_offsets,agent_step_byte_offsets,chunk_index INTEGER PRIMARY KEY)",
+      );
+      db.prepare(
+        "INSERT OR REPLACE INTO conversation_summaries VALUES (?,?,?,?,?)",
+      ).run(sessionId, prompt, prompt, Date.now(), 2);
+      db.prepare("INSERT INTO conversations_fts VALUES (?,?,?,?,?,NULL)").run(
+        sessionId,
+        prompt,
+        answer,
+        "[[0,0]]",
+        "[[1,0]]",
+      );
+    } else {
+      const dir = root + "/sessions/2026/12/18/" + sessionId;
+      mkdirSync(dir, { recursive: true });
+      const file = dir + "/session.jsonl";
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS sessions(session_id PRIMARY KEY,session_name,title,first_user_prompt,workspace_root,model_id,updated_at_us,session_log_path,prompt_count)",
+      );
+      db.prepare(
+        "INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?)",
+      ).run(
+        sessionId,
+        null,
+        prompt,
+        prompt,
+        "/work",
+        "fixture",
+        Date.now() * 1000,
+        file,
+        1,
+      );
+      for (const event of [
+        { kind: "started", prompt },
+        { kind: "assistant_message_committed", text: answer },
+      ]) {
+        appendFileSync(
+          file,
+          JSON.stringify({
+            payload: { kind: "run", event },
+            recorded_at: Date.now() * 1000,
+          }) + "\n",
+        );
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return answer;
+}
 assert.equal(process.cwd(), "/work");
 assert.equal(process.env.HOME, "/home/actor");
 const file = agy
@@ -144,6 +235,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     );
     assert.ok(!ids.has(params.commandId));
     ids.add(params.commandId);
+    if (method === "session/resume") {
+      assert.equal(params.excludeItems, true);
+      resumed = true;
+      sessionId = params.sessionId;
+      emit({ id, result: { session: { sessionId }, pendingRequests: [] } });
+      continue;
+    }
     if (method === "session/start") {
       assert.equal(params.approvalMode, "onRequest");
       emit({ id, result: { session: { sessionId } } });
@@ -178,8 +276,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     blocks = params.input;
   }
   if (inbox.deliver(blocks)) continue;
-  const prompt = blocks[0].text;
+  let prompt = blocks[0].text;
   const send = (args) => call("aos_send", args);
+  if (prompt.startsWith("chat-fixture:")) {
+    if (prompt === "chat-fixture: skills $aos-build-actor")
+      prompt = await skillFixture(blocks, blocks[1].text, call);
+    finish(journal(prompt, blocks));
+    continue;
+  }
   if (prompt.startsWith("bench-delegation ")) {
     // The benchmark continues across prompts. Keep reading the next turn
     // while the simulated model waits for a worker's reply.

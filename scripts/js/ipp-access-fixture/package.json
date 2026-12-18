@@ -1,0 +1,12 @@
+{
+  "manifestVersion": 1,
+  "name": "@test/access-probe",
+  "version": "1.0.0",
+  "description": "Browser fixture for scoped role requests",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "1.8.0"
+  }
+}

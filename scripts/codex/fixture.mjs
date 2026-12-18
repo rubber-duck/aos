@@ -1,10 +1,33 @@
 // Deterministic app-server protocol fixture. It is never evidence of a live model.
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { disabledFeatures, EFFORT, MODEL } from "./policy.mjs";
 
-import { ModelInbox } from "../agents/model-inbox-fixture.mjs";
+import { ModelInbox, skillFixture } from "../agents/model-inbox-fixture.mjs";
 let activeTurn;
+let effort = EFFORT,
+  model = MODEL;
+const sessions = "/home/actor/.codex/sessions";
+let owned;
+let resumed = false;
+function log(payload) {
+  appendFileSync(
+    owned,
+    JSON.stringify({
+      type: "event_msg",
+      timestamp: new Date().toISOString(),
+      payload,
+    }) + "\n",
+  );
+}
 const send = (value) => {
+  if (owned && value.method === "turn/completed") {
+    const answer = value.params.turn.items?.find(
+      (i) => i.type === "agentMessage",
+    );
+    if (answer) log({ type: "agent_message", message: answer.text });
+  }
   if (activeTurn && value.params?.turnId) value.params.turnId = activeTurn;
   if (activeTurn && value.method === "turn/completed")
     value.params.turn.id = activeTurn;
@@ -27,8 +50,9 @@ const inbox = new ModelInbox((text) =>
 const pending = new Map();
 let serial = 1000;
 let turns = 0;
-const threadId = "fixture-thread";
-let tools;
+let threadId = "fixture-thread";
+let journal;
+let tools, instructions;
 async function call(
   turnId,
   tool,
@@ -81,7 +105,8 @@ async function call(
       throw Error("expected operation denial");
     return reply;
   }
-  if (result.success && expectError) throw new Error("expected a tool failure");
+  if (result.success && expectError && receipt.type !== "error")
+    throw new Error("expected a tool failure");
   if (imageBytes) {
     const image = result.contentItems.find(
       (item) => item.type === "inputImage",
@@ -94,7 +119,298 @@ async function call(
   }
   return JSON.parse(result.contentItems[0].text);
 }
-async function review(turnId, prompt) {
+async function review(turnId, prompt, blocks) {
+  if (prompt.startsWith("chat-fixture:")) {
+    if (owned) log({ type: "user_message", message: prompt });
+    if (prompt === "chat-fixture: native") {
+      if (
+        !resumed ||
+        !readFileSync(owned, "utf8").includes("Saved answer") ||
+        blocks.some((b) => b.text.includes("Saved answer"))
+      )
+        throw Error("Expected native session continuation");
+      prompt = "native continuation";
+    }
+    if (prompt === "chat-fixture: prior")
+      prompt = blocks.some((block) => block.text.includes("Saved answer"))
+        ? "copied context"
+        : "no context";
+    if (prompt === "chat-fixture: append" && journal) {
+      for (const [type, message] of [
+        ["UserMessage", prompt],
+        ["AgentMessage", "Codex received " + prompt],
+      ]) {
+        appendFileSync(
+          journal,
+          JSON.stringify({
+            type: "event_msg",
+            payload: {
+              type: "item_completed",
+              thread_id: threadId,
+              item: {
+                type,
+                content: [
+                  {
+                    type: type === "UserMessage" ? "text" : "Text",
+                    text: message,
+                  },
+                ],
+              },
+            },
+          }) + "\n",
+        );
+      }
+    }
+    if (prompt === "chat-fixture: skills $aos-build-actor")
+      prompt = await skillFixture(blocks, instructions, (name, args) =>
+        call(turnId, name, args),
+      );
+    if (prompt === "chat-fixture: publish skills") {
+      const published = [];
+      for (const [name, folder] of [
+        ["aos-build-actor", "assets"],
+        ["aos-build-application", "assets"],
+        ["aos-build-application", "assets/pane"],
+      ]) {
+        const read = async (file) =>
+          (
+            await call(turnId, "aos_read_skill", {
+              name,
+              resource: `${folder}/${file}`,
+            })
+          ).text;
+        const manifest = JSON.parse(await read("package.json"));
+        const source = await read("index.ts");
+        const result = await call(turnId, "aos_send", {
+          to: "/local/_packages",
+          type: "packages.publish",
+          expectReply: true,
+          payload: { package: { manifest, modules: { "./index.ts": source } } },
+        });
+        published.push({
+          id: result.payload.package,
+          builds: result.payload.builds?.length,
+        });
+      }
+      prompt = JSON.stringify(published);
+    }
+    if (prompt === "chat-fixture: request launch")
+      prompt = JSON.stringify(
+        await call(turnId, "aos_request_role", {
+          role: "registry-launcher",
+          purpose: "Run @demo/tally-panel 1.0.0 in this tab.",
+          reason: "Show an interactive counter in your running world.",
+        }),
+      );
+    if (prompt.startsWith("chat-fixture: launch")) {
+      const address = "/local/_packages";
+      const { allowedActions } = await call(turnId, "aos_describe", {
+        address,
+      });
+      const mode = prompt.split(" ")[2];
+      const payload = {
+        name:
+          mode === "headless"
+            ? "@demo/tally"
+            : mode === "beacon"
+              ? "@demo/beacon"
+              : "@demo/tally-panel",
+        version: mode === "range" ? "^1.0.0" : "1.0.0",
+        ...(mode === "override" && {
+          address: "/apps/chat",
+          authority: "administrator",
+          grants: [],
+        }),
+      };
+      const result = await call(
+        turnId,
+        "aos_send",
+        {
+          to: address,
+          type: "packages.launch",
+          expectReply: true,
+          payload,
+        },
+        !allowedActions.includes("packages.launch") ||
+          ["range", "override"].includes(mode),
+      );
+      prompt = JSON.stringify(
+        result.type === "error" || result.error
+          ? { denied: true }
+          : result.payload,
+      );
+    }
+    if (prompt === "chat-fixture: request publish") {
+      const { roles } = await call(turnId, "aos_list_roles", {});
+      const request = await call(turnId, "aos_request_role", {
+        role: "registry-publisher",
+        purpose: "Publish @chat-fixture.",
+        reason: "Share this package with other applications.",
+      });
+      await call(
+        turnId,
+        "aos_send",
+        {
+          to: "/local/_auth",
+          type: "auth.access.change",
+          expectReply: true,
+          payload: { op: "approve", id: request.id },
+        },
+        true,
+      );
+      prompt = JSON.stringify({ ...request, roles });
+    }
+    if (prompt.startsWith("chat-fixture: status ")) {
+      prompt = JSON.stringify(
+        await call(turnId, "aos_role_status", {
+          id: prompt.split(" ").at(-1),
+        }),
+      );
+    }
+    if (prompt === "chat-fixture: publish") {
+      const { hosts } = await call(turnId, "aos_discover", {});
+      const address = hosts[0] + "/_packages";
+      const { allowedActions } = await call(turnId, "aos_describe", {
+        address,
+      });
+      const allowed = allowedActions.includes("packages.publish");
+      const result = await call(
+        turnId,
+        "aos_send",
+        {
+          to: address,
+          type: "packages.publish",
+          expectReply: true,
+          payload: {
+            package: {
+              manifest: {
+                name: "@chat-fixture",
+                version: "1.0.0",
+                manifestVersion: 1,
+                description: "Test a scoped registry write",
+                exports: { ".": "./index.ts" },
+                dependencies: {},
+              },
+              modules: { "./index.ts": "export const example = 1;" },
+            },
+          },
+        },
+        !allowed,
+      );
+      prompt = JSON.stringify({
+        allowed,
+        published: result.payload?.package,
+        denied: !!result.error,
+      });
+    }
+    if (prompt === "chat-fixture: environment") {
+      const { hosts } = await call(turnId, "aos_discover", {});
+      const { actors } = await call(turnId, "aos_discover", { host: "/local" });
+      const address = "/local/_packages";
+      const { allowedActions } = await call(turnId, "aos_describe", {
+        address,
+      });
+      const send = (to, type, denied = false) =>
+        call(
+          turnId,
+          "aos_send",
+          { to, type, expectReply: true, payload: {} },
+          denied,
+        );
+      const listing = await send(address, "packages.list");
+      const publish = await send(address, "packages.publish", true);
+      const launch = await send("/local/os/process", "process.open", true);
+      const own = actors.find((a) => a.address.startsWith("/local/codex/"));
+      prompt = JSON.stringify({
+        hosts,
+        actors,
+        allowedActions,
+        knowsContext:
+          !!own &&
+          instructions.includes(own.address) &&
+          instructions.includes(own.address.replace("/local/", "/server/")) &&
+          instructions.includes("/apps/chat") &&
+          instructions.includes("/world/shell") &&
+          instructions.includes("role grants"),
+        listed: Array.isArray(listing.payload?.packages),
+        denied: Boolean(publish.error && launch.error),
+      });
+    }
+    if (prompt === "chat-fixture: tools") {
+      await call(turnId, "aos_discover", {});
+      await call(turnId, "aos_update_work", {
+        summary: "Checked available hosts.",
+        next: "Report the result",
+        needsInput: null,
+      });
+      prompt = "the host list and updated the work summary.";
+    }
+    if (prompt === "chat-fixture: settings") prompt = `${model} / ${effort}`;
+    if (prompt === "chat-fixture: long stream") {
+      const first =
+        "Codex received ".padEnd(7999, "x") +
+        "💡" +
+        "\nstreaming beyond the old preview".repeat(75);
+      send({
+        method: "item/agentMessage/delta",
+        params: { threadId, turnId, itemId: "answer", delta: first },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      prompt = first.slice("Codex received ".length) + "\nLast line.";
+    }
+    if (prompt === "chat-fixture: long reply") {
+      // Split a surrogate pair at the old .slice(0, 8000) boundary.
+      prompt =
+        "x".repeat(7999 - "Codex received ".length) +
+        "💡\n" +
+        "Long reply with Unicode. 界\n".repeat(5200) +
+        "end-of-long-reply";
+    }
+    if (prompt.startsWith("chat-fixture: stream")) {
+      send({
+        method: "item/agentMessage/delta",
+        params: { threadId, turnId, itemId: "answer", delta: "Draft reply" },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    send({
+      method: "turn/completed",
+      params: {
+        threadId,
+        turn: {
+          id: turnId,
+          status: "completed",
+          items: [
+            {
+              type: "agentMessage",
+              phase: "final_answer",
+              text:
+                prompt === "chat-fixture: markdown"
+                  ? [
+                      "## Build inspector",
+                      "The cache cut build time by **42%**. *Both* stages are faster.",
+                      "",
+                      "| Stage | Before | Now |",
+                      "| :--- | ---: | ---: |",
+                      "| Compile | 18.4s | 10.1s |",
+                      "| Bundle | 2.6s | 2.1s |",
+                      "",
+                      "1. Keep the cache warm between runs.",
+                      "2. Run `cargo build` again to verify.",
+                      "",
+                      "```sh",
+                      "cargo build --locked",
+                      "```",
+                    ].join("\n")
+                  : "Codex received " + prompt,
+            },
+          ],
+          error: null,
+        },
+      },
+    });
+    return;
+  }
   if (prompt.includes("work-fixture")) {
     await call(turnId, "aos_update_work", {
       summary: "Located the answer function; checking its source.",
@@ -642,9 +958,79 @@ for await (const line of createInterface({ input: process.stdin })) {
         mcp_servers: {},
       },
     };
-  else if (method === "account/read") result = { account: { type: "chatgpt" } };
-  else if (method === "thread/start") {
-    tools = params.dynamicTools;
+  else if (method === "account/read")
+    result = {
+      account: {
+        type: "chatgpt",
+        email: "demo@example.test",
+        planType: "pro",
+        workspaceName: "private fixture",
+      },
+    };
+  else if (method === "model/list") {
+    const levels = ["low", "medium", "high", "xhigh", "max", "ultra"];
+    const make = (
+      model,
+      efforts = levels,
+      defaultReasoningEffort = "medium",
+    ) => ({
+      model,
+      defaultReasoningEffort,
+      supportedReasoningEfforts: efforts.map((reasoningEffort) => ({
+        reasoningEffort,
+      })),
+    });
+    result =
+      params.cursor === "second"
+        ? {
+            data: [
+              make("gpt-6.1-sol"),
+              make("gpt-6-astra"),
+              make("future-fixture", ["low", "high"], "low"),
+            ],
+            nextCursor: null,
+          }
+        : {
+            data: [
+              make("gpt-6.2-sol", ["low", "medium", "high"], "low"),
+              {
+                ...make("gpt-6.3-astra", [...levels, "persistent"]),
+                isDefault: true,
+              },
+              { ...make("hidden-fixture"), hidden: true },
+            ],
+            nextCursor: "second",
+          };
+  } else if (method === "thread/start" || method === "thread/resume") {
+    tools = params.dynamicTools ?? [];
+    if (method === "thread/resume") {
+      journal = params.path;
+      const meta = JSON.parse(readFileSync(journal, "utf8").split("\n")[0]);
+      if (
+        meta.payload.id !== params.threadId ||
+        (!meta.payload.fixture && params.sandbox !== "read-only")
+      )
+        throw Error("Wrong resume target");
+      threadId = params.threadId;
+      if (meta.payload.fixture) {
+        tools = meta.payload.dynamicTools ?? [];
+        owned = journal;
+        resumed = true;
+      }
+    } else if (existsSync(sessions) && params.ephemeral === false) {
+      threadId = randomUUID();
+      owned = sessions + "/rollout-test-" + threadId + ".jsonl";
+      appendFileSync(
+        owned,
+        JSON.stringify({
+          type: "session_meta",
+          payload: { id: threadId, fixture: true, dynamicTools: tools },
+        }) + "\n",
+      );
+    }
+    effort = params.config?.model_reasoning_effort ?? EFFORT;
+    model = params.model ?? MODEL;
+    instructions = params.baseInstructions;
     if (tools.some((tool) => tool.type !== tools[0].type))
       throw new Error("Mixed dynamic tool definition formats");
     if (
@@ -655,9 +1041,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         "Writable actor tools require a matching task sandbox mode",
       );
     result = {
-      thread: { id: threadId },
+      thread: { id: threadId, path: owned },
       model: params.model ?? MODEL,
-      reasoningEffort: EFFORT,
+      reasoningEffort: effort,
       instructionSources: [],
     };
   } else if (method === "turn/interrupt") {
@@ -671,6 +1057,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
     continue;
   } else if (method === "turn/start") {
+    if (params.effort && params.effort !== effort)
+      throw Error("Unexpected turn effort");
     const turnId = `fixture-turn-${++turns}`;
     activeTurn = turnId;
     send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
@@ -682,7 +1070,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const prompt = params.input[0].text;
     void inbox
       .start(prompt, (args) => call(turnId, "aos_send", args))
-      .then((handled) => handled || review(turnId, prompt))
+      .then((handled) => handled || review(turnId, prompt, params.input))
       .catch((error) =>
         send({
           method: "turn/completed",

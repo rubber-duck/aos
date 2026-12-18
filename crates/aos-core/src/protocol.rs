@@ -22,10 +22,21 @@ pub struct Envelope {
     pub id: String,
     pub from: ActorRef,
     pub to: String,
+    /// When present, only this registration may receive the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_id: Option<String>,
     pub correlation: String,
     pub causation: Option<String>,
     pub reply_to: Option<String>,
     pub message: Message,
+}
+
+impl Envelope {
+    pub fn for_actor(mut self, actor: &ActorRef) -> Self {
+        self.to.clone_from(&actor.address);
+        self.to_id = Some(actor.id.clone());
+        self
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -4,9 +4,16 @@ description = "smol native host and observable filesystem scenario for AOS"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+default-run = "aos-native"
+
+[[bin]]
+name = "aos-window"
+path = "src/bin/window.rs"
+required-features = ["window"]
 
 [features]
 default = ["turso", "graph", "embeddings"]
+window = ["dep:minifb"]
 turso = ["dep:turso"]
 graph = ["dep:aos-graph"]
 embeddings = ["graph"]
@@ -16,6 +23,7 @@ aos-core = { path = "../aos-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol = "2"
+event-listener = "5"
 async-tungstenite = "0.34"
 futures-util = { version = "0.3", features = ["sink"] }
 cap-std = "4"
@@ -24,6 +32,8 @@ cap-fs-ext = "4"
 globset = "0.4"
 regex = "1"
 sha2 = "0.10"
+httparse = "1"
+subtle = "2"
 tempfile = "3"
 url = "2"
 v8 = "=152.2.0"
@@ -36,6 +46,7 @@ bytes = "1"
 cpal = "=0.18.2"
 opus = "0.4"
 rtrb = "0.3"
+minifb = { version = "0.28", default-features = false, features = ["x11"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

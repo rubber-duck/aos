@@ -1,0 +1,12 @@
+{
+  "manifestVersion": 1,
+  "name": "@demo/tally",
+  "version": "1.0.0",
+  "description": "Count accepted increments and expose the current total",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "1.8.0"
+  }
+}

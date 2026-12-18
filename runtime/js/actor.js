@@ -4,6 +4,7 @@
   let serial = 0;
   const pending = new Map();
   const operations = [];
+  const wake = globalThis.__aosWake;
   const modules = new Map();
   let active;
   let context;
@@ -115,6 +116,7 @@
         return Promise.reject(new Error("host operation queue full"));
       const id = ++serial;
       operations.push({ id, op, args, cause });
+      if (wake && operations.length === 1) queueMicrotask(wake);
       return new Promise((resolve, reject) =>
         pending.set(id, { resolve, reject }),
       );
@@ -127,6 +129,15 @@
         timer.callback();
       }
     return operations.splice(0);
+  };
+  // Query after the microtask checkpoint. Synchronous host completions and
+  // timer callbacks can enqueue work after the previous drain returned.
+  globalThis.__aosDelay = () => {
+    if (operations.length) return 0;
+    let next = Infinity;
+    for (const { at } of timers.values()) next = Math.min(next, at);
+    if (!Number.isFinite(next)) return null;
+    return Math.max(0, Math.min(2147483647, Math.ceil(next - Date.now())));
   };
   globalThis.__aosComplete = (reply) => {
     const waiter = pending.get(reply.id);

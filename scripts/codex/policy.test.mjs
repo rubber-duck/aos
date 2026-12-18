@@ -26,6 +26,11 @@ test("tool policy permits only named AOS calls and rejects malformed input", () 
   for (const name of [
     "aos_send",
     "aos_update_work",
+    "aos_list_skills",
+    "aos_read_skill",
+    "aos_list_roles",
+    "aos_request_role",
+    "aos_role_status",
     "read_file",
     "edit_file",
     "process_start",
@@ -47,6 +52,11 @@ test("tool policy permits only named AOS calls and rejects malformed input", () 
       [
         "aos_send",
         "aos_update_work",
+        "aos_list_skills",
+        "aos_read_skill",
+        "aos_list_roles",
+        "aos_request_role",
+        "aos_role_status",
         "read_file",
         "edit_file",
         "process_start",

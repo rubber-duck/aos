@@ -1,7 +1,7 @@
 import { nativeAgent } from "@aos/agent-runtime";
 import type { ObjectValue } from "@aos";
 import { subscription } from "./authentication";
-import { argumentsFor, verifySession, MODEL, PREFIX, EFFORT } from "./policy";
+import { argumentsFor, verifySession, MODEL, PREFIX } from "./policy";
 
 export default nativeAgent("claude", async (session) => {
   const { root, review, hooks } = session;
@@ -10,18 +10,22 @@ export default nativeAgent("claude", async (session) => {
   const auth = await subscription(root, root.options.processService as string);
   Object.assign(review.config, {
     auth,
-    effort: EFFORT,
     permissionMode: "bypassPermissions",
     toolBoundaryVerified: false,
   });
   session.toolsReady = false;
   const channel = await session.connect(
     "claude-stream",
-    argumentsFor(review.config.instructions as string, names),
+    argumentsFor(
+      review.config.instructions as string,
+      names,
+      review.config.effort as string,
+      session.resumeId,
+    ),
   );
   let interrupt: string | undefined,
     serial = 0,
-    rawSession = "",
+    rawSession = session.resumeId ?? "",
     running = false;
   const seen = new Set<string>();
   session.receive = async (frame) => {
@@ -35,8 +39,10 @@ export default nativeAgent("claude", async (session) => {
       verifySession(frame, names);
       if (rawSession && rawSession !== frame.session_id)
         throw Error("Claude session changed");
-      rawSession = session.id = frame.session_id as string;
+      rawSession = frame.session_id as string;
+      const identified = session.identify(rawSession);
       session.toolsReady = true;
+      await identified;
       const config = {
         effectiveTools: frame.tools,
         cliVersion: frame.claude_code_version,

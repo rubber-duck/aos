@@ -1,0 +1,14 @@
+{
+  "manifestVersion": 1,
+  "name": "@app/chat",
+  "version": "1.0.0",
+  "description": "Agent chat on a spatial IPP canvas",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "1.8.0",
+    "@ipp": "1.0.0",
+    "@ipp/sdk": "1.0.0"
+  }
+}

@@ -1,10 +1,10 @@
 use crate::runtime::Result;
 use aos_core::media::{Contract, Frame, Overflow};
+use event_listener::{Event, EventListener};
 use serde_json::{Value, json};
-use smol::channel::{Receiver, Sender, bounded};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 #[derive(Clone, Debug, PartialEq)]
@@ -25,13 +25,13 @@ struct State {
 pub struct Queue {
     pub contract: Contract,
     state: Mutex<State>,
-    wake: Sender<()>,
-    waiting: Receiver<()>,
+    changed: Event,
+    closed: Event,
+    cleanup: OnceLock<Arc<Event>>,
 }
 impl Queue {
     pub fn new(contract: Contract) -> Result<Arc<Self>> {
         contract.validate()?;
-        let (wake, waiting) = bounded(1);
         Ok(Arc::new(Self {
             contract,
             state: Mutex::new(State {
@@ -42,8 +42,9 @@ impl Queue {
                 accepted: 0,
                 end: None,
             }),
-            wake,
-            waiting,
+            changed: Event::new(),
+            closed: Event::new(),
+            cleanup: OnceLock::new(),
         }))
     }
     fn pop(s: &mut State) -> Option<Frame> {
@@ -131,22 +132,23 @@ impl Queue {
         s.duration += frame.duration_us.unwrap_or(0);
         s.accepted += 1;
         s.items.push_back((frame, Instant::now()));
-        let _ = self.wake.try_send(());
+        self.changed.notify(usize::MAX);
         Ok(true)
     }
     pub async fn send(&self, frame: Frame) -> Result<()> {
         loop {
+            let changed = self.listen();
             if self.try_send(frame.clone())? {
                 return Ok(());
             }
-            self.wait().await;
+            changed.await;
         }
     }
     pub fn read(&self) -> Result<Option<Frame>> {
         let mut s = self.state.lock().unwrap();
         self.expire(&mut s);
         if let Some(frame) = Self::pop(&mut s) {
-            let _ = self.wake.try_send(());
+            self.changed.notify(usize::MAX);
             return Ok(Some(frame));
         }
         match &s.end {
@@ -154,16 +156,36 @@ impl Queue {
             Some(end) => Err(format!("stream ended: {end:?}")),
         }
     }
-    pub async fn wait(&self) {
-        smol::future::race(
-            async {
-                let _ = self.waiting.recv().await;
-            },
-            async {
-                smol::Timer::after(Duration::from_millis(5)).await;
-            },
-        )
-        .await;
+    /// Register before checking readiness. A shared token could be consumed by
+    /// the wrong side of a full-duplex transfer, stranding other waiters.
+    pub fn listen(&self) -> EventListener {
+        self.changed.listen()
+    }
+    pub async fn ended(&self) -> End {
+        loop {
+            let closed = self.closed.listen();
+            if let Some(end) = self.state.lock().unwrap().end.clone() {
+                return end;
+            }
+            closed.await;
+        }
+    }
+    pub async fn aborted(&self) -> End {
+        loop {
+            let closed = self.closed.listen();
+            if let Some(end) = self.state.lock().unwrap().end.clone()
+                && end != End::Finished
+            {
+                return end;
+            }
+            closed.await;
+        }
+    }
+    pub fn on_end(&self, wake: Arc<Event>) {
+        self.cleanup.get_or_init(|| wake.clone());
+        if self.state.lock().unwrap().end.is_some() {
+            wake.notify(usize::MAX);
+        }
     }
     pub fn end(&self, end: End) {
         let mut s = self.state.lock().unwrap();
@@ -178,8 +200,13 @@ impl Queue {
                 s.duration = 0;
             }
             s.end = Some(end);
+            drop(s);
+            self.changed.notify(usize::MAX);
+            self.closed.notify(usize::MAX);
+            if let Some(cleanup) = self.cleanup.get() {
+                cleanup.notify(usize::MAX);
+            }
         }
-        let _ = self.wake.try_send(());
     }
     pub fn terminal(&self) -> Option<End> {
         let s = self.state.lock().unwrap();
@@ -195,7 +222,7 @@ impl Queue {
         s.items.clear();
         s.bytes = 0;
         s.duration = 0;
-        let _ = self.wake.try_send(());
+        self.changed.notify(usize::MAX);
     }
     pub fn record_drop(&self) {
         self.state.lock().unwrap().dropped += 1;

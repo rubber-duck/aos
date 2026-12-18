@@ -326,7 +326,10 @@ impl BrowserCore {
                 }
                 Ok(Value::Null)
             }
-            "select" => match self.router.select(text("address")?)? {
+            "select" => match self
+                .router
+                .select_target(text("address")?, input["to_id"].as_str())?
+            {
                 Selection::Local(actors) => Ok(json!({"local":actors})),
                 Selection::Remote(alias) => Ok(json!({"remote":alias})),
             },
@@ -352,7 +355,10 @@ impl BrowserCore {
                     serde_json::from_value(input["source"].clone()).map_err(|e| e.to_string())?;
                 self.source(&source, None)?;
                 let to = text("to")?.to_owned();
-                let target = self.router.record(&to).map(|r| r.actor.id.clone());
+                let target = input["to_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| self.router.record(&to).map(|r| r.actor.id.clone()));
                 self.waits
                     .insert(text("id")?.into(), Wait { source, to, target });
                 Ok(Value::Null)
@@ -369,6 +375,7 @@ impl BrowserCore {
                 let e: Envelope =
                     serde_json::from_value(input["envelope"].clone()).map_err(|e| e.to_string())?;
                 self.source(&e.from, input["peer"].as_str())?;
+                self.router.select_target(&e.to, e.to_id.as_deref())?;
                 let target = self.reply_target(&e)?.ok_or("no matching reply waiter")?;
                 if let Some(signed) = input["token"].as_str() {
                     let issuer = self.tokens.issuer.id.clone();
@@ -398,6 +405,9 @@ impl BrowserCore {
                 }
                 self.source(&e.from, input["peer"].as_str())?;
                 self.remote_subject(&e.from.id, input["peer"].as_str());
+                if e.to_id.is_some() {
+                    self.router.select_target(&e.to, e.to_id.as_deref())?;
+                }
                 let record = self
                     .router
                     .record(&e.to)
@@ -571,6 +581,11 @@ impl BrowserCore {
                     serde_json::from_value(input["envelope"].clone()).map_err(|e| e.to_string())?;
                 self.source(&e.from, input["peer"].as_str())?;
                 self.remote_subject(&e.from.id, input["peer"].as_str());
+                let Selection::Local(actors) =
+                    self.router.select_target(&e.to, e.to_id.as_deref())?
+                else {
+                    return Err("token audience must be local".into());
+                };
                 if let Some(actor) = self.reply_target(&e)? {
                     let authority = ResolvedAuthority {
                         administrator: false,
@@ -593,9 +608,6 @@ impl BrowserCore {
                 {
                     return Ok(json!([]));
                 }
-                let Selection::Local(actors) = self.router.select(&e.to)? else {
-                    return Err("token audience must be local".into());
-                };
                 let mut grants = vec![];
                 let mut errors = vec![];
                 for actor in actors {
@@ -773,13 +785,20 @@ mod abi {
             CORE.with(|core| {
                 let mut core = core.borrow_mut();
                 if input["op"] == "init" {
-                    *core = Some(BrowserCore::new(
+                    let mut host = BrowserCore::new(
                         input["namespace"].as_str().ok_or("missing namespace")?,
                         input["instance"].as_str().ok_or("missing instance")?,
                         input["trustedPeers"] == true,
                         serde_json::from_value(input["seed"].clone())
                             .map_err(|_| "secure host seed required")?,
-                    )?);
+                    )?;
+                    if let Some(roots) = input["localRoots"].as_array() {
+                        for root in roots {
+                            host.router
+                                .reserve_local_root(root.as_str().ok_or("invalid local root")?)?;
+                        }
+                    }
+                    *core = Some(host);
                     Ok(Value::Null)
                 } else {
                     core.as_mut().ok_or("core not initialized")?.call(input)

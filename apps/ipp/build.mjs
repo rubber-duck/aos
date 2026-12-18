@@ -1,0 +1,141 @@
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { join, resolve } from "node:path";
+import {
+  compileScreen,
+  compileUI,
+  compileApplications,
+  compileAgent,
+  compileAuthoringCatalog,
+  product,
+  ipp,
+} from "./compile.mjs";
+import { buildGrid } from "./grid/build.mjs";
+const out = await mkdtemp(resolve("work/ipp-app-build-"));
+async function bundle(platform) {
+  const start = performance.now();
+  const target = join(out, platform);
+  const client = product(platform);
+  const build = await compileScreen(platform);
+  await mkdir(join(target, "ipp"), { recursive: true });
+  await writeFile(join(target, "screen.json"), build);
+  for (const name of await readdir(client)) {
+    if (
+      name.endsWith(".js") ||
+      ["SLUG-NOTICE", "build-identity.json"].includes(name)
+    )
+      await copyFile(join(client, name), join(target, "ipp", name));
+  }
+  await copyFile(
+    join(ipp, "target/font-assets/noto-sans.ippf"),
+    join(target, "font.ippf"),
+  );
+  await copyFile(
+    join(ipp, "licences/fonts/NotoSans-OFL.txt"),
+    join(target, "NotoSans-OFL.txt"),
+  );
+  await mkdir(join(target, "runtime/js"), { recursive: true });
+  await copyFile("runtime/js/actor.js", join(target, "runtime/js/actor.js"));
+  await copyFile("apps/ipp/presentation.mjs", join(target, "presentation.mjs"));
+  if (platform === "browser") {
+    await writeFile(
+      join(target, "world.json"),
+      await compileUI("browser", "apps/ipp/world"),
+    );
+    await writeFile(join(target, "apps.json"), await compileApplications());
+    await buildGrid(ipp, target);
+    await copyFile(
+      join(ipp, "target/font-assets/shure-tech-mono.ippf"),
+      join(target, "shure-tech-mono.ippf"),
+    );
+    for (const name of ["tabler.ippf", "TablerIcons-MIT.txt"])
+      await copyFile(join("apps/ipp/assets", name), join(target, name));
+    for (const name of [
+      "ShureTechMono-OFL.txt",
+      "ShureTechMono-Nerd-Font-README.md",
+    ])
+      await copyFile(join(ipp, "licences/fonts", name), join(target, name));
+    await copyFile(
+      join(client, "runtime.wasm"),
+      join(target, "ipp/runtime.wasm"),
+    );
+    await cp("apps/ipp/web", target, { recursive: true });
+    await cp("runtime/browser", join(target, "runtime/browser"), {
+      recursive: true,
+    });
+    for (const name of ["aos_browser.js", "aos_browser_bg.wasm"])
+      await copyFile(join("work/browser", name), join(target, name));
+  } else {
+    await writeFile(
+      join(target, "authoring.json"),
+      await compileAuthoringCatalog(),
+    );
+    const catalog = JSON.parse(await readFile("apps/ipp/chat.json", "utf8"));
+    for (const agent of new Set([
+      "codex",
+      ...catalog.map((entry) => entry.package),
+    ])) {
+      if (!/^[a-zA-Z0-9_-]+$/.test(agent))
+        throw Error("Invalid chat package name");
+      await writeFile(join(target, agent + ".json"), await compileAgent(agent));
+      if (catalog.some((entry) => entry.package === agent && entry.discover))
+        await writeFile(
+          join(target, agent + ".catalog.json"),
+          await compileAgent(agent, "./catalog"),
+        );
+    }
+    await copyFile("apps/ipp/chat.json", join(target, "chat.json"));
+    // The server's package registry compiles authorized publications locally.
+    // Keep the compiler and its virtual standard library out of the web root.
+    const ts = "node_modules/typescript";
+    await mkdir(join(target, ts, "lib"), { recursive: true });
+    for (const name of await readdir(join(ts, "lib"))) {
+      if (
+        name === "typescript.js" ||
+        (name.startsWith("lib.") && name.endsWith(".d.ts"))
+      )
+        await copyFile(join(ts, "lib", name), join(target, ts, "lib", name));
+    }
+    for (const file of [
+      "runtime/js/compiler.js",
+      ts + "/LICENSE.txt",
+      ts + "/ThirdPartyNoticeText.txt",
+      "scripts/agents/bridge.mjs",
+      "scripts/agents/mcp.mjs",
+      "scripts/agents/agy-mcp.json",
+      "scripts/agents/agy-settings.json",
+      "scripts/agents/aos-agent.md",
+      "scripts/agents/muse-settings.json",
+      "scripts/claude/tool-guard.mjs",
+      "scripts/codex/deny-tools.mjs",
+      "scripts/agent-tools/filesystem.mjs",
+    ]) {
+      await mkdir(join(target, file, ".."), { recursive: true });
+      await copyFile(file, join(target, file));
+    }
+    await copyFile(join(client, "gles_host"), join(target, "gles_host"));
+    for (const name of ["aos-native", "aos-window"])
+      await copyFile(join("target/debug", name), join(target, name));
+    await copyFile("apps/ipp/native.mjs", join(target, "native.mjs"));
+  }
+  console.log(
+    `Built ${platform} ${JSON.parse(build).id} in ${Math.round(performance.now() - start)} ms`,
+  );
+}
+try {
+  await bundle("browser");
+  await bundle("native");
+  await rm("work/ipp-app", { recursive: true, force: true });
+  await rename(out, "work/ipp-app");
+} finally {
+  await rm(out, { recursive: true, force: true });
+}

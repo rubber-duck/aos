@@ -3,6 +3,53 @@ use super::{Limits, Mount, Network, Policy, resolve_program};
 use crate::{process_actor::Profile, runtime::Result};
 use std::path::{Path, PathBuf};
 
+/// Only a native actor's own data directory is writable. Never mount the
+/// operator's HOME. The profile still supplies isolated settings and auth.
+pub(crate) fn session_mount(package: &str, home: &Path) -> Result<(&'static str, Mount)> {
+    let (profile, relative) = match package {
+        "@aos/codex" => ("codex", ".codex/sessions"),
+        "@aos/claude" => ("claude-stream", ".claude/projects"),
+        "@aos/agy" => ("agy", ".gemini/antigravity-cli"),
+        "@aos/muse" => ("muse", ".local/share/muse"),
+        _ => return Err("Unsupported native provider".into()),
+    };
+    let source = home.join(relative);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let base = home
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Missing provider root")?;
+    let mut dir = base.to_owned();
+    for component in source
+        .strip_prefix(base)
+        .map_err(|e| e.to_string())?
+        .components()
+    {
+        dir.push(component);
+        if let Err(e) = builder.create(&dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.to_string());
+        }
+        if !dir.symlink_metadata().map_err(|e| e.to_string())?.is_dir() {
+            return Err("Invalid private provider mount".into());
+        }
+    }
+    Ok((
+        profile,
+        Mount {
+            source,
+            target: PathBuf::from("/home/actor").join(relative),
+            writable: true,
+        },
+    ))
+}
+
 fn policy(repository: &Path, name: &str, fixture: bool, program: &Path) -> Result<Policy> {
     let mut policy = Policy::offline();
     let mut readonly = |source: PathBuf, target: PathBuf| {
@@ -241,7 +288,6 @@ fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
                 "--trust-workspace",
                 "-c",
                 "run.toolset=[\"mcp__aos__*\"]",
-                "--no-session-log",
                 "--disable-write",
                 "--disable-shell",
             ],

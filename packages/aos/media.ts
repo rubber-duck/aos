@@ -75,10 +75,11 @@ export class Streams {
       typeof resource === "string" ? { connection: resource } : resource,
     );
   }
-  webrtc(contract: StreamContract, offer?: ObjectValue) {
+  webrtc(contract: StreamContract, offer?: ObjectValue, watch = false) {
     return this.ctx.call(this.service, "stream.webrtc.open", {
       contract: contract as Json,
       ...(offer ? { offer } : {}),
+      ...(watch ? { watch } : {}),
     });
   }
   answer(session: string, sdp: string) {

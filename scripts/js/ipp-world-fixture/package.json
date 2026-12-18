@@ -1,0 +1,14 @@
+{
+  "manifestVersion": 1,
+  "name": "@test/world-probe",
+  "version": "1.0.0",
+  "description": "Browser integration test for an IPP world instance",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "1.8.0",
+    "@ipp": "1.0.0",
+    "@ipp/sdk": "1.0.0"
+  }
+}

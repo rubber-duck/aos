@@ -4,7 +4,9 @@ AOS explores a small actor runtime for autonomous, multimodal agents: hierarchic
 
 The first runtime slice runs a filesystem actor, reader and independent observer across two native host processes. Rust provides the portable protocol and routing core; smol provides native execution. Actors exchange JSON control messages and named byte streams over separate WebSocket channels. Every actor supports direct state and health requests plus observation through ordinary outboxes. Host registries provide descriptions independently of actor inboxes, and routing supports host-local aliases and host-scoped wildcards. The console observer shows causal requests and outcomes. TypeScript actors now run as plain JavaScript in embedded V8 through the `@aos` SDK. Package publication, dependency pinning, chosen restarts and durable managed state are supported. Codex and LSP orchestration use separate native process actors. The shared SDK/compiler run in isolated browser workers; the native host now enforces [scoped authorization](crates/aos-native/AUTHORIZATION.md) through `@aos` and `_auth`. A complete browser host and general crash recovery remain future work.
 
+- [AOS architecture guide](docs/architecture.html) — trace browser and server interactions, look up built-in actors, and see what survives a restart.
 - [Interactive actor explorer](docs/actor-explorer.html) — browse actors, message schemas, packages and walkthroughs in an offline HTML document.
+- [AOS app with server login, browser canvas and native IPP windows](apps/ipp/README.md)
 - [JavaScript actor packages and Codex demo](packages/README.md)
 - [Execution adapters and native OS actor protocols](runtime/README.md)
 - [Legacy Codex adapter and tool limitations](scripts/codex/README.md)

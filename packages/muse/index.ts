@@ -31,15 +31,28 @@ export default nativeAgent("muse", async (session) => {
     method: "initialized",
     params: {},
   });
-  const result = await rpc.request("session/start", {
-    commandId: commandId(),
-    workspaceRoot: "/work",
-    approvalMode: "onRequest",
-  });
+  const resume = session.resumeId;
+  const result = resume
+    ? await rpc.request("session/resume", {
+        commandId: commandId(),
+        sessionId: resume,
+        excludeItems: true,
+      })
+    : await rpc.request("session/start", {
+        commandId: commandId(),
+        workspaceRoot: "/work",
+        approvalMode: "onRequest",
+      });
+  if (
+    resume &&
+    Array.isArray(result.pendingRequests) &&
+    result.pendingRequests.length
+  )
+    throw Error("MSP session has unresolved requests");
   const sessionId = (result.session as ObjectValue).sessionId;
   if (typeof sessionId !== "string" || !sessionId)
     throw Error("Missing MSP session");
-  session.id = sessionId;
+  await session.identify(sessionId);
   let turnId: string | undefined,
     starting: Promise<ObjectValue> | undefined,
     output = "";

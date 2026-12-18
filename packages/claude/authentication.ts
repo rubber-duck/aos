@@ -20,7 +20,7 @@ export async function subscription(
     await process.closeInput();
     let bytes: number[] = [];
     while (true) {
-      const value = await process.read();
+      const value = await process.read("stdout", { wait: true });
       if (value.bytes) bytes = bytes.concat(value.bytes as number[]);
       if (bytes.length > 16384)
         throw new Error("Claude auth status exceeded 16 KiB");

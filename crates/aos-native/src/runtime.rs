@@ -13,6 +13,14 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub async fn wait_until(at: Option<std::time::Instant>) {
+    match at {
+        Some(at) => {
+            smol::Timer::at(at).await;
+        }
+        None => std::future::pending().await,
+    }
+}
 pub async fn deadline<T>(
     duration: Duration,
     future: impl std::future::Future<Output = Result<T>>,
@@ -23,11 +31,95 @@ pub async fn deadline<T>(
     })
     .await
 }
+/// A receipt belongs to a single enqueue, even if an outbox forwards the
+/// same publication ID to several observers. It never waits for actor code.
+pub struct Receipt(smol::channel::Receiver<Result<()>>);
+impl Receipt {
+    pub async fn wait(self) -> Result<()> {
+        deadline(REQUEST_TIMEOUT, async {
+            self.0
+                .recv()
+                .await
+                .map_err(|_| "peer disconnected before acceptance".to_string())?
+        })
+        .await
+    }
+}
+
+/// Multiplex remote receipts alongside an actor's inbox without making
+/// local publication wait on a round trip or creating a task per delivery.
+pub struct Receipts<K>(
+    futures_util::stream::FuturesUnordered<
+        futures_util::future::BoxFuture<'static, (K, Result<()>)>,
+    >,
+);
+impl<K: Send + 'static> Receipts<K> {
+    pub fn new() -> Self {
+        Self(Default::default())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn track(&self, key: K, receipt: Receipt) {
+        self.0
+            .push(Box::pin(async move { (key, receipt.wait().await) }));
+    }
+    pub async fn next(&mut self) -> (K, Result<()>) {
+        use futures_util::StreamExt;
+        match self.0.next().await {
+            Some(done) => done,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+pub struct Outbound {
+    pub envelope: Envelope,
+    pub accepted: Option<Sender<Result<()>>>,
+}
+
+pub struct Target<'a> {
+    address: &'a str,
+    id: Option<&'a str>,
+}
+impl<'a> From<&'a str> for Target<'a> {
+    fn from(address: &'a str) -> Self {
+        Self { address, id: None }
+    }
+}
+impl<'a> From<&'a String> for Target<'a> {
+    fn from(address: &'a String) -> Self {
+        address.as_str().into()
+    }
+}
+impl<'a> From<&'a ActorRef> for Target<'a> {
+    fn from(actor: &'a ActorRef) -> Self {
+        Self {
+            address: &actor.address,
+            id: Some(&actor.id),
+        }
+    }
+}
+impl<'a> Target<'a> {
+    pub fn parse(value: &'a Value) -> Result<Self> {
+        if let Some(address) = value.as_str() {
+            return Ok(address.into());
+        }
+        let address = value["address"]
+            .as_str()
+            .ok_or("expected address or ActorRef")?;
+        let id = value["id"].as_str().ok_or("expected ActorRef ID")?;
+        Ok(Self {
+            address,
+            id: Some(id),
+        })
+    }
+}
 struct Pending {
     source: ActorRef,
     target: String,
     target_identity: Option<String>,
-    sender: Sender<Envelope>,
+    sender: Sender<Result<Envelope>>,
 }
 // Own the waiter for the entire request future, including cancellation at await.
 struct PendingRequest<'a> {
@@ -54,7 +146,7 @@ pub struct Host {
     pub namespace: String,
     pub instance: String,
     router: Mutex<Router>,
-    peers: Mutex<BTreeMap<String, Sender<Envelope>>>,
+    peers: Mutex<BTreeMap<String, Sender<Outbound>>>,
     pending: Mutex<BTreeMap<String, Pending>>,
     completed_requests: Mutex<VecDeque<String>>,
     sequence: AtomicU64,
@@ -63,6 +155,9 @@ pub struct Host {
 }
 impl Host {
     pub fn new(namespace: &str) -> Arc<Self> {
+        Self::with_registration_limit(namespace, 256)
+    }
+    pub fn with_registration_limit(namespace: &str, registration_limit: usize) -> Arc<Self> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).expect("host identity entropy unavailable");
         let instance = format!(
@@ -76,7 +171,9 @@ impl Host {
             trusted_subjects: Mutex::new(std::collections::BTreeSet::new()),
             namespace: namespace.into(),
             router: Mutex::new(
-                Router::new(namespace, &instance).expect("valid launcher host namespace"),
+                Router::new(namespace, &instance)
+                    .expect("valid launcher host namespace")
+                    .with_registration_limit(registration_limit),
             ),
             instance,
             peers: Mutex::new(BTreeMap::new()),
@@ -96,14 +193,19 @@ impl Host {
     }
     /// Remote ownership can be observed only at connection granularity today.
     pub fn owner_present(&self, actor: &aos_core::ActorRef) -> bool {
-        let Ok(pattern) = aos_core::Pattern::parse(&actor.address) else {
-            return false;
-        };
-        if pattern.host == self.namespace {
-            self.record(&actor.address).is_ok_and(|r| r.actor == *actor)
-        } else {
-            self.peer(&pattern.host)
-                .is_ok_and(|peer| actor.id.starts_with(&format!("{}:", peer.instance)))
+        self.router
+            .lock()
+            .unwrap()
+            .select_target(&actor.address, Some(&actor.id))
+            .is_ok()
+    }
+    pub async fn owner_gone(&self, actor: &ActorRef) {
+        loop {
+            let changed = self.authorization.policy.listen();
+            if !self.owner_present(actor) {
+                return;
+            }
+            changed.await;
         }
     }
     pub fn namespaces(&self) -> Vec<String> {
@@ -214,7 +316,7 @@ impl Host {
     pub fn choose_alias(&self, preferred: &str) -> Result<String> {
         self.router.lock().unwrap().choose_alias(preferred)
     }
-    pub fn mount(&self, peer: Peer, sender: Sender<Envelope>) -> Result<()> {
+    pub fn mount(&self, peer: Peer, sender: Sender<Outbound>) -> Result<()> {
         let mut peers = self.peers.lock().unwrap();
         if peers.len() >= 8 {
             return Err("host supports at most eight direct control peers".into());
@@ -247,7 +349,7 @@ impl Host {
         }
     }
     /// Capture the current control link for a remote consumer. An alias can be reused.
-    pub fn consumer_link(&self, actor: &ActorRef) -> Result<Option<Sender<Envelope>>> {
+    pub fn consumer_link(&self, actor: &ActorRef) -> Result<Option<Sender<Outbound>>> {
         let alias = Pattern::parse(&actor.address)?.host;
         if alias == self.namespace {
             return Ok(None);
@@ -265,20 +367,22 @@ impl Host {
     pub fn disconnect(&self, alias: &str) {
         self.close_peer(alias);
         self.router.lock().unwrap().unmount(alias);
+        self.authorization.policy.invalidate();
         self.pending
             .lock()
             .unwrap()
             .retain(|_, p| !p.target.starts_with(&format!("{alias}/")));
     }
-    pub fn envelope(
+    pub fn envelope<'a>(
         &self,
         from: &ActorRef,
-        to: &str,
+        to: impl Into<Target<'a>>,
         kind: &str,
         payload: Value,
         cause: Option<&Envelope>,
         reply: bool,
     ) -> Envelope {
+        let to = to.into();
         let id = format!(
             "{}:{}",
             from.id,
@@ -294,7 +398,8 @@ impl Host {
             },
             id,
             from: from.clone(),
-            to: to.into(),
+            to: to.address.to_owned(),
+            to_id: to.id.map(str::to_owned),
             message: Message {
                 kind: kind.into(),
                 payload,
@@ -311,20 +416,23 @@ impl Host {
         peer: Option<&str>,
         token: Option<&str>,
     ) -> Result<()> {
-        self.route_selected(envelope, peer, token, None)
+        self.route_selected(envelope, peer, token, false).map(drop)
     }
-    /// Enqueue to this local actor incarnation even when its address is reused.
-    #[cfg(feature = "graph")]
-    pub fn route_to_instance(&self, envelope: Envelope, recipient: &ActorRef) -> Result<()> {
-        self.route_selected(envelope, None, None, Some(recipient))
+    /// Local acceptance is immediate. Remote acceptance completes through
+    /// the authenticated link's receipt, independently of any actor reply.
+    pub fn begin_delivery(&self, envelope: Envelope) -> Result<Option<Receipt>> {
+        if envelope.to_id.is_none() {
+            return Err("delivery receipt requires an ActorRef".into());
+        }
+        self.route_selected(envelope, None, None, true)
     }
     fn route_selected(
         &self,
         envelope: Envelope,
         peer: Option<&str>,
         token: Option<&str>,
-        recipient: Option<&ActorRef>,
-    ) -> Result<()> {
+        confirm: bool,
+    ) -> Result<Option<Receipt>> {
         if serde_json::to_vec(&envelope)
             .map_err(|e| e.to_string())?
             .len()
@@ -341,12 +449,7 @@ impl Host {
             if !known || envelope.id.is_empty() || envelope.correlation.is_empty() {
                 return Err("unknown sender or invalid message identity".into());
             }
-            let selected = router.select(&envelope.to)?;
-            if let Some(recipient) = recipient
-                && !matches!(&selected, Selection::Local(targets) if targets.as_slice() == std::slice::from_ref(recipient))
-            {
-                return Err("watch recipient is no longer registered".into());
-            }
+            let selected = router.select_target(&envelope.to, envelope.to_id.as_deref())?;
             if peer.is_some() && matches!(selected, Selection::Remote(_)) {
                 return Err("cross-host relaying is outside this topology".into());
             }
@@ -357,9 +460,23 @@ impl Host {
                 self.authorization
                     .require_host(&envelope.from.id, "peer.send")?;
             }
+            // Capture the route and link together. A concurrent remount must
+            // never see the payload of an earlier instance's token request.
+            let (sender, mounted) = {
+                let peers = self.peers.lock().unwrap();
+                let sender = peers.get(&alias).ok_or("peer disconnected")?.clone();
+                let router = self.router.lock().unwrap();
+                if let Some(id) = envelope.to_id.as_deref() {
+                    router.select_target(&envelope.to, Some(id))?;
+                }
+                (
+                    sender,
+                    router.peer(&alias).ok_or("peer disconnected")?.clone(),
+                )
+            };
             // Translation is fallible before enqueue, so one malformed protocol
             // field cannot terminate the shared link's background writer.
-            let envelope = crate::wire::encode(envelope, &self.peer(&alias)?, &self.namespace)?;
+            let envelope = crate::wire::encode(envelope, &mounted, &self.namespace)?;
             if serde_json::to_vec(&envelope)
                 .map_err(|e| e.to_string())?
                 .len()
@@ -367,14 +484,14 @@ impl Host {
             {
                 return Err("translated control message exceeds 64 KiB".into());
             }
-            let sender = self
-                .peers
-                .lock()
-                .unwrap()
-                .get(&alias)
-                .cloned()
-                .ok_or("peer disconnected")?;
-            return self.enqueue(&sender, envelope);
+            let (accepted, receipt) = if confirm {
+                let (tx, rx) = bounded(1);
+                (Some(tx), Some(Receipt(rx)))
+            } else {
+                (None, None)
+            };
+            self.enqueue(&sender, Outbound { envelope, accepted })?;
+            return Ok(receipt);
         }
         let Selection::Local(recipients) = selection else {
             unreachable!()
@@ -424,14 +541,14 @@ impl Host {
                 let request = pending.remove(reply).unwrap();
                 request
                     .sender
-                    .try_send(envelope)
+                    .try_send(Ok(envelope))
                     .map_err(|e| e.to_string())?;
                 self.delivered.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
+                return Ok(None);
             }
             if self.completed_requests.lock().unwrap().contains(reply) {
                 self.rejected.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
+                return Ok(None);
             }
             // A reply to a send without a request waiter is an ordinary message.
         }
@@ -445,17 +562,24 @@ impl Host {
                 }
                 Err(error) => {
                     self.rejected.fetch_add(1, Ordering::Relaxed);
+                    if envelope.to_id.is_some() {
+                        // Retirement can race authorization or inbox enqueue.
+                        if !self.router.lock().unwrap().is_local(&target) {
+                            return Err(aos_core::ACTOR_GONE.into());
+                        }
+                        return Err(error);
+                    }
                     failures.push(format!("{}: {error}", target.address));
                 }
             }
         }
         if failures.is_empty() {
-            Ok(())
+            Ok(None)
         } else {
             Err(format!("partial enqueue failure: {}", failures.join(", ")))
         }
     }
-    fn enqueue(&self, sender: &Sender<Envelope>, envelope: Envelope) -> Result<()> {
+    fn enqueue(&self, sender: &Sender<Outbound>, envelope: Outbound) -> Result<()> {
         match sender.try_send(envelope) {
             Ok(()) => {
                 self.delivered.fetch_add(1, Ordering::Relaxed);
@@ -484,7 +608,7 @@ impl Host {
             self.route(
                 self.envelope(
                     &registry.actor,
-                    &envelope.from.address,
+                    &envelope.from,
                     "error",
                     json!({"code":"routing-failed","message":error,"origin":"host"}),
                     Some(&envelope),
@@ -534,7 +658,9 @@ impl Host {
         if !router.is_remote(&envelope.from, alias) {
             return Err("untrusted token requester".into());
         }
-        let Selection::Local(targets) = router.select(&envelope.to)? else {
+        let Selection::Local(targets) =
+            router.select_target(&envelope.to, envelope.to_id.as_deref())?
+        else {
             return Err("token request must target this host".into());
         };
         drop(router);
@@ -605,6 +731,10 @@ impl Host {
     }
     pub fn transport_error(&self, original: &Envelope, alias: &str, error: String) {
         if let Some(pending) = self.pending.lock().unwrap().remove(&original.id) {
+            if error == aos_core::ACTOR_GONE {
+                let _ = pending.sender.try_send(Err(error));
+                return;
+            }
             let peer = self.peer(alias).ok();
             let envelope = Envelope {
                 id: format!("{}:denied", original.id),
@@ -616,6 +746,7 @@ impl Host {
                     address: format!("{alias}/_registry"),
                 },
                 to: pending.source.address,
+                to_id: Some(pending.source.id),
                 correlation: original.correlation.clone(),
                 causation: Some(original.id.clone()),
                 reply_to: Some(original.id.clone()),
@@ -624,7 +755,7 @@ impl Host {
                     payload: json!({"code":"token-denied","origin":"host","message":error}),
                 },
             };
-            let _ = pending.sender.try_send(envelope);
+            let _ = pending.sender.try_send(Ok(envelope));
         }
     }
     pub fn report_cancellations(&self) {
@@ -636,49 +767,54 @@ impl Host {
                 .record(&self.address("_registry"))
                 .or_else(|_| self.record(&message.to))
             {
-                let _ = self.route(self.envelope(&record.actor, &message.from.address, "error",
+                let _ = self.route(self.envelope(&record.actor, &message.from, "error",
                     json!({"code":"delivery-cancelled","origin":"host","message":"DeliveryCancelled: work removed or cancellation requested; prior effects may have occurred"}),
                     Some(&message), true), None);
             }
         }
     }
-    pub async fn request(
-        &self,
-        from: &ActorRef,
-        to: &str,
-        kind: &str,
-        payload: Value,
-        cause: Option<&Envelope>,
-    ) -> Result<Envelope> {
-        if !Pattern::parse(to)?.is_exact() {
+    /// The host can bind state to its generated request ID before routing.
+    pub(crate) async fn request_prepared(&self, envelope: Envelope) -> Result<Envelope> {
+        self.request_until(envelope, REQUEST_TIMEOUT).await
+    }
+    async fn request_until(&self, envelope: Envelope, timeout: Duration) -> Result<Envelope> {
+        let to = envelope.to.clone();
+        let kind = envelope.message.kind.clone();
+        if !Pattern::parse(&to)?.is_exact() {
             return Err("request helper requires one exact actor; use send for patterns".into());
         }
-        let envelope = self.envelope(from, to, kind, payload, cause, false);
         let id = envelope.id.clone();
         let (sender, receiver) = bounded(1);
         self.pending.lock().unwrap().insert(
             id.clone(),
             Pending {
-                source: from.clone(),
-                target: to.into(),
-                target_identity: self.record(to).ok().map(|r| r.actor.id),
+                source: envelope.from.clone(),
+                target: to.clone(),
+                target_identity: envelope
+                    .to_id
+                    .clone()
+                    .or_else(|| self.record(&to).ok().map(|r| r.actor.id)),
                 sender,
             },
         );
         let _pending = PendingRequest { host: self, id };
         let result = match self.route(envelope, None) {
             Ok(()) => {
-                deadline(REQUEST_TIMEOUT, async {
+                deadline(timeout, async {
                     receiver
                         .recv()
                         .await
-                        .map_err(|e| format!("request interrupted: {e}"))
+                        .map_err(|e| format!("request interrupted: {e}"))?
                 })
                 .await
             }
             Err(error) => Err(error),
         };
-        result.map_err(|error| format!("{kind} to {to}: {error}"))
+        match result {
+            Err(error) if error == aos_core::ACTOR_GONE => Err(error),
+            Err(error) => Err(format!("{kind} to {to}: {error}")),
+            Ok(reply) => Ok(reply),
+        }
     }
 }
 
@@ -702,6 +838,23 @@ impl Context {
     pub fn update_description(&self, description: Value) -> Result<()> {
         self.host.update_description(&self.actor, description)
     }
+    fn outgoing<'a>(
+        &self,
+        to: impl Into<Target<'a>>,
+        kind: &str,
+        payload: Value,
+        cause: Option<&Envelope>,
+    ) -> Result<Envelope> {
+        if let Some(cause) = cause {
+            self.host
+                .authorization
+                .deliveries
+                .check_cause(&self.actor, cause)?;
+        }
+        Ok(self
+            .host
+            .envelope(&self.actor, to, kind, payload, cause, false))
+    }
     pub fn send(
         &self,
         to: &str,
@@ -709,27 +862,28 @@ impl Context {
         payload: Value,
         cause: Option<&Envelope>,
     ) -> Result<()> {
-        self.send_tracked(to, kind, payload, cause).map(|_| ())
+        self.host
+            .route(self.outgoing(to, kind, payload, cause)?, None)
     }
-    pub fn send_tracked(
+    /// Address sends retain their dispatch semantics. ActorRef sends wait
+    /// for the owning host to confirm the exact recipient.
+    pub async fn send_tracked<'a>(
         &self,
-        to: &str,
+        to: impl Into<Target<'a>>,
         kind: &str,
         payload: Value,
         cause: Option<&Envelope>,
     ) -> Result<String> {
-        if let Some(cause) = cause {
-            self.host
-                .authorization
-                .deliveries
-                .check_cause(&self.actor, cause)?;
+        let envelope = self.outgoing(to, kind, payload, cause)?;
+        let message = envelope.id.clone();
+        if envelope.to_id.is_some() {
+            if let Some(receipt) = self.host.begin_delivery(envelope)? {
+                receipt.wait().await?;
+            }
+        } else {
+            self.host.route(envelope, None)?;
         }
-        let envelope = self
-            .host
-            .envelope(&self.actor, to, kind, payload, cause, false);
-        let id = envelope.id.clone();
-        self.host.route(envelope, None)?;
-        Ok(id)
+        Ok(message)
     }
     pub fn validate(&self, message: &Envelope) -> Result<()> {
         self.host
@@ -762,7 +916,7 @@ impl Context {
         self.host.route(
             self.host.envelope(
                 &self.actor,
-                &request.from.address,
+                &request.from,
                 kind,
                 payload,
                 Some(request),
@@ -787,31 +941,48 @@ impl Context {
             eprintln!("{} could not report failure: {error}", self.actor.address);
         }
     }
-    pub async fn request(
+    pub async fn request<'a>(
         &self,
-        to: &str,
+        to: impl Into<Target<'a>>,
         kind: &str,
         payload: Value,
         cause: Option<&Envelope>,
     ) -> Result<Envelope> {
-        if let Some(cause) = cause {
-            self.host
-                .authorization
-                .deliveries
-                .check_cause(&self.actor, cause)?;
-        }
-        self.host
-            .request(&self.actor, to, kind, payload, cause)
+        self.request_until(to, kind, payload, cause, REQUEST_TIMEOUT)
             .await
     }
-    pub async fn call(
+    async fn request_until<'a>(
         &self,
-        to: &str,
+        to: impl Into<Target<'a>>,
+        kind: &str,
+        payload: Value,
+        cause: Option<&Envelope>,
+        timeout: Duration,
+    ) -> Result<Envelope> {
+        let envelope = self.outgoing(to, kind, payload, cause)?;
+        self.host.request_until(envelope, timeout).await
+    }
+    pub async fn call<'a>(
+        &self,
+        to: impl Into<Target<'a>>,
         kind: &str,
         payload: Value,
         cause: Option<&Envelope>,
     ) -> Result<Envelope> {
-        let reply = self.request(to, kind, payload, cause).await?;
+        self.call_with_timeout(to, kind, payload, cause, REQUEST_TIMEOUT)
+            .await
+    }
+    pub(crate) async fn call_with_timeout<'a>(
+        &self,
+        to: impl Into<Target<'a>>,
+        kind: &str,
+        payload: Value,
+        cause: Option<&Envelope>,
+        timeout: Duration,
+    ) -> Result<Envelope> {
+        let reply = self
+            .request_until(to, kind, payload, cause, timeout)
+            .await?;
         if reply.message.kind == "error" {
             return Err(format!(
                 "{}: {}",
@@ -833,23 +1004,21 @@ impl Context {
             .get(&feed)
             .and_then(Feed::destination)
             .cloned();
-        if let Some(destination) = destination
-            && self
-                .host
-                .route(
-                    self.host.envelope(
-                        &self.actor,
-                        &destination.address,
-                        kind,
-                        payload,
-                        Some(cause),
-                        false,
-                    ),
-                    None,
-                )
-                .is_err()
-        {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        let Some(destination) = destination else {
+            return;
+        };
+        let event =
+            self.host
+                .envelope(&self.actor, &destination, kind, payload, Some(cause), false);
+        if let Err(error) = self.host.route(event, None) {
+            if error == aos_core::ACTOR_GONE {
+                // A concurrent replacement subscription owns its own feed.
+                if let Some(feed) = self.feeds.lock().unwrap().get_mut(&feed) {
+                    let _ = feed.unsubscribe(&destination);
+                }
+            } else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     pub fn mutate_state(&self, cause: &Envelope, change: impl FnOnce(&mut Value)) {
@@ -1025,6 +1194,54 @@ mod tests {
 mod send_tests {
     use super::*;
     #[test]
+    fn idle_owner_waits_wake_on_retirement_and_disconnect() {
+        smol::block_on(async {
+            let host = Host::new("/test");
+            let description = schema::description("test", "Ownership", Default::default());
+            let (owner, _inbox) = host
+                .register("/test/owner", false, description.clone(), json!({}))
+                .unwrap();
+            let (tx, _rx) = bounded(1);
+            host.mount(
+                Peer {
+                    alias: "/peer".into(),
+                    namespace: "/elsewhere".into(),
+                    instance: "remote".into(),
+                    remote_alias: "/local".into(),
+                },
+                tx,
+            )
+            .unwrap();
+            let remote = ActorRef {
+                address: "/peer/actor".into(),
+                id: "remote:1".into(),
+            };
+            let mut local_wait = Box::pin(host.owner_gone(&owner.actor));
+            let mut peer_wait = Box::pin(host.owner_gone(&remote));
+            assert!(smol::future::poll_once(local_wait.as_mut()).await.is_none());
+            assert!(smol::future::poll_once(peer_wait.as_mut()).await.is_none());
+            host.disconnect("/peer");
+            deadline(Duration::from_secs(2), async {
+                peer_wait.await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(smol::future::poll_once(local_wait.as_mut()).await.is_none());
+            host.remove_actor(&owner.actor, true).unwrap();
+            let (_new_owner, _inbox) = host
+                .register("/test/owner", false, description, json!({}))
+                .unwrap();
+            deadline(Duration::from_secs(2), async {
+                local_wait.await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn description_validation_and_address_reuse_preserve_actor_identity() {
         let host = Host::new_trusted("/test");
         let description = schema::description("test", "Identity boundary", Default::default());
@@ -1089,7 +1306,7 @@ mod send_tests {
         caller
             .send("/peer/actor", "message", json!({}), None)
             .unwrap();
-        let transmitted = receiver.try_recv().unwrap();
+        let transmitted = receiver.try_recv().unwrap().envelope;
         assert_eq!(transmitted.to, "/longer_native_peer_name/actor");
         assert_eq!(transmitted.from.address, "/local/caller");
     }

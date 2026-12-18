@@ -47,9 +47,9 @@ async function pipe(endpoint, name, operation, bytes) {
   const s = await socket(endpoint);
   try {
     s.send({ channel: "pipe", name, operation });
-    if (operation === "write") {
+    if (operation === "write" || operation === "read-wait") {
       assert.deepEqual(await s.next(), { ready: true });
-      s.ws.send(bytes);
+      if (operation === "write") s.ws.send(bytes);
     }
     const result = await s.next();
     if (result.error) throw new Error(result.error);
@@ -61,7 +61,7 @@ async function pipe(endpoint, name, operation, bytes) {
 async function drain(endpoint, name) {
   const buffers = [];
   for (;;) {
-    const value = await pipe(endpoint, name, "read");
+    const value = await pipe(endpoint, name, "read-wait");
     if (Buffer.isBuffer(value)) buffers.push(value);
     else if (value.eof) return Buffer.concat(buffers);
   }
@@ -115,7 +115,7 @@ async function fixture(run, options = {}) {
     const peer = await control.next();
     const native = (name) => name.replace(/^\/disk\//, `${peer.namespace}/`);
     let id = 0;
-    const call = async (to, type, payload = {}) => {
+    const send = (to, type, payload = {}) => {
       const key = String(++id);
       payload = structuredClone(payload);
       if (payload.name) payload.name = native(payload.name);
@@ -130,13 +130,17 @@ async function fixture(run, options = {}) {
         reply_to: null,
         message: { type, payload },
       });
+      return key;
+    };
+    const call = async (to, type, payload = {}) => {
+      const key = send(to, type, payload);
       const result = await control.next();
       assert.equal(result.reply_to, key);
       if (result.message.type === "error")
         throw new Error(JSON.stringify(result.message.payload));
       return result.message.payload;
     };
-    await run({ call, endpoint, native, control, root });
+    await run({ call, send, endpoint, native, control, root });
   } finally {
     control?.ws.close();
     child.kill();
@@ -144,6 +148,59 @@ async function fixture(run, options = {}) {
     await rm(root, { recursive: true, force: true });
   }
 }
+test(
+  "exit wakes concurrent waits while silent pipes and control stay independent",
+  { timeout: 15000 },
+  async () =>
+    fixture(async ({ call, send, endpoint, native, control }) => {
+      const child = await call("/source/os/process", "process.open", {
+        profile: "fixture",
+        args: ["hang"],
+      });
+      const output = native(child.stdout.name);
+      const abandoned = await socket(endpoint);
+      abandoned.send({ channel: "pipe", name: output, operation: "read-wait" });
+      assert.deepEqual(await abandoned.next(), { ready: true });
+      const closed = new Promise((resolve) =>
+        abandoned.ws.addEventListener("close", resolve),
+      );
+      abandoned.ws.close();
+      await closed;
+      // An abandoned reader must release its lock. An ordinary bounded read
+      // remains available for clients that explicitly need a pending result.
+      assert.deepEqual(await pipe(endpoint, output, "read"), { pending: true });
+      const silent = await socket(endpoint);
+      try {
+        silent.send({ channel: "pipe", name: output, operation: "read-wait" });
+        assert.deepEqual(await silent.next(), { ready: true });
+        const waiters = new Set([
+          send(child.address, "process.wait", { timeoutMs: 10000 }),
+          send(child.address, "process.wait", { timeoutMs: 10000 }),
+        ]);
+        assert.deepEqual(await call(child.address, "process.status"), {
+          running: true,
+        });
+        assert.deepEqual(
+          await call(child.address, "process.wait", { timeoutMs: 400 }),
+          { running: true },
+        );
+        waiters.add(send(child.address, "process.terminate"));
+        for (let i = 0; i < 3; i++) {
+          const reply = await control.next();
+          assert.ok(waiters.delete(reply.reply_to));
+          assert.equal(reply.message.payload.exit.reason, "terminated");
+        }
+        assert.deepEqual(await silent.next(), { eof: true });
+        const late = await call(child.address, "process.wait", {
+          timeoutMs: 10000,
+        });
+        assert.equal(late.exit.reason, "terminated");
+      } finally {
+        silent.ws.close();
+        await call(child.address, "process.close");
+      }
+    }),
+);
 test(
   "generic process streams across hosts: binary input, independent outputs, EOF, exit and cleanup",
   { timeout: 30000 },
@@ -170,10 +227,9 @@ test(
       await pipe(endpoint, native(handle.stdin.name), "close");
       assert.deepEqual(await output, bytes);
       assert.equal((await errors).toString(), "stdin reached EOF\n");
-      let status;
-      do {
-        status = await call(handle.address, "process.wait");
-      } while (status.running);
+      const status = await call(handle.address, "process.wait", {
+        timeoutMs: 5000,
+      });
       assert.equal(status.exit.code, 7);
       assert.equal(status.exit.success, false);
       await call(handle.address, "process.close");
@@ -186,10 +242,10 @@ test(
         args: ["hang"],
         timeoutMs: 100,
       });
-      do {
-        status = await call(timed.address, "process.wait");
-      } while (status.running);
-      assert.equal(status.exit.reason, "timed-out");
+      const timedStatus = await call(timed.address, "process.wait", {
+        timeoutMs: 5000,
+      });
+      assert.equal(timedStatus.exit.reason, "timed-out");
       await call(timed.address, "process.close");
       const cancelled = await call("/source/os/process", "process.open", {
         profile: "fixture",
@@ -205,10 +261,11 @@ test(
           profile: "fixture",
           args: ["descendant"],
         });
-        let frame;
-        do {
-          frame = await pipe(endpoint, native(command.stdout.name), "read");
-        } while (!Buffer.isBuffer(frame));
+        const frame = await pipe(
+          endpoint,
+          native(command.stdout.name),
+          "read-wait",
+        );
         const pid = Number(frame.toString());
         assert.ok(pid > 0);
         await call(command.address, "process.terminate");
@@ -227,10 +284,9 @@ test(
           profile,
           args: ["--version"],
         });
-        let outcome;
-        do {
-          outcome = await call(command.address, "process.wait");
-        } while (outcome.running);
+        const outcome = await call(command.address, "process.wait", {
+          timeoutMs: 5000,
+        });
         // Deliberately read after exit: status must not discard captured output.
         const text = await drain(endpoint, native(command.stdout.name));
         assert.match(text.toString(), new RegExp(profile));

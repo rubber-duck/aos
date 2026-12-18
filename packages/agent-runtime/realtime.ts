@@ -17,7 +17,31 @@ const object = (properties: ObjectValue = {}, required: string[] = []) => ({
   additionalProperties: false,
 });
 const text = { type: "string", minLength: 1, maxLength: 8192 };
+// Only a bound agent with a browser-enabled transport can accept an offer.
+// SDP stays in the correlated reply, outside public status and work updates.
+export const browserVoiceControls = {
+  "voice.offer": message(
+    ["incoming"],
+    "Negotiate browser Opus audio for the bound agent",
+    object({ sdp: { type: "string", minLength: 1, maxLength: 32768 } }, [
+      "sdp",
+    ]),
+  ),
+  "voice.connected": message(
+    ["incoming"],
+    "Report browser WebRTC readiness",
+    object(),
+  ),
+};
 export const voiceControls = {
+  "stream.webrtc.changed": message(
+    ["incoming"],
+    "Readiness of this actor's native voice transport",
+    object({ session: text, connected: { type: "boolean" } }, [
+      "session",
+      "connected",
+    ]),
+  ),
   "voice.start": message(
     ["incoming"],
     "Start subscription-backed voice over native Opus/WebRTC",
@@ -68,6 +92,9 @@ export function realtime(
   let audio: ObjectValue | undefined;
   let rtc: ObjectValue | undefined;
 
+  let answerReady: ((answer?: string) => void) | undefined;
+  let awaitingPeer: string | undefined;
+  let browserPeer = false;
   let live = false;
   let refreshPending = false;
   const links: string[] = [];
@@ -128,30 +155,25 @@ export function realtime(
     }
     if (params.threadId && params.threadId !== threadId) return;
     if (frame.method === "thread/realtime/sdp") {
+      if (browserPeer && live) {
+        if (typeof params.sdp !== "string" || !params.sdp.startsWith("v=0"))
+          throw Error("Invalid realtime answer");
+        answerReady?.(params.sdp);
+        return;
+      }
       if (!rtc) throw new Error("SDP without media session");
       const session = rtc.session as string;
+      awaitingPeer = session;
       await streams.answer(session, params.sdp as string);
-      const deadline = Date.now() + 15000;
-      while (live && rtc?.session === session) {
-        const status = await root.call(
-          streams.service,
-          "stream.webrtc.status",
-          {
-            session,
-          },
-        );
-        if (status.connected) {
-          if (audio) await root.call(audio.address as string, "audio.start");
-          await update((s) => {
-            s.phase = "listening";
-          });
-          void monitorMedia(session);
-          break;
-        }
-        if (Date.now() > deadline)
-          throw new Error("Voice WebRTC connection timed out");
-        await root.sleep(50);
-      }
+      // One setup deadline. A readiness event, stop, or replacement disarms it.
+      if (awaitingPeer === session)
+        void root
+          .sleep(15000)
+          .then(() => {
+            if (live && awaitingPeer === session)
+              return fail("Voice WebRTC connection timed out");
+          })
+          .catch(() => {});
     } else if (frame.method === "thread/realtime/error") {
       await fail(JSON.stringify(params));
     } else if (frame.method === "thread/realtime/closed") {
@@ -260,30 +282,30 @@ export function realtime(
     });
   }
   let closingMedia: Promise<void> | undefined;
-  async function monitorMedia(session: string): Promise<void> {
-    while (live && rtc?.session === session) {
-      await root.sleep(1000);
-      if (!live || rtc?.session !== session) return;
-      try {
-        const connection = await root.call(
-          streams.service,
-          "stream.webrtc.status",
-          { session },
-        );
-        if (!connection.connected)
-          throw new Error("Voice WebRTC connection lost");
-        if (audio) {
-          const device = await root.call(audio.address as string, "get-state");
-          const state = device.state as ObjectValue;
-          if (state.error || state.phase === "closed")
-            throw new Error(
-              `Audio device unavailable: ${state.error ?? state.phase}`,
-            );
-        }
-      } catch (error) {
-        if (live && rtc?.session === session) await fail(String(error));
-        return;
-      }
+  async function mediaChanged(
+    from: { id: string; address: string },
+    event: ObjectValue,
+  ) {
+    const peer = rtc;
+    if (
+      !live ||
+      !peer ||
+      from.id !== peer.watcher ||
+      from.address !== streamService ||
+      event.session !== peer.session
+    )
+      return;
+    if (!event.connected) return fail("Voice media connection lost");
+    if (awaitingPeer !== peer.session) return;
+    awaitingPeer = undefined;
+    try {
+      if (audio) await root.call(audio.address as string, "audio.start");
+      if (live && rtc === peer)
+        await update((s) => {
+          s.phase = "listening";
+        });
+    } catch (error) {
+      if (live && rtc === peer) await fail(String(error));
     }
   }
   async function closeMedia(): Promise<void> {
@@ -291,6 +313,10 @@ export function realtime(
     const device = audio,
       connection = rtc,
       connections = links.splice(0);
+    browserPeer = false;
+    awaitingPeer = undefined;
+    answerReady?.();
+    answerReady = undefined;
     audio = undefined;
     rtc = undefined;
     closingMedia = (async () => {
@@ -321,6 +347,7 @@ export function realtime(
   async function fail(error: string): Promise<void> {
     if (failing) return failing;
     live = false;
+    answerReady?.();
     const provider = rpc;
     rpc = undefined;
     failing = (async () => {
@@ -345,6 +372,51 @@ export function realtime(
       failing = undefined;
     }
   }
+  async function negotiate(sdp: string) {
+    if (!rpc) throw Error("No realtime provider");
+    await rpc.request("thread/realtime/start", {
+      threadId,
+      outputModality: "audio",
+      version: "v3",
+      transport: { type: "webrtc", sdp },
+      backendReasoningStatus: false,
+      prompt:
+        "Act as the voice interface to AOS. Use the backing Codex AOS tools to delegate and inspect work. Let the user finish speaking before responding.",
+    });
+  }
+  async function offer(sdp: string) {
+    if (binding.browser !== true) throw Error("Browser audio is disabled");
+    if (live) throw Error("Voice session already active");
+    if (
+      !sdp.startsWith("v=0") ||
+      !/^m=audio /m.test(sdp) ||
+      !/opus\/48000/i.test(sdp) ||
+      sdp.match(/^m=/gm)?.length !== 1
+    )
+      throw Error("Expected one browser Opus audio track");
+    try {
+      await openProvider();
+      browserPeer = true;
+      live = true;
+      await update((s) => {
+        s.phase = "connecting";
+        s.media = { transport: "browser-webrtc" };
+        s.error = null;
+      });
+      // SDP can arrive before the acknowledgment of realtime/start.
+      const pending = new Promise<string | undefined>((resolve) => {
+        answerReady = resolve;
+      });
+      await negotiate(sdp);
+      const answer = await Promise.race([pending, root.sleep(7000)]);
+      answerReady = undefined;
+      if (!live || !answer) throw Error("Realtime voice did not answer");
+      return { sdp: answer };
+    } catch (error) {
+      await fail(String(error));
+      throw error;
+    }
+  }
   async function startAudio(args: ObjectValue): Promise<void> {
     if (live) throw new Error("Voice session already active");
     try {
@@ -361,7 +433,7 @@ export function realtime(
           format: contract.format,
         },
       });
-      rtc = await streams.webrtc(contract);
+      rtc = await streams.webrtc(contract, undefined, true);
       for (const [source, sink] of [
         [audio.capture, rtc.sink],
         [rtc.source, audio.playback],
@@ -382,15 +454,7 @@ export function realtime(
         };
         s.error = null;
       });
-      await rpc?.request("thread/realtime/start", {
-        threadId,
-        outputModality: "audio",
-        version: "v3",
-        transport: { type: "webrtc", sdp: (rtc.sdp as ObjectValue).sdp },
-        backendReasoningStatus: false,
-        prompt:
-          "Act as the voice interface to AOS. Use the backing Codex AOS tools to delegate and inspect work. Let the user finish speaking before responding.",
-      });
+      await negotiate((rtc.sdp as ObjectValue).sdp as string);
       await contextualize();
     } catch (error) {
       await fail(String(error));
@@ -400,6 +464,7 @@ export function realtime(
 
   async function stop() {
     live = false;
+    answerReady?.();
     const provider = rpc;
     rpc = undefined;
     if (provider) {
@@ -417,6 +482,15 @@ export function realtime(
   }
   async function control(type: string, args: ObjectValue, ctx: Context) {
     switch (type) {
+      case "voice.offer":
+        return offer(String(args.sdp));
+      case "voice.connected":
+        if (!browserPeer || !live) throw Error("No browser voice session");
+        await update((s) => {
+          s.phase = "listening";
+        });
+        void contextualize();
+        return { phase: "listening" };
       case "voice.start":
         await startAudio(args);
         break;
@@ -443,7 +517,7 @@ export function realtime(
         throw Error("Unknown voice control");
     }
   }
-  return { control, stop, contextualize };
+  return { control, stop, contextualize, mediaChanged };
 }
 
 // A bound voice conversation can inspect and dispatch work only on its own actor.

@@ -1,0 +1,747 @@
+//! Single-operator, loopback AOS server. The HTTP session admits a browser to
+//! the control handshake. Only the authenticated controller can read the app
+//! descriptor, and only for the lifetime of that link.
+use crate::{
+    app, app_chat,
+    app_launch::Launches,
+    app_voice,
+    authorization::access,
+    registry,
+    runtime::{self, Host, Result},
+    transport,
+};
+use aos_core::authorization::{Permission, Scope};
+use async_tungstenite::tungstenite::handshake::server::{Request, create_response, write_response};
+use serde_json::json;
+use smol::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+
+const LIFETIME: Duration = Duration::from_secs(8 * 3600);
+#[derive(Clone)]
+struct Login {
+    expiry: Instant,
+    login: String,
+    profile: String,
+    workspace: String,
+}
+
+struct Server {
+    launches: Arc<Launches>,
+    host: Arc<Host>,
+    voice: Option<Arc<app_voice::Voice>>,
+    chat: Option<Arc<app_chat::Chat>>,
+    directory: PathBuf,
+    code: String,
+    history_code: Option<String>,
+    generated: bool,
+    shell: Arc<crate::app_shell::Shell>,
+    sessions: Mutex<BTreeMap<String, Login>>,
+    role: String,
+    resources: [String; 2],
+    owner: String,
+}
+impl Server {
+    fn revoke(&self, id: &str) {
+        let _ = self
+            .host
+            .authorization
+            .policy
+            .lock()
+            .unwrap()
+            .revoke(&self.owner, id);
+    }
+}
+
+pub(crate) fn secret() -> Result<String> {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub async fn serve(
+    path: Option<String>,
+    directory: PathBuf,
+    voice_bundle: Option<PathBuf>,
+    chat_bundle: Option<PathBuf>,
+    chat_fixture: bool,
+    port: u16,
+) -> Result<()> {
+    // Up to 48 conversations each have an actor, two feeds, two internal
+    // receivers and a provider process with its own feeds. Leave service headroom.
+    let mut bundles = vec![directory.as_path()];
+    bundles.extend(chat_bundle.as_deref());
+    bundles.extend(voice_bundle.as_deref());
+    let durable = crate::app_state::State::open(path, "server", &bundles)?;
+    let host = Host::with_registration_limit("/local", 512);
+    let read = |file| std::fs::read(directory.join(file)).map_err(|e| e.to_string());
+    let build: crate::packages::Build =
+        serde_json::from_slice(&read("screen.json")?).map_err(|e| e.to_string())?;
+    let world: crate::packages::Build =
+        serde_json::from_slice(&read("world.json")?).map_err(|e| e.to_string())?;
+    let applications: BTreeMap<String, crate::packages::Build> =
+        serde_json::from_slice(&read("apps.json")?).map_err(|e| e.to_string())?;
+    if build.platform != "browser"
+        || world.platform != "browser"
+        || applications.iter().any(|(name, app)| {
+            app.platform != "browser"
+                || name.starts_with('_')
+                || !aos_core::routing::valid_segment(name)
+        })
+    {
+        return Err("Expected named browser packages".into());
+    }
+    let apps: BTreeMap<_, _> = applications
+        .into_iter()
+        .map(|(name, app)| (name, app.id))
+        .collect();
+    // A single host owns the peer link, registry, agent identities and OS services.
+    let launches = Arc::new(Launches::default());
+    let _empty;
+    let mut registry_context = None;
+    let services = if let Some(bundle) = chat_bundle.as_ref().or(voice_bundle.as_ref()) {
+        let mut names = if let Some(path) = &chat_bundle {
+            app_chat::profiles(path)?
+        } else {
+            Vec::new()
+        };
+        if voice_bundle.is_some() {
+            names.extend(["codex".to_owned(), "codex-voice".to_owned()]);
+        }
+        names.sort();
+        names.dedup();
+        let profiles: Vec<_> = names.iter().map(String::as_str).collect();
+        let root = if chat_fixture {
+            std::env::current_dir().map_err(|e| e.to_string())?
+        } else {
+            bundle.clone()
+        };
+        let seed = chat_bundle
+            .as_ref()
+            .map(|dir| dir.join("authoring.json"))
+            .filter(|path| path.is_file());
+        let runtime = app::start_runtime(
+            host.clone(),
+            &root,
+            &profiles,
+            chat_fixture,
+            seed.as_deref(),
+            &durable.dir,
+        )
+        .await?;
+        registry_context = Some(
+            runtime
+                .service
+                .start_registry(chat_bundle.as_ref().map(|_| launches.clone()))?,
+        );
+        Some(Arc::new(runtime))
+    } else {
+        registry::start(&host)?;
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let endpoint = format!("ws://{}", listener.local_addr().map_err(|e| e.to_string())?);
+        let streams = crate::filesystem::start(&host, root.path(), endpoint, false)?;
+        crate::app_state::start(&host, streams.clone(), &durable.dir, root.path()).await?;
+        _empty = (
+            root,
+            smol::spawn(transport::serve_streams(listener, streams)),
+        );
+        None
+    };
+    let voice = voice_bundle
+        .zip(services.clone())
+        .map(|(path, runtime)| app_voice::Voice::start(runtime, path, chat_fixture))
+        .transpose()?;
+    let policy = crate::app_state::Documents::open(&durable.dir, "auth").await?;
+    if chat_bundle.is_some() {
+        let registry = access::Target::new(
+            &host,
+            "_packages",
+            vec![
+                access::Action {
+                    action: "packages.publish",
+                    title: "Publish packages",
+                    effect: "Add immutable source versions to the shared server registry. Other sessions can see them and later builds may use them. This allows repeated publication under any permitted package name. Revoking access leaves published versions in place.",
+                },
+                access::Action {
+                    action: "packages.launch",
+                    title: "Run browser packages",
+                    effect: "Run code from any published browser package in the tab sending the prompt. Each actor starts with permission to request its own roles. Revocation prevents future launches and leaves running actors in place.",
+                },
+                access::Action {
+                    action: "packages.build",
+                    title: "Build packages",
+                    effect: "Compile registered source and store build artifacts on the shared server. This consumes server resources and does not permit launching code.",
+                },
+            ],
+        )?;
+        access::Manager::install(
+            &host,
+            policy,
+            vec![registry],
+            &[
+                (
+                    "registry-publisher",
+                    "Publish source to the shared server catalog without launching actors.",
+                    "_packages",
+                    "packages.publish",
+                ),
+                (
+                    "registry-launcher",
+                    "Start scoped actors in the requesting browser without granting them application permissions.",
+                    "_packages",
+                    "packages.launch",
+                ),
+            ],
+        )?;
+    } else {
+        access::Manager::install(&host, policy, vec![], &[])?;
+    }
+    let shell = Arc::new(crate::app_shell::Shell {
+        clients: Mutex::default(),
+        documents: crate::app_state::Documents::open(&durable.dir, "shell").await?,
+        registry: registry_context,
+        service: services.as_ref().map(|s| s.service.clone()),
+        launches: launches.clone(),
+        apps: json!(apps),
+    });
+    let chat = if let Some((path, runtime)) = chat_bundle.zip(services) {
+        let db = crate::app_state::Documents::open(&durable.dir, "chat").await?;
+        Some(app_chat::Chat::load(
+            db,
+            durable.dir.clone(),
+            runtime,
+            path,
+            chat_fixture,
+            launches.clone(),
+        )?)
+    } else {
+        None
+    };
+    let mut description = app_voice::description(voice.is_some());
+    crate::app_shell::describe(&mut description);
+    if chat.is_some() {
+        app_chat::describe(&mut description);
+    }
+    // The authenticated host chooses each build's launch options and the
+    // exact remote operations its browser instance may delegate.
+    let mut routes = Vec::new();
+    if let Some(chat) = &chat {
+        routes.push(json!({"path":"_registry","actions":["registry.list","registry.describe"]}));
+        routes.push(json!({"path":"session","actions":["chat.list"]}));
+        for provider in &chat.catalog {
+            routes.push(json!({
+                "path": provider["id"], "actions":["chat.options","chat.create","chat.library","chat.resume"],
+                "childActions":["chat.history","chat.send","chat.delete"],
+                "childSubscriptions":["chat.subscribe","chat.unsubscribe"]
+            }));
+        }
+    }
+    let applications = json!({
+        "chat": {
+            "shortcut":"c","checkpoint": chat.is_some(), "frame":true, "shell":true,
+            "options":{"agents":chat.as_ref().map(|c|&c.catalog).cloned().unwrap_or_default()},
+            "routes":routes
+        }
+    });
+    let package_registry = chat
+        .as_ref()
+        .map(|_| host.record(&host.address("_packages")).map(|r| r.actor.id))
+        .transpose()?;
+    let (session, inbox) = host.register(
+        &host.address("session"),
+        false,
+        description,
+        json!({
+            "packageRegistry":package_registry,"build":build.id,"world":world.id,"apps":apps,"voice":voice.is_some(),
+            "accessSource":host.record(&host.address("_auth"))?.actor.id,
+            "access":host.authorization.access.get().is_some(),"applications":applications,"launch":if chat.is_some() { "chat" } else { "" }
+        }),
+    )?;
+    if voice.is_some() {
+        session.state.lock().unwrap()["voiceSource"] = json!(session.actor.id);
+    }
+    if let Some(chat) = &chat {
+        session.state.lock().unwrap()["eventSource"] = json!(session.actor.id);
+        chat.events
+            .set(session.clone())
+            .map_err(|_| "Duplicate event source")?;
+    }
+    let resource = host.authorization.resource(&session.actor);
+    let registry = host
+        .authorization
+        .resource(&host.record(&host.address("_registry"))?.actor);
+    let owner = session.actor.id.clone();
+    let role = {
+        let mut policy = host.authorization.policy.lock().unwrap();
+        let role = policy.publish_role(
+            &owner,
+            "app-client",
+            ["get-state", "discover", "describe"]
+                .into_iter()
+                .chain(crate::app_shell::ACTIONS)
+                .chain(app_voice::ACTIONS.into_iter().filter(|_| voice.is_some()))
+                .chain(app_chat::ACTIONS.into_iter().filter(|_| chat.is_some()))
+                .map(|name| Permission {
+                    action: name.into(),
+                    resource_type: resource.resource_type.clone(),
+                })
+                .chain(
+                    ["registry.list", "registry.describe", "discover", "describe"]
+                        .into_iter()
+                        .map(|name| Permission {
+                            action: name.into(),
+                            resource_type: registry.resource_type.clone(),
+                        }),
+                )
+                .collect(),
+            0,
+        )?;
+        policy.activate(&owner, &role.id, 1, None)?;
+        role.id
+    };
+    serve_session(shell.clone(), session, inbox, voice.clone(), chat.clone());
+    let (code, generated) = match std::env::var("AOS_APP_CODE") {
+        Ok(code) if (12..=256).contains(&code.len()) => (code, false),
+        Ok(_) => return Err("AOS_APP_CODE must be 12 to 256 bytes".into()),
+        Err(_) => (secret()?, true),
+    };
+    let history_code = std::env::var("AOS_APP_HISTORY_CODE").ok();
+    if let Some(key) = &history_code
+        && (key == &code || !(24..=256).contains(&key.len()))
+    {
+        return Err("AOS_APP_HISTORY_CODE must be a separate 24–256 byte secret".into());
+    }
+    let server = Arc::new(Server {
+        history_code,
+        launches,
+        host,
+        voice,
+        chat,
+        directory,
+        code,
+        generated,
+        shell,
+        sessions: Mutex::default(),
+        role,
+        resources: [resource.id, registry.id],
+        owner,
+    });
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    // Keep stdout machine-readable and never print an operator-supplied code.
+    println!("http://{address}/");
+    if generated {
+        eprintln!("AOS sign-in  http://{address}/#code={}", server.code);
+    }
+    loop {
+        let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let server = server.clone();
+        smol::spawn(async move {
+            if let Err(e) = runtime::deadline(Duration::from_secs(15), serve_one(tcp, server)).await
+            {
+                eprintln!("App request failed: {e}");
+            }
+        })
+        .detach();
+    }
+}
+
+async fn respond(
+    mut tcp: TcpStream,
+    status: &str,
+    mime: &str,
+    headers: &str,
+    body: &[u8],
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{headers}\r\n",
+        body.len()
+    );
+    tcp.write_all(header.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    tcp.write_all(body).await.map_err(|e| e.to_string())
+}
+async fn deny(tcp: TcpStream) -> Result<()> {
+    respond(tcp, "401 Unauthorized", "text/plain", "", b"Sign in to AOS").await
+}
+fn content_type(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()? {
+        "mjs" | "js" => Some("text/javascript"),
+        "html" => Some("text/html; charset=utf-8"),
+        "css" => Some("text/css"),
+        "wasm" => Some("application/wasm"),
+        "json" => Some("application/json"),
+        "ippf" => Some("application/octet-stream"),
+        "txt" => Some("text/plain"),
+        _ => None,
+    }
+}
+async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
+    // One bounded request per HTTP connection. No pipelining or chunked bodies.
+    let mut buffer = vec![0; 16384];
+    let mut used = 0;
+    let header_end = loop {
+        let count = tcp
+            .read(&mut buffer[used..])
+            .await
+            .map_err(|e| e.to_string())?;
+        if count == 0 {
+            return Ok(());
+        }
+        used += count;
+        if let Some(i) = buffer[..used].windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if used == buffer.len() {
+            return deny(tcp).await;
+        }
+    };
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut request = httparse::Request::new(&mut headers);
+    request
+        .parse(&buffer[..header_end])
+        .map_err(|e| e.to_string())?;
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .and_then(|h| std::str::from_utf8(h.value).ok())
+            .unwrap_or("")
+    };
+    let path = request.path.unwrap_or("");
+    let host = header("Host");
+    if !matches!(host.split(':').next(), Some("localhost" | "127.0.0.1")) {
+        return deny(tcp).await;
+    }
+    let same_origin = header("Origin") == format!("http://{host}");
+    if request.method == Some("POST") && path == "/login" {
+        let length = header("Content-Length").parse::<usize>().unwrap_or(0);
+        if !same_origin
+            || !(1..=256).contains(&length)
+            || !header("Transfer-Encoding").is_empty()
+            || used > header_end + length
+        {
+            return deny(tcp).await;
+        }
+        let cookie_value = |prefix: &str| {
+            header("Cookie")
+                .split(';')
+                .find_map(|s| s.trim().strip_prefix(prefix))
+                .filter(|s| s.len() == 48 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or("")
+                .to_string()
+        };
+        let mut slot = cookie_value("aos_workspace=");
+        let previous = cookie_value("aos_session=");
+        tcp.read_exact(&mut buffer[used..header_end + length])
+            .await
+            .map_err(|e| e.to_string())?;
+        let history = server.history_code.as_ref().is_some_and(|key| {
+            bool::from(
+                key.as_bytes()
+                    .ct_eq(&buffer[header_end..header_end + length]),
+            )
+        });
+        if !history
+            && !bool::from(
+                server
+                    .code
+                    .as_bytes()
+                    .ct_eq(&buffer[header_end..header_end + length]),
+            )
+        {
+            return deny(tcp).await;
+        }
+        let token = secret()?;
+        // Never use the bearer cookie as an actor address or public identifier.
+        let login = secret()?;
+        // The loopback server has one operator per credential class. A generated
+        // access code rotates on boot while the local operator stays the same.
+        use sha2::{Digest, Sha256};
+        let profile = if server.generated && !history {
+            "local".to_string()
+        } else {
+            let mut digest = Sha256::new();
+            digest.update(if history { "history/" } else { "app/" });
+            digest.update(&buffer[header_end..header_end + length]);
+            format!("{:x}", digest.finalize())
+        };
+        let expiry = Instant::now() + LIFETIME;
+        let reuse = server
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&previous)
+            .is_some_and(|s| s.profile == profile && s.expiry > Instant::now());
+        if reuse {
+            return respond(tcp, "204 No Content", "text/plain", "", b"").await;
+        }
+        {
+            let mut sessions = server.sessions.lock().unwrap();
+            sessions.retain(|_, session| session.expiry > Instant::now());
+            if sessions.len() >= 128 {
+                return Err("Session capacity reached".into());
+            }
+            // Independent, simultaneous logins keep separate conversations.
+            // A selector only has meaning under the authenticated profile.
+            let namespace = |suffix: &str| {
+                format!(
+                    "{:x}",
+                    Sha256::digest(format!("chat/v1/{profile}/{suffix}").as_bytes())
+                )
+            };
+            let mut workspace = namespace(&slot);
+            if sessions
+                .values()
+                .any(|session| session.workspace == workspace)
+            {
+                slot = secret()?;
+                workspace = namespace(&slot);
+            }
+            sessions.insert(
+                token.clone(),
+                Login {
+                    expiry,
+                    login: login.clone(),
+                    profile,
+                    workspace,
+                },
+            );
+        }
+        if let Some(chat) = server.chat.clone() {
+            if history {
+                chat.allow_history(&login);
+            }
+            let host = server.host.clone();
+            smol::spawn(async move {
+                smol::Timer::at(expiry).await;
+                // Drop agent memberships and their grants before removing
+                // the workspace that records them.
+                chat.expire(&login);
+                if let Some(manager) = host.authorization.access.get() {
+                    manager.expire(&login);
+                }
+            })
+            .detach();
+        }
+        let mut cookie = format!(
+            "Set-Cookie: aos_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}\r\n",
+            LIFETIME.as_secs()
+        );
+        if !slot.is_empty() {
+            cookie.push_str(&format!("Set-Cookie: aos_workspace={slot}; HttpOnly; SameSite=Strict; Path=/login; Max-Age=31536000\r\n"));
+        }
+        return respond(tcp, "204 No Content", "text/plain", &cookie, b"").await;
+    }
+    if request.method != Some("GET") {
+        return deny(tcp).await;
+    }
+    let expiry = header("Cookie")
+        .split(';')
+        .find_map(|s| s.trim().strip_prefix("aos_session="))
+        .and_then(|s| server.sessions.lock().unwrap().get(s).cloned())
+        .filter(|s| s.expiry > Instant::now());
+    if path == "/package-artifact" {
+        let Some(Login { login, .. }) = expiry else {
+            return deny(tcp).await;
+        };
+        let Some(bytes) = server.launches.claim(header("X-AOS-Artifact"), &login) else {
+            return deny(tcp).await;
+        };
+        return respond(tcp, "200 OK", "application/json", "", &bytes).await;
+    }
+    if let Some(subject) = path.strip_prefix("/aos?controller=") {
+        let Some((subject, delegate)) = subject.split_once("&auth=") else {
+            return deny(tcp).await;
+        };
+        let Some(Login {
+            expiry,
+            login,
+            profile,
+            workspace,
+        }) = expiry
+        else {
+            return deny(tcp).await;
+        };
+        if !same_origin || header_end != used {
+            return deny(tcp).await;
+        }
+        let mut upgrade = Request::builder().uri("/aos");
+        for h in request.headers.iter() {
+            upgrade = upgrade.header(h.name, h.value);
+        }
+        let reply = create_response(&upgrade.body(()).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        write_response(&mut out, &reply).map_err(|e| e.to_string())?;
+        tcp.write_all(&out).await.map_err(|e| e.to_string())?;
+        let start =
+            transport::prepare_browser_link(server.host.clone(), tcp, subject, delegate, "/local")
+                .await?;
+        let operator = server
+            .host
+            .authorization
+            .access
+            .get()
+            .map(|manager| manager.connect(&server.host, &login, delegate, expiry, &profile))
+            .transpose()?;
+        let mut grants = Vec::new();
+        for resource in &server.resources {
+            let assignment = server.host.authorization.policy.lock().unwrap().assign(
+                &server.owner,
+                subject,
+                &server.role,
+                Scope::Resource {
+                    id: resource.clone(),
+                    descendants: false,
+                },
+            );
+            match assignment {
+                Ok(binding) => grants.push(binding.id),
+                Err(e) => {
+                    for id in grants {
+                        server.revoke(&id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let revoke = || {
+            for id in &grants {
+                server.revoke(id);
+            }
+        };
+        if let Some(chat) = &server.chat {
+            chat.connect(subject, &login, &workspace)
+                .inspect_err(|_| revoke())?;
+        }
+        server
+            .shell
+            .clients
+            .lock()
+            .unwrap()
+            .insert(subject.into(), profile);
+        let connection = start().inspect_err(|_| {
+            server.shell.clients.lock().unwrap().remove(subject);
+            revoke();
+            if let Some(chat) = &server.chat {
+                chat.disconnect(subject);
+            }
+        })?;
+        server.launches.connect(subject, &connection.alias, &login);
+        let subject = subject.to_owned();
+        smol::spawn(async move {
+            let closed = async {
+                let _ = connection.finished.recv().await;
+            };
+            let expired = async {
+                smol::Timer::at(expiry).await;
+                server.host.close_peer(&connection.alias);
+            };
+            smol::future::race(closed, expired).await;
+            server.shell.clients.lock().unwrap().remove(&subject);
+            server.launches.disconnect(&subject);
+            drop(operator);
+            for id in grants {
+                server.revoke(&id);
+            }
+            if let Some(chat) = &server.chat {
+                chat.disconnect(&subject);
+            }
+            if let Some(voice) = &server.voice {
+                voice.disconnect(&subject).await;
+            }
+        })
+        .detach();
+        return Ok(());
+    }
+    let path = path.split('?').next().unwrap_or("");
+    let file = match path {
+        "/" if expiry.is_none() => "login.html",
+        "/" => "app.html",
+        "/login.css" | "/login.mjs" => &path[1..],
+        _ if expiry.is_none() => return deny(tcp).await,
+        _ => path.trim_start_matches('/'),
+    };
+    if file
+        .split('/')
+        .any(|p| p.is_empty() || p.starts_with('.') || p.contains('\\'))
+    {
+        return deny(tcp).await;
+    }
+    let full = server.directory.join(file);
+    if let Some(mime) = content_type(&full)
+        && let Ok(data) = smol::fs::read(full).await
+    {
+        return respond(tcp, "200 OK", mime, "", &data).await;
+    }
+    respond(tcp, "404 Not Found", "text/plain", "", b"Not found").await
+}
+
+fn serve_session(
+    shell: Arc<crate::app_shell::Shell>,
+    actor: Arc<runtime::Context>,
+    inbox: crate::delivery::Inbox,
+    voice: Option<Arc<app_voice::Voice>>,
+    chat: Option<Arc<app_chat::Chat>>,
+) {
+    smol::spawn(async move {
+        while let Ok(request) = inbox.recv().await {
+            match actor
+                .validate(&request)
+                .and_then(|_| actor.common(&request))
+            {
+                Ok(true) => continue,
+                Err(error) => {
+                    actor.error(&request, "invalid-message", error);
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            let kind = request.message.kind.as_str();
+            if crate::app_shell::ACTIONS.contains(&kind) {
+                match shell.handle(&request).await {
+                    Ok(result) => {
+                        let _ = actor.reply(&request, "shell.result", result);
+                    }
+                    Err(error) => actor.error(&request, "session", error),
+                }
+            } else if let Some(chat) = &chat
+                && app_chat::ACTIONS.contains(&kind)
+            {
+                match Box::pin(chat.session(&request)).await {
+                    Ok(payload) => {
+                        let _ = actor.reply(&request, "chat.result", payload);
+                    }
+                    Err(e) => actor.error(&request, "session", e),
+                }
+            } else if let Some(voice) = &voice
+                && kind == "state-changed"
+            {
+                voice.changed(&actor, &request).await;
+            } else if let Some(voice) = &voice
+                && app_voice::ACTIONS.contains(&kind)
+            {
+                voice.reply(&actor, &request).await;
+            } else {
+                actor.error(&request, "unsupported", "Unsupported session action");
+            }
+        }
+    })
+    .detach();
+}

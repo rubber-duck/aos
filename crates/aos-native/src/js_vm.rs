@@ -1,9 +1,6 @@
 //! Plain V8 execution. No Node, filesystem, network or process globals.
 use crate::runtime::Result;
-use std::sync::{
-    Arc, Once,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 static INITIALIZE: Once = Once::new();
 
@@ -18,9 +15,45 @@ pub fn initialize() {
 pub struct Vm {
     context: v8::Global<v8::Context>,
     isolate: v8::OwnedIsolate,
-    stop: Arc<AtomicBool>,
-    deadline: Arc<AtomicU64>,
-    clock: Instant,
+    watchdog: Arc<Watchdog>,
+}
+
+#[derive(Default)]
+struct Watchdog {
+    state: Mutex<Watch>,
+    changed: Condvar,
+}
+#[derive(Default)]
+enum Watch {
+    #[default]
+    Idle,
+    Running(Instant),
+    Closed,
+}
+impl Watchdog {
+    fn run(&self, interrupt: impl Fn()) {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            match *state {
+                Watch::Closed => break,
+                Watch::Idle => state = self.changed.wait(state).unwrap(),
+                Watch::Running(end) => {
+                    if let Some(left) = end.checked_duration_since(Instant::now()) {
+                        state = self.changed.wait_timeout(state, left).unwrap().0;
+                    } else {
+                        // Serialize expiry with disarming so an old deadline
+                        // cannot interrupt a later evaluation.
+                        interrupt();
+                        *state = Watch::Idle;
+                    }
+                }
+            }
+        }
+    }
+    fn set(&self, state: Watch) {
+        *self.state.lock().unwrap() = state;
+        self.changed.notify_one();
+    }
 }
 impl Vm {
     pub fn new() -> Self {
@@ -31,34 +64,28 @@ impl Vm {
             let context = v8::Context::new(scope, Default::default());
             v8::Global::new(scope, context)
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let deadline = Arc::new(AtomicU64::new(0));
-        let clock = Instant::now();
+        let watchdog = Arc::new(Watchdog::default());
         let handle = isolate.thread_safe_handle();
-        let stopping = stop.clone();
-        let limit = deadline.clone();
+        let watch = watchdog.clone();
         std::thread::spawn(move || {
-            while !stopping.load(Ordering::Relaxed) {
-                let end = limit.load(Ordering::Relaxed);
-                if end != 0 && clock.elapsed().as_millis() as u64 >= end {
-                    handle.terminate_execution();
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            watch.run(|| {
+                handle.terminate_execution();
+            });
         });
         Self {
             context,
             isolate,
-            stop,
-            deadline,
-            clock,
+            watchdog,
         }
     }
     pub fn eval(&mut self, source: &str) -> Result<String> {
-        self.deadline.store(
-            self.clock.elapsed().as_millis() as u64 + 10_000,
-            Ordering::Relaxed,
-        );
+        self.watchdog
+            .set(Watch::Running(Instant::now() + Duration::from_secs(10)));
+        let result = self.evaluate(source);
+        self.watchdog.set(Watch::Idle);
+        result
+    }
+    fn evaluate(&mut self, source: &str) -> Result<String> {
         v8::scope!(let scope, &mut self.isolate);
         let context = v8::Local::new(scope, &self.context);
         let scope = &mut v8::ContextScope::new(scope, context);
@@ -72,7 +99,6 @@ impl Vm {
                     .ok_or("JavaScript result conversion failed")?
                     .to_rust_string_lossy(scope);
                 scope.perform_microtask_checkpoint();
-                self.deadline.store(0, Ordering::Relaxed);
                 Ok(text)
             }
             None => Err(scope
@@ -84,7 +110,27 @@ impl Vm {
 }
 impl Drop for Vm {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.deadline.store(0, Ordering::Relaxed);
+        self.watchdog.set(Watch::Closed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn watchdog_can_be_rearmed_and_closed_while_idle() {
+        let watch = Arc::new(Watchdog::default());
+        let worker = watch.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let monitor = std::thread::spawn(move || worker.run(|| send.send(()).unwrap()));
+        for _ in 0..2 {
+            watch.set(Watch::Running(Instant::now() + Duration::from_secs(60)));
+            watch.set(Watch::Idle);
+            watch.set(Watch::Running(Instant::now() + Duration::from_millis(5)));
+            receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        watch.set(Watch::Closed);
+        monitor.join().unwrap();
+        assert!(receive.try_recv().is_err());
     }
 }

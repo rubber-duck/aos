@@ -46,7 +46,7 @@ export class ActorSocketTransport implements MessageTransport {
   private async read(): Promise<void> {
     const name = (this.connection.output as ObjectValue).name as string;
     while (!this.stopped) {
-      const reply = await this.ctx.readBytes(name);
+      const reply = await this.ctx.readBytes(name, { wait: true });
       if (reply.eof) {
         if (this.buffer.length) throw new Error("Socket ended inside a frame");
         this.events?.closed();

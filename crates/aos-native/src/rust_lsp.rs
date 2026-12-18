@@ -768,17 +768,19 @@ fn start_session(
         let mut reason="LSP process exited".to_owned();
         loop {
             if state.closing.as_ref().is_some_and(|(_,started)|started.elapsed()>=CLOSE_GRACE) || state.exit_started.is_some_and(|started|started.elapsed()>=CLOSE_GRACE) {forced=true;reason="LSP close grace period expired".into();break;}
-            enum Input {Actor(crate::delivery::Delivery), Backend(BackendEvent), Exit(Result<bool>), Stop, Tick}
-            let input=smol::future::race(async {match inbox.recv().await {Ok(m)=>Input::Actor(m),Err(_)=>Input::Stop}},smol::future::race(async {match backend.events.recv().await {Ok(m)=>Input::Backend(m),Err(_)=>std::future::pending().await}},smol::future::race(async {Input::Exit(backend.done.recv().await.unwrap_or_else(|e|Err(e.to_string())))},smol::future::race(async {let _=stopping.recv().await;Input::Stop},async {smol::Timer::after(Duration::from_millis(100)).await;Input::Tick})))).await;
+            enum Input {Actor(crate::delivery::Delivery), Backend(BackendEvent), Exit(Result<bool>), Stop, OwnerGone, Expired}
+            let expires = state.closing.as_ref().map(|(_,started)|*started)
+                .into_iter().chain(state.exit_started).min().map(|at|at+CLOSE_GRACE);
+            let lifecycle = smol::future::race(
+                async {ctx.host.owner_gone(&state.owner).await;Input::OwnerGone},
+                async {crate::runtime::wait_until(expires).await;Input::Expired},
+            );
+            let input=smol::future::race(async {match inbox.recv().await {Ok(m)=>Input::Actor(m),Err(_)=>Input::Stop}},smol::future::race(async {match backend.events.recv().await {Ok(m)=>Input::Backend(m),Err(_)=>std::future::pending().await}},smol::future::race(async {Input::Exit(backend.done.recv().await.unwrap_or_else(|e|Err(e.to_string())))},smol::future::race(async {let _=stopping.recv().await;Input::Stop},lifecycle)))).await;
             match input {
                 Input::Exit(result)=>{terminal=Some(result);break;},
                 Input::Stop=>{forced=true;reason="Factory stopped the LSP session".into();break;},
-                Input::Tick=>{
-                    if state.closing.as_ref().is_some_and(|(_,started)|started.elapsed()>=CLOSE_GRACE) || state.exit_started.is_some_and(|started|started.elapsed()>=CLOSE_GRACE) {forced=true;reason="LSP close grace period expired".into();break;}
-                    // Losing the owning peer cannot leave a subprocess indefinitely.
-                    let owner_host=state.owner.address.split('/').nth(1).map(|h|format!("/{h}")).unwrap_or_default();
-                    if (owner_host!=ctx.host.namespace && ctx.host.peer(&owner_host).is_err()) || (owner_host==ctx.host.namespace && !ctx.host.record(&state.owner.address).is_ok_and(|r|r.actor==state.owner)) {forced=true;reason="LSP owner actor or host disconnected".into();break;}
-                },
+                Input::Expired=>{forced=true;reason="LSP close grace period expired".into();break;},
+                Input::OwnerGone=>{forced=true;reason="LSP owner actor or host disconnected".into();break;},
                 Input::Backend(BackendEvent::Failed(error))=>{
                     if state.exit_sent && error=="LSP stdout closed" {continue;}
                     reason=error;break;

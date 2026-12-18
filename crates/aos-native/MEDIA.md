@@ -35,7 +35,9 @@ Send `stream.webrtc.open` to `/js/_streams`:
 }
 ```
 
-Exchange the returned `sdp` through the intended peer's signaling protocol. Apply its answer with `stream.webrtc.answer`, passing `session` and `sdp`. `stream.webrtc.status` reports readiness. Connect capture to the peer's sink and its source to playback using `stream.connect {source: name, sink: name}`. Close returned connection IDs with `stream.close {connection}`; close the WebRTC session the same way. No PCM or Opus payload belongs in an actor JSON message.
+Exchange the returned `sdp` through the intended peer's signaling protocol. Apply its answer with `stream.webrtc.answer`, passing `session` and `sdp`. `stream.webrtc.status` reports readiness. Connect capture to the peer's sink and its source to playback using `stream.connect {source: name, sink: name}`. Close returned connection IDs with `stream.close {connection}`; close the WebRTC session the same way. Closing a connection by ID is idempotent because endpoint shutdown may already have retired it. Only the owner can close a live connection. No PCM or Opus payload belongs in an actor JSON message.
+
+Local actors that accept `stream.webrtc.changed` can add `"watch": true` alongside `contract` to receive readiness and termination. Match the event sender ID against `watcher` in the open result and the event’s `session` against your session ID. A true `connected` means the peer is ready. A false value ends the watch and may arrive during setup.
 
 For data use `kind: "data"`, explicit `ordered`, `reliability`, `maxMessageBytes` and `queue {maxMessages,maxBytes,overflow}`. Browser peers must create a negotiated channel with ID 0 and protocol `aos/data-v1`; set `ordered` to the selected value and `maxRetransmits: 0` only for best effort. Each binary message starts with byte 0 followed by its original payload. A sole byte 1 signals successful end of that direction. Unexpected channel closure is failure.
 

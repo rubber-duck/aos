@@ -1,0 +1,152 @@
+import { accessStore } from "./access-store.mjs";
+import { localAccessPolicy } from "./access-policy.mjs";
+import { role } from "./instances.mjs";
+import { incoming } from "./shell.mjs";
+
+const operations = {
+  "access.roles": incoming("List requestable roles in this browser session"),
+  "access.request": incoming("Ask the operator for a role for yourself"),
+  "access.status": incoming("Read the outcome of your request"),
+};
+
+// The controller owns the only administrative channel. The ordinary AOS
+// mailbox has no decision, assignment or arbitrary policy operation.
+export async function startAccess(host, port, invalidate, onCount, peer) {
+  const address = `${host.namespace}/access`;
+  const counts = { [host.namespace]: 0 };
+  const versions = new Map();
+  function publishCount(scope, size, version) {
+    if (versions.has(scope) && version <= versions.get(scope)) return;
+    const previous = counts[scope] ?? 0;
+    counts[scope] = size;
+    versions.set(scope, version);
+    const count = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    port.postMessage({ count, counts, changed: scope, version });
+    if (previous !== size) onCount(count);
+  }
+  const service = host.register(
+    address,
+    {
+      actorType: "access-requests",
+      description: "Self-service role requests for this browser session",
+      messages: {
+        ...operations,
+        "access.changed": incoming(
+          "Apply a change from the local authorization service",
+        ),
+      },
+    },
+    async (request) => {
+      const { type, payload } = request.message;
+      if (type === "access.changed") {
+        if (request.from.id !== host.auth.actor.id)
+          throw Error("Local authorization service required");
+        publishCount(payload.host, payload.count, payload.version);
+        await host.reply(service, request, "access.result", {});
+        return;
+      }
+      const value = host.auth.access.receive(request.from, type, payload);
+      await host.reply(service, request, "access.result", value);
+    },
+    false,
+  );
+  const requests = await role(
+    host,
+    "request-access",
+    host.core({ op: "description", address }),
+    Object.keys(operations),
+  );
+  host.auth.access = localAccessPolicy(
+    host,
+    requests,
+    invalidate,
+    (count, version) => publishCount(host.namespace, count, version),
+    host.peers.get(peer)?.operator ? await accessStore(host, peer) : null,
+  );
+
+  host.auth.access.restore();
+  // Only the private operator port below can originate these operations.
+  // The public mailbox forwards self-service requests with their real sender.
+  const authority = host.namespace + "/_auth";
+  const grant = await role(
+    host,
+    "access-operator",
+    host.core({ op: "description", address: authority }),
+    [
+      "auth.hosts",
+      "auth.access.subscribe",
+      "auth.access.read",
+      "auth.access.change",
+    ],
+  );
+  await host.call(authority, "auth.roles.assign", {
+    ...grant,
+    subject: service.actor.id,
+  });
+  const { hosts } = await host.rpc(service, authority, "auth.hosts");
+  const operate = (scope, operation, args = {}) =>
+    host.rpc(service, authority, "auth.access." + operation, {
+      host: scope,
+      args,
+    });
+  const peers = hosts.filter((scope) => scope !== host.namespace);
+  if (peers.length) {
+    const deliver = await role(
+      host,
+      "access-events",
+      host.core({ op: "description", address: authority }),
+      ["auth.access.changed"],
+    );
+    for (const scope of peers) {
+      const subject = host.peers.get(scope).accessSource;
+      await host.call(authority, "auth.roles.assign", { ...deliver, subject });
+      // A fresh attachment always returns the complete count and version.
+      const { count, version } = await operate(scope, "subscribe");
+      publishCount(scope, count, version);
+    }
+  }
+
+  async function snapshot(scope) {
+    const state = await operate(scope, "read");
+    let offset = 0;
+    while (state.next !== undefined) {
+      if (state.next <= offset) throw Error("Invalid access page");
+      offset = state.next;
+      const page = await operate(scope, "read", { offset });
+      if (
+        state.policyVersion !== page.policyVersion ||
+        state.version !== page.version
+      )
+        throw Error("Policy changed while reading. Refresh the view.");
+      for (const key of [
+        "actors",
+        "targets",
+        "assignments",
+        "roles",
+        "pending",
+        "history",
+      ])
+        state[key].push(...page[key]);
+      state.next = page.next;
+    }
+    publishCount(scope, state.pending.length, state.version);
+    return { ...state, remote: scope !== host.namespace };
+  }
+
+  port.onmessage = async ({ data }) => {
+    const { scope = host.namespace, ...command } = data;
+    let error;
+    try {
+      if (!hosts.includes(scope)) throw Error("Unknown authorization host");
+      if (command.op !== "read") await operate(scope, "change", command);
+    } catch (cause) {
+      error = cause.message;
+    }
+    try {
+      port.postMessage({ scope, error, state: await snapshot(scope) });
+    } catch (cause) {
+      port.postMessage({ scope, error: error ?? cause.message });
+    }
+  };
+  return { address, requests };
+}

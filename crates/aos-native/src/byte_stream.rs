@@ -76,18 +76,13 @@ impl Pipe {
         }
         let buffered = pending.lock().unwrap().take();
         let received = if let Some(value) = buffered {
-            Some(Ok(value))
+            Ok(value)
         } else {
-            smol::future::race(async { Some(receiver.recv().await) }, async {
-                smol::Timer::after(Duration::from_millis(250)).await;
-                None
-            })
-            .await
+            receiver.recv().await
         };
         match received {
-            None => Ok(json!({"pending":true})),
-            Some(Err(_)) => Ok(json!({"eof":true})),
-            Some(Ok(Ok(mut bytes))) => {
+            Err(_) => Ok(json!({"eof":true})),
+            Ok(Ok(mut bytes)) => {
                 // A byte stream has no producer-chunk boundaries. Drain already
                 // queued data so authenticated remote reads can keep up with
                 // frequent small frames, without waiting or exceeding one chunk.
@@ -117,7 +112,7 @@ impl Pipe {
                 }
                 Ok(json!({"bytes": bytes}))
             }
-            Some(Ok(Err(error))) => {
+            Ok(Err(error)) => {
                 *failure.lock().unwrap() = Some(error.clone());
                 Err(error)
             }

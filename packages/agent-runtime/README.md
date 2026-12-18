@@ -1,6 +1,6 @@
 # Native agent runtime
 
-`@aos/agent-runtime` owns the work queue, asynchronous inbox, tool dispatch, cancellation and optional voice. Each agent drives its installed CLI directly. AOS opens one review at a time per agent and accepts up to four additional queued reviews. Codex and Claude retain a provider session across reviews. Antigravity and Muse use a fresh session per review. Continuations stay in the original conversation.
+`@aos/agent-runtime` owns the work queue, asynchronous inbox, tool dispatch, cancellation and optional voice. Each agent drives its installed CLI directly. AOS opens one review at a time per agent and accepts up to four additional queued reviews. All four providers retain the conversation across successful reviews by default. Each session actor owns a separate provider connection, queue, inbox and optional voice binding. Continuations stay in the original conversation.
 
 | Package | Native transport | Urgent reply while generating |
 | --- | --- | --- |
@@ -12,6 +12,63 @@
 The [Antigravity input protocol](https://antigravity.google/docs/cli/headless/) accepts user messages and rejects interrupt controls. A process signal can exit the CLI, so the runtime keeps it running and waits for the generation boundary.
 
 The native streaming CLI does not accept the ACP-only telemetry flag. [Antigravity telemetry preferences](https://antigravity.google/docs/cli/settings/) follow the signed-in account. AOS leaves that setting unchanged.
+
+## Agent skills
+
+Codex, Claude, Antigravity and Muse share a [skill loader](skills.ts). Full and Chat sessions advertise the [actor](../../.agents/skills/aos-build-actor/SKILL.md) and [application](../../.agents/skills/aos-build-application/SKILL.md) guides by default. Try `$aos-build-actor Create an actor that counts completed jobs` or `$aos-build-application Build a shelf showing job progress`. A standalone dollar-prefixed name includes its guide once in the initial provider input for that request. The public prompt stays unchanged. Ordinary prompts let the model choose from the summaries. Provider conversations can retain earlier guide text.
+
+- `aos_list_skills({})` returns the session's names and descriptions.
+- `aos_read_skill({name:"aos-build-actor"})` returns instructions and available resource names.
+- `aos_read_skill({name:"aos-build-actor",resource:"assets/index.ts"})` reads one exact bundled text resource. No host paths, commands or native plugins are resolved.
+
+The actor guide includes a [validated counter](../../.agents/skills/aos-build-actor/assets/index.ts). The application guide has two independent starters. [Tally](../../.agents/skills/aos-build-application/assets/pane/index.ts) paints an IPP window with projected buttons. [Beacon](../../.agents/skills/aos-build-application/assets/index.ts) renders geometry directly and contributes a contextual Shell action and a viewpoint. Each example includes its own manifest.
+
+The launcher can set `options.skills` on a provider or on the session factory. In AOS Web use the `skills` field on a trusted [provider entry](../../apps/ipp/chat.json). Omit the field for both built-ins, pass `[]` to disable, or supply an explicit selection. The language-only profile excludes skills. The following selection enables the actor guide and one private guide for this deployment.
+
+```json
+{
+  "skills": [
+    "aos-build-actor",
+    {
+      "name": "team-style",
+      "description": "Use for team-facing release messages.",
+      "instructions": "Read the examples before drafting a release message.",
+      "resources": { "examples.md": "Show the change and how to verify it." }
+    }
+  ]
+}
+```
+
+Treat all skill text as model-visible. Keep credentials out. Custom definitions use unique lowercase kebab-case names of up to 64 bytes. Limits are 16 skills and 256 KiB serialized across definitions, with a 512-byte description, 16 KiB instructions and up to 32 text resources of 64 KiB each per custom skill. Unknown names, duplicate definitions and overrides of built-ins fail session setup. No skill provides a grant. Reading a resource follows the same tool logging path as other calls.
+
+To update the bundled guides edit the named folders under `.agents/skills`. The [bundler](../../scripts/agent-skills.mjs) selects only those two guides and their explicit starter files. Run `npm run build:skills` and rebuild the provider packages. `npm run check` verifies that the generated module is current. Pinned sessions keep their original code.
+
+## Session children
+
+In the [Chat app](../../apps/ipp/README.md), `chat.create` on a provider factory creates a child. The browser attaches to that child with `chat.subscribe` and a cursor. It uses `chat.send`, `chat.history` and `chat.delete` for explicit operations. The app starts the isolated provider on the first prompt. A browser reconnect under the same login can return to the same live child.
+
+For the native JS host, launch a trusted factory through `packages.spawn` on `/js/_packages`. This example binds Antigravity. Use `codex`, `claude`, `agy` or `muse` for `options.provider`.
+
+```json
+{
+  "name": "@aos/agent-runtime",
+  "version": "^1.1.0",
+  "export": "./factory",
+  "address": "/js/agy",
+  "options": {
+    "provider": "agy",
+    "processService": "/js/os/process"
+  }
+}
+```
+
+Send `session.open {}` to `/js/agy`. The `session.opened` reply contains the child address, for example `/js/agy/session-1`. Send `review` and subsequent prompts to that address. Use the same address for work queries and voice commands. Send `session.close {}` to the child to interrupt unfinished reviews and release its resources. The `session.closing` reply acknowledges shutdown. Sibling sessions remain independent.
+
+The factory uses the native host’s administrative child launch and grants the opener access to the child. Limit `session.open` to callers trusted to use the configured agent and its tools. The operator sets the provider, optional `providerVersion` range and child options on the factory. The opener cannot override them. The app uses its separate login-scoped factory and private host per conversation.
+
+The native launcher binds private provider storage to the actor's address and package. On restart, launch the same actor against the same state directory to resume its native ID. Codex uses `thread/resume`, Claude uses `--resume`, Antigravity uses `--conversation` and Muse uses `session/resume`. A failed or cancelled review closes the process. The next prompt still uses the saved ID. Running work remains interrupted and the host never resubmits it. Actor work checkpoints retain lifecycle status and omit conversation text. Standalone launchers can explicitly set `persistent: false` for one process per review without session reuse. The server Chat application always retains the native conversation and uses this flag only for process reuse.
+
+## Direct agent launch
 
 Spawn an agent through the native package registry. For example, send the following payload to `packages.spawn` on `/js/_packages` in a local JS host running in `serve` mode.
 
@@ -27,7 +84,15 @@ Spawn an agent through the native package registry. For example, send the follow
 }
 ```
 
-Send `review {"prompt":"Use the AOS read_file tool to read README.md and summarize the project."}` to the address. `review-accepted.request` identifies the work. The asynchronous completion carries its status and up to 8,000 characters of public text. Use `@aos/muse` and `/js/muse` for Muse. Both actors expose the shared AOS messaging tools. An optional filesystem binding also exposes the familiar file tools, read-only by default. The router enforces the actor's grants on each protected operation.
+Send `review {"prompt":"Use the AOS read_file tool to read README.md and summarize the project."}` to the address. `review-accepted.request` identifies the work. The asynchronous completion carries its status and up to 8,000 UTF-16 code units of public text. In the Chat profile a longer completion includes a request-bound `textStream` for the entire answer. Use `@aos/muse` and `/js/muse` for Muse. Both actors expose the shared AOS messaging tools. An optional filesystem binding also exposes the familiar file tools, read-only by default. The router enforces the actor's grants on each protected operation.
+
+## Web chat
+
+The server launches web conversations with `toolProfile: "chat"` and no project binding. [Chat instructions and tools](chat.ts) explain the native actor address, browser mount and separate OS and AOS permissions. Codex and Claude receive these as session instructions. Antigravity and Muse receive a separate context block alongside the prompt. The host can discover its own namespace and live peers. The chat profile allows local registry inspection and exact messages to described local targets. The provider adapter keeps its process and stream operations private.
+
+For a visible actor, `aos_describe` reports its message contract and checks each incoming action against the agent's current role bindings. The resulting `allowedActions` is a snapshot. The router checks the actual send, and the recipient can also enforce its own constraints. A package registry may describe publication even when only listing is granted. See the [web chat deployment](../../apps/ipp/README.md#agent-chat) for the default grants.
+
+When the launcher supplies `options.access` for the local `_auth`, the chat profile adds `aos_list_roles` (optional offset), `aos_request_role` (role, purpose and reason) and `aos_role_status` (request ID). The web deployment supplies independent `registry-publisher` and `registry-launcher` roles. Launch sends an exact package name and version to `packages.launch` in the server registry. The new browser actor requests its own grants in the tab that sent the turn. Wait for the [operator decision](../../apps/ipp/ACCESS.md), then verify the permission again on a follow-up turn. Approval does not resume a turn or change OS sandbox permissions.
 
 ## Worker replies and interruption
 
@@ -53,7 +118,9 @@ Add a `voice` object to the text actor’s spawn options to enable Codex realtim
 }
 ```
 
-Send `voice.start` with `{"device":"/js/os/audio/virtual"}` to the agent address for a virtual-device test. The native host must have `AOS_AUDIO_VIRTUAL=1` or be running in fixture mode. For a real device use an address from the [audio service](../../crates/aos-native/MEDIA.md). The actor opens audio only after an explicit start. Check `voice.status` for the listening phase. `voice.text` supplies text to the realtime session. `voice.interrupt` flushes playback and `voice.stop` releases media. Neither cancels text reviews. The realtime session can inspect work and dispatch a review only to the bound agent. The separate `@aos/voice` actor remains available for coordinating multiple agents.
+Send `voice.start` with `{"device":"/js/os/audio/virtual"}` to the agent address for a virtual-device test. The native host must have `AOS_AUDIO_VIRTUAL=1` or be running in fixture mode. For a real device use an address from the [audio service](../../crates/aos-native/MEDIA.md). The actor opens audio only after an explicit start. Subscribe to the agent’s `_state-changes` before starting. Check `voice.status` once and follow `voice.phase` in state updates until listening or failure. `voice.text` supplies text to the realtime session. `voice.interrupt` flushes playback and `voice.stop` releases media. Neither cancels text reviews. The realtime session can inspect work and dispatch a review only to the bound agent. The separate `@aos/voice` actor remains available for coordinating multiple agents.
+
+For a [browser endpoint](../../apps/ipp/README.md#browser-world), set `browser: true` in the voice binding. The authorized controller sends `voice.offer` with a single Opus audio SDP offer in `sdp` and uses the returned `sdp` as its WebRTC answer. Send `voice.connected` after the peer connects. Its reply reports `listening`. The app gateway follows the agent’s state and pushes `voice.ended` for the matching browser session on failure or closure. The browser owns capture, playback and peer cleanup. The controller must also send `voice.stop` to release provider resources. The app gateway does this on disconnect. The answer is confined to the offer reply and excluded from public voice state.
 
 ## Provider isolation
 
@@ -70,6 +137,8 @@ The existing local Codex and Claude adapters use the official Codex app-server a
 ## Verification
 
 Run `node --test scripts/js/agent.test.mjs scripts/js/agent-inbox.test.mjs` after building the host for offline fixture coverage. For signed-in Agy and Muse, `AOS_AGENT_LIVE=1 node --test scripts/js/agent.test.mjs` performs one live task per provider, using a fresh temporary filesystem and a random file value. It checks both the returned value and the correlated AOS file-tool event.
+
+Run `AOS_SESSION_LIVE=agy,muse,codex node --test --test-name-pattern='Session children' scripts/js/agent.test.mjs` to check two independent conversations per selected signed-in provider. The test stores a random value in each conversation and verifies recall across separate reviews and sibling closure. Add `claude` when signed in.
 
 Use `node scripts/js/agent-inbox-live.mjs codex claude agy muse` to exercise urgent delivery and idle wake-up against signed-in providers. Pass any subset to select providers. Each case dispatches a review to a controlled worker and checks the exact random reply, the provider stop reason and the original review ID.
 

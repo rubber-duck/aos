@@ -4,7 +4,12 @@ import type { ObjectValue } from "@aos";
 // Streaming JSON accepts only user prompts. Priority affects ordering at a
 // turn boundary and never signals or restarts the running CLI.
 export default nativeAgent("agy", async (session) => {
-  const channel = await session.connect("agy");
+  const resume = session.resumeId;
+  session.toolsReady = !resume;
+  const channel = await session.connect(
+    "agy",
+    resume ? ["--conversation", resume] : [],
+  );
   let conversation: string | undefined;
   session.receive = async (frame) => {
     if (frame.event !== "init" && frame.event !== "result") return;
@@ -13,7 +18,10 @@ export default nativeAgent("agy", async (session) => {
     if (id) {
       if (typeof id !== "string" || (conversation && id !== conversation))
         throw Error("Antigravity conversation changed");
-      conversation = session.id = id;
+      const identified = session.identify(id);
+      conversation = id;
+      session.toolsReady = true;
+      await identified;
     }
     if (!result) return;
     const interrupted = result.finished_reason === "interrupted";

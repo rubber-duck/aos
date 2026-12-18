@@ -59,7 +59,7 @@ pub struct StreamAccess {
     required_scopes: Option<Arc<[String]>>,
     pub subject: ActorRef,
     /// Finite downloads inherit the resolving reader's control-connection lifetime.
-    pub consumer_link: Option<smol::channel::Sender<Envelope>>,
+    pub consumer_link: Option<smol::channel::Sender<crate::runtime::Outbound>>,
     pub target: ActorRef,
     pub action: String,
     name: String,
@@ -158,6 +158,7 @@ impl Streams {
             if !admin && owner != subject {
                 return Err("PermissionDenied: pipe belongs to another caller".into());
             }
+            consumer_link = self.context.host.consumer_link(subject)?;
             (factory.clone(), action.clone())
         } else if let Ok(resource) = self.media.check(&self.context, name, subject) {
             (resource.producer.clone(), resource.action.clone())
@@ -801,15 +802,14 @@ fn run_mount(
                 if !filesystem.host.owner_present(owner) {
                     break;
                 }
-                match smol::future::race(async { Some(inbox.recv().await) }, async {
-                    smol::Timer::after(Duration::from_millis(100)).await;
+                match smol::future::race(async { inbox.recv().await.ok() }, async {
+                    filesystem.host.owner_gone(owner).await;
                     None
                 })
                 .await
                 {
-                    Some(Ok(message)) => message,
-                    Some(Err(_)) => break,
-                    None => continue,
+                    Some(message) => message,
+                    None => break,
                 }
             } else {
                 match inbox.recv().await {

@@ -1,0 +1,1086 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AOS architecture · Actor OS</title>
+    <meta
+      name="description"
+      content="An offline guide to AOS host boundaries, actor protocols, permissions, built-in services and recovery."
+    />
+    <style>
+      :root {
+        --paper:#f8f9f6; --ink:#14272a; --muted:#4e6365; --line:#d5deda; --accent:#006953;
+        --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+        --aqua:#77ead3; --gold:#ffd08c; --deep:#0b2028; --shade:#e8f1ec;
+      }
+      * {box-sizing:border-box}
+      html {scroll-padding-top:32px}
+      body {margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif}
+      a {color:var(--accent);text-decoration-thickness:1px;text-underline-offset:3px}
+      a:hover {text-decoration-thickness:2px}
+      button,input,select {font:inherit;color:inherit}
+      button,summary,select {cursor:pointer}
+      button {border:none;background:none;padding:0}
+      :focus-visible {outline:3px solid #309cfc;outline-offset:3px}
+      p,h1,h2,h3,h4 {margin:0}
+      h1,h2,h3 {text-wrap:balance;line-height:1.13}
+      h1 {font-size:clamp(38px,4.2vw,64px);letter-spacing:-.06em;font-weight:650}
+      h2 {font-size:clamp(27px,3vw,39px);letter-spacing:-.043em;font-weight:620}
+      h3 {font-size:21px;letter-spacing:-.02em}
+      code,pre,kbd {font-family:var(--mono)}
+      code {font-size:.91em;overflow-wrap:anywhere}
+      p code,td code,li code {color:var(--accent)}
+      p {text-wrap:pretty}
+      svg {vertical-align:middle;flex-shrink:0}
+      .ico {width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+      .skip {position:fixed;top:-80px;background:white;padding:10px;z-index:10}
+      .skip:focus {top:8px;left:8px}
+      .wrap {display:grid;grid-template-columns:244px minmax(0,1fr);max-width:1570px;margin:auto}
+      aside {position:sticky;top:0;align-self:start;height:100dvh;overflow:auto;display:flex;flex-direction:column;border-right:1px solid var(--line);padding:38px 21px 24px}
+      .logo {display:flex;align-items:center;gap:12px;color:var(--ink);text-decoration:none;font-size:23px;font-weight:750;letter-spacing:-.05em;padding:0 10px}
+      .logo svg {width:35px;height:39px}
+      .logo span {display:block;font:11px/1 var(--mono);letter-spacing:.13em;text-transform:uppercase;color:var(--muted)}
+      .label,.section-id,.cap {font:600 11px/1.4 var(--mono);letter-spacing:.11em;text-transform:uppercase}
+      .label {margin:50px 12px 12px;color:var(--muted)}
+      nav {display:grid;gap:5px}
+      nav a,.links a,.print {display:flex;align-items:center;gap:12px;padding:10px 12px;line-height:1.4;color:var(--muted);text-decoration:none;font-size:14px;border-radius:4px;font-weight:500}
+      nav a b {font:12px var(--mono);color:#68817e}
+      nav a:hover,.links a:hover,.print:hover {background:#edf1ed;color:var(--ink)}
+      nav a[aria-current] {background:#dfeee6;box-shadow:inset 3px 0 var(--accent);color:var(--accent);font-weight:650}
+      nav a[aria-current] b {color:inherit}
+      .links a {padding-block:7px;justify-content:space-between}
+      .links .ico,.print .ico {width:16px;height:16px}
+      .print {border-top:1px solid var(--line);border-radius:0;margin-top:auto;padding-top:16px}
+      .links {margin-bottom:38px}
+      main {min-width:0;width:100%;max-width:1210px;margin:auto;padding:45px clamp(28px,5vw,86px) 25px}
+      .bar {display:flex;align-items:center;justify-content:space-between;margin-bottom:25px;gap:10px}
+      .bar .cap,.section-id {color:var(--accent)}
+      .bar time {font:12px var(--mono);color:var(--muted)}
+      section+section {margin-top:70px;padding-top:36px;border-top:1px solid var(--line)}
+      .section-id {margin-bottom:14px}
+      .lede {font-size:clamp(17px,1.42vw,20px);line-height:1.5;color:var(--muted);max-width:72ch;margin:15px 0 25px}
+      .intro {color:var(--muted);max-width:77ch;margin:12px 0 24px}
+      .map {background:var(--deep);color:#ecf7f6;border-radius:9px;overflow:hidden;box-shadow:0 6px 15px #0521260c}
+      .tabrow {display:flex;gap:24px;padding:0 28px;background:#102b34;border-bottom:1px solid #29444d}
+      .tabrow button {font-size:14px;padding:16px 2px 13px;border-bottom:3px solid transparent;color:#bfd0d4}
+      .tabrow button:hover {color:white}
+      .tabrow button[aria-pressed=true] {border-color:var(--aqua);color:#f3fffa;font-weight:600}
+      .network {--span:clamp(82px,9vw,138px);display:grid;grid-template-columns:1fr var(--span) 1fr;padding:22px 4% 28px;background-image:linear-gradient(#7290970d 1px,transparent 1px),linear-gradient(90deg,#7290970d 1px,transparent 1px);background-size:22px 22px}
+      .lane {--tint:var(--aqua);min-width:0;grid-column:1;grid-row:1;display:grid;grid-template-rows:auto repeat(3,1fr)}
+      .lane.native {--tint:var(--gold);grid-column:3}
+      .lane h3 {display:flex;align-items:center;gap:10px;letter-spacing:-.01em;color:var(--tint);font-size:17px;font-weight:550;margin-bottom:15px}
+      .lane h3 small {font:11px var(--mono);letter-spacing:.02em;color:#adc2c8;margin-left:auto}
+      .station {position:relative;display:grid;grid-template-columns:32px minmax(0,1fr) 16px;align-items:center;gap:12px;margin:9px 0;border-radius:5px;border:1px solid color-mix(in srgb,var(--tint) 30%,#18313b);color:white;background:#122e37;text-align:left;padding:12px 14px;min-height:65px}
+      .station .num {font:12px var(--mono);color:var(--tint)}
+      .station .ico {width:25px;height:25px;color:var(--tint);stroke-width:1.45}
+      .station strong {display:block;font-size:15px;line-height:1.3;font-weight:600}
+      .station code {display:block;font-size:12px;line-height:1.4;color:#bfd6da;margin-top:3px}
+      .station:hover {background:#1b3942}
+      .station[aria-pressed=true] {border-color:var(--tint);box-shadow:inset 3px 0 var(--tint),0 0 24px #70d7cf0f;background:color-mix(in srgb,var(--tint) 12%,#0a242d)}
+      .station[aria-pressed=true] code {color:var(--tint)}
+      .station:not(:last-child)::after {content:"";position:absolute;top:calc(100% + 1px);left:27px;height:18px;border-left:1px solid var(--tint);opacity:.72}
+      .lane.up .station:not(:last-child)::before,.lane.down .station:not(:last-child)::before {position:absolute;content:"";left:24px;top:calc(100% + 6px);width:6px;height:6px;border-right:1px solid var(--tint);border-bottom:1px solid var(--tint);transform:rotate(45deg)}
+      .lane.up .station:not(:last-child)::before {top:calc(100% + 9px);transform:rotate(225deg)}
+      .bridge {grid-row:1;grid-column:2;align-self:end;margin-bottom:43px;position:relative;height:1px;background:#9bb8bf;color:#e3eff2;text-align:center}
+      .bridge::after {content:"";width:7px;height:7px;border-top:1px solid;border-right:1px solid;position:absolute;right:4px;top:-3.5px;transform:rotate(45deg)}
+      .reverse .bridge::after {left:4px;right:auto;transform:rotate(-135deg)}
+      .bridge span {position:absolute;width:100%;left:0;bottom:8px;font:11px var(--mono)}
+      .bridge small {position:absolute;top:8px;left:0;width:100%;color:#aac4c9;font:11px var(--mono)}
+      .detail {display:grid;grid-template-columns:1fr auto;gap:10px 18px;align-items:start;padding:19px 4% 21px;border-top:1px solid #38515a;background:#102b34}
+      .detail .cap {color:var(--aqua);margin-right:12px}
+      .detail p {color:#cedee1;font-size:15px;max-width:78ch;margin-top:6px}
+      .detail a {color:#9fe0d3;font-size:13px}
+      .pager {display:flex;gap:6px}
+      .pager button {padding:7px;line-height:1;border:1px solid #416069;border-radius:4px}
+      .pager button:hover {background:#29505a}
+      .pager button:disabled {opacity:.33;cursor:default}
+      .small {font-size:14px;color:var(--muted);margin:14px 0 0}
+      .grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:26px 34px;margin:27px 0}
+      .grid h3 {margin-bottom:9px}
+      .grid p {color:var(--muted)}
+      .note {padding:16px 19px;background:var(--shade);border-left:3px solid var(--accent);margin-top:24px}
+      .note strong {color:#075746}
+      .row {display:grid;grid-template-columns:minmax(140px,1fr) 3fr;gap:16px;border-top:1px solid var(--line);padding:18px 0}
+      .row h3 {font-size:17px;line-height:1.5}
+      .row p {color:#33494c}
+      .row:last-child {border-bottom:1px solid var(--line)}
+      .source {color:var(--muted);font-size:14px;margin-top:20px;display:flex;gap:10px 20px;flex-wrap:wrap}
+      .schema {display:grid;grid-template-columns:1fr 1fr;margin-top:24px;background:#edf1ee;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+      pre {font-size:13px;margin:0;padding:24px 20px;line-height:1.62;background:#102931;color:#c4d2d6;white-space:pre-wrap;overflow-wrap:anywhere}
+      pre em {color:var(--aqua);font-style:normal}
+      pre b {color:var(--gold);font-weight:400}
+      .schema div {padding:22px}
+      .schema h3 {font-size:18px;margin:0 0 8px}
+      .schema p {font-size:15px}
+      .schema p+p {margin-top:10px}
+      table {border-collapse:collapse;width:100%;text-align:left;line-height:1.5}
+      th {font-size:13px;font-weight:600;background:#e6eeea;color:#355451}
+      td,th {border-bottom:1px solid var(--line);padding:13px 15px;vertical-align:top}
+      td {font-size:15px}
+      td:first-child {font-weight:600}
+      td a {display:inline}
+      .tools {display:flex;align-items:center;gap:12px;margin:24px 0 18px}
+      .find {flex:1;display:flex;align-items:center;gap:10px;padding:0 12px;border:1px solid #b9cac3;border-radius:5px;background:white}
+      .find input {min-width:0;width:100%;border:0;background:none;outline:0;padding:11px 0}
+      .find:focus-within {outline:2px solid #00785d}
+      .tools select,.tools button {background:white;border:1px solid #b9cac3;border-radius:5px;font-size:14px;height:48px;padding:0 14px}
+      .tools button {min-width:113px}
+      .results {display:flex;justify-content:space-between;align-items:center;gap:20px;font-size:14px;color:var(--muted)}
+      .group h3 {font-size:19px;margin:32px 0 12px}
+      details {border-top:1px solid var(--line)}
+      details:last-child {border-bottom:1px solid var(--line)}
+      summary {display:grid;grid-template-columns:1.22fr 1fr minmax(76px,.48fr) 18px;list-style:none;padding:14px 8px;gap:12px;align-items:center}
+      summary::-webkit-details-marker {display:none}
+      summary code {font-size:14px;color:#0c5d54}
+      summary:hover {background:#eff3ef}
+      summary .name {font-size:15px;font-weight:520;line-height:1.4}
+      .summary-icon {color:var(--muted);font:20px/1 var(--mono);text-align:center}
+      summary .summary-icon::after {content:"+"}
+      [open] .summary-icon::after {content:"−"}
+      .tag {justify-self:start;font:11px/1.55 var(--mono);background:#e2eee8;color:#175d51;padding:2px 7px;border-radius:3px}
+      [data-kind="Server"] .tag {background:#f8ecda;color:#844c0a}
+      [data-kind="Optional"] .tag {color:#504579;background:#eeebf7}
+      details[open] {background:white}
+      .record {padding:0 12px 18px 8px}
+      .record p {max-width:86ch}
+      .record footer {display:flex;gap:10px 22px;align-items:baseline;flex-wrap:wrap;font-size:14px;margin-top:12px;color:#425657}
+      .record a {margin-left:auto}
+      .record footer code {font-size:13px}
+      .end {padding:25px 0;border-top:1px solid var(--line);margin-top:65px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px;font:12px var(--mono);color:var(--muted)}
+      .printonly,#sections {display:none}
+      @media(max-width:1100px){
+        .wrap {grid-template-columns:196px minmax(0,1fr)}
+        aside {padding:26px 10px}
+        main {padding:34px 3.5vw}
+        .station {gap:6px;padding:11px 10px}
+        .lane h3 small {font-size:10px}
+        .tabrow {gap:18px}
+      }
+      @media(max-width:905px){
+        .wrap {display:block}
+        aside {position:sticky;height:auto;background:var(--paper);border:0;border-bottom:1px solid var(--line);padding:0 16px;flex-direction:row;align-items:center;gap:12px;z-index:5}
+        .logo {padding:0;font-size:17px;gap:5px}
+        .logo svg {width:25px}
+        aside .label,.logo span,aside .links,aside .print,nav b {display:none}
+        nav {display:flex;overflow:auto;white-space:nowrap;scrollbar-width:none;padding:7px 0}
+        nav a {padding:9px;font-size:13px}
+        nav a[aria-current] {box-shadow:inset 0 -2px var(--accent)}
+        html {scroll-padding-top:72px}
+        main {padding:30px 4%}
+        .schema {grid-template-columns:1fr}
+      }
+      @media(max-width:680px){
+        aside {justify-content:space-between}
+        nav {display:none}
+        #sections {display:block;max-width:70%;color:var(--accent);border:0;background:#e6f0e9;border-radius:4px;padding:8px;font-size:14px;font-weight:600;min-height:40px;margin:6px 0}
+        main {padding:24px 16px}
+        .bar {margin-bottom:15px;flex-wrap:wrap}
+        .bar time {font-size:11px}
+        section+section {margin-top:44px;padding-top:26px}
+        .grid,.row {grid-template-columns:1fr;gap:14px}
+        .row {gap:6px}
+        .tabrow {display:grid;grid-template-columns:1fr 1fr;gap:0;padding:6px 8px}
+        .tabrow button {padding:10px 3px 8px;font-size:13px}
+        .network {display:flex;flex-direction:column;gap:0;padding:15px 16px}
+        .lane {grid-template-rows:auto;display:flex;flex-direction:column}
+        .reverse .native {order:-1}
+        .lane h3 {font-size:15px;margin-bottom:4px}
+        .lane.up {flex-direction:column-reverse}
+        .lane.up h3 {order:4}
+        .station {margin:6px 0;min-height:48px;grid-template-columns:23px 1fr 20px;padding:8px 11px;gap:9px}
+        .station .ico {width:20px;height:20px}
+        .station strong {font-size:14px}
+        .station code {margin:1px 0 0}
+        .lane .station::before,.lane .station::after {display:none}
+        .bridge,.reverse .bridge {order:0;height:22px;background:none;margin:6px 0 12px;position:static;align-self:center;display:flex;gap:10px}
+        .bridge span,.bridge small {position:static;font-size:12px;width:auto}
+        .bridge::after {display:none}
+        .reverse .lane:not(.native) {order:1}
+        .detail {padding:15px 16px;gap:8px}
+        .detail .cap {display:block;margin-bottom:4px}
+        .tools {display:grid;grid-template-columns:1fr auto;gap:8px}
+        .find {grid-column:1/-1}
+        .tools button {min-width:auto}
+        .tools select {min-width:0}
+        summary {grid-template-columns:1fr auto 16px;gap:6px 12px;padding:14px 5px}
+        summary code {font-size:13px}
+        summary .name {grid-row:2;grid-column:1/-1}
+        .record a {margin-left:0}
+        table,th,td,tr,tbody {display:block}
+        thead {display:none}
+        tr {padding:13px 0;border-top:1px solid var(--line)}
+        td {border:0;padding:4px 0}
+        td[data-title]::before {content:attr(data-title) "   ";font-size:11px;text-transform:uppercase;font-weight:600;letter-spacing:.06em;color:var(--muted)}
+      }
+      @media print {
+        @page {margin:16mm}
+        .wrap,main,details .record,.printonly {display:block}
+        body {background:white;font-size:10pt}
+        aside,.tools,.map,.end,.results,.summary-icon,.skip {display:none}
+        main {padding:0}
+        section+section {margin-top:26px;padding-top:18px}
+        h1 {font-size:32pt} h2 {font-size:22pt}
+        h1,h2,h3,.section-id {break-after:avoid}
+        details,tr,.row,.schema,.grid>div {break-inside:avoid}
+        summary,.record {padding:5px 0}
+        a {color:inherit}
+        pre,pre em,pre b {background:white;color:var(--ink)}
+        .schema {display:block}
+        .schema div,pre {padding:10px}
+      }
+    </style>
+  </head>
+  <body>
+    <svg style="position:absolute;width:0;height:0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <symbol id="i-right" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7" /></symbol>
+        <symbol id="i-left" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7" /></symbol>
+        <symbol id="i-external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13" /></symbol>
+        <symbol id="i-print" viewBox="0 0 24 24">
+          <path d="M6 8V3h12v5M6 17H3V8h18v9h-3M6 14h12v7H6zM17 11h1" />
+        </symbol>
+        <symbol id="i-screen" viewBox="0 0 24 24">
+          <rect x="2" y="4" width="20" height="14" rx="1" />
+          <path d="M8 21h8m-4-3v3M2 8h20m-16-2h1" />
+        </symbol>
+        <symbol id="i-server" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="18" height="7" rx="1" />
+          <rect x="3" y="14" width="18" height="7" rx="1" />
+          <path d="M6 6.5h2m-2 11h2M16 6.5h1m-1 11h1" />
+        </symbol>
+        <symbol id="i-shell" viewBox="0 0 24 24">
+          <rect x="2" y="4" width="20" height="16" rx="2" />
+          <path d="m6 9 3 3-3 3m6 0h5" />
+        </symbol>
+        <symbol id="i-msg" viewBox="0 0 24 24">
+          <path
+            d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 4v-4a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2Z M7 9h10M7 13h7"
+          />
+        </symbol>
+        <symbol id="i-bridge" viewBox="0 0 24 24"><path d="M3 8h17l-5-5m6 13H4l5 5" /></symbol>
+        <symbol id="i-agent" viewBox="0 0 24 24">
+          <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-5-7 2 1m6 0 2-1" />
+        </symbol>
+        <symbol id="i-key" viewBox="0 0 24 24">
+          <circle cx="7.5" cy="12" r="5.5" />
+          <path d="M13 12h9m-6 0v4m4-4v3" />
+        </symbol>
+        <symbol id="i-check" viewBox="0 0 24 24">
+          <path d="m12 2 9 4-1 8q-1 4-8 8-7-4-8-8L3 6zM8 12l3 3 5-6" />
+        </symbol>
+        <symbol id="i-layers" viewBox="0 0 24 24">
+          <path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5" />
+        </symbol>
+        <symbol id="i-box" viewBox="0 0 24 24">
+          <path d="M3 8h18v13H3zM3 8l3-5h12l3 5M12 3v5M9 12h6" />
+        </symbol>
+        <symbol id="i-search" viewBox="0 0 24 24">
+          <circle cx="10" cy="10" r="7" />
+          <path d="m15 15 6 6" />
+        </symbol>
+        <symbol id="i-db" viewBox="0 0 24 24">
+          <ellipse cx="12" cy="6" rx="8" ry="3" />
+          <path d="M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0" />
+        </symbol>
+      </defs>
+    </svg>
+    <a class="skip" href="#overview">Skip to architecture</a>
+    <div class="wrap">
+      <aside>
+        <a class="logo" href="#overview"
+          ><svg viewBox="0 0 36 40" aria-hidden="true">
+            <path
+              fill="#006953"
+              d="M18 1 35 10 18 19 1 10zM1 14l17 9 17-9v6l-17 9-17-9zM1 24l17 9 17-9v6l-17 9-17-9z"
+            />
+          </svg>
+          <div>AOS<span>Actor OS</span></div></a
+        >
+        <div class="label">Architecture</div>
+        <nav aria-label="On this page">
+          <a href="#overview" aria-current="location"><b>01</b>Host map</a>
+          <a href="#runtime"><b>02</b>Runtime</a>
+          <a href="#protocol"><b>03</b>Messaging</a>
+          <a href="#authority"><b>04</b>Access control</a>
+          <a href="#worlds"><b>05</b>World &amp; Shell</a>
+          <a href="#actors"><b>06</b>Actor directory</a>
+          <a href="#recovery"><b>07</b>Persistence</a>
+        </nav>
+        <select id="sections" aria-label="Go to section"></select>
+        <div class="label">Reference</div>
+        <div class="links">
+          <a href="actor-explorer.html"
+            >Actor explorer <svg class="ico" aria-hidden="true"><use href="#i-external" /></svg
+          ></a>
+          <a href="knowledge-graph.html"
+            >Knowledge graph <svg class="ico" aria-hidden="true"><use href="#i-external" /></svg
+          ></a>
+          <a href="architecture.md"
+            >Design brief <svg class="ico" aria-hidden="true"><use href="#i-external" /></svg
+          ></a>
+        </div>
+        <button type="button" class="print" id="print">
+          <svg class="ico" aria-hidden="true"><use href="#i-print" /></svg>Print / Save PDF
+        </button>
+      </aside>
+      <main>
+        <section id="overview">
+          <div class="bar">
+            <span class="cap">01 &nbsp; / &nbsp; AOS Web &nbsp; · &nbsp; Host map</span
+            ><time datetime="2026-12-18">18 Dec 2026</time>
+          </div>
+          <h1>AOS architecture</h1>
+          <p class="lede">
+            AOS runs agents, applications and system services as actors. In AOS Web, the browser owns the
+            interface. A native server runs the agents, checks access to its resources and keeps state between
+            visits.
+          </p>
+          <div class="map" aria-label="Example paths through the AOS Web deployment">
+            <div class="tabrow" role="group" aria-label="Trace a scenario" id="traces"></div>
+            <div class="network" id="network"></div>
+            <div class="detail">
+              <div id="explain" aria-live="polite" aria-atomic="true"></div>
+              <div class="pager">
+                <button id="prev" aria-label="Previous step">
+                  <svg class="ico" aria-hidden="true"><use href="#i-left" /></svg></button
+                ><button id="next" aria-label="Next step">
+                  <svg class="ico" aria-hidden="true"><use href="#i-right" /></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+          <p class="small">
+            Choose a scenario and select a step to see who acts and what crosses the host boundary. The map
+            follows responsibilities in order. Some steps share an actor.
+          </p>
+          <div class="printonly" id="flows"></div>
+          <noscript
+            >This guide uses embedded JavaScript for the interactive map and searchable directory. Enable it
+            locally or open the <a href="architecture.md">design brief</a>.</noscript
+          >
+        </section>
+        <section id="runtime">
+          <div class="section-id">02 &nbsp; / &nbsp; Runtime</div>
+          <h2>What runs where</h2>
+          <p class="intro">
+            An actor is a running participant with an identity, an address, a message contract and an inbox. A
+            host registers actors, routes messages and controls access. A package is the code the host can use
+            to create an actor.
+          </p>
+          <div class="row">
+            <h3>Portable core</h3>
+            <p>
+              <a href="../crates/aos-core/README.md">aos-core</a> defines envelopes, address matching, peer
+              aliases, actor descriptions, observation and authorization primitives. The Rust core leaves
+              sockets, scheduling and storage to its host.
+            </p>
+          </div>
+          <div class="row">
+            <h3>Native host</h3>
+            <p>
+              <a href="../crates/aos-native/README.md">aos-native</a> uses Rust and smol for delivery,
+              networking and OS services. It runs JavaScript actors in embedded V8 isolates. An agent uses the
+              process service to start a provider CLI under a configured profile. Native IPP windows can run
+              without the browser.
+            </p>
+          </div>
+          <div class="row">
+            <h3>Browser host</h3>
+            <p>
+              The server supplies a login page and the client build. The
+              <a href="../apps/ipp/web/aos-worker.mjs">AOS worker</a> starts a Rust/WASM host, connects to the
+              server and checks approved build IDs before mounting the world. The
+              <a href="../runtime/browser/host.mjs">browser adapter</a> runs JavaScript actors in workers. IPP
+              presents the scene on the canvas.
+            </p>
+          </div>
+          <div class="row">
+            <h3>Actor packages</h3>
+            <p>
+              <a href="../packages/aos/index.ts">@aos</a> exposes the actor context, messaging, managed state
+              and work tracking. <a href="architecture/packages.md">_packages</a> resolves dependency
+              versions, checks TypeScript and creates builds for a target platform. A running actor keeps its
+              pinned code until a lifecycle change installs a replacement.
+            </p>
+          </div>
+          <div class="grid">
+            <div>
+              <h3>Which host is local?</h3>
+              <p>
+                Each side calls itself <code>/local</code>. The browser calls the server <code>/server</code>.
+                The server mounts browser peers as <code>/browser</code>, <code>/browser-2</code> and so on.
+                The browser also owns local roots <code>/world</code> and <code>/apps</code>.
+              </p>
+            </div>
+            <div>
+              <h3>Where do I find an actor?</h3>
+              <p>
+                Query <code>/local/_registry</code> for local actors. From a browser, ask
+                <code>/server/_registry</code> for the server’s actors. A description comes from a host
+                record, so a busy actor can still be described. The package catalog lives under
+                <code>_packages</code>.
+              </p>
+            </div>
+          </div>
+          <table aria-label="The same server actors from either side">
+            <thead>
+              <tr>
+                <th>Actor</th>
+                <th>Browser address</th>
+                <th>Server address</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Session gateway</td>
+                <td><code>/server/session</code></td>
+                <td><code>/local/session</code></td>
+              </tr>
+              <tr>
+                <td>Codex factory</td>
+                <td><code>/server/codex</code></td>
+                <td><code>/local/codex</code></td>
+              </tr>
+              <tr>
+                <td>One conversation</td>
+                <td><code>/server/codex/0123456789abcdef</code></td>
+                <td><code>/local/codex/0123456789abcdef</code></td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="small">
+            The example ID is illustrative. A replacement actor can reuse an address and still have a new
+            identity. A path alone says nothing about supervision, cancellation or lifetime.
+          </p>
+        </section>
+        <section id="protocol">
+          <div class="section-id">03 &nbsp; / &nbsp; Messaging</div>
+          <h2>From an address to a reply</h2>
+          <p class="intro">
+            An actor declares incoming and outgoing message types with JSON Schemas. The host resolves the
+            destination, checks authority for each recipient and delivers an envelope. The receiver decides
+            what the request means.
+          </p>
+          <div class="schema">
+            <pre aria-label="Illustrative request envelope">
+{
+  "id": <em>"m42"</em>,
+  "from": {
+    "id": <em>"browser-example:1"</em>,
+    "address": <em>"/local/controller"</em>
+  },
+  "to": <em>"/server/_registry"</em>,
+  "correlation": <em>"op7"</em>,
+  "causation": <b>null</b>,
+  "reply_to": <b>null</b>,
+  "message": {
+    "type": <em>"registry.list"</em>,
+    "payload": {}
+  }
+}</pre>
+            <div>
+              <h3>Read the envelope</h3>
+              <p>
+                In this example the browser controller asks for the server’s actor list. The host stamps the
+                sender from the registered context. An actor cannot select its own identity in the payload.
+              </p>
+              <p>
+                <code>id</code> identifies one message. <code>correlation</code> groups an operation.
+                <code>causation</code> names a preceding input, if known. A response sets
+                <code>reply_to</code> to the request ID.
+              </p>
+              <p>
+                The registry returns <code>registry.actors</code>. The caller can then request
+                <code>registry.describe</code> for a particular address.
+              </p>
+            </div>
+          </div>
+          <div class="grid">
+            <div>
+              <h3>Send or call</h3>
+              <p>
+                A native send can target one address or use <code>*</code> for one segment and
+                <code>**</code> for zero or more within a named host. Some recipients may accept a send while
+                others fail. A call expects one exact target and a correlated reply.
+              </p>
+            </div>
+            <div>
+              <h3>Accepted or complete</h3>
+              <p>
+                A chat’s <code>chat.send</code> acknowledgement supplies a request ID. The conversation pushes
+                updates to subscribers from their last cursor. A timeout or disconnect can leave the outcome unknown. Retrying a command that changed
+                external state could repeat its effect.
+              </p>
+            </div>
+            <div>
+              <h3>JSON and bytes</h3>
+              <p>
+                Messages carry control data. A file, process pipe or live track can travel separately using a
+                named reference such as <code>{"name":"/server/_streams/1"}</code>. A name identifies the
+                stream. The host checks transfer permission separately.
+              </p>
+            </div>
+            <div>
+              <h3>State and activity</h3>
+              <p>
+                Read <code>get-state</code> for a compact view and <code>health</code> for readiness.
+                Subscribe to <code>_state-changes</code> for deltas or <code>_events</code> for activity.
+                Resynchronize from a snapshot after a revision gap. A model’s progress report and a host’s
+                delivery record answer different questions.
+              </p>
+            </div>
+          </div>
+          <div class="source">
+            <a href="../crates/aos-core/README.md">Envelope and addressing</a
+            ><a href="architecture/routing-discovery.md">Routing and discovery</a
+            ><a href="architecture/agent-work.md">Work observation</a
+            ><a href="architecture/media-voice.md">Media and voice</a>
+          </div>
+        </section>
+        <section id="authority">
+          <div class="section-id">04 &nbsp; / &nbsp; Access control</div>
+          <h2>Who can do what?</h2>
+          <p class="intro">
+            A signed-in operator, the Chat application and the agent answering a prompt are three different
+            principals. The operator can review a role without giving either actor administrative authority.
+          </p>
+          <div class="row">
+            <h3>Declare actions</h3>
+            <p>
+              Actors and the host declare operations against resources. A schema describes valid input. The
+              destination host checks who may invoke the operation on the specific resource.
+            </p>
+          </div>
+          <div class="row">
+            <h3>Assign roles</h3>
+            <p>
+              <code>_auth</code> owns roles and scoped assignments. An actor can ask for a role and explain
+              its intended use. The operator reviews the authenticated requester, target, actions and effects.
+              An actor’s explanation is a claim. The role definition specifies what approval actually grants.
+            </p>
+          </div>
+          <div class="row">
+            <h3>Check delivery</h3>
+            <p>
+              Routers resolve scoped authority for the sender. A token records the applicable claims. The host
+              checks it again at acceptance and tracks the delivery. Local runtime references can share a
+              verified record. Token-capable peers verify signed credentials across the connection.
+            </p>
+          </div>
+          <div class="row">
+            <h3>Cross hosts</h3>
+            <p>
+              The trusted <code>/local/access</code> browser actor talks to browser <code>_auth</code>. Its
+              bridge reaches the server’s <code>_auth</code> using the login’s delegated authority. The
+              receiving host evaluates remote requests under its own policy. A grant on the browser alone
+              cannot authorize a server operation.
+            </p>
+          </div>
+          <div class="row">
+            <h3>Enforce limits</h3>
+            <p>
+              The router checks message authority. A native service separately controls files, programs and
+              access to the operating system. A process with a read-only filesystem may still publish an AOS
+              package through an authorized registry message.
+            </p>
+          </div>
+          <div class="note">
+            <strong>Example.</strong> Approving <code>packages.publish</code> lets the agent publish within
+            its assigned scope. Launching a build needs its own permission. The newly launched actor must
+            request access to a world or Shell surface itself.
+          </div>
+          <p class="small">
+            Revocation can prevent later calls. Accepted work may continue, and completed external effects
+            remain. JavaScript currently observes cancellation through <code>ctx.cancellation</code>. The
+            standard signal design is a proposal. The bundled web server is intended for a trusted loopback
+            deployment.
+          </p>
+          <div class="source">
+            <a href="architecture/authorization.md">Authority and tokens</a
+            ><a href="../apps/ipp/ACCESS.md">Operator guide</a
+            ><a href="architecture/cancellation.md">Cancellation boundary</a
+            ><a href="architecture/os-services.md">OS isolation</a>
+          </div>
+        </section>
+        <section id="worlds">
+          <div class="section-id">05 &nbsp; / &nbsp; World &amp; Shell</div>
+          <h2>How an application gets a surface</h2>
+          <p class="intro">
+            IPP is an optional presentation system. A headless actor can work without it. A visual application
+            can ask for a place in the shared world and render into its own subworld.
+          </p>
+          <div class="row">
+            <h3>1 &nbsp; Allocate</h3>
+            <p>
+              An authorized actor asks <code>/world</code> for a shelf. The World Manager controls the camera,
+              placement, common grid and chrome. Footprints snap to whole cells, elevations to quarter cells.
+              The browser’s instance factory creates a control actor such as <code>/world/1</code>.
+            </p>
+          </div>
+          <div class="row">
+            <h3>2 &nbsp; Attach</h3>
+            <p>
+              The application uses AOS messages for configuration and release. It draws directly through its
+              private IPP connection. The instance actor keeps ownership and placement separate from
+              rendering. Moving the shelf keeps the attached contents.
+            </p>
+          </div>
+          <div class="row">
+            <h3>3 &nbsp; Activate</h3>
+            <p>
+              <code>/world/shell</code> chooses the active instance and combines contextual contributions with
+              permitted persistent ones. Status and notifications can remain visible with no active app. A
+              viewpoint is a suggestion. Choosing it moves the camera and leaves it free afterwards.
+            </p>
+          </div>
+          <div class="row">
+            <h3>4 &nbsp; Interact</h3>
+            <p>
+              The Shell binds a text editor to an owner, instance and key. The app verifies the destination
+              before sending. Chat owns its window stack, comparison view and unread markers. A background
+              agent may be running while a different application has focus.
+            </p>
+          </div>
+          <div class="note">
+            <strong>Closing a view</strong> removes it from the working stack. The conversation remains
+            reachable from Chats. Deleting the conversation ends its AOS session. Releasing a shelf retires
+            the allocation and its control grant.
+          </div>
+          <div class="source">
+            <a href="architecture/ipp-worlds.md">World lifecycle</a
+            ><a href="../apps/ipp/README.md">Run AOS Web</a
+            ><a href="../packages/ipp/index.ts">IPP actor API</a>
+          </div>
+        </section>
+        <section id="actors">
+          <div class="section-id">06 &nbsp; / &nbsp; Actor directory</div>
+          <h2>Built-in actors and services</h2>
+          <p class="intro">
+            These are the roles in the AOS Web deployment and selected native extensions. Addresses are shown
+            on the host that owns them. Braces mark variable segments. Expand an entry for its
+            responsibilities, availability, example messages and implementation.
+          </p>
+          <div class="tools">
+            <label class="find"
+              ><svg class="ico" aria-hidden="true"><use href="#i-search" /></svg
+              ><input
+                id="query"
+                aria-label="Search actors, addresses or messages"
+                type="search"
+                placeholder="Search actors, addresses or messages"
+            /></label>
+            <select id="kind" aria-label="Filter by host">
+              <option value="">All hosts</option>
+              <option>Browser</option>
+              <option>Server</option>
+              <option>Both</option>
+              <option>Optional</option>
+            </select>
+            <button id="expand">Expand all</button>
+          </div>
+          <div class="results">
+            <span id="matches" role="status"></span><button id="clear" hidden>Clear filters</button>
+          </div>
+          <div id="directory"></div>
+          <p class="small">
+            This directory describes the implementation. For a live inventory, call
+            <code>registry.list</code> on the relevant host. The
+            <a href="actor-explorer.html">actor explorer</a> has a separate snapshot of message schemas and
+            examples.
+          </p>
+        </section>
+        <section id="recovery">
+          <div class="section-id">07 &nbsp; / &nbsp; Persistence</div>
+          <h2>What survives a restart</h2>
+          <p class="intro">
+            After signing in to the same operator profile and state directory, the browser reconstructs its
+            interface from saved state. Actors get fresh identities. A saved address or checkpoint alone
+            cannot restore authority.
+          </p>
+          <table aria-label="Saved and live state by owner">
+            <thead>
+              <tr>
+                <th>Owner</th>
+                <th>Saved state</th>
+                <th>Recreated or lost</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Shell</td>
+                <td>
+                  Application names or pinned builds, shelves, active instance by owner and index, camera and
+                  display settings.
+                </td>
+                <td>New workers, IPP connections and surfaces. A saved empty layout stays empty.</td>
+              </tr>
+              <tr>
+                <td>Chat view</td>
+                <td>
+                  Open stack, order, selected conversation, comparison, scroll positions and unread flags.
+                </td>
+                <td>
+                  Saved IDs are matched to the authorized list. Unsent drafts and hover state stay local.
+                </td>
+              </tr>
+              <tr>
+                <td>Agent sessions</td>
+                <td>
+                  AOS retains the native session ID, provider, model, effort and turn status.
+                  The provider keeps its own history in a private directory.
+                </td>
+                <td>
+                  The provider resumes the same ID. An unconfirmed turn is interrupted without automatic
+                  resend. Missing or changed journals block continuation.
+                </td>
+              </tr>
+              <tr>
+                <td>Authorization</td>
+                <td>
+                  Operator role definitions and approved assignments for eligible, verified identities.
+                  Browser grants bind to the pinned build.
+                </td>
+                <td>
+                  The operator signs in again. Fresh registrations and policy checks replace old tokens, live
+                  bindings and pending prompts.
+                </td>
+              </tr>
+              <tr>
+                <td>Data services</td>
+                <td>
+                  The default native build opens a Turso database and a Grafeo graph in the state directory.
+                  Server packages have a separate catalog.
+                </td>
+                <td>
+                  Callers need current grants. Watch subscriptions, live tracks and process pipes must be set
+                  up again.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="grid">
+            <div>
+              <h3>Resuming a conversation</h3>
+              <p>
+                Chat reads visible messages from the native journal. Codex, Claude, Antigravity and Muse
+                resume by ID. Only an explicit copy imports quoted context. A separate
+                <a href="../crates/aos-native/src/app_chat/dreams.rs">dreaming queue</a> holds accepted user messages
+                and complete final replies. Graph extraction is a future step.
+              </p>
+            </div>
+            <div>
+              <h3>Recovery boundary</h3>
+              <p>
+                The managed actor API restores serialized application state and marks unfinished work
+                interrupted. The same mechanism cannot rewind a side effect or recover an absent live stream.
+                Check the target before retrying an operation with an uncertain result.
+              </p>
+            </div>
+          </div>
+          <div class="note">
+            <strong>State location.</strong> The web server defaults to
+            <code>$XDG_STATE_HOME/aos/server</code> or <code>~/.local/state/aos/server</code>. Use
+            <code>--state</code> or <code>AOS_STATE_DIR</code> to select another private directory. The native
+            window launcher defaults to <code>aos/native</code> under the same base. Stop the owner before
+            backing up the whole directory.
+          </div>
+          <p class="small">
+            A generated development code rotates while keeping the local operator profile. A configured code
+            selects a credential-specific profile. A separate simultaneous login gets its own Chat workspace.
+            Its selector cookie lets that browser return to the same workspace.
+          </p>
+          <div class="source">
+            <a href="../apps/ipp/README.md#persistent-state">Storage and startup</a
+            ><a href="../crates/aos-native/src/app_state.rs">Server stores</a
+            ><a href="../crates/aos-native/src/app_chat/checkpoint.rs">Chat recovery</a
+            ><a href="architecture/ipp-worlds.md">World recovery</a>
+          </div>
+        </section>
+        <footer class="end">
+          <a href="#overview">↑ Back to host map</a><a href="architecture.md">Architecture decisions</a
+          ><a href="actor-explorer.html">Actor explorer</a><a href="../README.md">Repository guide</a>
+        </footer>
+      </main>
+    </div>
+    <script>
+      "use strict";
+      const $ = id => document.getElementById(id);
+      const rust = "../crates/aos-native/src/";
+      const web = "../apps/ipp/web/";
+      const app = "../apps/ipp/";
+      const pkg = "../packages/";
+      const browser = "../runtime/browser/host.mjs";
+      const scenarios = [
+        {
+          label:"Chat turn", steps:[
+            ["shell","Shell composer","/world/shell","Bind input to an application","The Shell checks the owner, active instance and editor key before sending app.input. No provider name is needed here.",web+"shell.mjs"],
+            ["msg","Chat application","/apps/chat","Choose the conversation","Chat validates the selected thread and sends chat.send to that child through the application service. The provider factory is used when creating the conversation.",app+"chat/session.ts"],
+            ["bridge","Application service","/local/services","Check the requested route","The adapter verifies the calling actor and build against the server manifest. The controller can then call an allowed action at an address such as /server/codex/{id}.",web+"services.mjs"],
+            ["agent","Conversation actor","/local/codex/{id}","Accept one turn","The native chat handler and provider actor share an identity. A receipt supplies a request ID. The conversation records the prompt and pending status before returning the receipt.",rust+"app_chat/directory.rs"],
+            ["layers","Agent runtime","@aos/agent-runtime","Coordinate the provider","The shared runtime tracks work, supplies enabled tools and handles provider events. It opens a channel on demand and can reuse it while the session is live.",pkg+"agent-runtime/index.ts"],
+            ["shell","Process service","/local/os/process","Run the provider CLI","A named profile governs process startup. A child exposes pipes as named streams. The conversation pushes public reply chunks and tool summaries to its subscribers.",rust+"process_actor.rs"]
+          ]
+        },
+        {
+          label:"Role approval", steps:[
+            ["check","Status tray","/apps/status","Review pending requests","A server agent has asked its own authorization service for a role. The trusted Access UI updates the tray count. The operator opens it to review the request.",web+"status.mjs"],
+            ["screen","Access control","/local/access","Inspect the implications","The isolated operator interface separates the actor’s explanation from the actions, scope and effects supplied by the role definition. The operator chooses approve or deny.",web+"access-center.mjs"],
+            ["key","Browser authority","/local/_auth","Use the operator bridge","Access addresses the local authorization service. For a server decision the bridge uses the authority delegated to this tab’s trusted actor during sign-in.",browser],
+            ["check","Server authority","/local/_auth","Apply current policy","The server checks the operator and policy revision. Approval creates a scoped assignment. A denial leaves the requested actions unavailable.",rust+"authorization/access.rs"],
+            ["agent","Requesting agent","/local/codex/{id}","Read the decision","The agent can ask for its own request status. Approval of a publication role permits a later publication request. It does not publish the package.",pkg+"agent-runtime/README.md"],
+            ["box","Package registry","/local/_packages","Check the operation","When the agent invokes packages.publish, the destination checks the applicable grant. A role for publication does not automatically grant launch or OS access.",rust+"js_host.rs"]
+          ]
+        },
+        {
+          label:"Package launch", reverse:true, steps:[
+            ["agent","Agent session","/local/codex/{id}","Request an exact release","An authorized agent requests packages.launch for a specific package version and entry. The live turn identifies which browser should receive the result.",rust+"app_chat.rs"],
+            ["box","Package registry","/local/_packages","Resolve the browser build","The server registry resolves the package and dependencies for the browser. Publication, launch and native spawning have separate permission checks.",rust+"js_host.rs"],
+            ["bridge","Launch routing","packages.install","Deliver to the right tab","The server associates the request with its originating controller and calls that peer’s package registry. The selected browser fetches the pinned artifact separately.",rust+"app_launch.rs"],
+            ["box","Browser registry","/local/_packages","Verify and install","The browser accepts installation from the configured server registry. The new actor starts with the ability to ask for roles and has no implicit shelf.",web+"registry.mjs"],
+            ["key","New application","/apps/{name}","Request its own access","The new identity can request world allocation or Shell permissions through /local/access. A headless actor can work without a surface.",web+"access.mjs"],
+            ["layers","World Manager","/world","Attach a subworld","After authorization the app requests a shelf, receives a control actor and opens its own IPP connection. The app supplies content while the manager owns placement.",app+"world/world-manager.ts"]
+          ]
+        },
+        {
+          label:"Session restore", steps:[
+            ["key","Sign-in","POST /login","Start a new login","The server verifies the operator credential and sets an HttpOnly cookie. A previous actor address or session ID alone confers no authority.",web+"login.mjs"],
+            ["screen","Browser controller","/local/controller","Connect and verify builds","The browser mounts the server as /server and checks the world and bundled application build IDs against the server session.",web+"aos-worker.mjs"],
+            ["layers","Shell session","shell.load","Rebuild the workspace","The Shell requests the saved layout. It reopens apps by name or pinned build and restores shelf positions and camera intent. Chat then loads its own view and conversation list.",web+"shell-session.mjs"],
+            ["server","Session gateway","/local/session","Resolve the operator","The server scopes shell.load, app.restore and chat.list to the authenticated controller. Chat stores its view independently from the Shell layout.",rust+"app_server.rs"],
+            ["db","Private checkpoints","Chat store","Find saved conversations","The server loads session IDs for this workspace, matches the provider package and reads native history. Pending work becomes interrupted.",rust+"app_chat/checkpoint.rs"],
+            ["agent","Agent actor","/local/{provider}/{id}","Recreate and reauthorize","A fresh actor takes the saved address. Chat reconciles its stack with the authorized list, reads the selected history and waits for a new prompt before continuing.",app+"chat/model.ts"]
+          ]
+        }
+      ];
+      function el(tag, className, text) {
+        const node=document.createElement(tag);
+        if(className) node.className=className;
+        if(text!==undefined) node.textContent=text;
+        return node;
+      }
+      function icon(name) {
+        const ns="http://www.w3.org/2000/svg";
+        const svg=document.createElementNS(ns,"svg");
+        const use=document.createElementNS(ns,"use");
+        use.setAttribute("href","#i-"+name);
+        svg.setAttribute("aria-hidden","true");
+        svg.setAttribute("class","ico");
+        svg.append(use);
+        return svg;
+      }
+      function link(path,text) {
+        const a=el("a","",text);
+        a.href=path;
+        return a;
+      }
+      let route,which;
+      const stations=[];
+      function selectStep(index) {
+        which=index;
+        stations.forEach((b,i)=>b.setAttribute("aria-pressed",String(i===index)));
+        const [,,,title,body,path]=route.steps[index];
+        const heading=el("div");
+        heading.append(el("span","cap","Step "+(index+1)+" / 6"),el("strong","",title));
+        $("explain").replaceChildren(heading,el("p","",body),link(path,"Source · "+path.split("/").pop()+" ↗"));
+        $("prev").disabled=index===0;
+        $("next").disabled=index===5;
+      }
+      function trace(index) {
+        route=scenarios[index];
+        Array.from($("traces").children).forEach((b,i)=>b.setAttribute("aria-pressed",String(i===index)));
+        const net=$("network");
+        net.replaceChildren();
+        net.classList.toggle("reverse",!!route.reverse);
+        for(const first of [true,false]){
+          const native=first===!!route.reverse;
+          const lane=el("div","lane "+(first?"down":"up")+(native?" native":""));
+          const h=el("h3");
+          h.append(icon(native?"server":"screen"),native?"Server AOS":"Browser AOS",el("small","",native?"Rust · V8":"WASM · Workers"));
+          lane.append(h);
+          for(const n of first?[0,1,2]:[5,4,3]){
+            const [glyph,title,path]=route.steps[n];
+            const b=el("button","station");
+            const label=el("span");
+            label.append(el("strong","",title),el("code","",path));
+            b.append(icon(glyph),label,el("span","num","0"+(n+1)));
+            b.setAttribute("aria-label","Step "+(n+1)+", "+title+", "+path);
+            b.addEventListener("click",()=>{
+              selectStep(n);
+              const detail=$("explain").parentNode;
+              if(innerWidth<=680 && detail.getBoundingClientRect().bottom>innerHeight)
+                detail.scrollIntoView({block:"nearest"});
+            });
+            stations[n]=b;
+            lane.append(b);
+          }
+          net.append(lane);
+          if(first){
+            const cross=el("div","bridge");
+            cross.append(el("span","","WebSocket"),el("small","",route.reverse?"/browser":"/server"));
+            net.append(cross);
+          }
+        }
+        selectStep(0);
+      }
+      scenarios.forEach((flow,i)=>{
+        const button=el("button","",flow.label);
+        button.addEventListener("click",()=>trace(i));
+        $("traces").append(button);
+        const list=el("ol");
+        for(const [,,path,title,body] of flow.steps){
+          const row=el("li");
+          row.append(el("strong","",title+" "),el("code","",path)," — "+body);
+          list.append(row);
+        }
+        $("flows").append(el("h3","",flow.label),list);
+      });
+      $("prev").onclick=()=>selectStep(which-1);
+      $("next").onclick=()=>selectStep(which+1);
+      trace(0);
+
+      // The catalog describes supported roles. Actual registration depends on the launcher.
+      const groups=[
+        ["Host services",[
+          ["Both","/local/_registry","Actor discovery","Lists live registrations on this host and serves descriptions from host records. A remote query uses the mounted alias. Access to an actor still requires a separate permission.","registry.list · registry.describe",rust+"registry.rs"],
+          ["Both","/local/_auth","Authorization","Manages roles, scopes and bindings. The browser’s trusted operator bridge can reach a connected authority. The server verifies decisions and stores eligible policy in a private database.","auth.roles.assign · auth.roles.revoke · auth.access.read", "architecture/authorization.md"],
+          ["Both","/local/_packages","Package registry","The native registry resolves immutable releases and builds. With Chat enabled it can deliver a pinned build to the requesting browser. The browser registry accepts installation from the configured server identity.","packages.list · packages.build · packages.publish · packages.launch · packages.install","architecture/packages.md"],
+          ["Both","/local/controller","Host controller","A trusted endpoint for host operations. The browser controller establishes the authenticated link and mediates calls for approved builds. The native application runtime also uses a local driver during startup.","Host-owned endpoint",browser],
+          ["Server","/local/session","Web session gateway","Exposes approved build IDs, available features, Shell layout and restoration. Chat and voice actions are installed only when those bundles are present. Conversation traffic goes to individual actors.","get-state · shell.load · shell.save · shell.restore · chat.list · app.restore · app.checkpoint",rust+"app_server.rs"],
+          ["Both","{actor}/_state-changes","State outbox","A separately addressable feed for changes to an observable actor’s inspection view. Subscribe and read a snapshot to establish a baseline. Recover a revision gap by querying again.","subscribe · unsubscribe · state-changed",rust+"outbox.rs"],
+          ["Both","{actor}/_events","Activity outbox","Delivers activity events separately from state changes. A subscriber can follow progress without owning the task. The feed provides no guarantee of replay after a disconnect.","subscribe · unsubscribe · activity",rust+"outbox.rs"]
+        ]],
+        ["Browser applications and presentation",[
+          ["Browser","/local/services","Application service","Validates each requesting app’s address, pinned build, server route and operation. It routes server events to the subscribed app instance and schedules refreshes when actors report a change.","app.call · app.event · app.invalidate",web+"services.mjs"],
+          ["Browser","/local/access","Access control","The public actor interface accepts an actor’s own requests and returns status. The operator’s isolated review channel is the only one with administrative operations.","access.roles · access.request · access.status",web+"access.mjs"],
+          ["Browser","/world","World Manager","Owns the camera, empty grid, spatial allocations and shared chrome. Assigns free cells, attaches child worlds and provides the scene snapshot.","world.allocate · screen.snapshot · shelf.configure",app+"world/index.ts"],
+          ["Browser","/local/instances","Instance factory","Only the World Manager may ask this factory to register an allocation’s control endpoint and grant the necessary roles.","instance.create",web+"instances.mjs"],
+          ["Browser","/world/{number}","Shelf control","Created for one live allocation. The owner can configure or release it. Repositioning affects placement without moving rendering through the actor inbox.","world.configure · world.release · screen.reposition",web+"instances.mjs"],
+          ["Browser","/world/shell","Shell","Composes screen-space contributions and dialogs, controls activation, and validates editor bindings. Persistent contributions and background attention require their own grants.","shell.activate · shell.contribute · shell.persist · shell.attention · dialog.set",web+"shell.mjs"],
+          ["Browser","/apps/status","Status and clock","Supplies the configurable persistent clock, connection state and access-review indicator. It can remain visible when applications are closed.","status.configure · status.toggle · status.refresh",web+"status.mjs"],
+          ["Browser","/apps/notifications","Notifications","Posts messages in a persistent stack beneath the status area. A caller needs permission because these messages can appear over other applications.","notifications.post · shell.persist",web+"notifications.mjs"],
+          ["Browser","/apps/chat","Agent Chat","Handles session creation and provider selection, prompts, Markdown, inline tool activity, comparison and open views. It uses the service adapter to reach authorized agents.","app.layout · app.press · app.input · app.scroll · app.refresh",app+"chat/index.ts"],
+          ["Browser","/apps/assistant","Assistant waveform","A separate application that visualizes the assistant’s voice phase and audio levels. Voice signaling is available with the voice bundle.","screen.voice · screen.level",app+"assistant/index.ts"],
+          ["Browser","/apps/{name}","Installed actor","An authorized package launch can produce a bare worker. It starts with the self-service request interface and can ask the operator for any required presentation roles.","Application-defined protocol",web+"registry.mjs"]
+        ]],
+        ["Agents and conversational work",[
+          ...[
+            ["codex","Codex","Discovers models and per-model effort options from the provider. Uses the Codex app-server protocol."],
+            ["claude","Claude","Uses Claude Code streaming JSON with its AOS tool adapter. Eligible original history can be continued after a separate choice."],
+            ["agy","Antigravity","Uses the Antigravity streaming JSON adapter. The provider library supports copies, which may contain only an indexed preview."],
+            ["muse","Muse","Uses Muse Session Protocol. A saved provider conversation can be copied into an independent AOS chat."]
+          ].map(([id,name,body])=>["Server","/local/"+id,name+" factory","Registered by the Chat bundle’s configured catalog. "+body+" Creates a separate child for each AOS conversation.","chat.options · chat.create · chat.library · chat.resume",pkg+id+"/index.ts"]),
+          ["Server","/local/{provider}/{id}","Conversation child","One session combines a native chat endpoint and a provider actor with the same identity. It owns model settings, a live view of public messages and a single outstanding turn. The provider owns history and resumes by ID on demand.","chat.subscribe · chat.unsubscribe · chat.send · chat.history · chat.delete",rust+"app_chat.rs"],
+          ["Server","{conversation}/_client","Turn client","A private helper sends a review to the agent and receives its terminal result. The request ID links the result to the corresponding turn.","review · review-complete",rust+"app_chat.rs"],
+          ["Server","{conversation}/_output","Output observer","A private helper listens to activity and collects public output previews and bounded tool summaries. Raw tool results stay outside the Chat transcript.","activity",rust+"app_chat/tools.rs"],
+          ["Server","/local/voice/codex","Voice agent","Optional voice bundle. The authenticated controller uses the session gateway for signaling. A live WebRTC session carries media separately from those control messages.","voice.offer · voice.connected · voice.status · voice.stop",rust+"app_voice.rs"]
+        ]],
+        ["Native resources and storage",[
+          ["Server","/local/filesystem","Filesystem mount","Serves a host-selected root subject to mount and operation permissions. Reading a file can return a named stream. The bundled web runtime uses a private temporary root.","list · open · tmp",rust+"filesystem.rs"],
+          ["Server","/local/filesystem/_tmp-{n}","Temporary workspace","Created on demand for an owner. Closing the temporary mount removes its files. The lifetime of temporary work differs from the persistent server stores.","tmp.close",rust+"filesystem.rs"],
+          ["Server","/local/filesystem/_state","Managed state mount","Private writable filesystem mounted by the native JavaScript app runtime. Other launchers can provide different storage. Web Chat uses the server-selected checkpoint store for its conversations.","Internal mount",rust+"app.rs"],
+          ["Server","/local/_state_runtime","State dispatcher","Internal bridge used by the native JavaScript runtime for managed state. Actors use their context to restore or checkpoint their own state.","Internal service",rust+"js_host.rs"],
+          ["Server","/local/_streams","Stream service","Resolves named data sources. Control messages refer to the stream by name. Transfer and media backends move the actual bytes under their own resource checks.","stream.describe · stream.webrtc.status",rust+"filesystem.rs"],
+          ["Server","/local/os/process","Process factory","Starts programs only through configured host profiles. In the web deployment it starts with the agent or voice runtime. The host enforces operating-system isolation independently from routing grants.","process.capabilities · process.open",rust+"process_actor.rs"],
+          ["Server","/local/os/process/p{n}","Process child","Represents one launched process, exposes named standard streams and tracks its exit. The protocol adapter frames bytes for the particular tool or provider.","process.status · process.wait · process.terminate · process.close",rust+"process_actor.rs"],
+          ["Server","/local/os/websocket","WebSocket service","Native application runtime service for opening a client connection. Its socket lifecycle is separate from the browser’s control connection to AOS.","socket.open",rust+"websocket.rs"],
+          ["Server","/local/os/websocket/s{n}","Socket child","Owns one connection. It returns named input and output streams and closes them on shutdown.","socket.close",rust+"websocket.rs"],
+          ["Server","/local/os/audio","Audio devices","The native application runtime exposes device capabilities and creates negotiated capture or playback sessions. Physical device availability depends on the host.","audio.list",rust+"audio.rs"],
+          ["Server","/local/os/audio/{device}","Audio device","Describes supported rates, channels and formats for a real or explicitly virtual device. Opening it creates a session.","audio.capabilities · audio.open",rust+"audio.rs"],
+          ["Server","/local/os/audio/{device}/_session-{n}","Audio session","Controls negotiated capture and playback streams for an open audio device.","audio.close",rust+"audio.rs"],
+          ["Server","/local/databases/aos","Turso database","The default native build opens a persistent key-value table. Callers invoke configured statements with positional parameters. Additional named databases can expose different statements.","sql.get · sql.put · sql.delete",rust+"turso_actor.rs"],
+          ["Server","/local/graphs/knowledge","Grafeo knowledge graph","The default native build opens a graph with the shared scope. Authorized callers can write scoped records, search, traverse, watch changes and request snapshots. Text embedding requires a configured provider.","graph.apply · graph.search · graph.traverse · graph.watch · graph.snapshot", "architecture/knowledge-graph.md"]
+        ]],
+        ["Other launchers and optional packages",[
+          ["Optional","/{host}/_workers","Worker factory","Available in the native scenario launcher. It manages explicitly created worker actors. This is separate from the browser adapter’s use of Web Workers.","workers.spawn · workers.release · workers.remove",rust+"workers.rs"],
+          ["Optional","/{host}/rust/lsp","Native LSP factory","A native factory retained for language-server scenarios. It creates a separate endpoint per project or session.","Native regression scenarios","architecture/rust-lsp.md"],
+          ...["rust","python","typescript"].map((id,i)=>["Optional","/{host}/"+id,["Rust","Python","TypeScript"][i]+" project service","A package can create project children and frame language-server requests over process streams. The launcher chooses its address and configures the supporting tools.","Package-specific project protocol",pkg+id+"/README.md"]),
+          ["Optional","@aos/voice","Voice coordinator","A TypeScript actor package that can observe agent state and delegate work across agents. Its address depends on the launcher. AOS Web’s single-operator voice gateway has a separate implementation.","Coordinator package", "architecture/media-voice.md"]
+        ]]
+      ];
+      const records=[];
+      for(const [title,entries] of groups){
+        const group=el("div","group");
+        group.append(el("h3","",title));
+        for(const [kind,path,name,body,messages,source] of entries){
+          const details=el("details");
+          details.dataset.kind=kind;
+          const summary=el("summary");
+          const plus=el("span","summary-icon");
+          plus.setAttribute("aria-hidden","true");
+          summary.append(el("code","",path),el("span","name",name),el("span","tag",kind),plus);
+          const record=el("div","record");
+          const footer=el("footer");
+          footer.append(el("code","",messages),link(source,"Source ↗"));
+          record.append(el("p","",body),footer);
+          details.append(summary,record);
+          group.append(details);
+          records.push({details,kind,text:[title,kind,path,name,body,messages].join(" ").toLowerCase()});
+        }
+        $("directory").append(group);
+      }
+      function expansionLabel(){
+        const anyClosed=records.some(r=>!r.details.hidden&&!r.details.open);
+        $("expand").textContent=anyClosed?"Expand all":"Collapse all";
+      }
+      function filter(){
+        const term=$("query").value.trim().toLowerCase().replace(/^\/server\//,"/local/");
+        const host=$("kind").value;
+        let count=0;
+        for(const {details,kind,text} of records){
+          const inScope=!host||host===kind||(kind==="Both"&&["Browser","Server"].includes(host));
+          details.hidden=!inScope||!term.split(/\s+/).every(t=>text.includes(t));
+          if(!details.hidden) count++;
+        }
+        for(const group of $("directory").children) group.hidden=!group.querySelector("details:not([hidden])");
+        $("matches").textContent=count?count+" of "+records.length+" entries":"No matching actors";
+        $("expand").disabled=!count;
+        $("clear").hidden=!term&&!host;
+        expansionLabel();
+      }
+      $("query").oninput=filter;
+      $("kind").onchange=filter;
+      $("clear").onclick=()=>{$("query").value="";$("kind").value="";filter();$("query").focus()};
+      $("expand").onclick=()=>{
+        const visible=records.filter(r=>!r.details.hidden);
+        const open=visible.some(r=>!r.details.open);
+        for(const {details} of visible) details.open=open;
+        expansionLabel();
+      };
+      $("directory").addEventListener("toggle",expansionLabel,true);
+      filter();
+      const nav=Array.from(document.querySelectorAll("nav a"));
+      const sections=$("sections");
+      for(const a of nav) sections.add(new Option(a.innerText.replace(/^\d+\s*/,""),a.hash));
+      sections.onchange=()=>{location.hash=sections.value};
+      function track(){
+        const active=nav.filter(a=>$(a.hash.slice(1)).getBoundingClientRect().top<=100).pop()||nav[0];
+        sections.value=active.hash;
+        if(active.hasAttribute("aria-current")) return;
+        for(const a of nav) a.removeAttribute("aria-current");
+        active.setAttribute("aria-current","location");
+        const strip=active.parentNode;
+        if(strip.scrollWidth>strip.clientWidth) strip.scrollLeft=active.offsetLeft-strip.offsetLeft-16;
+      }
+      window.addEventListener("scroll",track,{passive:true});
+      track();
+      for(const table of document.querySelectorAll("table")){
+        const cols=Array.from(table.querySelectorAll("th"),c=>c.textContent);
+        for(const row of table.tBodies[0].rows) Array.from(row.cells).slice(1).forEach((cell,i)=>cell.dataset.title=cols[i+1]);
+      }
+      let printing;
+      window.addEventListener("beforeprint",()=>{
+        printing=records.map(r=>r.details.open);
+        for(const group of $("directory").children) group.hidden=false;
+        for(const {details} of records){details.hidden=false;details.open=true}
+      });
+      window.addEventListener("afterprint",()=>{
+        if(!printing)return;
+        records.forEach(({details},i)=>details.open=printing[i]);
+        printing=undefined;
+        filter();
+      });
+      $("print").onclick=()=>window.print();
+    </script>
+  </body>
+</html>

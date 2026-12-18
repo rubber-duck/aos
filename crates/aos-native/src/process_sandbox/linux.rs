@@ -101,7 +101,7 @@ impl Cgroup {
     }
     fn kill(&self) {
         // The scope also owns descendants that changed sessions or process groups.
-        if let Ok(mut command) = Command::new(&self.controller)
+        if let Ok(mut command) = smol::process::Command::new(&self.controller)
             .args(["--user", "--no-block", "stop", &self.unit])
             .env_clear()
             .env("XDG_RUNTIME_DIR", runtime_directory())
@@ -110,14 +110,19 @@ impl Cgroup {
             .stderr(Stdio::null())
             .spawn()
         {
-            for _ in 0..40 {
-                if !matches!(command.try_wait(), Ok(None)) {
-                    return;
+            // Drop is synchronous. Wait for the OS exit signal with a hard
+            // limit so a stalled systemd cannot hang sandbox cleanup.
+            smol::block_on(async {
+                if crate::runtime::deadline(Duration::from_millis(200), async {
+                    command.status().await.map_err(|e| e.to_string())
+                })
+                .await
+                .is_err()
+                {
+                    let _ = command.kill();
+                    let _ = command.status().await;
                 }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let _ = command.kill();
-            let _ = command.wait();
+            });
         }
     }
 }

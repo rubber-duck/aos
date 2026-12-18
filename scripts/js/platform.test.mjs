@@ -33,6 +33,7 @@ test("plain-engine UTF-8 primitives match Unicode replacement and fatal decoding
 test("native timer pump yields between recursive callbacks and respects cancellation", async () => {
   const context = {};
   runInNewContext(await readFile("runtime/js/actor.js", "utf8"), context);
+  assert.equal(context.__aosDelay(), null);
   let count = 0;
   const callback = () => {
     count++;
@@ -43,8 +44,36 @@ test("native timer pump yields between recursive callbacks and respects cancella
     count += 100;
   }, 0);
   context.clearTimeout(cancelled);
+  assert.equal(context.__aosDelay(), 0);
   context.__aosDrain();
   assert.equal(count, 1);
   context.__aosDrain();
   assert.equal(count, 2);
+});
+test("worker wakes once per burst and native deadlines track queued work", async () => {
+  const bursts = [];
+  let now = 100;
+  const context = {
+    Date: { now: () => now },
+    __aosWake: () => bursts.push(Array.from(context.__aosDrain(), (o) => o.op)),
+  };
+  runInNewContext(await readFile("runtime/js/actor.js", "utf8"), context);
+  const timer = context.setTimeout(() => {}, 800);
+  const earlier = context.setTimeout(() => {}, 50);
+  now += 10;
+  assert.equal(context.__aosDelay(), 40);
+  context.clearTimeout(earlier);
+  assert.equal(context.__aosDelay(), 790);
+  const first = context.__aosHost.op("first");
+  void context.__aosHost.op("second");
+  assert.equal(context.__aosDelay(), 0);
+  await Promise.resolve();
+  assert.deepEqual(bursts, [["first", "second"]]);
+  context.__aosComplete({ id: 1, value: true });
+  assert.equal(await first, true);
+  void context.__aosHost.op("third");
+  await Promise.resolve();
+  assert.deepEqual(bursts, [["first", "second"], ["third"]]);
+  context.clearTimeout(timer);
+  assert.equal(context.__aosDelay(), null);
 });

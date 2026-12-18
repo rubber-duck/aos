@@ -27,6 +27,7 @@ The initial architecture is the supplied working brief, not a claim that its ope
 
 ## AOS design guardrails
 
+- Design the [owning actor’s protocol](docs/architecture.md#observation-audit-and-resumable-state) first. Prefer subscriptions with resumable cursors for observable state. Use the same observation path after creation, opening and reconnection. Keep commands separate. Require an explicit justification for polling, including its cadence and stop condition.
 - Keep control messages and bulk/live binary transfer separate. JSON Schema validation does not enforce authority or resource access.
 - Follow the [authorization design](docs/architecture/authorization.md): actors and the host declare actions; the authorization service owns scoped roles and assignments through async lookup. Enforce trusted identity and policy at protected operations; distinguish implemented coverage from unresolved transport and OS isolation boundaries.
 - Keep namespace, supervision, cancellation, and child lifetime distinct until their relationship is specified.

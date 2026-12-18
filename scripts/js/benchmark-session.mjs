@@ -69,7 +69,7 @@ export async function runSession({
   const eventLog = [];
   const saveEvents = () => {
     const added = (client?.events.slice(eventIndex) ?? []).map((message) => ({
-      elapsedMs: performance.now() - started,
+      elapsedMs: client.receivedAt(message) - started,
       message,
     }));
     eventLog.push(...added);
@@ -96,7 +96,7 @@ export async function runSession({
       ]),
       ...excludedPackages.flatMap((name) => ["--exclude-package", name]),
     ]);
-    client = await connect(runtime.endpoint);
+    client = await connect(runtime.endpoint, { onEvent: saveEvents });
     const roles = roleScoped
       ? await reviewRoles(client, profile, { writable })
       : null;
@@ -160,59 +160,48 @@ export async function runSession({
         await client.call(`${actor}/${outbox}`, "subscribe");
     requested = performance.now();
     const accepted = await client.call(address, "review", { prompt });
-    while (true) {
-      saveEvents();
-      const completion = client.events.find(
-        (e) =>
-          e.message?.type === "review-complete" &&
-          e.message.payload.request === accepted.request,
-      );
-      if (completion) {
-        completed = performance.now();
-        const report = await collectSessionReport({
-          client,
-          address,
-          output,
-          report: {
-            completion: completion.message.payload,
-            metrics: {
-              setupMs: requested - started,
-              taskMs: completed - requested,
-              totalMs: completed - started,
-            },
-            environment: {
-              harness: "full-aos-v2",
-              processProfiles,
-              excludedPackages,
-              roleScoped,
-              provider,
-            },
-            authorization,
-            trace: [],
-          },
-        });
-        // The full administrative catalog grows with process/policy history.
-        // Preserve the initial role audit and recheck only the relevant decisions.
-        if (roles) {
-          report.authorization.finalLanguageAccess =
-            await roles.checkLanguageAccess(spawned.actor);
-          if (roles.checkRestrictedAccess)
-            report.authorization.finalRestrictedAccess =
-              await roles.checkRestrictedAccess(spawned.actor);
-        }
-        saveEvents();
-        await writeFile(
-          resolve(output, "report.json"),
-          JSON.stringify(report, null, 2),
-        );
-        await writeFile(resolve(output, "answer.txt"), report.text ?? "");
-        if (moduleBenchmark)
-          await moduleBenchmark.captureNativeProject(client, output);
-        return report;
-      }
-      if (!client.connected) throw new Error("AOS host connection closed");
-      await new Promise((r) => setTimeout(r, 100));
+    const completion = await client.waitForCompletion(accepted.request);
+    completed = client.receivedAt(completion);
+    const report = await collectSessionReport({
+      client,
+      address,
+      output,
+      report: {
+        completion: completion.message.payload,
+        metrics: {
+          setupMs: requested - started,
+          taskMs: completed - requested,
+          totalMs: completed - started,
+        },
+        environment: {
+          harness: "full-aos-v2",
+          processProfiles,
+          excludedPackages,
+          roleScoped,
+          provider,
+        },
+        authorization,
+        trace: [],
+      },
+    });
+    // The full administrative catalog grows with process/policy history.
+    // Preserve the initial role audit and recheck only the relevant decisions.
+    if (roles) {
+      report.authorization.finalLanguageAccess =
+        await roles.checkLanguageAccess(spawned.actor);
+      if (roles.checkRestrictedAccess)
+        report.authorization.finalRestrictedAccess =
+          await roles.checkRestrictedAccess(spawned.actor);
     }
+    saveEvents();
+    await writeFile(
+      resolve(output, "report.json"),
+      JSON.stringify(report, null, 2),
+    );
+    await writeFile(resolve(output, "answer.txt"), report.text ?? "");
+    if (moduleBenchmark)
+      await moduleBenchmark.captureNativeProject(client, output);
+    return report;
   } catch (error) {
     await writeFile(
       resolve(output, "failure.json"),

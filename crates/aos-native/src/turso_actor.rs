@@ -120,10 +120,8 @@ async fn execute(db: Database, sql: String, params: Vec<SqlValue>) -> Result<Val
     Ok(json!({"columns":columns,"rows":result}))
 }
 
-async fn open(state: &Path, root: &Path, path: &Path) -> Result<(Config, Database)> {
+async fn open(state: &Path, root: &Path, config: Config) -> Result<(Config, Database)> {
     let io = |e: std::io::Error| e.to_string();
-    let config: Config = serde_json::from_slice(&fs::read(path).map_err(io)?)
-        .map_err(|e| format!("invalid Turso config: {e}"))?;
     if !valid_name(&config.name)
         || config.statements.is_empty()
         || config
@@ -167,9 +165,35 @@ pub async fn start_configured(
     root: &Path,
     config: &Path,
 ) -> Result<(Arc<Context>, Option<SetupPackage>)> {
-    // Local file I/O can block even when the engine exposes an async API.
-    let (state, root, path) = (state.to_owned(), root.to_owned(), config.to_owned());
-    let (config, db) = smol::unblock(move || smol::block_on(open(&state, &root, &path))).await?;
+    let config = serde_json::from_slice(&fs::read(config).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("invalid Turso config: {e}"))?;
+    start(host, state, root, config).await
+}
+
+pub async fn start_default(
+    host: &Arc<Host>,
+    state: &Path,
+    root: &Path,
+) -> Result<(Arc<Context>, Option<SetupPackage>)> {
+    let config=serde_json::from_value(json!({
+        "name":"aos","init":"CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "statements":{
+            "get":{"sql":"SELECT value FROM entries WHERE key=?1","params":1},
+            "put":{"sql":"INSERT OR REPLACE INTO entries(key,value) VALUES (?1,?2)","params":2},
+            "delete":{"sql":"DELETE FROM entries WHERE key=?1","params":1}
+        }
+    })).map_err(|e|e.to_string())?;
+    start(host, state, root, config).await
+}
+
+async fn start(
+    host: &Arc<Host>,
+    state: &Path,
+    root: &Path,
+    config: Config,
+) -> Result<(Arc<Context>, Option<SetupPackage>)> {
+    let (state, root) = (state.to_owned(), root.to_owned());
+    let (config, db) = smol::unblock(move || smol::block_on(open(&state, &root, config))).await?;
     let (ctx, inbox) = host.register_with_authority(
         &host.address(&format!("databases/{}", config.name)),
         false,

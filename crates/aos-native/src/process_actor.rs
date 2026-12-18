@@ -9,7 +9,7 @@ use crate::{
 use aos_core::{ActorRef, Envelope, schema};
 use serde_json::{Value, json};
 use smol::{
-    channel::{Sender, bounded},
+    channel::{Receiver, Sender, bounded},
     process::{Command, Stdio},
 };
 use std::{
@@ -30,10 +30,17 @@ pub struct Profile {
     /// Host-owned environment overrides; actor callers cannot supply these.
     pub environment: BTreeMap<String, Option<String>>,
 }
+struct ChildSession {
+    owner: ActorRef,
+    stop: Sender<()>,
+    done: Receiver<()>,
+}
 pub struct Processes {
     host: Arc<Host>,
-    children: Mutex<BTreeMap<String, (ActorRef, Sender<()>)>>,
+    children: Mutex<BTreeMap<String, ChildSession>>,
     profiles: BTreeMap<String, Profile>,
+    profile_limits: Mutex<BTreeMap<String, Vec<String>>>,
+    journals: Mutex<BTreeMap<String, (String, process_sandbox::Mount)>>,
     streams: Arc<Streams>,
 }
 fn protocol_description(factory: bool) -> Value {
@@ -52,7 +59,7 @@ fn protocol_description(factory: bool) -> Value {
         ),
         (
             "process.wait",
-            "Wait up to 250ms for exit, otherwise return running",
+            "Wait for exit up to timeoutMs (default 250ms), otherwise return running",
         ),
         (
             "process.terminate",
@@ -72,6 +79,8 @@ fn protocol_description(factory: bool) -> Value {
             name.into(),
             schema::definition(&["incoming"], if name == "process.open" {
                 schema::object(json!({"profile":{"type":"string"},"args":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":4096}},"directory":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000}}), &["profile"])
+            } else if name == "process.wait" {
+                schema::object(json!({"timeoutMs":{"type":"integer","minimum":0,"maximum":86400000}}),&[])
             } else {schema::object(json!({}),&[])}, text),
         );
     }
@@ -102,6 +111,8 @@ impl Processes {
             host: host.clone(),
             children: Mutex::new(BTreeMap::new()),
             profiles,
+            profile_limits: Mutex::default(),
+            journals: Mutex::default(),
             streams,
         });
         let names: Vec<_> = service.profiles.keys().cloned().collect();
@@ -184,6 +195,23 @@ impl Processes {
         let profile = request.message.payload["profile"]
             .as_str()
             .ok_or("process profile required")?;
+        if self
+            .profile_limits
+            .lock()
+            .unwrap()
+            .get(&request.from.id)
+            .is_some_and(|allowed| !allowed.iter().any(|name| name == profile))
+            || !self.host.owner_present(&request.from)
+        {
+            return Err("Process profile unavailable to this opener".into());
+        }
+        let journal = self
+            .journals
+            .lock()
+            .unwrap()
+            .get(&request.from.id)
+            .filter(|(name, _)| name == profile)
+            .map(|(_, mount)| mount.clone());
         let profile = self
             .profiles
             .get(profile)
@@ -235,7 +263,16 @@ impl Processes {
                 );
             }
         }
-        let sandbox = match &profile.sandbox {
+        let mut policy = profile.sandbox.clone();
+        if let Some(mount) = journal {
+            let Sandbox::Required(policy) = &mut policy else {
+                return Err("Journal requires isolation".into());
+            };
+            // Parent data mounts must precede the read-only settings and
+            // credential overlays from the provider profile.
+            policy.mounts.insert(0, mount);
+        }
+        let sandbox = match &policy {
             Sandbox::Unrestricted => None,
             Sandbox::Required(policy) => Some(
                 Prepared::new(
@@ -279,20 +316,14 @@ impl Processes {
         let mut child = command.spawn().map_err(|e| format!("start process: {e}"))?;
         let pid = child.id();
         let mut group = ProcessGroup(pid);
+        // status() closes any stdin still attached to the child.
+        let input = child.stdin.take().ok_or("missing stdin")?;
         if let Some(sandbox) = &sandbox {
             let setup = smol::future::race(sandbox.ready(pid), async {
-                loop {
-                    match child.try_status() {
-                        Ok(None) => {
-                            smol::Timer::after(Duration::from_millis(10)).await;
-                        }
-                        result => {
-                            return Err(format!(
-                                "Sandbox launcher exited before setup completed: {result:?}"
-                            ));
-                        }
-                    }
-                }
+                let result = child.status().await;
+                Err(format!(
+                    "Sandbox launcher exited before setup completed: {result:?}"
+                ))
             })
             .await;
             if let Err(error) = setup {
@@ -316,7 +347,6 @@ impl Processes {
             }
             cwd = "/work".into();
         }
-        let input = child.stdin.take().ok_or("missing stdin")?;
         let output = child.stdout.take().ok_or("missing stdout")?;
         let errors = child.stderr.take().ok_or("missing stderr")?;
         let isolation = match &profile.sandbox {
@@ -364,12 +394,18 @@ impl Processes {
         }
         let handles = json!({"address":address,"stdin":{"name":names[0]},"stdout":{"name":names[1]},"stderr":{"name":names[2]}});
         let (stop, stopping) = bounded(1);
-        self.children
-            .lock()
-            .unwrap()
-            .insert(address.into(), (request.from.clone(), stop));
-        let status = Arc::new(Mutex::new(None::<Value>));
-        let published = status.clone();
+        let (done_tx, done) = bounded::<()>(1);
+        self.children.lock().unwrap().insert(
+            address.into(),
+            ChildSession {
+                owner: request.from.clone(),
+                stop: stop.clone(),
+                done,
+            },
+        );
+        // Closing the channel wakes every waiter, including any that attach
+        // after exit. The exit result lives in the actor's inspection state.
+        let (exited_tx, exited) = bounded::<()>(1);
         let reporter = actor.clone();
         let cause = request.clone();
         let process = smol::spawn(async move {
@@ -406,31 +442,31 @@ impl Processes {
             let value = exit
                 .map(|s| json!({"code":s.code(),"success":s.success(),"reason":outcome.0}))
                 .unwrap_or_else(|e| json!({"error":e.to_string(),"reason":outcome.0}));
-            *published.lock().unwrap() = Some(value.clone());
             reporter.mutate_state(&cause, |s| {
                 s["phase"] = json!("exited");
                 s["exit"] = value;
             });
+            exited_tx.close();
             drop(directory);
             drop(sandbox);
         });
         let service = self.clone();
         let owner = request.from.clone();
         smol::spawn(async move {
+            let mut waiters = Vec::<smol::Task<()>>::new();
             let mut closed_reply = None;
             loop {
                 if !actor.host.owner_present(&owner) {
                     break;
                 }
-                let message = match smol::future::race(async { Some(inbox.recv().await) }, async {
-                    smol::Timer::after(Duration::from_millis(100)).await;
+                let message = match smol::future::race(async { inbox.recv().await.ok() }, async {
+                    actor.host.owner_gone(&owner).await;
                     None
                 })
                 .await
                 {
-                    Some(Ok(message)) => message,
-                    Some(Err(_)) => break,
-                    None => continue,
+                    Some(message) => message,
+                    None => break,
                 };
                 let mut close = false;
                 let result: Result<()> = async {
@@ -448,33 +484,43 @@ impl Processes {
                     ) {
                         return Err("unsupported process operation".into());
                     }
-                    if matches!(kind, "process.close" | "process.terminate")
-                        && let Some((_, stop)) =
-                            service.children.lock().unwrap().get(&actor.actor.address)
-                    {
-                        let _ = stop.try_send(());
+                    if kind == "process.wait" && !exited.is_closed() {
+                        // Retain the delivery while the regular mailbox remains
+                        // available for termination, cancellation and close.
+                        waiters.retain(|task| !task.is_finished());
+                        if waiters.len() >= 128 {
+                            return Err("process waiter limit reached".into());
+                        }
+                        let ms = message.message.payload["timeoutMs"].as_u64().unwrap_or(250);
+                        let actor = actor.clone();
+                        let request = message.clone();
+                        let exited = exited.clone();
+                        waiters.push(smol::spawn(async move {
+                            let outcome = request
+                                .run(async {
+                                    wait_exit(&exited, Duration::from_millis(ms)).await;
+                                    actor.reply(
+                                        &request,
+                                        "process.result",
+                                        process_result(&actor, false),
+                                    )
+                                })
+                                .await;
+                            if let Err(error) = outcome {
+                                actor.error(&request, "process-failed", error);
+                            }
+                        }));
+                        return Ok(());
                     }
-                    if kind != "process.status" {
-                        let until = std::time::Instant::now()
-                            + Duration::from_millis(if kind == "process.wait" {
-                                250
-                            } else {
-                                5000
-                            });
-                        while status.lock().unwrap().is_none() && std::time::Instant::now() < until
-                        {
-                            smol::Timer::after(Duration::from_millis(5)).await;
+                    if matches!(kind, "process.close" | "process.terminate") {
+                        let _ = stop.try_send(());
+                        wait_exit(&exited, Duration::from_secs(5)).await;
+                        if !exited.is_closed() {
+                            return Err("process cleanup deadline exceeded".into());
                         }
                     }
-                    let exit = status.lock().unwrap().clone();
-                    if matches!(kind, "process.close" | "process.terminate") && exit.is_none() {
-                        return Err("process cleanup deadline exceeded".into());
-                    }
                     close = kind == "process.close";
-                    let value = match exit {
-                        Some(exit) => json!({"exit":exit,"closed":close}),
-                        None => json!({"running":true}),
-                    };
+                    let value = process_result(&actor, close);
                     if close {
                         closed_reply = Some((message.clone(), value));
                         Ok(())
@@ -490,10 +536,11 @@ impl Processes {
                     break;
                 }
             }
-            if let Some((_, stop)) = service.children.lock().unwrap().get(&actor.actor.address) {
-                let _ = stop.try_send(());
-            }
+            let _ = stop.try_send(());
             process.await;
+            for waiter in waiters {
+                waiter.await;
+            }
             for name in names {
                 service.streams.pipe_owners.lock().unwrap().remove(&name);
                 service.streams.pipes.lock().unwrap().remove(&name);
@@ -512,14 +559,47 @@ impl Processes {
                 let _ = actor.reply(&request, "process.result", value);
             }
             let _ = actor.host.remove(&actor.actor);
+            drop(done_tx);
         })
         .detach();
         Ok(handles)
     }
+    /// The launcher can narrow process.open to specific host-configured profiles.
+    pub(crate) fn restrict_profiles(&self, owner: &ActorRef, profiles: Vec<String>) {
+        self.profile_limits
+            .lock()
+            .unwrap()
+            .insert(owner.id.clone(), profiles);
+    }
+    // Host-only, once per Chat actor. A process.open message cannot supply
+    // paths or select another owner's journal.
+    pub(crate) fn bind_journal(
+        &self,
+        owner: &ActorRef,
+        name: &str,
+        mount: process_sandbox::Mount,
+    ) -> Result<()> {
+        if !self
+            .profile_limits
+            .lock()
+            .unwrap()
+            .get(&owner.id)
+            .is_none_or(|p| p.iter().any(|n| n == name))
+        {
+            return Err("Missing profile".into());
+        }
+        self.journals
+            .lock()
+            .unwrap()
+            .insert(owner.id.clone(), (name.into(), mount));
+        Ok(())
+    }
     pub fn stop_owner(&self, owner: &ActorRef) {
-        for (address, (actor, stop)) in self.children.lock().unwrap().iter() {
-            if actor == owner {
-                let _ = stop.try_send(());
+        self.journals.lock().unwrap().remove(&owner.id);
+        self.profile_limits.lock().unwrap().remove(&owner.id);
+        for (address, child) in self.children.lock().unwrap().iter() {
+            if &child.owner == owner {
+                let _ = child.stop.try_send(());
                 if let Ok(record) = self.host.record(address) {
                     let _ = self.host.remove(&record.actor);
                 }
@@ -527,8 +607,8 @@ impl Processes {
         }
     }
     pub fn stop_all(&self) {
-        for (address, (_, stop)) in self.children.lock().unwrap().iter() {
-            let _ = stop.try_send(());
+        for (address, child) in self.children.lock().unwrap().iter() {
+            let _ = child.stop.try_send(());
             if let Ok(record) = self.host.record(address) {
                 let _ = self.host.remove(&record.actor);
             }
@@ -538,13 +618,36 @@ impl Processes {
         self.stop_all();
         deadline(Duration::from_secs(5), async {
             loop {
-                if self.children.lock().unwrap().is_empty() {
-                    return Ok(());
-                }
-                smol::Timer::after(Duration::from_millis(10)).await;
+                let next = self
+                    .children
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .next()
+                    .map(|child| child.done.clone());
+                let Some(done) = next else { return Ok(()) };
+                let _ = done.recv().await;
             }
         })
         .await
+    }
+}
+
+async fn wait_exit(exited: &Receiver<()>, timeout: Duration) {
+    smol::future::race(
+        async {
+            let _ = exited.recv().await;
+        },
+        async {
+            smol::Timer::after(timeout).await;
+        },
+    )
+    .await;
+}
+fn process_result(actor: &Context, closed: bool) -> Value {
+    match actor.state.lock().unwrap().get("exit") {
+        Some(exit) => json!({"exit":exit,"closed":closed}),
+        None => json!({"running":true}),
     }
 }
 
@@ -589,6 +692,58 @@ pub fn command_profiles(root: &std::path::Path) -> BTreeMap<String, Profile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opener_profile_restrictions_are_scoped_to_the_actor_identity() {
+        smol::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let host = Host::new("/local");
+            let streams =
+                crate::filesystem::start(&host, root.path(), "ws://127.0.0.1:0".into(), false)
+                    .unwrap();
+            let service = Processes::start(
+                &host,
+                BTreeMap::from([(
+                    "other".into(),
+                    Profile {
+                        program: "node".into(),
+                        arguments: vec!["--version".into()],
+                        cwd: root.path().into(),
+                        private_cwd: true,
+                        sandbox: Sandbox::Unrestricted,
+                        environment: BTreeMap::new(),
+                    },
+                )]),
+                streams,
+            )
+            .unwrap();
+            let (owner, _inbox) = host
+                .register("/local/provider", false, description(), json!({}))
+                .unwrap();
+            service.restrict_profiles(&owner.actor, vec!["mine".into()]);
+            let open = |actor: Arc<Context>| async move {
+                actor
+                    .call(
+                        "/local/os/process",
+                        "process.open",
+                        json!({"profile":"other"}),
+                        None,
+                    )
+                    .await
+            };
+            let error = open(owner.clone()).await.unwrap_err();
+            assert!(error.contains("Process profile unavailable"), "{error}");
+            host.remove(&owner.actor).unwrap();
+            service.stop_owner(&owner.actor);
+            let (replacement, _inbox) = host
+                .register("/local/provider", false, description(), json!({}))
+                .unwrap();
+            assert_ne!(replacement.actor.id, owner.actor.id);
+            service.restrict_profiles(&replacement.actor, vec!["other".into()]);
+            open(replacement).await.unwrap();
+            service.shutdown().await.unwrap();
+        })
+    }
 
     #[test]
     fn failed_process_outbox_start_rolls_back_only_new_registrations() {

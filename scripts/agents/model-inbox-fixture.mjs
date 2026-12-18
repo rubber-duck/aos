@@ -67,6 +67,17 @@ export class ModelInbox {
     }
   }
   async start(prompt, send) {
+    // This value exists only in the native fixture process. A transcript or
+    // two identical fixture thread IDs cannot make a replacement process pass.
+    if (prompt.startsWith("session-fixture: remember ")) {
+      this.secret = prompt.slice("session-fixture: remember ".length);
+      this.end("saved");
+      return true;
+    }
+    if (prompt === "session-fixture: recall") {
+      this.end(this.secret ?? "empty");
+      return true;
+    }
     if (prompt.startsWith("bench-delegation ")) {
       const { run, width, mode, delay } = JSON.parse(
         prompt.slice("bench-delegation ".length),
@@ -114,4 +125,27 @@ export class ModelInbox {
     else this.end("");
     return true;
   }
+}
+
+// Exercise actual provider tool calls and compare the explicit prompt block
+// against the guide the model can load on demand.
+export async function skillFixture(blocks, instructions, call) {
+  const { skills } = await call("aos_list_skills", {});
+  const names = skills.map((s) => s.name);
+  const name = "aos-build-actor";
+  const guide = await call("aos_read_skill", { name });
+  const app = await call("aos_read_skill", { name: "aos-build-application" });
+  const { text } = await call("aos_read_skill", {
+    name,
+    resource: "assets/package.json",
+  });
+  assert.ok(skills.every((s) => instructions.includes(s.description)));
+  assert.ok(!instructions.includes(guide.instructions));
+  assert.ok(!blocks.some((b) => b.text.includes(app.instructions)));
+  assert.equal(
+    blocks.filter((b) => b.text.includes(guide.instructions)).length,
+    1,
+  );
+  assert.ok(guide.resources.includes("assets/index.ts"));
+  return JSON.stringify({ names, starter: JSON.parse(text).name });
 }

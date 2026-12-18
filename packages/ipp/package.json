@@ -5,6 +5,9 @@
   "description": "Retained IPP world actors, explicit package reload and ordered SDK transports",
   "exports": {
     ".": "./index.ts",
+    "./shell": "./shell.ts",
+    "./subgrid": "./subgrid.ts",
+    "./window": "./window.ts",
     "./transport": "./transport.ts"
   },
   "dependencies": {

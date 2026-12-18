@@ -8,6 +8,8 @@ export const PREFIX = "mcp__aos__";
 export function argumentsFor(
   instructions: string,
   names: Set<string>,
+  effort = EFFORT,
+  resume?: string,
 ): string[] {
   return [
     "-p",
@@ -17,11 +19,11 @@ export function argumentsFor(
     "stream-json",
     "--verbose",
     "--include-partial-messages",
-    "--no-session-persistence",
+    ...(resume ? ["--resume", resume] : []),
     "--model",
     MODEL,
     "--effort",
-    EFFORT,
+    effort,
     "--permission-mode",
     "bypassPermissions",
     "--tools",

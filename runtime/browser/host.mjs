@@ -1,11 +1,11 @@
+import { startActor } from "./actor.mjs";
+import { pipe, readStream, upload } from "./streams.mjs";
 import {
   attachTokens,
   detachTokens,
-  tokenFrame,
   sendTokenMessage,
+  tokenFrame,
 } from "./token-link.mjs";
-import { startActor } from "./actor.mjs";
-import { pipe, readStream, upload } from "./streams.mjs";
 
 const definition = (description, directions = ["incoming"]) => ({
   directions,
@@ -33,13 +33,19 @@ export class BrowserHost {
   static async create({
     wasmModule,
     namespace = "/web",
+    localRoots = [],
     bridge,
     storage = "aos",
     trustedActors = false,
     trustedPeers = false,
     packageHost,
+    packageDelivery = false,
+    createWorker,
   }) {
-    const moduleUrl = new URL(wasmModule, document.baseURI);
+    const moduleUrl = new URL(
+      wasmModule,
+      globalThis.document?.baseURI ?? globalThis.location.href,
+    );
     moduleUrl.searchParams.set("aos-instance", crypto.randomUUID());
     const init = (await import(moduleUrl.href)).default;
     const wasm = await init();
@@ -69,6 +75,7 @@ export class BrowserHost {
     core({
       op: "init",
       namespace,
+      localRoots,
       instance,
       trustedPeers,
       seed: [...crypto.getRandomValues(new Uint8Array(32))],
@@ -86,12 +93,40 @@ export class BrowserHost {
       db,
       trustedActors,
       packageHost,
+      packageDelivery,
+      createWorker,
     });
     host.installServices();
     return host;
   }
   constructor(core, options) {
-    this.core = core;
+    // Local revocation and owner retirement must invalidate cached
+    // contributions even when there is no UI input. Batch one mutation turn.
+    let queued = false;
+    this.core = (request) => {
+      const result = core(request);
+      if (
+        this.policyChanged &&
+        !queued &&
+        (request.op === "remove" ||
+          request.op === "continue-subject" ||
+          (request.op === "auth" &&
+            [
+              "roles.assign",
+              "roles.activate",
+              "roles.revoke",
+              "resources.update",
+              "guard",
+            ].includes(request.operation)))
+      ) {
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          this.policyChanged?.();
+        });
+      }
+      return result;
+    };
     Object.assign(this, options);
     this.entries = new Map();
     this.peers = new Map();
@@ -123,6 +158,12 @@ export class BrowserHost {
       "deliveries",
       "catalog",
       "tokens",
+      "hosts",
+      "access.subscribe",
+      "access.changed",
+      "access.count",
+      "access.read",
+      "access.change",
     ];
     this.auth = this.register(
       `${this.namespace}/_auth`,
@@ -131,6 +172,33 @@ export class BrowserHost {
         operations.map((op) => `auth.${op}`),
       ),
       async (request) => {
+        const type = request.message.type;
+        if (type === "auth.access.changed") {
+          await this.accessChanged(request);
+          await this.reply(this.auth, request, "auth.result", {});
+          return;
+        }
+        if (type === "auth.hosts" || type.startsWith("auth.access.")) {
+          // Only a locally authorized caller can use this host's operator
+          // delegation. Never relay an incoming peer's credentials.
+          if (
+            this.entries.get(request.from.address)?.actor.id !== request.from.id
+          )
+            throw Error("Local authorization caller required");
+          const result =
+            type === "auth.hosts"
+              ? {
+                  hosts: [
+                    this.namespace,
+                    ...[...this.peers.values()]
+                      .filter((p) => p.operator)
+                      .map((p) => p.alias),
+                  ],
+                }
+              : await this.operatorAccess(request);
+          await this.reply(this.auth, request, "auth.result", result);
+          return;
+        }
         const result = this.core({
           op: "auth",
           caller: request.from,
@@ -149,9 +217,13 @@ export class BrowserHost {
       `${this.namespace}/_registry`,
       actorDescription("registry", ["registry.list", "registry.describe"]),
       async (request) => {
+        const remote = !this.entries.has(request.from.address);
+        const visible = (address) =>
+          !remote || address.startsWith(this.namespace + "/");
         if (request.message.type === "registry.list") {
           const actors = this.core({ op: "records" })
             .filter((r) => {
+              if (!visible(r.actor.address)) return false;
               try {
                 this.core({
                   op: "check",
@@ -169,6 +241,8 @@ export class BrowserHost {
             actors,
           });
         } else {
+          if (!visible(request.message.payload.address))
+            throw Error("unknown actor");
           const record = this.core({
             op: "description",
             address: request.message.payload.address,
@@ -197,11 +271,16 @@ export class BrowserHost {
         "packages.build",
         "packages.publish",
         "packages.spawn",
+        ...(this.packageDelivery ? ["packages.install"] : []),
       ]),
       async (request) => {
         const p = request.message.payload;
         let result;
-        if (request.message.type === "packages.spawn") {
+        if (request.message.type === "packages.install") {
+          if (!this.packages.install)
+            throw Error("Package delivery unavailable");
+          result = await this.packages.install(request);
+        } else if (request.message.type === "packages.spawn") {
           this.core({
             op: "host-action",
             subject: request.from.id,
@@ -228,6 +307,98 @@ export class BrowserHost {
       true,
       true,
     );
+  }
+  async accessChanged(request) {
+    const peer = [...this.peers.values()].find(
+      (p) =>
+        p.operator &&
+        request.from.address === p.alias + "/_auth" &&
+        request.from.id === p.accessSource,
+    );
+    if (!peer) throw Error("Unknown access authority");
+    const subscriber = peer.accessSubscriber;
+    const valid = () => {
+      if (
+        !subscriber ||
+        this.entries.get(subscriber.address)?.actor.id !== subscriber.id
+      )
+        return false;
+      try {
+        this.core({
+          op: "check",
+          subject: subscriber.id,
+          action: "auth.access.subscribe",
+          target: this.auth.actor.id,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (!valid()) return;
+    const result = await this.rpc(
+      this.auth,
+      request.from,
+      "auth.access.count",
+      {},
+      request,
+    );
+    if (valid())
+      await this.rpc(
+        this.auth,
+        subscriber,
+        "access.changed",
+        { host: peer.alias, ...result },
+        request,
+      );
+  }
+  async operatorAccess(request) {
+    const { host, args = {} } = request.message.payload;
+    const type = request.message.type;
+    const operation = type.slice("auth.access.".length);
+    if (!["subscribe", "count", "read", "change"].includes(operation))
+      throw Error("Unknown access operation");
+    if (host === this.namespace && this.auth.access)
+      return this.auth.access.operator(operation, args);
+    const peer = this.peers.get(host);
+    if (!peer?.operator) throw Error("Unavailable authorization host");
+    const call = () =>
+      this.rpc(
+        this.auth,
+        { address: host + "/_auth", id: peer.accessSource },
+        type,
+        args,
+        request,
+      );
+    if (operation === "subscribe") {
+      // Bind before sending. A concurrent change can overtake the response.
+      const previous = peer.accessSubscriber;
+      peer.accessSubscriber = request.from;
+      try {
+        return await call();
+      } catch (error) {
+        if (peer.accessSubscriber === request.from)
+          peer.accessSubscriber = previous;
+        throw error;
+      }
+    }
+    const result = await call();
+    if (operation === "read") {
+      // Only rewrite host-owned address fields. Statements and actor IDs
+      // must survive crossing the mount verbatim.
+      const translate = (address) => {
+        if (!address.startsWith(peer.namespace + "/"))
+          throw Error("Unexpected operator target outside the peer");
+        return host + address.slice(peer.namespace.length);
+      };
+      for (const actor of [...result.actors, ...result.targets])
+        actor.address = translate(actor.address);
+      for (const row of [...result.pending, ...result.history]) {
+        row.subject.address = translate(row.subject.address);
+        row.target = translate(row.target);
+      }
+    }
+    return result;
   }
   register(
     address,
@@ -333,6 +504,7 @@ export class BrowserHost {
       detachTokens(peer);
       this.core({ op: "unmount", alias, issuer: peer.issuer });
       this.peers.delete(alias);
+      this.forgetObservers((actor) => actor.address.startsWith(alias + "/"));
       greeted.reject(new Error("Peer disconnected"));
       for (const [id, p] of this.pending)
         if (p.to.startsWith(`${alias}/`)) {
@@ -362,11 +534,21 @@ export class BrowserHost {
     }
   }
   envelope(entry, to, type, payload, cause, reply = false) {
+    const pinned = typeof to !== "string";
+    if (
+      pinned &&
+      (!to ||
+        typeof to.address !== "string" ||
+        typeof to.id !== "string" ||
+        !to.id)
+    )
+      throw new Error("Expected address or ActorRef");
     const id = `${this.instance}:m${++this.serial}`;
     return {
       id,
       from: entry.actor,
-      to,
+      to: pinned ? to.address : to,
+      ...(pinned && { to_id: to.id }),
       correlation: cause?.correlation ?? id,
       causation: cause?.id ?? null,
       reply_to: reply ? cause.id : null,
@@ -377,7 +559,11 @@ export class BrowserHost {
     if (JSON.stringify(envelope).length > 65536)
       throw new Error("Control message exceeds 64 KiB");
     this.core({ op: "source", from: envelope.from });
-    const selection = this.core({ op: "select", address: envelope.to });
+    const selection = this.core({
+      op: "select",
+      address: envelope.to,
+      to_id: envelope.to_id,
+    });
     if (selection.remote) {
       if (!envelope.reply_to)
         this.core({
@@ -410,12 +596,16 @@ export class BrowserHost {
     if (pending) {
       this.core({ op: "reply-validate", envelope, peer, token });
       this.pending.delete(envelope.reply_to);
-      if (envelope.message.type === "error")
+      if (!pending.fullReply && envelope.message.type === "error")
         pending.reject(new Error(envelope.message.payload.message));
       else pending.resolve(envelope);
       return;
     }
-    const selection = this.core({ op: "select", address: envelope.to });
+    const selection = this.core({
+      op: "select",
+      address: envelope.to,
+      to_id: envelope.to_id,
+    });
     if (selection.remote) throw new Error("Peer forwarding is not allowed");
     for (const actor of selection.local) {
       const e = { ...envelope, to: actor.address },
@@ -462,7 +652,9 @@ export class BrowserHost {
           })
           .catch((error) => this.errors.push(String(error)));
       } catch (error) {
-        if (token) throw error;
+        // A one-way fanout can produce replies with no waiter. A rejected
+        // local reply must not abort delivery to the remaining recipients.
+        if (token || (e.to_id && !e.reply_to)) throw error;
         if (!e.reply_to)
           await this.reply(entry, e, "error", {
             code: "rejected",
@@ -497,22 +689,55 @@ export class BrowserHost {
   }
   reply(entry, request, type, payload) {
     return this.route(
-      this.envelope(entry, request.from.address, type, payload, request, true),
+      this.envelope(entry, request.from, type, payload, request, true),
     );
   }
-  async rpc(entry, to, type, payload = {}, cause) {
+  async rpc(
+    entry,
+    to,
+    type,
+    payload = {},
+    cause,
+    timeoutMs = 30000,
+    signal,
+    fullReply = false,
+  ) {
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86410000)
+      throw Error("Invalid call deadline");
     const e = this.envelope(entry, to, type, payload, cause),
       waiting = deferred();
     const timer = setTimeout(() => {
       this.pending.delete(e.id);
       waiting.reject(new Error(`Request timed out: ${type}; outcome unknown`));
-    }, 30000);
-    this.pending.set(e.id, { ...waiting, to, from: entry.actor.address });
-    this.core({ op: "wait", id: e.id, source: entry.actor, to });
+    }, timeoutMs);
+    this.pending.set(e.id, {
+      ...waiting,
+      to: e.to,
+      from: entry.actor.address,
+      fullReply,
+    });
+    const abort = () => waiting.reject(signal.reason);
     try {
+      this.core({
+        op: "wait",
+        id: e.id,
+        source: entry.actor,
+        to: e.to,
+        to_id: e.to_id,
+      });
       await this.route(e);
-      return (await waiting.promise).message.payload;
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", abort, { once: true });
+      const reply = await waiting.promise;
+      return fullReply
+        ? {
+            from: reply.from,
+            type: reply.message.type,
+            payload: reply.message.payload,
+          }
+        : reply.message.payload;
     } finally {
+      signal?.removeEventListener("abort", abort);
       clearTimeout(timer);
       this.pending.delete(e.id);
       this.core({ op: "unwait", id: e.id });
@@ -586,6 +811,7 @@ export class BrowserHost {
     try {
       const worker = await startActor({
         bridge: this.bridge,
+        createWorker: authority.createWorker ?? this.createWorker,
         build,
         address,
         options: { ...options, platform: "browser" },
@@ -611,6 +837,7 @@ export class BrowserHost {
             });
           entry.state = meta.state;
           entry.build = build;
+          entry.managedState = authority.managedState;
           entry.options = options;
           for (const suffix of ["_state-changes", "_events"]) {
             const feed = this.register(
@@ -621,12 +848,7 @@ export class BrowserHost {
                 if (request.message.type === "subscribe")
                   subscribers.set(request.from.id, request.from);
                 else {
-                  subscribers.delete(request.from.id);
-                  this.core({
-                    op: "unobserve",
-                    observer: request.from.id,
-                    feed: feed.actor.id,
-                  });
+                  this.forgetObserver(entry, suffix, request.from);
                 }
                 await this.reply(
                   feed,
@@ -652,6 +874,27 @@ export class BrowserHost {
       throw error;
     }
   }
+  forgetObserver(entry, suffix, observer) {
+    const subscribers = entry.observers.get(suffix);
+    if (subscribers?.get(observer.id)?.address !== observer.address) return;
+    subscribers.delete(observer.id);
+    const feed = this.entries.get(`${entry.actor.address}/${suffix}`);
+    if (feed)
+      this.core({
+        op: "unobserve",
+        observer: observer.id,
+        feed: feed.actor.id,
+      });
+  }
+  forgetObservers(matches) {
+    for (const entry of this.entries.values())
+      for (const [suffix, observers] of entry.observers)
+        for (const observer of observers.values())
+          if (matches(observer)) this.forgetObserver(entry, suffix, observer);
+    for (const peer of this.peers.values())
+      if (peer.accessSubscriber && matches(peer.accessSubscriber))
+        peer.accessSubscriber = undefined;
+  }
   async publish(entry, suffix, type, payload, cause) {
     for (const observer of entry.observers.get(suffix)?.values() ?? []) {
       try {
@@ -670,11 +913,14 @@ export class BrowserHost {
           observer: observer.id,
           feed: feed.actor.id,
         });
-        await this.route(
-          this.envelope(entry, observer.address, type, payload, cause),
-        );
+        await this.route(this.envelope(entry, observer, type, payload, cause));
       } catch (error) {
-        this.errors.push(String(error));
+        if (
+          error.message === "ActorGone" ||
+          error.message?.startsWith("PermissionDenied")
+        )
+          this.forgetObserver(entry, suffix, observer);
+        else this.errors.push(String(error));
       }
     }
   }
@@ -700,6 +946,29 @@ export class BrowserHost {
     }
   }
   async dispatch(entry, operation) {
+    // A parked read or an explicitly extended call can outlive a worker.
+    // Cancel its transport wait as well as rejecting the JS operation.
+    if (
+      (operation.op === "pipe" && operation.args?.operation === "read-wait") ||
+      (operation.op === "call" && operation.args?.timeoutMs !== undefined)
+    ) {
+      const controller = new AbortController();
+      entry.waits ??= new Set();
+      entry.waits.add(controller);
+      try {
+        return await this.dispatchOperation(
+          entry,
+          operation,
+          controller.signal,
+        );
+      } finally {
+        entry.waits.delete(controller);
+        controller.abort();
+      }
+    }
+    return this.dispatchOperation(entry, operation);
+  }
+  async dispatchOperation(entry, operation, signal) {
     const { cause, op } = operation;
     const special = [
       "complete-message",
@@ -708,7 +977,8 @@ export class BrowserHost {
       "cancellation-status",
       "cancellation-wait",
     ];
-    if (!cause || special.includes(op)) return this.execute(entry, operation);
+    if (!cause || special.includes(op))
+      return this.execute(entry, operation, signal);
     const key = `${entry.actor.id}:${cause}`;
     let cancel;
     const cancelled = new Promise((_, reject) => {
@@ -723,7 +993,10 @@ export class BrowserHost {
     listeners.push(cancel);
     this.cancelWaiters.set(key, listeners);
     try {
-      return await Promise.race([this.execute(entry, operation), cancelled]);
+      return await Promise.race([
+        this.execute(entry, operation, signal),
+        cancelled,
+      ]);
     } finally {
       const pending = this.cancelWaiters.get(key);
       if (pending) {
@@ -733,7 +1006,7 @@ export class BrowserHost {
       }
     }
   }
-  async execute(entry, { op, args = {}, cause }) {
+  async execute(entry, { op, args = {}, cause }, signal) {
     const request = cause ? entry.deliveries.get(cause) : undefined;
     if (
       cause &&
@@ -817,9 +1090,13 @@ export class BrowserHost {
           });
         return null;
       case "restore":
-        return this.stateRecord(key);
+        return entry.managedState
+          ? entry.managedState()
+          : this.stateRecord(key);
       case "checkpoint": {
-        const record = await this.stateRecord(key, args);
+        const record = await (entry.managedState
+          ? entry.managedState(args)
+          : this.stateRecord(key, args));
         await this.view(entry, args.view, request);
         return record;
       }
@@ -842,8 +1119,18 @@ export class BrowserHost {
           request,
         );
         return null;
+      case "request":
       case "call":
-        return call(args.to, args.type, args.payload);
+        return this.rpc(
+          entry,
+          args.to,
+          args.type,
+          args.payload,
+          request,
+          args.timeoutMs,
+          signal,
+          op === "request",
+        );
       case "send": {
         const envelope = this.envelope(
           entry,
@@ -865,7 +1152,7 @@ export class BrowserHost {
         await new Promise((resolve) => setTimeout(resolve, args.ms));
         return null;
       case "pipe":
-        return pipe(call, args.name, args.operation, args.bytes);
+        return pipe(call, args.name, args.operation, args.bytes, signal);
       case "read-text":
       case "read-binary": {
         const bytes = await readStream(call, args.name, args.maxBytes);
@@ -918,6 +1205,7 @@ export class BrowserHost {
     }
   }
   remove(entry, continuing = false) {
+    for (const wait of entry.waits ?? []) wait.abort();
     for (const id of entry.deliveries.keys()) this.complete(entry, id);
     for (const address of [
       entry.actor.address,
@@ -927,6 +1215,7 @@ export class BrowserHost {
     ]) {
       const old = this.entries.get(address);
       if (old) {
+        this.forgetObservers((actor) => actor.id === old.actor.id);
         this.core({
           op: "remove",
           actor: old.actor,

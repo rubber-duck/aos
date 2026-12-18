@@ -33,6 +33,33 @@ export class Session {
     readonly review: Review,
     readonly hooks: Hooks,
   ) {}
+  get resumeId(): string | undefined {
+    const id =
+      this.root.options.resumeId ??
+      (this.root.options.nativeStorage
+        ? this.root.state.nativeSession
+        : undefined);
+    if (id == null) return undefined;
+    if (typeof id !== "string" || !id) throw Error("Invalid native session ID");
+    return id;
+  }
+  private identifying?: Promise<void>;
+  identify(id: string, path?: string) {
+    if (
+      typeof id !== "string" ||
+      !id ||
+      (this.resumeId && id !== this.resumeId)
+    )
+      throw Error("Provider did not resume the requested session");
+    this.id = id;
+    // A process address is transient. Save only an ID reported by the provider.
+    if (this.root.options.nativeStorage && !this.root.state.nativeSession)
+      this.identifying = this.root.update((s) => {
+        s.nativeSession = id;
+        if (path) s.nativePath = path;
+      });
+    return this.identifying;
+  }
   async open(connect: Connect) {
     this.driver = await connect(this);
     if (!this.rpc || this.closed) throw Error("Session closed during startup");
@@ -56,6 +83,9 @@ export class Session {
     this.rpc = channel;
     this.id = process.address;
     channel.receive = async (frame) => {
+      // The RPC pump delivers notifications concurrently. A result or tool
+      // request can immediately follow init, before its checkpoint commits.
+      if (this.identifying) await this.identifying;
       if (this.rpc !== channel) return;
       if (frame.id === undefined) return this.receive(frame);
       if (this.requests.size >= 64)

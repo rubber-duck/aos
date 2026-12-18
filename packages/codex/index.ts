@@ -1,32 +1,22 @@
 import { nativeAgent } from "@aos/agent-runtime";
 import type { Json, ObjectValue } from "@aos";
-import { configArgs, verifyConfig, EFFORT } from "./policy";
+import { verifyConfig } from "./policy";
+import { initialize, launchArgs, readModels } from "./provider";
 import { internalDiscovery } from "./internal-tools";
 
 export default nativeAgent("codex", async (session) => {
   const { root, review, hooks } = session;
   const { model, instructions, readOnly } = review.config;
-  if (model !== "gpt-6.1-sol" && model !== "gpt-6-astra")
-    throw Error("Unsupported Codex model");
+  const effort = review.config.effort as string;
+  if (typeof model !== "string") throw Error("Unsupported Codex model");
   const names = new Set(review.menu.map((t) => t.name));
   async function connect(disabled: string[]) {
     const rpc = await session.connect(
       "codex",
-      root.options.fixture
-        ? []
-        : configArgs(
-            disabled,
-            (root.options.hookPath ??
-              "/opt/aos/scripts/codex/deny-tools.mjs") as string,
-          ),
+      launchArgs(root.options, disabled, effort),
     );
-    const info = await rpc.request("initialize", {
-      clientInfo: { name: "aos_actor", version: "1.0" },
-      capabilities: { experimentalApi: true },
-    });
-    if (!/\/(0\.162\.1|0\.172\.0|0\.177\.1) /.test(String(info.userAgent)))
+    if (!(await initialize(rpc)).supported)
       throw Error("Unsupported Codex app-server version");
-    await rpc.process.write({ method: "initialized" });
     return rpc;
   }
   const probe = await connect([]);
@@ -42,31 +32,59 @@ export default nativeAgent("codex", async (session) => {
     (await rpc.request("config/read", { includeLayers: false }))
       .config as Parameters<typeof verifyConfig>[0],
   );
-  const thread = await rpc.request("thread/start", {
+  // Account availability can change between the cached picker and launch.
+  const selected = (await readModels(rpc)).find(
+    (option) => option.id === model,
+  );
+  if (!selected) throw Error("Unsupported Codex model");
+  if (!selected.efforts.includes(effort))
+    throw Error("Unsupported Codex effort");
+  const resume = session.resumeId;
+  const thread = await rpc.request(resume ? "thread/resume" : "thread/start", {
     model,
-    allowProviderModelFallback: false,
+    ...(resume
+      ? {
+          threadId: resume,
+          path: root.options.resumePath ?? root.state.nativePath ?? null,
+          excludeTurns: true,
+        }
+      : {
+          allowProviderModelFallback: false,
+          environments: [],
+          ephemeral: false,
+          dynamicTools: review.menu,
+        }),
     cwd: "/work",
     runtimeWorkspaceRoots: [],
-    environments: [],
-    ephemeral: true,
     sandbox: readOnly ? "read-only" : "workspace-write",
     approvalPolicy: "never",
-    dynamicTools: review.menu,
     baseInstructions: instructions,
-    config: { model_reasoning_effort: EFFORT },
+    config: { model_reasoning_effort: effort },
   });
   if (
     thread.model !== model ||
-    thread.reasoningEffort !== EFFORT ||
+    thread.reasoningEffort !== effort ||
     (thread.instructionSources as Json[])?.length
   )
     throw Error(
       "Unexpected Codex model, reasoning effort or instruction sources",
     );
   const threadId = (thread.thread as ObjectValue).id;
-  if (typeof threadId !== "string" || !threadId)
+  if (
+    typeof threadId !== "string" ||
+    !threadId ||
+    (resume && threadId !== resume)
+  )
     throw Error("Missing Codex thread");
-  session.id = threadId;
+  const path = (thread.thread as ObjectValue).path;
+  await session.identify(
+    threadId,
+    typeof path === "string" &&
+      path.startsWith("/home/actor/.codex/sessions/") &&
+      !path.includes("/../")
+      ? path
+      : undefined,
+  );
   Object.assign(review.config, {
     auth: "chatgpt",
     coordinatorExclusivityVerified: false,
@@ -189,7 +207,7 @@ export default nativeAgent("codex", async (session) => {
       finalText = "";
       const current = rpc.request("turn/start", {
         threadId,
-        effort: EFFORT,
+        effort,
         input,
       });
       starting = current;

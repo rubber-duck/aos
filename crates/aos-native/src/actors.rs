@@ -294,7 +294,7 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
     let recorded = timeline.clone();
     let actor = context.clone();
     smol::spawn(async move {
-        let mut sources = BTreeMap::<String, Vec<String>>::new();
+        let mut sources = BTreeMap::<String, Vec<aos_core::ActorRef>>::new();
         let mut counts = BTreeMap::<String, u64>::new();
         let mut revisions=BTreeMap::<String,u64>::new();
         let mut waiters = Vec::new();
@@ -307,14 +307,27 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
                         let target = message.message.payload["source"].as_str().unwrap().to_owned();
                         if sources.contains_key(&target) { return Err("already watching this source".into()); }
                         let feeds: Vec<String> = message.message.payload["feeds"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap().to_owned()).collect()).unwrap_or_else(|| vec!["state".into(),"events".into()]);
-                        for feed in &feeds { let suffix=if feed=="state" { "_state-changes" } else { "_events" }; actor.call(&format!("{target}/{suffix}"), "subscribe", json!({}), Some(&message)).await?; }
-                        sources.insert(target, feeds);
+                        let mut subscriptions = Vec::new();
+                        for feed in &feeds {
+                            let suffix=if feed=="state" { "_state-changes" } else { "_events" };
+                            let subscribed = actor.call(&format!("{target}/{suffix}"), "subscribe", json!({}), Some(&message)).await?;
+                            subscriptions.push(subscribed.from);
+                        }
+                        sources.insert(target, subscriptions);
                         actor.mutate_state(&message, |s| s["watching"] = json!(true));
                         actor.reply(&message, "watching", json!({"active":true}))?;
                     }
                     "unwatch" => {
                         let targets: Vec<String> = message.message.payload["source"].as_str().map(|s| vec![s.into()]).unwrap_or_else(|| sources.keys().cloned().collect());
-                        for target in targets { if let Some(feeds)=sources.get(&target) { for feed in feeds { let suffix=if feed=="state" { "_state-changes" } else { "_events" }; actor.call(&format!("{target}/{suffix}"), "unsubscribe", json!({}), Some(&message)).await?; } } sources.remove(&target); }
+                        for target in targets {
+                            if let Some(feeds)=sources.get(&target) {
+                                for feed in feeds {
+                                    if let Err(error) = actor.call(feed, "unsubscribe", json!({}), Some(&message)).await
+                                        && error != aos_core::ACTOR_GONE {return Err(error);}
+                                }
+                            }
+                            sources.remove(&target);
+                        }
                         actor.mutate_state(&message, |s| s["watching"] = json!(!sources.is_empty()));
                         actor.reply(&message, "watching", json!({"active":false}))?;
                     }
