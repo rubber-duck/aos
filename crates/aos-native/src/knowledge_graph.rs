@@ -2,6 +2,7 @@
 //! carry only a recipient-local handle and never go through a shared event feed.
 use crate::{
     filesystem::Streams,
+    js_scenario::SetupPackage,
     outbox,
     runtime::{Context, Host, Result},
 };
@@ -26,12 +27,6 @@ struct Config {
     #[serde(default)]
     models: BTreeMap<String, String>,
     setup_package: Option<SetupPackage>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SetupPackage {
-    pub name: String,
-    pub version: semver::Version,
 }
 
 fn parse<T: DeserializeOwned>(value: &Value) -> Result<T> {
@@ -67,9 +62,11 @@ fn description() -> Value {
         json!({"id":string,"expectedVersion":string}),
         &["id", "expectedVersion"],
     );
+    let query = schema::object(json!({"stream":schema::stream_ref()}), &["stream"]);
+    #[cfg(feature = "embeddings")]
     let query = json!({"oneOf":[
-        schema::object(json!({"text":{"type":"string","minLength":1}}),&["text"]),
-        schema::object(json!({"stream":schema::stream_ref()}),&["stream"])
+        schema::object(json!({"text":string}), &["text"]),
+        query
     ]});
     let target = json!({"oneOf":[
         schema::object(json!({"entity":string}), &["entity"]),
@@ -352,7 +349,9 @@ impl Actor {
             "graph.search" => {
                 let model = payload["model"].as_str().unwrap();
                 let query = &payload["query"];
-                let vector: Vec<f32> = if let Some(text) = query["text"].as_str() {
+                let vector: Vec<f32> = if cfg!(feature = "embeddings")
+                    && let Some(text) = query["text"].as_str()
+                {
                     let provider = self
                         .models
                         .get(model)
@@ -368,7 +367,9 @@ impl Actor {
                         .await?;
                     parse(&reply.message.payload["vector"])?
                 } else {
-                    let name = query["stream"]["name"].as_str().unwrap();
+                    let name = query["stream"]["name"]
+                        .as_str()
+                        .ok_or("missing query stream")?;
                     self.streams.require_upload_owner(name, &m.from)?;
                     let bytes = self.streams.consume_upload(name)?;
                     let (values, remainder) = bytes.as_chunks::<4>();
@@ -525,6 +526,9 @@ fn start(
         || !config.scopes.iter().all(|s| aos_graph::valid_name(s))
     {
         return Err("invalid graph name or scopes".into());
+    }
+    if !cfg!(feature = "embeddings") && !config.models.is_empty() {
+        return Err("graph models require a native build with --features embeddings".into());
     }
     for (model, addr) in &config.models {
         if !aos_graph::valid_name(model) || !Pattern::parse(addr)?.is_exact() {

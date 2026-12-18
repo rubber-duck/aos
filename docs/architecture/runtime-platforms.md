@@ -10,6 +10,8 @@ The [package and compiler architecture](packages.md) owns package-based loading 
 
 Define the actor messaging protocol from a language-independent specification using JSON messages. The user selected JSON to keep the protocol simple. Messages reference named binary streams transferred through separate channels, including finite files; binary content is not embedded in routine control messages. This applies to actor communication within a host and between hosts.
 
+The native host includes [Turso SQL](../../crates/aos-native/TURSO.md), the [Grafeo knowledge graph](knowledge-graph.md) and embedding provider support by default. These [Cargo features](../../crates/aos-native/README.md) can be disabled. The browser host bundles neither database. A trusted launcher configuration activates each database and selects its statements or graph scopes and providers. Actor permissions govern each SQL statement separately. Managed-state files and browser IndexedDB remain independent.
+
 ## Portability evidence
 
 A scratch compile check on Rust 1.98.1 with an unconditional smol 2.0.2 dependency failed for `wasm32-unknown-unknown` in its errno dependency, which rejects that OS target. The smol facade includes native filesystem, process, networking, and OS I/O dependencies. Portable Rust futures do not imply portable OS services.

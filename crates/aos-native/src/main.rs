@@ -13,6 +13,7 @@ mod filesystem;
 mod js_host;
 mod js_scenario;
 mod js_vm;
+#[cfg(all(feature = "graph", not(target_family = "wasm")))]
 mod knowledge_graph;
 mod lsp_scenario;
 mod lsp_tools;
@@ -29,6 +30,8 @@ mod runtime;
 mod rust_lsp;
 mod scenario;
 mod transport;
+#[cfg(all(feature = "turso", not(target_family = "wasm")))]
+mod turso_actor;
 mod websocket;
 mod wire;
 mod workers;
@@ -82,6 +85,17 @@ async fn run() -> Result<()> {
                     );
                 }
             }
+            let config = |flag: &str| {
+                args.iter()
+                    .position(|s| s == flag)
+                    .map(|i| {
+                        args.get(i + 1)
+                            .filter(|s| !s.starts_with("--"))
+                            .map(std::path::Path::new)
+                            .ok_or_else(|| format!("missing {flag} path"))
+                    })
+                    .transpose()
+            };
             js_scenario::run(
                 &PathBuf::from(
                     argument(&args, "--repository")
@@ -95,14 +109,10 @@ async fn run() -> Result<()> {
                 args.iter().any(|arg| arg == "--writable"),
                 &profiles,
                 &excluded,
-                args.iter()
-                    .position(|s| s == "--graph-config")
-                    .map(|i| {
-                        args.get(i + 1)
-                            .map(std::path::Path::new)
-                            .ok_or("missing graph config path")
-                    })
-                    .transpose()?,
+                js_scenario::Databases {
+                    graph: config("--graph-config")?,
+                    turso: config("--turso-config")?,
+                },
                 args.iter().any(|arg| arg == "--shutdown-on-stdin"),
             )
             .await
@@ -255,7 +265,7 @@ async fn run() -> Result<()> {
         }
         _ => Err(concat!(
             "usage: aos-native source --root FOLDER [--host /HOST] [--routing] | ",
-            "js --mode serve --root FOLDER --state PRIVATE_DIR [--graph-config FILE] | ",
+            "js --mode serve --root FOLDER --state PRIVATE_DIR [--graph-config FILE] [--turso-config FILE] | ",
             "lsp-source --root PROJECTS [--server PROGRAM] | ",
             "codex-review --connect ENDPOINT --output FOLDER --harness SCRIPT | ",
             "client --connect ws://HOST:PORT --output FOLDER [--host /HOST] ",

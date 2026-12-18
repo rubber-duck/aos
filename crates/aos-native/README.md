@@ -2,6 +2,10 @@
 
 The smol adapter runs two actual host processes. `/source/filesystem` owns one configured folder. `/client/reader` lists files, chooses a relative entry, requests a named stream, resolves it through `/source/_streams`, and consumes binary bytes. `/client/observer` independently subscribes through `/source/filesystem/_events` before the reader starts and prints causal activity. Infrastructure outboxes and the scenario driver are ordinary actors with the same four standard inbox requests. Each host’s `_registry` serves required host-owned actor descriptions without consulting target inboxes.
 
+The default native build includes [Turso SQL](TURSO.md), the [Grafeo knowledge graph](../../docs/architecture/knowledge-graph.md) and text queries through a configured embedding actor. No model is bundled. The JS host opens a database only when given `--turso-config FILE` or `--graph-config FILE`. Both flags can be used together. The browser host includes neither database.
+
+Use `cargo build --locked -p aos-native --no-default-features` to omit both databases. Add `--features turso` for SQL, `--features graph` for the graph with uploaded vector search, or `--features embeddings` for the graph with text queries as well. Combine features with commas.
+
 ```sh
 npm ci
 npm run demo

@@ -4,6 +4,8 @@ AoS embeds Grafeo 0.5.44 in a native actor with one writer per logical graph. Ac
 
 ## Launch and provisioning
 
+The [native build](../../crates/aos-native/README.md) enables the `graph` and `embeddings` features by default. The latter enables text queries through an operator-provided actor and includes `graph`. A build with only `graph` still stores embeddings and accepts uploaded query vectors. Omit the `models` mapping in that build. No embedding model ships with the host.
+
 Create a private state directory outside the exported filesystem root. Supply a local JSON configuration to the native launcher:
 
 ```json

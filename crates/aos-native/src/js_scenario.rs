@@ -10,6 +10,19 @@ use crate::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+pub struct Databases<'a> {
+    pub graph: Option<&'a Path>,
+    pub turso: Option<&'a Path>,
+}
+
+#[cfg(all(any(feature = "graph", feature = "turso"), not(target_family = "wasm")))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupPackage {
+    pub name: String,
+    pub version: semver::Version,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn setup(
     repository: &Path,
@@ -19,11 +32,19 @@ async fn setup(
     writable: bool,
     extra_profiles: &[(String, String)],
     excluded_packages: &[String],
-    graph_config: Option<&Path>,
+    databases: Databases<'_>,
 ) -> Result<(Arc<JavaScript>, String, smol::Task<Result<()>>)> {
+    #[cfg(not(all(feature = "graph", not(target_family = "wasm"))))]
+    if databases.graph.is_some() {
+        return Err("--graph-config requires a native build with --features graph".into());
+    }
+    #[cfg(not(all(feature = "turso", not(target_family = "wasm"))))]
+    if databases.turso.is_some() {
+        return Err("--turso-config requires a native build with --features turso".into());
+    }
     let normalized_repository = repository.canonicalize().map_err(|e| e.to_string())?;
     let repository = normalized_repository.as_path();
-    let host = if graph_config.is_some() {
+    let host = if databases.graph.is_some() || databases.turso.is_some() {
         Host::new("/js")
     } else {
         Host::new_trusted("/js")
@@ -34,11 +55,20 @@ async fn setup(
         .map_err(|e| e.to_string())?;
     let endpoint = format!("ws://{}", listener.local_addr().map_err(|e| e.to_string())?);
     let streams = filesystem::start(&host, root, endpoint.clone(), writable)?;
-    let graph = graph_config
+    #[cfg(all(feature = "graph", not(target_family = "wasm")))]
+    let graph = databases
+        .graph
         .map(|config| {
             crate::knowledge_graph::start_configured(&host, streams.clone(), state, root, config)
         })
         .transpose()?;
+    #[cfg(all(feature = "turso", not(target_family = "wasm")))]
+    let turso = match databases.turso {
+        Some(config) => {
+            Some(crate::turso_actor::start_configured(&host, state, root, config).await?)
+        }
+        None => None,
+    };
     let mut profiles = BTreeMap::from([(
         "rust-analyzer".into(),
         Profile {
@@ -173,7 +203,16 @@ async fn setup(
         audio,
     )?;
     service.start_registry()?;
-    if let Some((graph, Some(package))) = graph {
+    #[cfg(all(any(feature = "graph", feature = "turso"), not(target_family = "wasm")))]
+    for (kind, database) in [
+        #[cfg(all(feature = "graph", not(target_family = "wasm")))]
+        ("graph", graph),
+        #[cfg(all(feature = "turso", not(target_family = "wasm")))]
+        ("turso", turso),
+    ] {
+        let Some((actor, Some(package))) = database else {
+            continue;
+        };
         // Local operator-selected package provisions roles using the existing
         // AoS administration API. Connected peers start without bootstrap grants.
         let build = service
@@ -181,9 +220,9 @@ async fn setup(
             .await?;
         service
             .spawn(
-                host.address("graph-setup"),
+                host.address(&format!("{kind}-setup")),
                 build,
-                json!({"graph":graph.actor.address}),
+                json!({(kind):actor.actor.address}),
             )
             .await?;
     }
@@ -201,7 +240,7 @@ pub async fn run(
     writable: bool,
     extra_profiles: &[(String, String)],
     excluded_packages: &[String],
-    graph_config: Option<&Path>,
+    databases: Databases<'_>,
     shutdown_on_stdin: bool,
 ) -> Result<()> {
     let (service, endpoint, server) = setup(
@@ -215,7 +254,7 @@ pub async fn run(
         writable,
         extra_profiles,
         excluded_packages,
-        graph_config,
+        databases,
     )
     .await?;
     println!("{}", json!({"event":"ready","endpoint":endpoint}));

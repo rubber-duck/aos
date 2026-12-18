@@ -297,6 +297,7 @@ impl Streams {
     }
 
     /// Publish a spooled export bound to the requester and every represented scope.
+    #[cfg(feature = "graph")]
     pub fn register_snapshot(
         &self,
         file: std::fs::File,

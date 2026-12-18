@@ -5,8 +5,13 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = ["turso", "graph", "embeddings"]
+turso = ["dep:turso"]
+graph = ["dep:aos-graph"]
+embeddings = ["graph"]
+
 [dependencies]
-aos-graph = { path = "../aos-graph" }
 aos-core = { path = "../aos-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,6 +39,10 @@ rtrb = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+aos-graph = { path = "../aos-graph", optional = true }
+turso = { version = "0.8.4", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

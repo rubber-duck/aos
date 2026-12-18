@@ -50,3 +50,17 @@ jobs:
           fi
           bwrap --version
       - run: npm run validate
+      - name: Check native database defaults and browser exclusions
+        run: |
+          cargo tree --locked -p aos-native --depth 0 --format '{f}' > "$RUNNER_TEMP/native-features"
+          for feature in turso graph embeddings; do
+            grep -qw "$feature" "$RUNNER_TEMP/native-features"
+          done
+          cargo tree --locked -p aos-native --no-default-features --prefix none > "$RUNNER_TEMP/minimal-deps"
+          cargo tree --locked -p aos-browser --all-features --target wasm32-unknown-unknown --prefix none > "$RUNNER_TEMP/browser-deps"
+          if grep -E '^(aos-graph|grafeo(-[^ ]+)?|turso(_[^ ]+)?) v' "$RUNNER_TEMP/minimal-deps" "$RUNNER_TEMP/browser-deps"; then
+            exit 1
+          fi
+          cargo check --locked -p aos-native --no-default-features
+      - name: Test graph search without a text embedding provider
+        run: cargo test --locked -p aos-native --no-default-features --features graph --bin aos-native knowledge_graph

@@ -314,6 +314,7 @@ impl Host {
         self.route_selected(envelope, peer, token, None)
     }
     /// Enqueue to this local actor incarnation even when its address is reused.
+    #[cfg(feature = "graph")]
     pub fn route_to_instance(&self, envelope: Envelope, recipient: &ActorRef) -> Result<()> {
         self.route_selected(envelope, None, None, Some(recipient))
     }

@@ -244,6 +244,10 @@ fn check_changes(state: &Value, expected: &[&Value]) {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "embeddings"),
+    ignore = "Atlas uses a text embedding provider"
+)]
 fn atlas_two_actors_revoke_watches_and_snapshot_transfers() -> Result<()> {
     smol::block_on(atlas(AtlasCase::Revocation))
 }
@@ -737,6 +741,17 @@ async fn atlas(case: AtlasCase) -> Result<()> {
     );
     server.cancel().await;
     Ok(())
+}
+
+#[test]
+fn search_schema_advertises_only_enabled_query_types() {
+    let desc = description();
+    let schema = &desc["messages"]["graph.search"]["schema"];
+    let validator = jsonschema::validator_for(schema).unwrap();
+    assert_eq!(validator.is_valid(&search()), cfg!(feature = "embeddings"));
+    assert!(validator.is_valid(&json!({
+        "model": MODEL, "query": {"stream": {"name": "/lab/_streams/query"}}, "k": 1
+    })));
 }
 
 #[test]
