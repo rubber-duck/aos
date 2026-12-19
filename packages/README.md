@@ -42,6 +42,8 @@ target/debug/aos-native js --root /path/to/project --state /path/to/aos-state --
 
 The first JSON line gives its loopback endpoint. The host namespace is `/js`; it exposes `_auth`, `_registry`, `_packages`, `_streams`, `filesystem`, `os/process` and a persistent `filesystem/_state` mount. `--repository` optionally selects the AOS distribution containing the packages, runtime bridge and installed TypeScript compiler. This is launcher configuration, not an actor import path.
 
+An actor can [query its delegable grants and delegate project access to a scoped reviewer](../docs/plans/delegation.md#how-an-assistant-delegates-project-access-to-a-subagent) with `ctx.auth.self.delegableGrants`, `ctx.auth.delegate` and `ctx.auth.revoke`.
+
 The [authorization guide](../crates/aos-native/AUTHORIZATION.md) documents `ctx.auth`, actor action declarations, scoped roles and live revisions. Native demos explicitly bootstrap trusted services and actors; administrators can launch a scoped actor with `packages.spawn {authority: "scoped", grants: [{role, scope}], ...}` to install existing roles before startup. Omitting `grants` gives a scoped actor no external permissions. Trusted factories can use `grantActorAccess(ctx, address, subject)` to grant an opener access to one created instance through ordinary policy administration.
 
 ## Write an actor

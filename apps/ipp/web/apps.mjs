@@ -84,7 +84,7 @@ export function applications(
     phase = voice ? "idle" : "unsupported",
     focused;
   async function spawn(name) {
-    const grants = [allocation, access.requests];
+    const grants = [allocation, access.requests, access.delegation];
     const address = `${root}/${name}`;
     const builds = await loadApps();
     const config = Object.hasOwn(session.applications, name)

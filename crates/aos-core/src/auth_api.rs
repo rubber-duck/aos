@@ -88,15 +88,36 @@ pub fn dispatch(
             args["expectedActiveRevision"].as_u64(),
             admin
         )?)),
-        "roles.assign" => Ok(json!(policy.assign_authorized(
-            &caller.id,
-            text("subject")?,
-            text("role")?,
-            serde_json::from_value::<Scope>(args["scope"].clone()).map_err(|e| e.to_string())?,
-            admin
-        )?)),
-        "roles.revoke" => {
-            policy.revoke_authorized(&caller.id, text("binding")?, admin)?;
+        "roles.assign" => {
+            let scope = serde_json::from_value::<Scope>(args["scope"].clone())
+                .map_err(|e| e.to_string())?;
+            let delegation = match args.get("delegable") {
+                None | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) => true,
+                _ => return Err("delegable must be boolean".into()),
+            };
+            let assign = if delegation {
+                Authorization::assign_delegable
+            } else {
+                Authorization::assign_authorized
+            };
+            Ok(json!(assign(
+                policy,
+                &caller.id,
+                text("subject")?,
+                text("role")?,
+                scope,
+                admin
+            )?))
+        }
+        "roles.revoke" | "revoke-delegation" => {
+            let id = text("binding")?;
+            let permitted = if operation == "revoke-delegation" {
+                policy.issued_by(id, &caller.id)
+            } else {
+                admin
+            };
+            policy.revoke_authorized(&caller.id, id, permitted)?;
             Ok(Value::Null)
         }
         "catalog" => {
@@ -126,4 +147,27 @@ pub fn dispatch(
         }
         _ => Err(format!("unsupported authorization operation: {operation}")),
     }
+}
+
+/// Host-only resolution of the authenticated sender's own candidate bindings.
+/// A subject field (including a privileged caller's) cannot select another user.
+pub fn discover(
+    policy: &Authorization,
+    caller: &ActorRef,
+    args: &Value,
+    actor: Option<&ActorRef>,
+) -> Result<Value, String> {
+    if args.get("subject").is_some() {
+        return Err("PermissionDenied: self discovery only".into());
+    }
+    let resource = match actor {
+        Some(target) => format!("{}::resource::actor", target.id),
+        None => args["resource"]
+            .as_str()
+            .ok_or("resource required")?
+            .to_owned(),
+    };
+    let actions = serde_json::from_value(args.get("actions").cloned().unwrap_or(json!([])))
+        .map_err(|e| e.to_string())?;
+    policy.delegable_grants(&caller.id, &resource, &actions)
 }

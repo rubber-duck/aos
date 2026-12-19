@@ -2492,6 +2492,29 @@ const serverAccess = (desk, operation = "read", args = {}) =>
     args,
   });
 
+async function operatorChange(desk, scope, command) {
+  // Exercise the real enrolled operator, including the selected approval
+  // grant. A controller calling _auth directly is a different sender.
+  return desk.worker().evaluate(
+    async ([host, command]) => {
+      const runtime = globalThis.testHost;
+      const service = runtime.entries.get("/local/access");
+      const operate = (op, args = {}) =>
+        runtime.rpc(service, "/local/_auth", "auth.access." + op, {
+          host,
+          args,
+        });
+      const { policyVersion, approvalGrant } = await operate("read");
+      return operate("change", {
+        policyVersion,
+        authority: approvalGrant,
+        ...command,
+      });
+    },
+    [scope, command],
+  );
+}
+
 async function fixtureTurn(desk, address, prompt) {
   const ack = await desk.call(address, "chat.send", {
     prompt: "chat-fixture: " + prompt,
@@ -2523,19 +2546,13 @@ test("registry launches a bare browser actor that asks for its own world", {
   await desk.login();
   const address = await startChat(desk);
   const chat = (prompt) => fixtureTurn(desk, address, prompt);
-  const change = async (op, args) =>
-    serverAccess(desk, "change", {
-      policyVersion: (await serverAccess(desk)).policyVersion,
-      op,
-      ...args,
-    });
+  const change = (op, args) => operatorChange(desk, "/server", { op, ...args });
   const local = (operation = "read", args = {}) =>
     desk.call("/local/_auth", "auth.access." + operation, {
       host: "/local",
       args,
     });
-  const decide = async (id, op) =>
-    local("change", { op, id, policyVersion: (await local()).policyVersion });
+  const decide = (id, op) => operatorChange(desk, "/local", { op, id });
   const launch = () => chat("launch");
   assert.deepEqual(await launch(), { denied: true });
   await change("approve", { id: (await chat("request publish")).id });
@@ -2598,6 +2615,31 @@ test("registry launches a bare browser actor that asks for its own world", {
       (a) => a.address === receipt.browserAddress,
     ),
   );
+  // Knowing a grant ID cannot turn an administrative sender into the
+  // enrolled decision maker. A replacement grant cannot accept an old reply.
+  const offer = {
+    op: "approve",
+    id: pending[0].id,
+    authority: state.approvalGrant,
+  };
+  await assert.rejects(
+    local("change", { ...offer, policyVersion: state.policyVersion }),
+    /invalid approval grant/,
+  );
+  await operatorChange(desk, "/local", {
+    op: "revoke-approval",
+    authority: state.approvalGrant,
+  });
+  await assert.rejects(
+    operatorChange(desk, "/local", offer),
+    /invalid approval grant/,
+  );
+  await operatorChange(desk, "/local", { op: "enable-approval" });
+  await assert.rejects(
+    operatorChange(desk, "/local", offer),
+    /invalid approval grant/,
+  );
+  assert.equal((await local()).pending[0].id, offer.id);
   await decide(pending[0].id, "approve");
   await desk.page.waitForFunction(() =>
     window.frame.scene.controls.some((c) => c.action === "increment"),
@@ -2736,7 +2778,23 @@ test("server access reviews publish requests across reloads and enforces revocat
   await review();
   await press("Approve");
   await wait("Request approved.");
-  assert.equal((await chat("status " + next.id)).status, "approved");
+  const outcome = await chat("status " + next.id);
+  assert.equal(outcome.status, "approved");
+  assert.ok(!outcome.approval);
+  const approved = await serverAccess(desk);
+  assert.equal(approved.issued.length, 1);
+  const record = approved.issued[0];
+  assert.equal(record.request, next.id);
+  assert.equal(record.authority, approved.approvalGrant);
+  assert.deepEqual(record.ancestors, [approved.approvalRoot]);
+  assert.equal(record.target, "/server/_packages");
+  assert.equal(record.permissions[0].action, "packages.publish");
+  assert.equal(record.subject.address, address);
+  assert.equal(approved.assignments[0].issued, record.id);
+  await press("Approvals");
+  await press("Stop approvals here");
+  await wait("Approval authority revoked. Existing grants remain in place.");
+  assert.equal((await serverAccess(desk)).approvalGrant, null);
   assert.deepEqual(await chat("publish"), {
     allowed: true,
     denied: false,
@@ -3854,31 +3912,55 @@ test("remote Shell and Access survive a server restart with fresh browser actors
     desk.call("/local/_auth", "auth.access." + op, { host: "/local", args });
   const address = await startChat(first);
   const chat = (prompt) => fixtureTurn(first, address, prompt);
-  const change = async (op, args) =>
-    serverAccess(first, "change", {
-      policyVersion: (await serverAccess(first)).policyVersion,
-      op,
-      ...args,
-    });
+  const change = (op, args) =>
+    operatorChange(first, "/server", { op, ...args });
   await change("create", {
     name: "builders",
     note: "Build only",
     target: (await serverAccess(first)).targets[0].id,
     actions: ["packages.build"],
   });
-  await change("approve", { id: (await chat("request publish")).id });
+  await change("approve", {
+    id: (await chat("request publish")).id,
+    delegable: true,
+  });
   await chat("publish skills");
   await change("approve", { id: (await chat("request launch")).id });
   const panel = await chat("launch");
   assert.equal(panel.status, "started");
   const pending = await local(first);
-  await local(first, "change", {
+  await operatorChange(first, "/local", {
     op: "approve",
     id: pending.pending[0].id,
+    delegable: true,
     policyVersion: pending.policyVersion,
   });
   await first.page.waitForFunction(() =>
     window.frame.scene.controls.some((c) => c.action === "increment"),
+  );
+  // Leave an instance-bound grant in place across a complete server restart.
+  const beforeRestart = await first.worker().evaluate(async (address) => {
+    const h = globalThis.testHost;
+    const source = h.entries.get(address);
+    const auth = (op, data) =>
+      h.rpc(source, "/local/_auth", "auth." + op, data);
+    const {
+      grants: [from],
+    } = await auth("delegable-grants", {
+      address: "/world",
+      actions: ["world.allocate"],
+    });
+    return auth("delegate", {
+      binding: from.id,
+      resource: from.resource.id,
+      to: h.entries.get("/apps/notifications").actor,
+      actions: ["world.allocate"],
+    });
+  }, panel.browserAddress);
+  assert.ok(
+    (await local(first)).assignments.some(
+      (b) => b.managed && b.delegation && b.id === beforeRestart.id,
+    ),
   );
   await first.key("Home");
   const area = first.current.scene.subgrids.find(
@@ -3903,6 +3985,17 @@ test("remote Shell and Access survive a server restart with fresh browser actors
     }),
     /another session/,
   );
+  const original = await serverAccess(first);
+  const localGrant = (await local(first)).issued.find(
+    (g) => g.request === pending.pending[0].id,
+  );
+  assert.ok(localGrant.saved);
+  assert.equal(original.issued.length, 2);
+  await change("revoke-approval", { authority: original.approvalRoot });
+  await operatorChange(first, "/local", {
+    op: "revoke-approval",
+    authority: pending.approvalRoot,
+  });
   await first.page.close();
   const second = await restart(code);
   const scene = second.current.scene;
@@ -3918,15 +4011,45 @@ test("remote Shell and Access survive a server restart with fresh browser actors
     (b) => b.subject === actor.id && b.managed,
   );
   assert.ok(grant);
+  assert.ok(!grant.delegable);
+  assert.ok(!policy.assignments.some((b) => b.delegation));
+  assert.ok(
+    !(await serverAccess(second)).assignments.some(
+      (b) => b.delegable || b.delegation,
+    ),
+  );
   assert.equal(policy.pending.length, 0);
   assert.ok(
     (await serverAccess(second)).roles.some((r) => r.name === "builders"),
   );
-  assert.equal((await serverAccess(second)).assignments.length, 2);
-  await local(second, "change", {
-    op: "revoke",
-    binding: grant.id,
-    policyVersion: policy.policyVersion,
+  const resumed = await serverAccess(second);
+  assert.equal(resumed.assignments.length, 2);
+  assert.equal(resumed.approvalRoot, null);
+  assert.equal(resumed.approvalGrant, null);
+  assert.deepEqual(resumed.issued, original.issued);
+  assert.equal(policy.approvalGrant, null);
+  assert.deepEqual(
+    policy.issued.find((g) => g.id === grant.issued),
+    localGrant,
+  );
+  await operatorChange(second, "/server", {
+    op: "revoke-issued",
+    issued: original.issued[0].id,
+  });
+  const after = await serverAccess(second);
+  assert.deepEqual(after.issued, [original.issued[1]]);
+  assert.equal(after.assignments.length, 1);
+  assert.equal(after.assignments[0].issued, original.issued[1].id);
+  await assert.rejects(
+    operatorChange(second, "/server", {
+      op: "revoke-issued",
+      issued: original.issued[0].id,
+    }),
+    /already inactive/,
+  );
+  await operatorChange(second, "/local", {
+    op: "revoke-issued",
+    issued: localGrant.id,
   });
   await second.key("c");
   assert.ok(!(await load(second)).data.apps.some((a) => a.name === "chat"));
@@ -3934,6 +4057,8 @@ test("remote Shell and Access survive a server restart with fresh browser actors
   const third = await restart(code);
   assert.equal(third.current.scene.subgrids.length, 0);
   assert.equal((await local(third)).pending[0].package.build, panel.build);
+  assert.ok(!(await local(third)).issued.some((g) => g.id === localGrant.id));
+  assert.deepEqual((await serverAccess(third)).issued, [original.issued[1]]);
   await third.page.close();
   const stranger = await restart();
   assert.ok(

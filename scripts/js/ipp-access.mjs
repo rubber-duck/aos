@@ -25,7 +25,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
   const build = JSON.parse(
     await compileUI("browser", "scripts/js/ipp-access-fixture"),
   );
-  // Reuse only the launcher's ordinary request grant in an isolated actor.
+  // Reuse the launcher's self-service and delegation message permissions.
   const spawn = (address = probe) =>
     worker().evaluate(
       async ([assistant, probe, build]) => {
@@ -37,15 +37,18 @@ export async function verifyAccess({ page, call, worker, failures }) {
           "auth.catalog",
           { subject: entry.actor.id },
         );
-        const grant = bindings.find(
-          (b) => b.role === roles.find((r) => r.name === "request-access").id,
-        );
-        const actor = await host.spawn(
-          probe,
-          build,
-          { access },
-          { grants: [{ role: grant.role, scope: grant.scope }] },
-        );
+        const grants = bindings
+          .filter((b) =>
+            roles.some(
+              (r) =>
+                r.id === b.role &&
+                ["request-access", "delegate-access"].includes(r.name),
+            ),
+          )
+          .map(({ role, scope }) => ({ role, scope }));
+        if (grants.length !== 2)
+          throw Error("Missing self-service or delegation API");
+        const actor = await host.spawn(probe, build, { access }, { grants });
         return actor.actor;
       },
       [assistant, address, build],
@@ -254,17 +257,40 @@ export async function verifyAccess({ page, call, worker, failures }) {
   for (const region of [dialog, queue, reviewPane]) {
     assert.ok(await region.evaluate((d) => d.scrollWidth === d.clientWidth));
   }
+  const allow = dialog.getByRole("checkbox", { name: "Allow delegation" });
+  assert.equal(await allow.isChecked(), false);
+  await allow.check();
+  await page.keyboard.press("Tab");
   await page.keyboard.press("a");
   await wait("Request approved.");
   await accessShield(page, 0);
   assert.equal(await status(second.id), "approved");
   assert.equal((await notify()).count, 1);
-  assert.equal(
-    (await call(notifications, "get-state")).state.items[0].source,
-    probe,
+  const approved = await attempt("access.status", { id: second.id });
+  assert.equal(approved.grant.issuer.address, "/local/_auth");
+  const derived = await attempt("delegate", { to: sibling }, notifications);
+  assert.equal(derived.parent, approved.grant.id);
+  const siblingNotify = () =>
+    call(sibling.address, "probe.call", {
+      type: "notifications.post",
+      destination: notifications,
+      data: { text: "Checked" },
+    });
+  assert.equal((await siblingNotify()).count, 2);
+  assert.deepEqual(
+    (await call(notifications, "get-state")).state.items.map(
+      (item) => item.source,
+    ),
+    [sibling.address, probe],
   );
 
   await press("Assignments");
+  await choose("Actor", sibling.address);
+  await dialog
+    .locator("summary")
+    .filter({ hasText: name + " · delegated" })
+    .click();
+  await dialog.getByText("from " + approved.grant.id + ".").waitFor();
   await choose("Actor", probe);
   await choose("Role", name);
   const revoke = async () => {
@@ -273,11 +299,65 @@ export async function verifyAccess({ page, call, worker, failures }) {
     await wait("Assignment revoked.");
     await denied();
   };
-  await revoke();
+  const read = () =>
+    call("/local/_auth", "auth.access.read", { host: "/local" });
+  const grants = await read();
+  const record = grants.issued.find((g) => g.request === second.id);
+  assert.equal(record.authority, grants.approvalGrant);
+  assert.equal(record.approver.address, "/local/access");
+  assert.ok(!approved.approval);
+  assert.ok(
+    (await attempt("auth.access.read", { host: "/local" }, "/local/_auth"))
+      .error,
+  );
+  assert.ok(
+    (
+      await attempt(
+        "auth.access.change",
+        { host: "/local", args: { op: "revoke-issued", issued: record.id } },
+        "/local/_auth",
+      )
+    ).error,
+  );
+  await press("Approvals");
+  await press("Revoke approval branch");
+  await wait("Approval authority revoked. Existing grants remain in place.");
+  assert.equal((await read()).approvalGrant, null);
+  assert.equal(await status(second.id), "approved");
+  assert.equal((await siblingNotify()).count, 3);
+  await dialog
+    .getByLabel("Approval grant or branch")
+    .selectOption(grants.approvalRoot);
+  await dialog.locator("summary").filter({ hasText: name }).click();
+  await dialog
+    .getByText("Grant " + record.id, { exact: false })
+    .first()
+    .waitFor();
+  await dialog.getByText(/second-reporter · delegated/).waitFor();
+  assert.ok(await dialog.evaluate((d) => d.scrollWidth === d.clientWidth));
+  await press("Withdraw grant");
+  await wait("Issued grant withdrawn.");
+  await denied();
   assert.equal(await status(second.id), "revoked");
+  assert.match((await siblingNotify()).error, /PermissionDenied/);
+  await press("Enable approvals");
+  await wait("New approval authority granted.");
+  assert.notEqual((await read()).approvalGrant, grants.approvalGrant);
+  await press("Assignments");
+  await choose("Actor", probe);
+  await choose("Role", name);
   await press("Assign role");
   await wait("Role assigned.");
-  assert.equal((await notify()).count, 2);
+  // The notification stack keeps the last three entries.
+  assert.equal((await notify()).count, 3);
+  assert.equal(
+    (await call(notifications, "get-state")).state.items[0].source,
+    probe,
+  );
+  assert.match(
+    (await attempt("delegate", { to: sibling }, notifications)).error,
+    /No eligible grant/,
+  );
   await revoke();
   await page.keyboard.press("Escape");
 

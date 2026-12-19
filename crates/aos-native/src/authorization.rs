@@ -511,7 +511,15 @@ impl Service {
         let mut policy = self.policy.lock().unwrap();
         let administrator = accepted_admin.unwrap_or_else(|| policy.is_admin(&caller.id));
         match operation {
-            "roles.revoke" => {
+            "roles.revoke" | "revoke-delegation" => {
+                if operation == "revoke-delegation" && accepted_admin.is_none() {
+                    return Err("Use the authorization actor to revoke a delegation".into());
+                }
+                let permitted = if operation == "revoke-delegation" {
+                    policy.issued_by(text("binding")?, &caller.id)
+                } else {
+                    administrator
+                };
                 let mode = serde_json::from_value::<crate::delivery::RevokeMode>(
                     args.get("mode").cloned().unwrap_or(json!("future")),
                 )
@@ -522,7 +530,7 @@ impl Service {
                     text("binding")?,
                     mode,
                     args["reason"].as_str().unwrap_or("Role assignment revoked"),
-                    administrator,
+                    permitted,
                 )
             }
             "deliveries" => {
@@ -560,6 +568,123 @@ pub fn token_time() -> u64 {
         .as_secs()
 }
 
+async fn delegate(ctx: &Context, caller: &ActorRef, args: &Value) -> Result<Value> {
+    let mut request: aos_core::authorization::DelegateRequest =
+        serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+    let host = &ctx.host;
+    host.authorization
+        .policy
+        .lock()
+        .unwrap()
+        .delegation_limits(&caller.id, &request)?;
+    request.to = host.delegation_recipient(&request.to)?;
+    if let Some(_link) = host.consumer_link(&request.to)? {
+        // One authorized lookup at creation. Never consult the peer for use,
+        // credential renewal, retirement or revocation.
+        let alias = aos_core::Pattern::parse(&request.to.address)?.host;
+        let reply = ctx
+            .call(
+                &format!("{alias}/_registry"),
+                "registry.describe",
+                json!({"address":request.to.address}),
+                None,
+            )
+            .await?;
+        if reply.message.kind != "registry.description"
+            || reply.message.payload["actor"] != json!(request.to)
+        {
+            return Err(aos_core::ACTOR_GONE.into());
+        }
+    }
+    if host.delegation_recipient(&request.to)? != request.to {
+        return Err(aos_core::ACTOR_GONE.into());
+    }
+    if let Some(manager) = host.authorization.access.get() {
+        return manager.delegate(host, caller, request);
+    }
+    let mut policy = host.authorization.policy.lock().unwrap();
+    let grant = policy.delegate(&caller.id, request)?;
+    Ok(json!(grant))
+}
+
+async fn handle(ctx: &Context, request: crate::delivery::Delivery) {
+    if let Err(error) = request.run(respond(ctx, &request)).await {
+        ctx.error(&request, "authorization-failed", error);
+    }
+}
+
+async fn respond(ctx: &Context, request: &aos_core::Envelope) -> Result<()> {
+    ctx.validate(request)?;
+    if ctx.common(request)? {
+        return Ok(());
+    }
+    let op = request
+        .message
+        .kind
+        .strip_prefix("auth.")
+        .ok_or("invalid authorization request")?;
+    if let Some(operation) = op.strip_prefix("access.") {
+        let access = ctx
+            .host
+            .authorization
+            .access
+            .get()
+            .ok_or("Operator service unavailable")?;
+        let reply = access.handle(
+            &ctx.host,
+            &request.from,
+            operation,
+            &request.message.payload,
+        )?;
+        return ctx.reply(request, "auth.result", reply);
+    }
+    let subject = request.message.payload["subject"]
+        .as_str()
+        .unwrap_or(&request.from.id);
+    let authority = ctx
+        .host
+        .authorization
+        .deliveries
+        .authority(&ctx.actor, request)?;
+    let args = &request.message.payload;
+    let result = match op {
+        "delegable-grants" => {
+            let target = args["address"]
+                .as_str()
+                .map(|addr| ctx.host.record(addr))
+                .transpose()?;
+            aos_core::auth_api::discover(
+                &ctx.host.authorization.policy.lock().unwrap(),
+                &request.from,
+                args,
+                target.as_ref().map(|r| &r.actor),
+            )?
+        }
+        "delegate" => delegate(ctx, &request.from, args).await?,
+        _ => {
+            ctx.host
+                .authorization
+                .dispatch_accepted(&request.from, subject, op, args, &authority)
+                .await?
+        }
+    };
+    ctx.host.report_cancellations();
+    ctx.reply(request, "auth.result", result)?;
+    if matches!(
+        op,
+        "roles.publish"
+            | "roles.activate"
+            | "roles.assign"
+            | "roles.revoke"
+            | "delegate"
+            | "revoke-delegation"
+    ) {
+        let policy_version = ctx.host.authorization.policy.lock().unwrap().revision;
+        ctx.publish("activity", json!({"phase":format!("authorization.{op}"),"detail":"Authorization policy changed","requester":request.from,"request":request.id,"entry":null,"data":{"policyVersion":policy_version}}),request);
+    }
+    Ok(())
+}
+
 pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
     let mut messages = BTreeMap::new();
     for op in [
@@ -574,6 +699,9 @@ pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
         "roles.activate",
         "roles.assign",
         "roles.revoke",
+        "delegable-grants",
+        "delegate",
+        "revoke-delegation",
         "deliveries",
         "catalog",
         "tokens",
@@ -612,30 +740,27 @@ pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
     outbox::start(host, &context)?;
     let ctx = context.clone();
     smol::spawn(async move {
+        let lookups = Arc::new(smol::lock::Semaphore::new(32));
         while let Ok(request) = inbox.recv().await {
-            let result: Result<()> = async {
-                ctx.validate(&request)?;
-                if ctx.common(&request)? { return Ok(()); }
-                let op = request.message.kind.strip_prefix("auth.").ok_or("invalid authorization request")?;
-                if let Some(operation) = op.strip_prefix("access.") {
-                    let access = ctx.host.authorization.access.get().ok_or("Operator service unavailable")?;
-                    let reply = access.handle(&ctx.host, &request.from, operation, &request.message.payload)?;
-                    return ctx.reply(&request, "auth.result", reply);
-                }
-                let subject = request.message.payload["subject"].as_str().unwrap_or(&request.from.id);
-                let authority = ctx.host.authorization.deliveries.authority(&ctx.actor,&request)?;
-                let result = ctx.host.authorization.dispatch_accepted(&request.from, subject, op, &request.message.payload, &authority).await?;
-                ctx.host.report_cancellations();
-                ctx.reply(&request, "auth.result", result)?;
-                if matches!(op, "roles.publish" | "roles.activate" | "roles.assign" | "roles.revoke") {
-                    let policy_version = ctx.host.authorization.policy.lock().unwrap().revision;
-                    ctx.publish("activity", json!({"phase":format!("authorization.{op}"),"detail":"Authorization policy changed","requester":request.from,"request":request.id,"entry":null,"data":{"policyVersion":policy_version}}), &request);
-                }
-                Ok(())
-            }.await;
-            if let Err(error) = result { ctx.error(&request, "authorization-failed", error); }
+            // A peer may take a full request timeout to verify a recipient.
+            // Keep the control mailbox available for local revocation.
+            if request.message.kind == "auth.delegate" {
+                let Some(slot) = lookups.try_acquire_arc() else {
+                    ctx.error(&request, "busy", "Too many outstanding delegations");
+                    continue;
+                };
+                let ctx = ctx.clone();
+                smol::spawn(async move {
+                    let _slot = slot;
+                    handle(&ctx, request).await;
+                })
+                .detach();
+            } else {
+                handle(&ctx, request).await;
+            }
         }
-    }).detach();
+    })
+    .detach();
     Ok(context)
 }
 

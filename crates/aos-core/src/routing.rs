@@ -271,6 +271,35 @@ impl Router {
     pub fn peer(&self, alias: &str) -> Option<&Peer> {
         self.peers.get(alias)
     }
+    /// Rebase a third-party reference using a mounted instance, never the
+    /// requesting host's alias. Remote registration still needs confirmation.
+    pub fn delegation_recipient(&self, actor: &ActorRef) -> Result<ActorRef, String> {
+        let (instance, registration) = actor.id.rsplit_once(':').ok_or(ACTOR_GONE)?;
+        registration.parse::<u64>().map_err(|_| ACTOR_GONE)?;
+        if instance == self.instance && self.is_local(actor) {
+            return Ok(actor.clone());
+        }
+        let pattern = Pattern::parse(&actor.address)?;
+        if !pattern.is_exact() {
+            return Err(ACTOR_GONE.into());
+        }
+        let root = if instance == self.instance {
+            &self.namespace
+        } else {
+            &self
+                .peers
+                .values()
+                .find(|peer| peer.instance == instance)
+                .ok_or(ACTOR_GONE)?
+                .alias
+        };
+        let address = format!("{root}{}", &actor.address[pattern.host.len()..]);
+        self.select_target(&address, Some(&actor.id))?;
+        Ok(ActorRef {
+            id: actor.id.clone(),
+            address,
+        })
+    }
     /// Resolve a name or pin one exact registration. Only the owning host
     /// can verify a remote registration, including on a cached grant.
     pub fn select_target(&self, address: &str, id: Option<&str>) -> Result<Selection, String> {

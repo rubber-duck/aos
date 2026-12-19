@@ -82,12 +82,24 @@ function actionsFor({ actor, description }) {
 // Installed on the browser's _auth actor by the trusted launcher. The policy
 // catalog stays in this worker. Only the operator's filtered view is paged
 // through the actor mailbox. Mutations and revalidation share one worker turn.
-export function localAccessPolicy(host, requests, invalidate, onCount, store) {
+export function localAccessPolicy(
+  host,
+  operator,
+  requests,
+  invalidate,
+  onCount,
+  store,
+) {
   const history = [];
   const pending = new Map();
   const managed = new Map();
   const notes = new Map();
+  // One profile root and a fresh approval grant for this trusted Access
+  // Control registration. Management rights are checked independently.
+  let approvalRoot = store ? store.approvalRoot : crypto.randomUUID();
+  let approvalGrant = approvalRoot && crypto.randomUUID();
   let version = 0;
+  let children = new Map();
 
   function changed() {
     version++;
@@ -146,10 +158,16 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
         actions: permissions.map((p) => p.action),
       });
     }
+    const byId = new Map(bindings.map((b) => [b.id, b]));
+    function managedRoot(id) {
+      let grant = byId.get(id);
+      while (grant?.delegation) grant = byId.get(grant.delegation.parent);
+      return managed.has(grant?.id);
+    }
     const assignments = bindings
       .filter(
         (b) =>
-          actors.some((a) => a.id === b.subject) &&
+          (b.retired || actors.some((a) => a.id === b.subject)) &&
           available.some(
             (r) =>
               r.id === b.role &&
@@ -161,12 +179,27 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
               ),
           ),
       )
-      .map(({ id, role, subject }) => ({
-        id,
-        role,
-        subject,
-        managed: managed.has(id),
+      .map((b) => ({
+        ...b,
+        managed: managedRoot(b.id),
+        issued: managed.get(b.id)?.approval?.id,
       }));
+    const next = new Map(
+      assignments
+        .filter((b) => b.managed && b.delegation && !b.retired)
+        .map((b) => [b.id, actors.find((a) => a.id === b.subject)]),
+    );
+    for (const [id, actor] of next)
+      if (!children.has(id)) {
+        invalidate(actor);
+        changed();
+      }
+    for (const [id, actor] of children)
+      if (!next.has(id)) {
+        invalidate(actor);
+        changed();
+      }
+    children = next;
     // A grant can be revoked directly through _auth, outside this panel.
     // Revalidate the affected application even when it is idle.
     for (const [id, grant] of managed) {
@@ -197,7 +230,18 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
       )
         item.status = "revoked";
     }
-    return { ...state, pending: [...pending.values()], history };
+    // Keep saved approvals reviewable even when the recipient is offline.
+    const issued = new Map();
+    for (const { approval } of managed.values())
+      if (approval) issued.set(approval.id, approval);
+    for (const approval of store?.issued() ?? [])
+      issued.set(approval.id, approval);
+    return {
+      ...state,
+      issued: [...issued.values()],
+      pending: [...pending.values()],
+      history,
+    };
   }
 
   function validRequest(state, request) {
@@ -217,14 +261,21 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
 
   function assigned(state, subject, role) {
     return state.assignments.some(
-      (b) => b.subject === subject && b.role === role,
+      (b) =>
+        !b.delegation && !b.retired && b.subject === subject && b.role === role,
     );
   }
 
   function finish(request, status, binding) {
     if (status !== "approved") invalidate(request.subject);
     pending.delete(request.id);
-    history.unshift({ ...request, status, binding, decided: Date.now() });
+    history.unshift({
+      ...request,
+      status,
+      binding,
+      approval: managed.get(binding)?.approval,
+      decided: Date.now(),
+    });
     if (history.length > 64) history.pop();
     changed();
   }
@@ -256,6 +307,9 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
         id: request.id,
         role: request.role.name,
         status: request.status,
+        ...(request.status === "approved" && {
+          grant: { issuer: host.auth.actor, id: request.binding },
+        }),
       };
     }
     if (
@@ -303,25 +357,43 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
     return { id: item.id, status: item.status };
   }
 
-  function assign(state, subject, id, notify = true, preview = false) {
+  function assign(
+    state,
+    subject,
+    id,
+    notify = true,
+    preview = false,
+    delegable = false,
+    approval,
+  ) {
     const r = state.roles.find((role) => role.id === id);
     if (!r || !state.actors.some((a) => a.id === subject))
       throw Error("Actor or role unavailable");
     if (assigned(state, subject, id)) throw Error("Role already assigned");
-    if (preview) return { subject, role: id };
+    if (typeof delegable !== "boolean")
+      throw Error("delegable must be boolean");
+    if (preview) return { subject, role: id, approval };
     const target = state.targets.find((t) => t.id === r.target);
     const binding = auth("roles.assign", {
       role: r.id,
       subject,
+      delegable,
       scope: { kind: "resource", id: target.resource.id, descendants: false },
     });
     const actor = state.actors.find((a) => a.id === subject);
-    managed.set(binding.id, { actor, revision: r.revision });
+    managed.set(binding.id, { actor, revision: r.revision, approval });
     if (notify) invalidate(actor);
     return binding.id;
   }
 
-  function update(data, preview = false) {
+  function revoke(assignment, state) {
+    auth("roles.revoke", { binding: assignment.id, mode: "future" });
+    managed.delete(assignment.id);
+    const actor = state.actors.find((a) => a.id === assignment.subject);
+    if (actor) invalidate(actor);
+  }
+
+  function update(data, preview = false, from, prepared) {
     if (data.op === "read") return;
     const state = snapshot();
     if (data.policyVersion !== state.policyVersion)
@@ -356,34 +428,107 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
         return;
       }
       case "assign":
-        return assign(state, data.subject, data.role, true, preview);
-      case "revoke": {
+        return assign(
+          state,
+          data.subject,
+          data.role,
+          true,
+          preview,
+          data.delegable,
+        );
+      case "revoke-approval":
+      case "enable-approval": {
+        const remove = data.op === "revoke-approval";
+        if (
+          remove &&
+          (!data.authority ||
+            ![approvalGrant, approvalRoot].includes(data.authority))
+        )
+          throw Error("Unknown approval grant");
+        if (!remove && approvalGrant)
+          throw Error("Approval authority is already active");
+        const replaceRoot = remove
+          ? data.authority === approvalRoot
+          : !approvalRoot;
+        if (preview)
+          return replaceRoot
+            ? { approvalRoot: remove ? null : crypto.randomUUID() }
+            : null;
+        if (replaceRoot)
+          approvalRoot = remove
+            ? null
+            : (prepared?.approvalRoot ?? crypto.randomUUID());
+        approvalGrant = remove ? null : crypto.randomUUID();
+        return;
+      }
+      case "revoke":
+      case "revoke-issued": {
         const assignment = state.assignments.find(
           (b) => b.id === data.binding && b.managed,
         );
-        if (!assignment) throw Error("Unknown assignment");
-        if (preview) return assignment;
-        auth("roles.revoke", { binding: data.binding, mode: "future" });
-        managed.delete(data.binding);
-        invalidate(state.actors.find((a) => a.id === assignment.subject));
+        if (data.op === "revoke" && !assignment)
+          throw Error("Unknown assignment");
+        const issued = data.op === "revoke" ? assignment.issued : data.issued;
+        if (data.op === "revoke-issued" && !issued)
+          throw Error("Missing issued grant ID");
+        if (issued) {
+          if (preview && !state.issued.some((record) => record.id === issued))
+            throw Error("Issued grant already inactive or unknown");
+          if (preview) return { issued };
+          if (!prepared && !state.issued.some((record) => record.id === issued))
+            throw Error("Issued grant already inactive or unknown");
+          for (const root of state.assignments.filter(
+            (b) => b.issued === issued,
+          ))
+            revoke(root, state);
+        } else {
+          if (preview) return assignment;
+          revoke(assignment, state);
+        }
         return;
       }
       case "approve":
       case "deny": {
         const item = pending.get(data.id);
         if (!item) throw Error("Request already decided or expired.");
-        if (preview)
-          return data.op === "deny"
-            ? null
-            : assign(state, item.subject.id, item.role.id, true, true);
+        if (
+          !approvalGrant ||
+          data.authority !== approvalGrant ||
+          from?.id !== operator.id ||
+          from.id === item.subject.id
+        )
+          throw Error("PermissionDenied: revoked or invalid approval grant");
         if (data.op === "deny") {
-          finish(item, "denied");
-        } else
-          finish(
-            item,
-            "approved",
-            assign(state, item.subject.id, item.role.id),
-          );
+          if (!preview) finish(item, "denied");
+          return;
+        }
+        const approval = prepared?.approval ?? {
+          id: crypto.randomUUID(),
+          authority: approvalGrant,
+          ancestors: [approvalRoot],
+          approver: from,
+          request: item.id,
+          revision: item.role.revision,
+          subject: item.subject,
+          resource: state.targets.find((t) => t.id === item.role.target)
+            .resource.id,
+          target: item.target,
+          role: item.role.name,
+          permissions: item.permissions,
+          delegable: data.delegable ?? false,
+          issuedAt: Date.now(),
+        };
+        const binding = assign(
+          state,
+          item.subject.id,
+          item.role.id,
+          true,
+          preview,
+          data.delegable,
+          approval,
+        );
+        if (preview) return binding;
+        finish(item, "approved", binding);
         return;
       }
       default:
@@ -391,15 +536,16 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
     }
   }
   let writing = false;
-  async function persist(args) {
+  async function persist(args, from) {
     if (writing) throw Error("Another policy change is in progress");
     writing = true;
     try {
       // Validate before crossing the bridge. Only expose the new grant after
       // the server has accepted this revision. Recheck live IDs on return.
-      const change = update(args, true);
-      if (change) await store.save(args, snapshot(), change);
-      update(args);
+      const change = update(args, true, from);
+      if (change && !change.delegation && !change.retired)
+        await store.save(args, snapshot(), change);
+      update(args, false, from, change);
       return { changed: true };
     } finally {
       writing = false;
@@ -408,28 +554,45 @@ export function localAccessPolicy(host, requests, invalidate, onCount, store) {
   }
   return {
     receive,
+    checkRecipient(binding, actor) {
+      // Browser-managed application grants stay inside this login's app set.
+      if (
+        snapshot().assignments.some((b) => b.id === binding && b.managed) &&
+        (!application(actor.address) ||
+          host.entries.get(actor.address)?.actor.id !== actor.id)
+      )
+        throw Error("PermissionDenied: expected a live local application");
+    },
     restore() {
-      store?.restore(snapshot, update, (state, subject, role) => {
-        const binding = assign(state, subject, role, false);
+      store?.restore(snapshot, update, (state, subject, role, approval) => {
+        const binding = assign(
+          state,
+          subject,
+          role,
+          false,
+          false,
+          false,
+          approval,
+        );
         for (const request of pending.values())
           if (request.subject.id === subject && request.role.id === role)
             finish(request, "approved", binding);
       });
     },
     prune() {
-      if (pending.size || managed.size) snapshot();
+      if (pending.size || managed.size || children.size) snapshot();
     },
-    operator(operation, args) {
+    operator(operation, args, from) {
       if (operation === "count") return { count: pending.size, version };
       if (operation === "change") {
-        if (store) return persist(args);
-        update(args);
+        if (store) return persist(args, from);
+        update(args, false, from);
         changed();
         return { changed: true };
       }
       if (operation !== "read") throw Error("Unknown access operation");
       const { policyVersion, ...rows } = snapshot();
-      const page = { policyVersion, version };
+      const page = { policyVersion, version, approvalRoot, approvalGrant };
       let index = 0,
         size = 0;
       for (const key of Object.keys(rows)) page[key] = [];

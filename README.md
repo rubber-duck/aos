@@ -20,6 +20,7 @@ The first runtime slice runs a filesystem actor, reader and independent observer
 - [Portable actor protocol](crates/aos-core/README.md)
 - [Accepted filesystem MVP](docs/architecture/filesystem-mvp.md)
 - [Architecture and original design brief](docs/architecture.md)
+- [Authorization review, trust assumptions and verification](docs/authorization.md)
 - [Authorization design and enforcement](docs/architecture/authorization.md)
 - [Implementation approach](docs/plans/README.md)
 - [Agent guide](AGENTS.md)

@@ -115,6 +115,8 @@ export class BrowserHost {
               "roles.assign",
               "roles.activate",
               "roles.revoke",
+              "delegate",
+              "revoke-delegation",
               "resources.update",
               "guard",
             ].includes(request.operation)))
@@ -155,6 +157,9 @@ export class BrowserHost {
       "roles.activate",
       "roles.assign",
       "roles.revoke",
+      "delegable-grants",
+      "delegate",
+      "revoke-delegation",
       "deliveries",
       "catalog",
       "tokens",
@@ -199,8 +204,32 @@ export class BrowserHost {
           await this.reply(this.auth, request, "auth.result", result);
           return;
         }
+        let verified;
+        if (type === "auth.delegate") {
+          const { actor, local } = this.core({
+            op: "delegation-target",
+            subject: request.from.id,
+            args: request.message.payload,
+          });
+          this.auth.access?.checkRecipient(
+            request.message.payload.binding,
+            actor,
+          );
+          if (!local) {
+            const registry = "/" + actor.address.split("/")[1] + "/_registry";
+            const record = await this.rpc(
+              this.auth,
+              registry,
+              "registry.describe",
+              { address: actor.address },
+              request,
+            );
+            verified = record.actor;
+          }
+        }
         const result = this.core({
           op: "auth",
+          verified,
           caller: request.from,
           key: `${this.auth.actor.id}:${request.id}`,
           accepted: true,
@@ -359,7 +388,7 @@ export class BrowserHost {
     if (!["subscribe", "count", "read", "change"].includes(operation))
       throw Error("Unknown access operation");
     if (host === this.namespace && this.auth.access)
-      return this.auth.access.operator(operation, args);
+      return this.auth.access.operator(operation, args, request.from);
     const peer = this.peers.get(host);
     if (!peer?.operator) throw Error("Unavailable authorization host");
     const call = () =>
@@ -393,6 +422,10 @@ export class BrowserHost {
       };
       for (const actor of [...result.actors, ...result.targets])
         actor.address = translate(actor.address);
+      for (const record of result.issued) {
+        record.subject.address = translate(record.subject.address);
+        record.target = translate(record.target);
+      }
       for (const row of [...result.pending, ...result.history]) {
         row.subject.address = translate(row.subject.address);
         row.target = translate(row.target);
@@ -615,7 +648,11 @@ export class BrowserHost {
         this.core({ op: "accept", envelope: e, peer, token });
         entry.deliveries.set(e.id, e);
         entry.count++;
-        entry.queue = entry.queue
+        // Recipient verification may await a peer. Keep local revocations
+        // responsive and recheck the selected parent when the lookup returns.
+        const independent =
+          entry === this.auth && e.message.type === "auth.delegate";
+        const handling = (independent ? Promise.resolve() : entry.queue)
           .then(async () => {
             let workerDelivery = false;
             try {
@@ -651,6 +688,7 @@ export class BrowserHost {
             }
           })
           .catch((error) => this.errors.push(String(error)));
+        if (!independent) entry.queue = handling;
       } catch (error) {
         // A one-way fanout can produce replies with no waiter. A rejected
         // local reply must not abort delivery to the remaining recipients.

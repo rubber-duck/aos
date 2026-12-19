@@ -299,6 +299,13 @@ impl BrowserCore {
                     .continue_subject(text("previous")?, text("next")?);
                 Ok(Value::Null)
             }
+            "delegation-target" => {
+                let request: aos_core::authorization::DelegateRequest =
+                    serde_json::from_value(input["args"].clone()).map_err(|e| e.to_string())?;
+                self.policy.delegation_limits(text("subject")?, &request)?;
+                let target = self.router.delegation_recipient(&request.to)?;
+                Ok(json!({"actor":target,"local":self.router.is_local(&target)}))
+            }
             "records" => Ok(json!(self.router.records())),
             "description" => {
                 let record = self
@@ -722,7 +729,31 @@ impl BrowserCore {
                 json!({"outstanding":self.deliveries.values().filter(|d|args["all"]==true || d.target.id==caller.id).map(Self::summary).collect::<Vec<_>>(),"recent":self.history.iter().filter(|v|args["all"]==true || v["recipient"]["id"]==caller.id).collect::<Vec<_>>()}),
             );
         }
-        if op == "roles.revoke" {
+        if matches!(op, "delegable-grants" | "delegate" | "revoke-delegation") && !administrative {
+            return Err("Use the authorization actor for delegation".into());
+        }
+        if op == "delegable-grants" {
+            let actor = args["address"]
+                .as_str()
+                .map(|addr| {
+                    self.router
+                        .record(addr)
+                        .map(|r| &r.actor)
+                        .ok_or("unknown actor")
+                })
+                .transpose()?;
+            return aos_core::auth_api::discover(&self.policy, &caller, args, actor);
+        }
+        if op == "delegate" {
+            let mut request: aos_core::authorization::DelegateRequest =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            request.to = self.router.delegation_recipient(&request.to)?;
+            if !self.router.is_local(&request.to) && input["verified"] != json!(request.to) {
+                return Err(aos_core::ACTOR_GONE.into());
+            }
+            return Ok(json!(self.policy.delegate(&caller.id, request)?));
+        }
+        if matches!(op, "roles.revoke" | "revoke-delegation") {
             let mode: RevokeMode =
                 serde_json::from_value(args.get("mode").cloned().unwrap_or(json!("future")))
                     .map_err(|e| e.to_string())?;

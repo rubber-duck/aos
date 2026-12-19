@@ -1,4 +1,4 @@
-import { defineActor, message, type ResourceRef } from "@aos";
+import { defineActor, message, type ActorRef, type ResourceRef } from "@aos";
 
 let board: ResourceRef;
 let other: ResourceRef;
@@ -9,6 +9,7 @@ export default defineActor({
     actorType: "authorization-fixture",
     description: "Exercises the real host authorization boundary",
     messages: {
+      "delegate-files": message(["incoming"], "Delegate to one reviewer"),
       probe: message(
         ["incoming"],
         "Inspect trusted caller and attempt escalation",
@@ -38,7 +39,31 @@ export default defineActor({
     await ctx.auth.guard("guarded", "read", board);
   },
   async receive(request, ctx) {
-    if (request.message.type === "hold") {
+    if (request.message.type === "delegate-files") {
+      const project = "/server/filesystem";
+      const all = await ctx.auth.self.delegableGrants(project);
+      const matches = await ctx.auth.self.delegableGrants(project, {
+        actions: ["list"],
+      });
+      if (
+        all.length !== 1 ||
+        matches.length !== 1 ||
+        matches[0].id !== all[0].id ||
+        (await ctx.auth.self.delegableGrants(project, { actions: ["write"] }))
+          .length
+      )
+        throw Error("Unexpected delegable grants");
+      const grant = await ctx.auth.delegate({
+        from: matches[0],
+        to: request.message.payload.to as ActorRef,
+        actions: ["list"],
+      });
+      if (request.message.payload.revoke) await ctx.auth.revoke(grant);
+      await ctx.reply(request, "result", {
+        parent: matches[0].id,
+        child: grant.id,
+      });
+    } else if (request.message.type === "hold") {
       let rejected = false;
       try {
         await ctx.release();

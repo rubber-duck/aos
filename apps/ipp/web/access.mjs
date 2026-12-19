@@ -58,6 +58,7 @@ export async function startAccess(host, port, invalidate, onCount, peer) {
   );
   host.auth.access = localAccessPolicy(
     host,
+    service.actor,
     requests,
     invalidate,
     (count, version) => publishCount(host.namespace, count, version),
@@ -68,6 +69,12 @@ export async function startAccess(host, port, invalidate, onCount, peer) {
   // Only the private operator port below can originate these operations.
   // The public mailbox forwards self-service requests with their real sender.
   const authority = host.namespace + "/_auth";
+  const delegation = await role(
+    host,
+    "delegate-access",
+    host.core({ op: "description", address: authority }),
+    ["auth.delegable-grants", "auth.delegate", "auth.revoke-delegation"],
+  );
   const grant = await role(
     host,
     "access-operator",
@@ -122,6 +129,7 @@ export async function startAccess(host, port, invalidate, onCount, peer) {
         "actors",
         "targets",
         "assignments",
+        "issued",
         "roles",
         "pending",
         "history",
@@ -148,5 +156,5 @@ export async function startAccess(host, port, invalidate, onCount, peer) {
       port.postMessage({ scope, error: error ?? cause.message });
     }
   };
-  return { address, requests };
+  return { address, requests, delegation };
 }

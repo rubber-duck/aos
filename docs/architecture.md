@@ -34,7 +34,7 @@ The accepted [observable filesystem MVP](architecture/filesystem-mvp.md) is the 
 
 The [runtime platforms and protocol direction](architecture/runtime-platforms.md) records Rust for the shared native/browser host and routing layer, smol for native async execution, and a language-independent protocol specification. On October 23, 2026, the user confirmed JSON messages between actors, with named references to binary streams transferred through separate channels, including finite file contents. The first native slice fixes its message fields and modest in-memory delivery behavior in the [MVP contract](architecture/filesystem-mvp.md); browser integration now follows the [IPP world contract](architecture/ipp-worlds.md), while broader delivery guarantees remain open. These updates supersede the original brief's undecided host language; its other unresolved contracts remain open.
 
-The accepted [authorization direction](architecture/authorization.md) separates actor/host action declarations from authorization-owned roles, role-to-action mappings and scoped assignments. The host provides authorization primitives through `@aos`; routers issue and attach JWT authority from RBAC policy, sharing decoded token entries locally and validating signed credentials across hosts. Action contracts evolve separately from live policy revisions. Implementation is authorized; the authorization contract and maintained integration scenarios distinguish actual enforcement from unresolved boundaries.
+The accepted [authorization direction](architecture/authorization.md) separates actor/host action declarations from authorization-owned roles, role-to-action mappings and scoped assignments. The host provides authorization primitives through `@aos`. The [durable identity design](architecture/authorization.md#durable-grants) assigns a role to an `ActorId` within a scope identified by `ResourceId`. An optional `ActorRef` constraint limits a grant to one execution and always prevents onward delegation. Routers currently exchange destination-issued authorization JWTs. The accepted [gateway design](architecture/authorization.md#local-authorization-on-gateway-links) keeps authorization credentials local to each host. Action contracts evolve separately from live policy revisions.
 
 ## Purpose and core model
 
@@ -55,6 +55,8 @@ The accepted [media and voice contract](architecture/media-voice.md) extends nam
 To start a job, the receiving actor spawns a child for that unit of work. The child has its own address and declares the messages it accepts. For example, a reviewer can spawn one child per repository review and return its address. One authorized client can observe that review while another sends it a message to narrow the review to a particular file. A different kind of job defines the operations that make sense for it.
 
 This pattern uses ordinary actor discovery, messaging, inspection and permissions. AOS leaves the job protocol to the actor author. Clients need permission for each protected operation, including the client that initiated the job. Namespace placement alone determines neither supervision nor cancellation. The optional [agent work helper](architecture/agent-work.md) is available to actors that want to publish progress summaries.
+
+An application can dedicate a child actor to one task. A [grant to the child](architecture/authorization.md#durable-grants) can survive an authorized restart, or the issuer can constrain it to the child’s current execution. Applications choose when to end a task, stop an execution, retire an identity or revoke a grant. Task completion and parent retirement do not implicitly revoke grants to other actors.
 
 ## Messages and named byte streams
 
@@ -82,7 +84,7 @@ Immutable-content storage, retention, caching and automatic reconnect remain fut
 
 Design the owning actor’s protocol first. Creation allocates an actor. A viewer that creates, opens or reconnects to an actor follows the same observation path. Keep commands separate from observation so attaching a viewer never repeats a command. Prefer push subscriptions with resumable cursors for observable state. Document why any polling fallback is necessary, how often it runs and when it stops.
 
-Keep the subscriber’s [full actor reference](architecture/routing-discovery.md) for callbacks, whether local or mounted. An `ActorGone` delivery error retires that registration. A replacement at the same address must subscribe explicitly.
+Keep the subscriber’s [full actor reference](architecture/routing-discovery.md) for callbacks, whether local or mounted. An `ActorGone` delivery error retires that subscription. A replacement at the same address must subscribe explicitly. The accepted [actor lifetime subscription](architecture/routing-discovery.md#actor-lifetime-subscriptions) direction extends `_registry` so any authorized observer can learn of retirement without sending work to the actor.
 
 Use the [state and activity outboxes](architecture/codex-actor.md#independent-observation-feeds) where their contracts fit. State observers subscribe, read a snapshot and reconcile subsequent revisions. On a gap or actor replacement, resynchronize. A [domain feed such as Chat](architecture/ipp-worlds.md) can retain updates and accept a cursor scoped to its actor incarnation. If the cursor expires, supply a fresh snapshot. The standard outboxes do not guarantee replay.
 
@@ -112,15 +114,19 @@ The host authorizes each delivery once at acceptance and retains its message and
 
 The durability of that acceptance is unresolved. If accepted work must survive a crash, the actor or a supporting SDK/service must durably record responsibility before acknowledgment. If receipt into memory is sufficient, a crash can lose accepted work. Retries before acknowledgment may produce duplicates. No general exactly-once execution or external-effect guarantee has been established.
 
-Authentication and authorization belong at the routing boundary, and actors can additionally check whether a requested operation is permitted. The selected [authorization direction](architecture/authorization.md) has actors and the host declare actions while the authorization system manages roles, action mappings and scoped assignments, using async identity-based lookup and `@aos` primitives. Exact scope semantics, inheritance or delegation, and user-approved elevation remain future design questions.
+**Hosts are the [cross-host trust boundary](architecture/authorization.md#cross-host-delegation).** Each host represents its peer with a [local gateway actor](architecture/routing-discovery.md#local-gateway-actors). Grants to that actor determine what the peer can do here. Grants to local callers on resources exposed by the gateway determine what those callers can do through the mount. Both are ordinary local policy checks. `_auth` has no concept of a remote host.
 
-Permission to contact an actor, access its descendants, inspect its state, fetch its resources, and invoke particular operations may need distinct scopes. Authority carried in messages must have trusted provenance. Messaging permission also does not itself provide OS-level isolation for actor code.
+Transport authenticates the peer and protects the integrity of each message. Routing binds the connection to the gateway and translates mounted addresses. Discovery exposes permitted resources and actions under the mount. A remote actor reference identifies a route and records whom the peer says acted. The gateway is the local caller for authorization at the destination. Either end can initiate a conversation.
 
-A gateway actor exposes another host's available actors as a mounted subtree. It handles the remote connection while presenting a normal actor-facing interface. Connection roles do not determine which actor can initiate a conversation. Discovery, disconnect behavior, path resolution, cross-host resource access, and trust between hosts need explicit contracts.
+**Implementation status.** Native and browser hosts currently mount peers in the router and support grants to exact remote actor registrations. Durable identities, optional execution constraints and the gateway model are accepted directions awaiting implementation. The [delegation plan](plans/delegation.md) traces a project read, approval and an independent worker on a third host.
 
 **WebSocket is the leading transport candidate**, including for initial binary streams. Its modest framing overhead and browser support fit the portability goal. Control traffic, real-time media, and bulk transfers should have enough separation to prevent large transfers from monopolizing latency-sensitive queues.
 
 A browser node can open bidirectional WebSocket connections but cannot expose a listening WebSocket server through the standard browser API. It would participate through outbound links to native nodes or relays. Browser lifecycle restrictions also require reconnect and recovery behavior. Transport adapters should leave room for local IPC and other media transports if needed.
+
+Today AOS Web supports operator review through Access Control. The issuing host [records which approval produced each use grant](architecture/authorization.md#approval-provenance-and-revocation). An operator can stop future decisions and [withdraw selected grants](../apps/ipp/ACCESS.md#stop-approvals-or-withdraw-access) independently.
+
+Under the [scoped authorizer design](architecture/authorization.md#scoped-authorizers), Access Control delegates approval authority to its child authorizers through its local `_auth`. To authorize an assignment on another host, the gateway representing the requester’s host there needs explicit approval authority. Access Control routes requests and settles competing answers using that same grant policy. Each child evaluates its own confirmation evidence. Delegation to child authorizers and trusted voice confirmation remain unimplemented. See the [authorization review](authorization.md) for the assumptions behind each path.
 
 ### Browser sessions and shared server work
 
@@ -141,8 +147,8 @@ Resolve the questions relevant to each implementation step. Authorization implem
 | Package resolution and publication | [Initial package/compiler, manifest/resolver, publication gate and chosen pinned restart](architecture/packages.md) are implemented; retention, distributed package transfer and work handoff remain open |
 | Delivery guarantees | Meaning of acceptance, retry limits, duplicate handling, and crash durability |
 | Lifecycle contract | Safe suspension, pending work, children, cancellation, and checkpoint compatibility |
-| Identity and namespace | Actor identity across restarts, path reuse, remote mounts, and naming ownership |
-| Authorization and actor trust | Native/browser scoped RBAC, router-managed JWTs, peer key proofs and tracked revocation are implemented; external identity enrollment, delegation, durable policy, other OS sandbox backends and general untrusted actor isolation remain open |
+| Identity and namespace | Storage and recovery of [durable identities](architecture/routing-discovery.md#actor-and-resource-identities), authorization of software updates, migration of existing assignments and naming ownership |
+| Authorization and actor trust | Native and browser hosts implement scoped RBAC, delegation to actor registrations, router-managed JWTs, peer key proofs and tracked revocation. Local gateway actors for cross-host access, scoped authorizers and trusted voice confirmation need implementation. External identity enrollment, durable policy storage, other OS sandbox backends and general untrusted actor isolation remain open |
 | Audit reliability | Required records, permitted gaps, storage failure behavior, and media retention |
 | Resource semantics | Finite-content retention; stream buffering, fan-out, deadlines, and reconnection |
 | Protocol discovery and evolution | Schema publication, supported operations, versioning, and compatibility |

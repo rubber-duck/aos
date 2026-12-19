@@ -534,7 +534,7 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
                 // the workspace that records them.
                 chat.expire(&login);
                 if let Some(manager) = host.authorization.access.get() {
-                    manager.expire(&login);
+                    manager.expire(&host, &login);
                 }
             })
             .detach();

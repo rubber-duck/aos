@@ -1,5 +1,6 @@
 // Only the browser's authenticated _auth endpoint can use the policy store.
-// Never export runtime subjects, grants, pending requests or delegated roles.
+// Runtime IDs in approval records are historical. Rebind only by verified
+// build identity and exact effects. Never restore delegation rights.
 export async function accessStore(host, peer) {
   const request = (op, args = {}) =>
     host.rpc(host.auth, peer + "/_auth", "auth.access." + op, {
@@ -8,6 +9,8 @@ export async function accessStore(host, peer) {
     });
   let { version, data } = await request("read");
   data ??= { roles: [], grants: [] };
+  if (!Object.hasOwn(data, "approvalRoot"))
+    data.approvalRoot = crypto.randomUUID();
   const identity = ({ address }) => {
     const entry = host.entries.get(address);
     if (!entry) return;
@@ -46,6 +49,14 @@ export async function accessStore(host, peer) {
     );
   }
   return {
+    get approvalRoot() {
+      return data.approvalRoot;
+    },
+    issued() {
+      return data.grants.flatMap((g) =>
+        g.approval ? [{ ...g.approval, saved: true }] : [],
+      );
+    },
     restore(snapshot, create, assign) {
       let state = snapshot();
       for (const saved of data.roles) {
@@ -74,17 +85,28 @@ export async function accessStore(host, peer) {
           actor &&
           role &&
           !state.assignments.some(
-            (b) => b.subject === actor.id && b.role === role.id,
+            (b) =>
+              !b.delegation &&
+              !b.retired &&
+              b.subject === actor.id &&
+              b.role === role.id,
           )
         ) {
-          assign(state, actor.id, role.id);
+          assign(state, actor.id, role.id, grant.approval);
           state = snapshot();
         }
       }
     },
     async save(command, state, change) {
       const next = structuredClone(data);
-      if (command.op === "create") {
+      if (Object.hasOwn(change, "approvalRoot")) {
+        next.approvalRoot = change.approvalRoot;
+      } else if (change.issued) {
+        next.grants = next.grants.filter(
+          (g) => g.approval?.id !== change.issued,
+        );
+        if (next.grants.length === data.grants.length) return;
+      } else if (command.op === "create") {
         const saved = rule(state, change);
         if (!saved.target) return;
         next.roles.push(saved);
@@ -102,7 +124,8 @@ export async function accessStore(host, peer) {
         next.grants = next.grants.filter(
           (g) => g.subject !== subject || !same(g.role, role),
         );
-        if (!remove) next.grants.push({ subject, role });
+        if (!remove)
+          next.grants.push({ subject, role, approval: change.approval });
       }
       ({ version } = await request("change", { version, data: next }));
       data = next;

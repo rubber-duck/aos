@@ -1,6 +1,5 @@
-//! Restart policy for the operator service. Serialized definitions carry no
-//! runtime actor, role, binding or resource IDs. Only the launcher supplies
-//! persistent subject identities. Login/turn capabilities are never saved.
+//! Only launcher-supplied identities and verified rules authorize restoration.
+//! Original IDs in the approval record are historical, never credentials.
 
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -13,10 +12,20 @@ pub(super) struct Rule {
     actions: Vec<String>,
     effects: Value,
 }
+// Flatten to keep pre-provenance assignments readable as ordinary grants.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SavedGrant {
+    #[serde(flatten)]
+    rule: Rule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) approval: Option<Approval>,
+}
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Policy {
     roles: Vec<Rule>,
-    grants: BTreeMap<String, Vec<Rule>>,
+    pub(super) grants: BTreeMap<String, Vec<SavedGrant>>,
+    #[serde(default, rename = "approvalRoot")]
+    pub(super) approval_root: Option<String>,
 }
 impl Manager {
     fn rule(&self, role: &Definition) -> Result<Rule> {
@@ -45,10 +54,14 @@ impl Workspace {
     pub(super) fn restore_roles(&mut self, manager: &Manager, host: &Host) -> Result<()> {
         let saved = manager.store.load(&self.profile)?;
         self.revision = saved["version"].as_u64().unwrap();
-        if self.revision == 0 {
-            return Ok(());
+        if self.revision != 0 {
+            self.saved =
+                serde_json::from_value(saved["data"].clone()).map_err(|e| e.to_string())?;
         }
-        self.saved = serde_json::from_value(saved["data"].clone()).map_err(|e| e.to_string())?;
+        // An explicitly null root stays revoked across restarts.
+        if saved["data"].get("approvalRoot").is_none() {
+            self.saved.approval_root = Some(nonce()?);
+        }
         let mut policy = host.authorization.policy.lock().unwrap();
         for role in self.saved.roles.clone() {
             let Some(target) = manager
@@ -66,7 +79,7 @@ impl Workspace {
             {
                 continue;
             }
-            self.change(manager,host,&mut policy,&json!({"op":"create","policyVersion":self.policy_version,"name":role.name,"note":role.note,"actions":role.actions,"target":target.actor.id}))?;
+            self.create(manager,&mut policy,&json!({"name":role.name,"note":role.note,"actions":role.actions,"target":target.actor.id}))?;
         }
         Ok(())
     }
@@ -85,20 +98,26 @@ impl Workspace {
         }
         let mut policy = host.authorization.policy.lock().unwrap();
         let mut bindings = Vec::new();
-        for rule in self.saved.grants.get(&key).cloned().unwrap_or_default() {
+        for grant in self.saved.grants.get(&key).cloned().unwrap_or_default() {
             let Some(role) = self
                 .roles
                 .iter()
-                .find(|role| manager.rule(role).ok().as_ref() == Some(&rule))
+                .find(|role| manager.rule(role).ok().as_ref() == Some(&grant.rule))
             else {
                 continue;
             };
-            match self.assign(manager, &mut policy, subject, &role.id.clone()) {
-                Ok(id) => bindings.push(id),
+            match self.assign(manager, &mut policy, subject, &role.id.clone(), false) {
+                Ok(id) => {
+                    if let Some(record) = grant.approval {
+                        self.approvals.insert(id.clone(), record);
+                    }
+                    bindings.push(id);
+                }
                 Err(e) => {
                     for id in bindings {
                         let _ = policy.revoke_authorized("$host", &id, true);
                         self.managed.remove(&id);
+                        self.approvals.remove(&id);
                     }
                     return Err(e);
                 }
@@ -108,54 +127,111 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) fn save(&mut self, manager: &Manager, next: Policy) -> Result<()> {
+        manager
+            .store
+            .save(&self.profile, self.revision, &json!(next))
+            .map_err(|e| format!("Server policy was not persisted. Sign in again. {e}"))?;
+        self.saved = next;
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub(super) fn save_assignment(
+        &mut self,
+        manager: &Manager,
+        policy: &Authorization,
+        id: &str,
+        approval: Option<&Approval>,
+    ) -> Result<()> {
+        let binding = &policy.bindings[id];
+        let Some(key) = self.identities.get(&binding.subject) else {
+            return Ok(());
+        };
+        let role = self
+            .roles
+            .iter()
+            .find(|r| r.id == binding.role)
+            .ok_or("Unknown role")?;
+        let rule = manager.rule(role)?;
+        let mut next = self.saved.clone();
+        let grants = next.grants.entry(key.clone()).or_default();
+        grants.retain(|g| g.rule != rule);
+        grants.push(SavedGrant {
+            rule,
+            approval: approval.cloned(),
+        });
+        self.save(manager, next)
+    }
+
     pub(super) fn edit(
         &mut self,
         manager: &Manager,
         host: &Host,
         policy: &mut Authorization,
+        from: &ActorRef,
         data: &Value,
     ) -> Result<Value> {
-        let old_bindings = self.managed.clone();
-        let count = self.roles.len();
-        let result = self.change(manager, host, policy, data)?;
-        let mut next = self.saved.clone();
-        if self.roles.len() > count {
-            next.roles.push(manager.rule(&self.roles[count])?);
-        } else if self.managed == old_bindings || self.identities.is_empty() {
-            return Ok(result);
+        if data["policyVersion"].as_u64() != Some(self.policy_version) {
+            return Err("Policy changed. Review the current details and try again.".into());
         }
-        for (actor, key) in &self.identities {
-            let mut grants = Vec::new();
-            for id in &self.managed {
-                let b = &policy.bindings[id];
-                if &b.subject == actor
-                    && let Some(role) = self.roles.iter().find(|r| r.id == b.role)
-                {
-                    grants.push(manager.rule(role)?);
+        match text(data, "op")? {
+            "approve" | "deny" => self.decide(manager, policy, from, data)?,
+            "revoke-approval" | "enable-approval" => self.change_authority(manager, from, data)?,
+            "revoke-issued" => self.withdraw(manager, host, policy, text(data, "issued")?)?,
+            "revoke" => {
+                let id = text(data, "binding")?;
+                if !self.managed.contains(id) {
+                    return Err("Unknown assignment".into());
+                }
+                if let Some(record) = self.approvals.get(id) {
+                    self.withdraw(manager, host, policy, &record.id.clone())?;
+                } else {
+                    let b = &policy.bindings[id];
+                    if b.delegation.is_none()
+                        && let Some(key) = self.identities.get(&b.subject)
+                    {
+                        let rule = manager.rule(
+                            self.roles
+                                .iter()
+                                .find(|r| r.id == b.role)
+                                .ok_or("Unknown role")?,
+                        )?;
+                        let mut next = self.saved.clone();
+                        if let Some(grants) = next.grants.get_mut(key) {
+                            grants.retain(|g| g.rule != rule);
+                            if grants.is_empty() {
+                                next.grants.remove(key);
+                            }
+                            self.save(manager, next)?;
+                        }
+                    }
+                    self.revoke(manager, host, policy, id)?;
                 }
             }
-            if grants.is_empty() {
-                next.grants.remove(key);
-            } else {
-                next.grants.insert(key.clone(), grants);
+            "assign" => {
+                self.issue(
+                    manager,
+                    policy,
+                    text(data, "subject")?,
+                    text(data, "role")?,
+                    data["delegable"] == true,
+                    None,
+                )?;
             }
-        }
-        if let Err(e) = manager
-            .store
-            .save(&self.profile, self.revision, &json!(next))
-        {
-            for id in self.managed.difference(&old_bindings) {
-                let _ = policy.revoke_authorized("$host", id, true);
+            "create" => {
+                self.create(manager, policy, data)?;
+                let mut next = self.saved.clone();
+                next.roles.push(manager.rule(self.roles.last().unwrap())?);
+                if let Err(e) = self.save(manager, next) {
+                    self.roles.pop();
+                    return Err(e);
+                }
             }
-            self.managed.retain(|id| old_bindings.contains(id));
-            self.roles.truncate(count);
-            return Err(format!(
-                "Server policy was not persisted. Sign in again. {e}"
-            ));
+            _ => return Err("Unknown access command".into()),
         }
-        self.saved = next;
-        self.revision += 1;
-        Ok(result)
+        self.policy_changed();
+        Ok(json!({"changed":true}))
     }
 }
 
@@ -206,10 +282,19 @@ fn restored_server_grants_require_the_same_verified_subject_and_effect() -> Resu
             policy.check(&actor.actor.id, "health", &resource).allowed(),
             expected
         );
+        assert!(
+            space
+                .managed
+                .iter()
+                .all(|id| !policy.bindings[id].delegable)
+        );
         if !op.is_empty() {
-            let command = json!({"op":op,"subject":actor.actor.id,"role":space.roles[0].id,
+            let command = json!({"op":op,"subject":actor.actor.id,"role":space.roles[0].id,"delegable":true,
                 "binding":space.managed.first(),"policyVersion":space.policy_version});
-            space.edit(manager, &host, &mut policy, &command)?;
+            space.edit(manager, &host, &mut policy, &manager.actor, &command)?;
+            if op == "assign" {
+                assert!(policy.bindings[space.managed.first().unwrap()].delegable);
+            }
         }
         Ok(())
     };

@@ -177,6 +177,7 @@ impl JavaScript {
             None,
         )
         .await
+        .map(|actor| actor.address)
     }
     pub(crate) async fn spawn_scoped(
         self: &Arc<Self>,
@@ -200,6 +201,7 @@ impl JavaScript {
             None,
         )
         .await
+        .map(|actor| actor.address)
     }
     async fn launch(
         self: &Arc<Self>,
@@ -208,7 +210,7 @@ impl JavaScript {
         options: Value,
         authority: InitialAuthority,
         previous_subject: Option<String>,
-    ) -> Result<String> {
+    ) -> Result<aos_core::ActorRef> {
         if build.platform != "native" {
             return Err("native actor requires a native build".into());
         }
@@ -246,11 +248,10 @@ impl JavaScript {
             started.recv().await.map_err(|e| e.to_string())?
         })
         .await;
-        if let Err(error) = result {
+        if result.is_err() {
             let _ = cancel_start.try_send(());
-            return Err(error);
         }
-        Ok(address)
+        result
     }
     #[allow(clippy::too_many_arguments)]
     async fn run(
@@ -263,7 +264,7 @@ impl JavaScript {
         stop: Sender<()>,
         stopping: Receiver<()>,
         done: Receiver<()>,
-        ready: Sender<Result<()>>,
+        ready: Sender<Result<aos_core::ActorRef>>,
     ) -> Result<()> {
         let mut vm = Vm::new();
         vm.eval(&self.bridge)?;
@@ -396,7 +397,7 @@ impl JavaScript {
                             }
                             vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"value":null})))?;
                         },
-                        "ready"=>{let _=ready.try_send(Ok(()));vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"value":null})))?;},
+                        "ready"=>{let _=ready.try_send(Ok(ctx.actor.clone()));vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"value":null})))?;},
                         "fatal"=>return Err(operation["args"]["error"].to_string()),
                         "handler-error"=>{ctx.error(&cause,"javascript-handler",&operation["args"]["error"]);vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"value":null})))?;},
                         "stopped"=>return Ok(()),
@@ -852,14 +853,24 @@ impl JavaScript {
                         args["export"].as_str().unwrap_or(".").into(),
                     )
                     .await?;
-                Ok(json!(
-                    self.spawn(
-                        format!("{}/{name}", actor.actor.address),
-                        build,
-                        args.get("options").cloned().unwrap_or(json!({}))
-                    )
-                    .await?
-                ))
+                let address = format!("{}/{name}", actor.actor.address);
+                let options = args.get("options").cloned().unwrap_or(json!({}));
+                if args["scoped"] == true {
+                    let grants = serde_json::from_value(args["grants"].clone())
+                        .map_err(|e| e.to_string())?;
+                    let profiles = serde_json::from_value(args["profiles"].clone())
+                        .map_err(|e| e.to_string())?;
+                    let authority = InitialAuthority {
+                        grants,
+                        profiles: Some(profiles),
+                        ..Default::default()
+                    };
+                    return Ok(json!(
+                        self.launch(address, build, options, authority, None)
+                            .await?
+                    ));
+                }
+                Ok(json!(self.spawn(address, build, options).await?))
             }
             _ => Err(format!("unsupported host operation: {op}")),
         }
@@ -1049,7 +1060,7 @@ impl JavaScript {
                                     };
                                     let grants = serde_json::from_value(p.get("grants").cloned().unwrap_or(json!([])))
                                         .map_err(|e| format!("invalid launch grants: {e}"))?;
-                                    service
+                                    let actor=service
                                         .launch(
                                             address.clone(),
                                             build,
@@ -1058,7 +1069,6 @@ impl JavaScript {
                                             None,
                                         )
                                         .await?;
-                                    let actor = service.host.record(&address)?.actor;
                                     let resource = service.host.authorization.resource(&actor);
                                     Ok(json!({"address":address,"build":id,"actor":actor,"authorization":{"resource":resource}}))
                                 } else {

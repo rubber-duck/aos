@@ -56,11 +56,47 @@ function identity(actor) {
   );
 }
 
+function delegationOption() {
+  const box = node("input", "delegable");
+  box.type = "checkbox";
+  box.setAttribute("aria-label", "Allow delegation");
+  return node(
+    "label",
+    "permission",
+    box,
+    node(
+      "span",
+      "",
+      node("strong", "", "Allow delegation"),
+      paragraph(
+        "This actor can share these actions with other eligible actors. Their access can outlive this actor. Revoke the parent grant to end the whole branch. Delegation rights are not restored on restart.",
+      ),
+    ),
+  );
+}
+
+function grantedRole(state, binding) {
+  const role = state.roles.find((r) => r.id === binding.role);
+  return binding.delegation
+    ? {
+        ...role,
+        actions: role.actions.filter((action) =>
+          binding.delegation.actions.includes(action),
+        ),
+      }
+    : role;
+}
+
 function permitted(state, role, subject) {
   return new Set(
     state.assignments
-      .filter((b) => b.subject === subject && b.role !== role.id)
-      .map((b) => state.roles.find((r) => r.id === b.role))
+      .filter(
+        (b) =>
+          !b.retired &&
+          b.subject === subject &&
+          (b.role !== role.id || b.delegation),
+      )
+      .map((b) => grantedRole(state, b))
       .filter((r) => r.target === role.target)
       .flatMap((r) => r.actions),
   );
@@ -76,7 +112,7 @@ function lifetime(state, subject) {
   return "Applies across tabs until revoked, the actor ends or this login expires. Accepted work may continue.";
 }
 
-function implications(state, role, subject) {
+function implications(state, role, subject, binding) {
   const target = state.targets.find((item) => item.id === role.target);
   const existing = permitted(state, role, subject);
   const panel = node(
@@ -99,7 +135,23 @@ function implications(state, role, subject) {
       ),
     );
   }
-  panel.append(paragraph(lifetime(state, subject)));
+  if (binding)
+    panel.append(
+      paragraph(
+        "Grant " + binding.id + (binding.delegable ? " · May delegate" : ""),
+      ),
+    );
+  if (binding?.delegation) {
+    panel.append(
+      paragraph(
+        "Delegated by " +
+          binding.delegation.issuedBy +
+          " from " +
+          binding.delegation.parent +
+          ". Only this actor registration can use it.",
+      ),
+    );
+  } else panel.append(paragraph(lifetime(state, subject)));
   return panel;
 }
 
@@ -176,8 +228,21 @@ function requestDetails(state, item, decide) {
     );
   }
   content.append(statement, facts);
-  if (pending) {
+  if (item.approval)
+    add(
+      "Issued grant",
+      item.approval.id,
+      node("code", "", "Approved by " + item.approval.approver.address),
+    );
+  if (pending && !state.approvalGrant) {
     content.append(
+      paragraph(
+        "Decisions are disabled. Manage approval authority under Approvals.",
+      ),
+    );
+  } else if (pending) {
+    content.append(
+      delegationOption(),
       node(
         "div",
         "actions",
@@ -206,7 +271,8 @@ function requestPanel(send, message) {
   let tab = "pending",
     state,
     current,
-    renderedPolicy;
+    renderedPolicy,
+    renderedGrant;
   const filters = {};
   for (const name of ["pending", "history"]) {
     const filter = button("", () => switchTo(name));
@@ -223,8 +289,17 @@ function requestPanel(send, message) {
     filters[tab].focus();
   }
   function decide(op) {
-    if (tab === "pending" && current?.status === "pending")
-      send(op, { id: current.id });
+    if (
+      tab === "pending" &&
+      current?.status === "pending" &&
+      state.approvalGrant
+    )
+      send(op, {
+        id: current.id,
+        authority: state.approvalGrant,
+        delegable:
+          op === "approve" && detail.querySelector(".delegable").checked,
+      });
   }
   function show(item, refresh = false) {
     const retain =
@@ -272,7 +347,13 @@ function requestPanel(send, message) {
       filters[tab].focus({ preventScroll: true });
       return;
     }
-    if (retain && state.policyVersion === renderedPolicy) return;
+    if (
+      retain &&
+      state.policyVersion === renderedPolicy &&
+      renderedGrant === state.approvalGrant
+    )
+      return;
+    renderedGrant = state.approvalGrant;
     const offset = retain ? detail.scrollTop : 0;
     renderedPolicy = state.policyVersion;
     detail.replaceChildren(requestDetails(state, item, decide));
@@ -444,31 +525,51 @@ function assignments(state, send, selected) {
   const role = choose("Role", state.roles, selected.role);
   const preview = node("div");
   const list = node("section", "stack");
+  const delegation = delegationOption();
+  const allow = delegation.querySelector("input");
   const submit = button(
     "Assign role",
-    () => send("assign", { subject: actor.value, role: role.value }),
+    () =>
+      send("assign", {
+        subject: actor.value,
+        role: role.value,
+        delegable: allow.checked,
+      }),
     "primary",
   );
   function render() {
+    allow.checked = false;
     selected.actor = actor.value;
     selected.role = role.value;
     const person = state.actors.find((a) => a.id === actor.value);
     const chosen = state.roles.find((r) => r.id === role.value);
     const current = state.assignments.filter((b) => b.subject === actor.value);
-    const exists = current.some((b) => b.role === role.value);
+    const exists = current.some((b) => !b.delegation && b.role === role.value);
     submit.disabled = exists || !chosen || !person;
     submit.textContent = exists ? "Already assigned" : "Assign role";
     preview.replaceChildren();
     if (chosen) preview.append(implications(state, chosen, actor.value));
+    delegation.hidden = !chosen || exists;
     list.replaceChildren(subtitle("Current roles"), identity(person));
     if (!current.length) list.append(paragraph("No roles on these targets."));
     for (const b of current) {
-      const r = state.roles.find((r) => r.id === b.role);
+      const r = grantedRole(state, b);
       const row = node(
         "details",
         "",
-        node("summary", "", r.name + (b.managed ? "" : " · launch grant")),
-        implications(state, r, actor.value),
+        node(
+          "summary",
+          "",
+          r.name +
+            (b.delegation
+              ? " · delegated"
+              : b.delegable
+                ? " · may delegate"
+                : b.managed
+                  ? ""
+                  : " · launch grant"),
+        ),
+        implications(state, r, actor.value, b),
       );
       if (b.managed)
         row.append(
@@ -480,6 +581,23 @@ function assignments(state, send, selected) {
         );
       list.append(row);
     }
+    const retired = state.assignments.filter((b) => b.retired && b.managed);
+    if (retired.length)
+      list.append(subtitle("Retired actors with active descendants"));
+    for (const b of retired)
+      list.append(
+        node(
+          "details",
+          "",
+          node("summary", "", grantedRole(state, b).name + " · " + b.id),
+          paragraph("Former subject " + b.subject),
+          button(
+            "Revoke branch",
+            () => send("revoke", { binding: b.id }),
+            "danger",
+          ),
+        ),
+      );
   }
   actor.onchange = role.onchange = render;
   render();
@@ -493,10 +611,195 @@ function assignments(state, send, selected) {
       field("Actor", actor),
       field("Role", role),
       preview,
+      delegation,
       submit,
     ),
     list,
   );
+}
+
+// A filter is only a way to find an issuance. Never send it as a selector
+// for revocation. A later matching decision must be reviewed separately.
+function approvals(state, send) {
+  const { approvalRoot, approvalGrant, issued, assignments } = state;
+  const authority = node(
+    "section",
+    "stack",
+    heading("Approval authority"),
+    paragraph(
+      "Stopping decisions leaves existing grants in place. Operators can still manage assignments directly.",
+    ),
+  );
+  if (approvalGrant) {
+    authority.append(
+      subtitle("This connection"),
+      node("code", "", approvalGrant),
+      button(
+        "Stop approvals here",
+        () => send("revoke-approval", { authority: approvalGrant }),
+        "danger",
+      ),
+    );
+  } else {
+    authority.append(
+      paragraph("Decisions are disabled."),
+      button("Enable approvals", () => send("enable-approval"), "primary"),
+    );
+  }
+  if (approvalRoot) {
+    authority.append(
+      subtitle("Approval branch"),
+      node("code", "", approvalRoot),
+      paragraph(
+        state.remote
+          ? "Stops decisions across this login and stays disabled on restart."
+          : "Stops decisions in this tab and on future loads of this profile.",
+      ),
+      button(
+        "Revoke approval branch",
+        () => send("revoke-approval", { authority: approvalRoot }),
+        "danger",
+      ),
+    );
+  }
+  const filters = new Map();
+  const people = new Map();
+  for (const grant of issued) {
+    filters.set(grant.authority, "Grant · " + grant.authority);
+    for (const root of grant.ancestors) filters.set(root, "Branch · " + root);
+    people.set(
+      grant.approver.id,
+      grant.approver.address + " · " + grant.approver.id,
+    );
+  }
+  const menu = (label, values) =>
+    choose(label, [
+      { id: "", name: "All" },
+      ...Array.from(values, ([id, name]) => ({ id, name })),
+    ]);
+  const filter = menu("Approval grant or branch", filters);
+  const person = menu("Approver", people);
+  const start = node("input"),
+    end = node("input");
+  start.type = end.type = "datetime-local";
+  const list = node("section", "stack");
+  const results = node(
+    "section",
+    "stack",
+    heading("Issued access"),
+    paragraph(
+      "Withdraw one grant and its delegated access. Independent grants still apply. Accepted work may continue.",
+    ),
+    field("Approval grant or branch", filter),
+    field("Approver", person),
+    field("Issued from", start),
+    field("Issued before", end),
+    list,
+  );
+
+  function row(record) {
+    const roots = assignments.filter((b) => b.issued === record.id);
+    const branch = new Set(roots.map((b) => b.id));
+    const descendants = [];
+    for (const id of branch) {
+      for (const child of assignments.filter(
+        (b) => b.delegation?.parent === id,
+      )) {
+        branch.add(child.id);
+        descendants.push(child);
+      }
+    }
+    const status = roots.some((b) => !b.retired)
+      ? "active"
+      : descendants.length
+        ? "delegated"
+        : "saved only";
+    const details = node(
+      "details",
+      "",
+      node(
+        "summary",
+        "",
+        record.role + " · " + record.subject.address + " · " + status,
+      ),
+      subtitle("Issued " + new Date(record.issuedAt).toLocaleString()),
+      paragraph("Grant " + record.id + (record.saved ? " · saved" : "")),
+      paragraph("Request " + record.request + " · revision " + record.revision),
+      subtitle("Approver"),
+      identity(record.approver),
+      paragraph("Approval grant " + record.authority),
+      paragraph("Branch " + record.ancestors.join(" → ")),
+      subtitle("Original recipient"),
+      identity(record.subject),
+      subtitle("Approved access"),
+      paragraph(record.target + " · " + record.resource),
+      paragraph(
+        record.delegable ? "Delegation allowed at issuance" : "No delegation",
+      ),
+      ...record.permissions.map((p) =>
+        node(
+          "div",
+          "effect",
+          node("strong", "", p.action),
+          paragraph(p.effect),
+        ),
+      ),
+    );
+    if (roots.length) details.append(subtitle("Affected assignments"));
+    for (const b of [...roots, ...descendants]) {
+      const actor = state.actors.find((a) => a.id === b.subject);
+      const role = grantedRole(state, b);
+      const overlap = new Set(
+        assignments
+          .filter(
+            (a) => a.subject === b.subject && !a.retired && !branch.has(a.id),
+          )
+          .map((a) => grantedRole(state, a))
+          .filter((r) => r.target === role.target)
+          .flatMap((r) => r.actions),
+      );
+      const remaining = role.actions.filter((a) => overlap.has(a));
+      details.append(
+        paragraph(
+          (actor?.address ?? b.subject) +
+            (b.delegation ? " · delegated" : "") +
+            (b.retired ? " · retired" : "") +
+            " · " +
+            b.id,
+        ),
+      );
+      if (remaining.length)
+        details.append(
+          paragraph("Also permitted by other grants · " + remaining.join(", ")),
+        );
+    }
+    details.append(
+      button(
+        "Withdraw grant",
+        () => send("revoke-issued", { issued: record.id }),
+        "danger",
+      ),
+    );
+    return details;
+  }
+  function render() {
+    const matches = issued.filter(
+      (g) =>
+        (!filter.value ||
+          g.authority === filter.value ||
+          g.ancestors.includes(filter.value)) &&
+        (!person.value || g.approver.id === person.value) &&
+        (!start.value || g.issuedAt >= Date.parse(start.value)) &&
+        (!end.value || g.issuedAt < Date.parse(end.value)),
+    );
+    list.replaceChildren(
+      ...matches.sort((a, b) => b.issuedAt - a.issuedAt).map(row),
+    );
+    if (!matches.length) list.append(paragraph("No matching grants."));
+  }
+  filter.onchange = person.onchange = start.onchange = end.onchange = render;
+  render();
+  return node("div", "columns", authority, results);
 }
 
 export function accessCenter() {
@@ -590,6 +893,10 @@ export function accessCenter() {
     create: "Role created. Choose Assignments to grant it.",
     assign: "Role assigned.",
     revoke: "Assignment revoked.",
+    "revoke-approval":
+      "Approval authority revoked. Existing grants remain in place.",
+    "enable-approval": "New approval authority granted.",
+    "revoke-issued": "Issued grant withdrawn.",
     approve: "Request approved.",
     deny: "Request denied.",
   };
@@ -644,7 +951,7 @@ export function accessCenter() {
     message.textContent = data.error || feedback[op] || "";
     message.classList.toggle("error", !!data.error);
     tabs.replaceChildren(
-      ...["Requests", "Roles", "Assignments"].map((name) =>
+      ...["Requests", "Roles", "Assignments", "Approvals"].map((name) =>
         button(name, () => select(name), tab === name ? "selected" : ""),
       ),
     );
@@ -682,7 +989,9 @@ export function accessCenter() {
             selected.role = id;
             select("Assignments");
           })
-        : assignments(state, send, selected),
+        : tab === "Approvals"
+          ? approvals(state, send)
+          : assignments(state, send, selected),
     );
     body.scrollTop = 0;
   };

@@ -100,6 +100,22 @@ pub fn encode(mut envelope: Envelope, peer: &Peer, local: &str) -> Result<Envelo
                 address(field(stream, "name")?, peer, local)?;
             }
         }
+        "session.opened" if envelope.message.payload.get("id").is_some() => {
+            address(
+                field(&mut envelope.message.payload, "address")?,
+                peer,
+                local,
+            )?;
+        }
+        "auth.delegable-grants"
+            if destination == "/_auth" && envelope.message.payload.get("address").is_some() =>
+        {
+            address(
+                field(&mut envelope.message.payload, "address")?,
+                peer,
+                local,
+            )?;
+        }
         "registry.describe" if destination == "/_registry" => address(
             field(&mut envelope.message.payload, "address")?,
             peer,

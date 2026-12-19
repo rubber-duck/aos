@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod delegation;
+pub use delegation::{DelegateRequest, Delegation};
+
 type Result<T> = std::result::Result<T, String>;
 const MAX_RECORDS: usize = 4096;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +59,13 @@ pub struct Binding {
     pub subject: String,
     pub role: String,
     pub scope: Scope,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<Delegation>,
+    /// Retained for outstanding descendants only, never for a new direct use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +126,9 @@ pub struct PolicyEvent {
     pub actor: String,
     pub operation: String,
     pub target: String,
+    /// Preserve the exact delegated limits in the bounded audit after revocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued: Option<Box<Binding>>,
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Authorization {
@@ -153,23 +166,27 @@ impl Authorization {
                 resource.resource_type.clone(),
                 resource.type_version.clone(),
             )];
-            for binding in self
-                .bindings
-                .values()
-                .filter(|b| b.subject == subject && self.in_scope(&b.scope, &resource.id))
-            {
+            for binding in self.bindings.values().filter(|b| {
+                !b.retired && b.subject == subject && self.in_scope(&b.scope, &resource.id)
+            }) {
                 for action in &ty.actions {
-                    if self.active_permissions(&binding.role).iter().any(|p| {
-                        (p.resource_type == ty.id || p.resource_type == "*")
-                            && (p.action == *action || p.action == "*")
-                    }) {
-                        result
+                    if self.permits(binding, &ty.id, action) {
+                        let dependencies = result
                             .grants
                             .entry(resource.id.clone())
                             .or_default()
                             .entry(action.clone())
-                            .or_default()
-                            .insert(binding.id.clone());
+                            .or_default();
+                        let mut current = Some(binding);
+                        while let Some(grant) = current {
+                            if !dependencies.insert(grant.id.clone()) {
+                                break;
+                            }
+                            current = grant
+                                .delegation
+                                .as_ref()
+                                .and_then(|d| self.bindings.get(&d.parent));
+                        }
                     }
                 }
             }
@@ -177,7 +194,7 @@ impl Authorization {
         result.bindings = self
             .bindings
             .values()
-            .filter(|b| result.depends_on(&b.id))
+            .filter(|b| !b.retired && b.subject == subject && result.depends_on(&b.id))
             .cloned()
             .collect();
         result
@@ -192,6 +209,12 @@ impl Authorization {
             actor: actor.into(),
             operation: operation.into(),
             target: target.into(),
+            issued: self
+                .bindings
+                .get(target)
+                .filter(|b| operation == "role.delegate" && b.delegation.is_some())
+                .cloned()
+                .map(Box::new),
         });
     }
     /// Native launcher authority, represented as a revocable ordinary binding.
@@ -216,6 +239,9 @@ impl Authorization {
             subject: subject.into(),
             role: id,
             scope: Scope::All,
+            delegable: false,
+            delegation: None,
+            retired: false,
         };
         self.changed("$host", "bootstrap", &binding.id);
         self.bindings.insert(binding.id.clone(), binding);
@@ -223,7 +249,12 @@ impl Authorization {
     pub fn is_admin(&self, subject: &str) -> bool {
         self.bindings
             .values()
-            .filter(|b| b.subject == subject && b.scope == Scope::All)
+            .filter(|b| {
+                !b.retired
+                    && b.delegation.is_none()
+                    && b.subject == subject
+                    && b.scope == Scope::All
+            })
             .any(|binding| {
                 self.active_permissions(&binding.role)
                     .iter()
@@ -523,6 +554,9 @@ impl Authorization {
             subject: subject.into(),
             role: role.into(),
             scope,
+            delegable: false,
+            delegation: None,
+            retired: false,
         };
         self.changed(actor, "role.assign", &result.id);
         self.bindings.insert(result.id.clone(), result.clone());
@@ -537,7 +571,7 @@ impl Authorization {
         if !administrator {
             return Err("PermissionDenied: authorization administration required".into());
         }
-        self.bindings.remove(id).ok_or("unknown assignment")?;
+        self.remove_branch(id)?;
         self.changed(actor, "role.revoke", id);
         Ok(())
     }
@@ -571,7 +605,7 @@ impl Authorization {
     pub fn roles_for(&self, subject: &str, resource: &str) -> Vec<Binding> {
         self.bindings
             .values()
-            .filter(|b| b.subject == subject && self.in_scope(&b.scope, resource))
+            .filter(|b| !b.retired && b.subject == subject && self.in_scope(&b.scope, resource))
             .cloned()
             .collect()
     }
@@ -585,15 +619,10 @@ impl Authorization {
             if !ty.actions.contains(action) {
                 return None;
             }
-            for binding in self
-                .bindings
-                .values()
-                .filter(|b| b.subject == subject && self.in_scope(&b.scope, &resource.id))
-            {
-                if self.active_permissions(&binding.role).iter().any(|p| {
-                    (p.resource_type == ty.id || p.resource_type == "*")
-                        && (p.action == action || p.action == "*")
-                }) {
+            for binding in self.bindings.values().filter(|b| {
+                !b.retired && b.subject == subject && self.in_scope(&b.scope, &resource.id)
+            }) {
+                if self.permits(binding, &ty.id, action) {
                     return Some(());
                 }
             }
@@ -614,15 +643,13 @@ impl Authorization {
         }
     }
     pub fn remove_subject(&mut self, subject: &str) {
-        self.bindings.retain(|_, b| b.subject != subject);
+        self.retire_bindings(subject, None);
         self.changed("$host", "subject.remove", subject);
     }
     /// A host-controlled continuation moves only still-live assignments. It
     /// never restores a snapshot of grants or recreates a bootstrap binding.
     pub fn continue_subject(&mut self, previous: &str, next: &str) {
-        for binding in self.bindings.values_mut().filter(|b| b.subject == previous) {
-            binding.subject = next.into();
-        }
+        self.retire_bindings(previous, Some(next));
         self.changed("$host", "subject.continue", next);
     }
 }

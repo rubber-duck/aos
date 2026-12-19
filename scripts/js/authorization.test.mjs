@@ -38,6 +38,7 @@ test("real V8 actor tracks accepted authority, cancellation and scoped policy", 
     });
     for (const field of [
       "scopes",
+      "threeHostDelegation",
       "liveRevisions",
       "revocation",
       "queuedRevocation",

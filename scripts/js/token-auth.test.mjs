@@ -520,3 +520,154 @@ test("policy churn renews only rejected deliveries to the original actor", async
     }
   }
 });
+
+test("Browser resource owner delegates to an exact native actor and revokes its cached access", {
+  timeout: 180000,
+}, async () => {
+  await withTokenHosts(
+    async ({ page, web, nativeCall, nativeSource, browserIdentity }) => {
+      const auth = (op, args) => web("/web/_auth", "auth." + op, args);
+      const address = "/web/target";
+      const {
+        authorization: { resource },
+      } = await web("/web/_registry", "registry.describe", { address });
+      const role = await auth("roles.publish", {
+        name: "counter-reader",
+        expectedRevision: 0,
+        permissions: ["increment", "hold"].map((action) => ({
+          resourceType: resource.resourceType,
+          action,
+        })),
+      });
+      await auth("roles.activate", { role: role.id, revision: 1 });
+      const parent = await auth("roles.assign", {
+        subject: browserIdentity.id,
+        role: role.id,
+        scope: { kind: "resource", id: resource.id, descendants: false },
+        delegable: true,
+      });
+      const { grants } = await auth("delegable-grants", {
+        address,
+        actions: ["increment"],
+      });
+      assert.deepEqual(
+        grants.map((g) => g.id),
+        [parent.id],
+      );
+      await assert.rejects(
+        auth("delegable-grants", { address, subject: nativeSource.id }),
+        /PermissionDenied/,
+      );
+      const request = {
+        binding: parent.id,
+        resource: resource.id,
+        to: nativeSource,
+        actions: ["increment"],
+      };
+      await assert.rejects(
+        auth("delegate", {
+          ...request,
+          to: { ...nativeSource, address: "/native/target" },
+        }),
+        /ActorGone/,
+      );
+      const child = await auth("delegate", request);
+      assert.equal(child.subject, nativeSource.id);
+      assert.equal(child.delegation.parent, parent.id);
+      async function forward(type, n) {
+        await nativeCall("/js/source", "forward", {
+          to: address,
+          type,
+          payload: {},
+        });
+        const { state } = await until(
+          () => nativeCall("/js/source", "get-state"),
+          (v) => v.state.outcomes.length === n,
+        );
+        return state.outcomes.at(-1);
+      }
+      assert.equal(await forward("increment", 1), "completed");
+      assert.match(await forward("hold", 2), /PermissionDenied/);
+      // Simulate address reuse before any cleanup. The old policy record is
+      // deliberately still present when the replacement attempts access.
+      const register = () =>
+        page.evaluate(() => {
+          const h = window.aos;
+          const path = "/web/reviewer";
+          const previous = h.entries.get(path);
+          if (previous) h.remove(previous, true);
+          return h.register(
+            path,
+            {
+              actorType: "reviewer",
+              description: "A scoped reviewer",
+              messages: {},
+            },
+            async () => {},
+            false,
+          ).actor;
+        });
+      const invoke = () =>
+        page.evaluate(() =>
+          window.aos.rpc(
+            window.aos.entries.get("/web/reviewer"),
+            "/web/target",
+            "increment",
+          ),
+        );
+      const original = await register();
+      const local = await auth("delegate", { ...request, to: original });
+      await invoke();
+      assert.notEqual((await register()).id, original.id);
+      await assert.rejects(invoke(), /PermissionDenied/);
+      await assert.rejects(
+        auth("delegate", { ...request, to: original }),
+        /ActorGone/,
+      );
+      await auth("revoke-delegation", { binding: local.id });
+
+      // Delay a real peer description until after parent revocation. An
+      // outstanding verification cannot block _auth or authorize a stale write.
+      await page
+        .evaluate(async (request) => {
+          const h = window.aos;
+          const rpc = h.rpc.bind(h);
+          let release, observed;
+          const barrier = new Promise((resolve) => {
+            release = resolve;
+          });
+          const ready = new Promise((resolve) => {
+            observed = resolve;
+          });
+          h.rpc = async (...args) => {
+            const value = await rpc(...args);
+            if (args[0] === h.auth && args[2] === "registry.describe") {
+              observed();
+              await barrier;
+            }
+            return value;
+          };
+          const inflight = h
+            .call("/web/_auth", "auth.delegate", request)
+            .then(() => "created", String);
+          try {
+            await Promise.race([
+              ready,
+              inflight.then((result) => {
+                throw Error(result);
+              }),
+            ]);
+            await h.call("/web/_auth", "auth.roles.revoke", {
+              binding: request.binding,
+            });
+          } finally {
+            h.rpc = rpc;
+            release();
+          }
+          return inflight;
+        }, request)
+        .then((result) => assert.match(result, /PermissionDenied/));
+      assert.match(await forward("increment", 3), /PermissionDenied/);
+    },
+  );
+});

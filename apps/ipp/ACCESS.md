@@ -5,7 +5,7 @@ In a signed-in [browser room](README.md), choose the **Access control** shield b
 - **`/local`** manages live browser applications. The browser's `_auth` saves operator-created roles and approved assignments to the server through its authenticated delegate. On startup it checks the exact application build and address, current target, role and permission effects before assigning a new scoped grant. A different build requires fresh approval.
 - **`/server`** manages server agents belonging to this login. The server saves custom roles. An explicitly reopened original provider conversation can regain grants for the same provider build, source ID and operator profile. A new chat or copy gets its own identity tied to the workspace, conversation ID and provider build. It starts without operator grants and can regain its own approved grants on restart. Reopening the browser with the same cookie can still reach live conversations for that login.
 
-The server's `_auth` owns a private Turso database independent of the public SQL actor. The [operator profile](README.md#persistent-state) selects its policy. Each access-code exchange still starts a fresh eight-hour login. Pending requests, decision history, live binding IDs, administrative capabilities and authentication tokens stay with their original host or login. Revocation removes the saved assignment and stops future calls through the current binding. Other running browser hosts have independent live bindings. A stale policy revision cannot overwrite a newer decision. Reload before retrying a conflicting edit.
+The server's `_auth` owns a private Turso database independent of the public SQL actor. The [operator profile](README.md#persistent-state) selects its policy. Each access-code exchange still starts a fresh eight-hour login. Pending requests, recent decision history, live bindings, administrative capabilities and authentication tokens stay with their original host or login. Saved grants carry their original approval records. Revocation removes the saved assignment and stops future calls through the current binding. Other running browser hosts have independent live bindings. A stale policy revision cannot overwrite a newer decision. Reload before retrying a conflicting edit.
 
 ## Try a request from a server agent
 
@@ -32,6 +32,10 @@ Open a conversation, select the provider and model under its title and choose **
 
 The panel assigns concrete message permissions on a single live target without descendants. For **/local**, subjects are live application actors at `/apps/<name>`. Targets include these actors, the World Manager and the Shell. The controller excludes user-input commands, internal shelf controls, host services, wildcard grants and administration.
 
+**Allow delegation** is off by default for both manual assignments and approvals. Enable it to let the actor share all or a subset of this grant’s actions. Browser-managed grants can go to other live applications in this browser. Server-managed grants can go to other actors enrolled in this login. The approved request’s `status` response includes `grant: { issuer, id }`. Applications can also [discover eligible parents](../../crates/aos-native/AUTHORIZATION.md#delegation) on demand.
+
+Under **Assignments**, expand a delegated role to see its issuer, parent ID and permitted actions. A child grant belongs to one registration. It can survive the exit of the actor that issued it. Select **Revoke role** on the child to withdraw only that branch, or revoke its parent to withdraw every descendant. Parents retained after retirement appear under **Retired actors with active descendants**. Saved policy restores only the ordinary assignment. Delegation rights require fresh approval and derived grants never transfer on restart.
+
 ## Review a request
 
 The shield totals pending requests across hosts, with **9+** for ten or more. Hover for the exact count. The badge clears when no requests remain. If the status bar is hidden, the shield appears while a request is pending.
@@ -44,9 +48,33 @@ After a decision, the request moves to **History** as a read-only record. Select
 
 The [operator panel](web/access-center.mjs) is a native modal in the trusted page with its own styles and keyboard focus. A private MessagePort connects it to the [Access Control actor](web/access.mjs). Application workers run in the existing opaque-origin sandbox. Their statements render as text. Actor dialogs, IPP controls, ordinary AOS messages and window messages have no approval channel. As elsewhere in this development deployment, the embedding page and the logged-in operator are trusted.
 
+## Stop approvals or withdraw access
+
+Choose **Approvals** on the host that issued the grant. These actions work independently.
+
+- **Stop approvals here** disables approvals and denials through the current connection. A new connection can receive a new approval grant while the branch remains active.
+- **Revoke approval branch** disables decisions through the whole branch, including pending replies. On the server this covers the current login’s operator connections. On the browser this covers the current tab. The saved policy keeps the branch disabled on subsequent loads. Other already running policy copies retain their own live state.
+- **Enable approvals** issues fresh authority. A pending request can be reviewed again. An old reply cannot use the replacement grant.
+- **Withdraw grant** removes the selected issuance, including its saved assignment, live bindings here and their delegation branches. Review the recipient, effects, delegated access and overlapping grants before withdrawing it. Accepted work may continue. Other approvals, direct assignments and the authority to make decisions are unchanged.
+
+For example, after stopping approvals, filter **Issued access** by the former approval grant or its parent branch. Narrow by approver or local issuance time if needed. Expand the publisher grant for one conversation and choose **Withdraw grant**. The conversation loses future publication through that grant. A second conversation approved by the same operator keeps its own grant.
+
+The list includes saved grants even while their recipients are offline. Each issued ID survives restoration for the same verified identity and effects. The original actor and resource IDs describe the approval at that time. The affected assignments show current binding IDs. Recent decisions remain in **History** after withdrawal. The issued list is independent of that 64-entry history. Older assignments saved before this feature have no recorded approver and can still be managed under **Assignments**.
+
+Stopping approvals leaves the trusted operator’s separate administrative rights intact, including direct assignment and granting new approval authority. To remove an operator’s administrative access, end the login or connection.
+
 ## Authorization routing
 
 The trusted `/local/access` actor uses `auth.hosts`, `auth.access.subscribe`, `auth.access.read` and `auth.access.change` on `/local/_auth`. The [browser authorization actor](../../runtime/browser/host.mjs) handles the [local policy](web/access-policy.mjs) or calls the mounted host’s `_auth` under its own authenticated identity. Only the server can enroll the operator delegate and associate chat actors with its login. The [server authorization actor](../../crates/aos-native/src/authorization/access.rs) verifies the live requester or operator and applies changes through the server policy service. Server agents use `auth.access.roles`, `auth.access.request` and `auth.access.status` on their own `/local/_auth`. They cannot supply a different requester identity or approve their own requests.
+
+The private `auth.access.read` snapshot includes `approvalRoot`, the current connection’s `approvalGrant` and paged `issued` records. An assignment’s `issued` value links it to a record. The original decision is separate from the assignment’s delegation parent. The operator sends `auth.access.change` with the reviewed `policyVersion` and one command.
+
+| Command | Required selection |
+| --- | --- |
+| `approve` or `deny` | `id` names the pending request. `authority` must match this operator’s active `approvalGrant`. |
+| `revoke-approval` | `authority` names the current connection’s grant or its root. |
+| `enable-approval` | Reissue the disabled grant, creating a new root if necessary. |
+| `revoke-issued` | `issued` names one exact issuance ID, including any saved copy and live delegation branches here. An inactive or unknown ID returns an error. |
 
 When the browser attaches, its `_auth` subscribes to the server's `_auth` under the login's operator grant. The initial result includes the pending count and workspace version. Subsequent `auth.access.changed` notifications carry no private data because a peer alias may be reused. The browser verifies the sender, reads `auth.access.count` under the current grant and relays the new version and count only to its authorized local listener. The server coalesces changes while a notification is in flight. A newer version refreshes an open request list even if the count stayed the same. Disconnect retires the subscription. A fresh connection always receives a new snapshot.
 
@@ -54,7 +82,7 @@ Local role decisions notify affected applications through `access.changed` when 
 
 ## Request a role from a browser application
 
-The launcher supplies `ctx.options.access` and a scoped `request-access` grant for three messages. An actor can list requestable roles, request a named role for itself and read the outcome of its own request.
+The launcher supplies `ctx.options.access` and a scoped `request-access` grant for three messages. A separate `delegate-access` role permits calls to the three delegation APIs on `_auth`. An actor can list requestable roles, request a named role for itself and read the outcome of its own request.
 
 ```ts
 const access = String(ctx.options.access);

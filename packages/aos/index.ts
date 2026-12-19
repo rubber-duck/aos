@@ -195,7 +195,24 @@ export interface RoleBinding {
   subject: string;
   role: string;
   scope: ResourceScope;
+  delegable?: boolean;
+  delegation?: {
+    parent: string;
+    issuedBy: string;
+    recipient: ActorRef;
+    resourceType: string;
+    actions: string[];
+  };
+  retired?: boolean;
 }
+export type GrantRef = { issuer: ActorRef; id: string };
+export type DelegableGrant = GrantRef & {
+  role: string;
+  scope: ResourceScope;
+  resource: ResourceRef;
+  actions: string[];
+  constraints: { parent: string | null };
+};
 export interface AuthDecision {
   status: "allowed" | "denied" | "unavailable";
   reason: string;
@@ -245,13 +262,76 @@ export class SubjectAuth {
     })) as unknown as RoleBinding[];
   }
 }
+type AuthRequest = (
+  to: string | ActorRef,
+  type: string,
+  payload: ObjectValue,
+) => Promise<ActorReply>;
+
+async function queryAuth(
+  request: AuthRequest,
+  to: string | ActorRef,
+  operation: string,
+  args: ObjectValue,
+) {
+  const reply = await request(to, "auth." + operation, args);
+  if (reply.type !== "auth.result")
+    throw new Error(
+      String(reply.payload.message ?? "Unexpected authorization reply"),
+    );
+  return reply;
+}
+
+export class SelfAuth extends SubjectAuth {
+  constructor(
+    invoke: AuthOperation,
+    private readonly request: AuthRequest,
+    private readonly hosts?: () => Promise<string[]>,
+  ) {
+    super(invoke, "self");
+  }
+  /** Current candidates only. Choose a single parent when delegating. */
+  async delegableGrants(
+    target: string | { issuer: ActorRef; resource: ResourceRef },
+    options: { actions?: string[] } = {},
+  ): Promise<DelegableGrant[]> {
+    let issuer: string | ActorRef;
+    if (typeof target === "string") {
+      if (!target.startsWith("/"))
+        throw new Error("Expected an absolute actor address");
+      const mount = "/" + target.split("/")[1];
+      const hosts = await this.hosts?.();
+      issuer = (hosts && !hosts.includes(mount) ? hosts[0] : mount) + "/_auth";
+    } else issuer = target.issuer;
+    const { from, payload } = await queryAuth(
+      this.request,
+      issuer,
+      "delegable-grants",
+      {
+        ...(typeof target === "string"
+          ? { address: target }
+          : { resource: target.resource.id }),
+        ...(options.actions ? { actions: options.actions } : {}),
+      },
+    );
+    return (payload.grants as unknown as Omit<DelegableGrant, "issuer">[]).map(
+      (g) => ({ ...g, issuer: from }),
+    );
+  }
+}
 export class Auth {
-  readonly self: SubjectAuth;
+  readonly self: SelfAuth;
   readonly caller: SubjectAuth;
   readonly resources;
   readonly admin;
-  constructor(private readonly invoke: AuthOperation) {
-    this.self = new SubjectAuth(invoke, "self");
+  constructor(
+    private readonly invoke: AuthOperation,
+    private readonly request: AuthRequest = async () => {
+      throw new Error("Authorization messaging unavailable");
+    },
+    hosts?: () => Promise<string[]>,
+  ) {
+    this.self = new SelfAuth(invoke, request, hosts);
     this.caller = new SubjectAuth(invoke, "caller");
     this.resources = {
       defineType: async (definition: {
@@ -299,6 +379,7 @@ export class Auth {
         subject: string;
         role: string;
         scope: ResourceScope;
+        delegable?: boolean;
       }): Promise<RoleBinding> =>
         (await invoke(
           "roles.assign",
@@ -332,6 +413,39 @@ export class Auth {
         (await invoke("tokens", options)) as ObjectValue,
     };
   }
+  async delegate({
+    from,
+    to,
+    actions,
+    scope,
+    delegable,
+  }: {
+    from: DelegableGrant;
+    to: ActorRef;
+    actions?: string[];
+    scope?: ResourceScope;
+    delegable?: boolean;
+  }): Promise<GrantRef> {
+    const reply = await queryAuth(this.request, from.issuer, "delegate", {
+      binding: from.id,
+      resource: from.resource.id,
+      to,
+      ...(actions ? { actions } : {}),
+      ...(scope ? { scope } : {}),
+      delegable: delegable ?? false,
+    });
+    return { issuer: reply.from, id: reply.payload.id as string };
+  }
+  /** Revoke a delegation this actor issued. Administration is separate. */
+  async revoke(
+    grant: GrantRef,
+    mode: "future" | "queued" | "running" = "future",
+  ): Promise<void> {
+    await queryAuth(this.request, grant.issuer, "revoke-delegation", {
+      binding: grant.id,
+      mode,
+    });
+  }
   async deliveries(all = false): Promise<ObjectValue> {
     return (await this.invoke("deliveries", { all })) as ObjectValue;
   }
@@ -364,10 +478,17 @@ let instanceGrantSerial = 0;
  */
 export async function grantActorAccess(
   ctx: Context,
-  address: string,
+  target: string | ActorRef,
   subject: string,
 ): Promise<RoleBinding> {
-  const described = await ctx.describe(address);
+  const described = await ctx.describe(
+    typeof target === "string" ? target : target.address,
+  );
+  if (
+    typeof target !== "string" &&
+    (described.actor as ActorRef).id !== target.id
+  )
+    throw Error("ActorGone");
   const resource = (described.authorization as ObjectValue)
     .resource as unknown as ResourceRef;
   const description = described.description as unknown as Description;
@@ -418,8 +539,10 @@ export class Context<S extends ObjectValue = ObjectValue> {
     managed?: Context<S>["managed"],
     cause?: string,
   ) {
-    this.auth = new Auth((operation, args) =>
-      this.op("auth", { operation, ...args }),
+    this.auth = new Auth(
+      (operation, args) => this.op("auth", { operation, ...args }),
+      (to, type, payload) => this.request(to, type, payload),
+      () => this.hosts(),
     );
     this.address = address;
     this.options = options;
@@ -642,6 +765,22 @@ export class Context<S extends ObjectValue = ObjectValue> {
   }
   async sleep(ms: number): Promise<void> {
     await this.op("sleep", { ms });
+  }
+  /** Administrative native factory launch. The child receives only the specified
+   * assignments and process profiles. Identity comes from registration itself. */
+  async spawnScoped(spec: {
+    name: string;
+    package: string;
+    version: string;
+    export?: string;
+    options?: ObjectValue;
+    grants: { role: string; scope: ResourceScope }[];
+    profiles: string[];
+  }): Promise<ActorRef> {
+    return (await this.op("spawn", {
+      ...spec,
+      scoped: true,
+    } as unknown as ObjectValue)) as ActorRef;
   }
   async spawn(spec: {
     name: string;

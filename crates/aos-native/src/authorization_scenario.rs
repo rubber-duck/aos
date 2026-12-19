@@ -1,4 +1,5 @@
 //! Maintained authorization scenario: real SDK, embedded V8, messages and streams.
+mod delegation;
 use crate::{
     js_host::JavaScript,
     runtime::{Context, Result},
@@ -470,8 +471,9 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
     }
     denied(reader.call(&host.address("_auth"), "auth.roles.assign", json!({"subject":reader.actor.id,"role":"$host::administrator","scope":{"kind":"all"}}), None).await)?;
     let remote = cross_host(service, endpoint, &admin, &file_role, &fr, &sr).await?;
+    delegation::run(&admin, &board).await?;
     Ok(
-        json!({"sdk":probe,"scopes":true,"liveRevisions":true,"revocation":true,"queuedRevocation":true,"acceptedContext":true,"runningCancellation":true,"completionTracking":true,"independentObservation":true,"streamBytes":bytes.len(),"streamTickets":true,"remote":remote}),
+        json!({"sdk":probe,"threeHostDelegation":true,"scopes":true,"liveRevisions":true,"revocation":true,"queuedRevocation":true,"acceptedContext":true,"runningCancellation":true,"completionTracking":true,"independentObservation":true,"streamBytes":bytes.len(),"streamTickets":true,"remote":remote}),
     )
 }
 

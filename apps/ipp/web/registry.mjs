@@ -46,7 +46,7 @@ export async function connectRegistry(
           shellResource: shell.resource,
           reducedMotion: services.reducedMotion,
         },
-        grants: [access.requests],
+        grants: [access.requests, access.delegation],
         createWorker: (source) => (worker = createWorker(source, true)),
         ready(entry) {
           entry.installedBuild = entry.build.id;

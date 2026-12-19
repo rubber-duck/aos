@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -177,6 +177,102 @@ test("every agent process profile requires isolation at launch", {
   }
 });
 
+async function delegatedReview(client, root) {
+  await writeFile(
+    join(root, "main.ts"),
+    "export function answer() { return 42; }\n",
+  );
+  const name = "@test/delegating-assistant";
+  const version = "1.0.0";
+  const address = "/js/assistant";
+  await client.call("/js/_packages", "packages.publish", {
+    package: {
+      manifest: {
+        manifestVersion: 1,
+        name,
+        version,
+        description: "Delegating assistant",
+        exports: { ".": "./index.ts" },
+        dependencies: { "@aos": "^1.9.0" },
+      },
+      modules: {
+        "./index.ts": await readFile(
+          "crates/aos-native/tests/fixtures/delegating-assistant.ts",
+          "utf8",
+        ),
+      },
+    },
+  });
+  const { actor } = await client.call("/js/_packages", "packages.spawn", {
+    name,
+    version,
+    address,
+    authority: "scoped",
+  });
+  const auth = (op, data) => client.call("/js/_auth", "auth." + op, data);
+  async function assign(target, actions, delegable = false) {
+    const {
+      authorization: { resource },
+    } = await client.call("/js/_registry", "registry.describe", {
+      address: "/js/" + target,
+    });
+    const role = await auth("roles.publish", {
+      name: "assistant-" + target,
+      expectedRevision: 0,
+      permissions: actions.map((action) => ({
+        resourceType: resource.resourceType,
+        action,
+      })),
+    });
+    await auth("roles.activate", { role: role.id, revision: 1 });
+    const binding = await auth("roles.assign", {
+      subject: actor.id,
+      role: role.id,
+      scope: { kind: "resource", id: resource.id },
+      delegable,
+    });
+    return { binding, resource };
+  }
+  await assign("_auth", ["auth.delegable-grants", "auth.delegate"]);
+  await assign("codex", ["session.open"]);
+  const { binding, resource } = await assign(
+    "filesystem",
+    ["read-lines", "grep"],
+    true,
+  );
+  const { worker, grant, outcome } = await client.call(address, "start");
+  try {
+    assert.equal(outcome.status, "completed", JSON.stringify(outcome));
+    const { bindings } = await auth("catalog", { subject: worker.id });
+    assert.equal(
+      bindings.find((b) => b.id === grant).delegation.parent,
+      binding.id,
+    );
+    const check = async (action) =>
+      (
+        await auth("check", {
+          resource: resource.id,
+          action,
+          subject: worker.id,
+        })
+      ).status;
+    assert.equal(await check("read-lines"), "allowed");
+    assert.equal(await check("grep"), "denied");
+    const { stream } = await client.call(worker.address, "session-report", {
+      offset: 0,
+    });
+    const { trace } = JSON.parse(await client.stream(stream));
+    const read = trace.find(
+      (t) => t.kind === "tool_result" && t.tool === "read_file",
+    );
+    assert.match(read.result.text, /return 42/);
+    await auth("roles.revoke", { binding: binding.id });
+    assert.equal(await check("read-lines"), "denied");
+  } finally {
+    await client.call(worker.address, "session.close");
+  }
+}
+
 test("Session children keep native context across reviews and isolate sibling conversations", {
   timeout: process.env.AOS_SESSION_LIVE ? 720000 : 180000,
 }, async () => {
@@ -246,11 +342,30 @@ test("Session children keep native context across reviews and isolate sibling co
         version: "^1.1.0",
         export: "./factory",
         address: parent,
-        options: { provider, processService: "/js/os/process", fixture: !real },
+        options: {
+          provider,
+          processService: "/js/os/process",
+          fixture: !real,
+          ...(!real && provider === "codex"
+            ? { filesystem: "/js/filesystem", captureTrace: true }
+            : {}),
+        },
       });
       const open = async () => {
-        const { address } = await client.call(parent, "session.open");
+        const child = await client.call(parent, "session.open");
+        const address = child.address.replace(/^\/remote\//, "/js/");
         assert.match(address, new RegExp("^" + parent + "/session-[0-9]+$"));
+        const { actor } = await client.call(
+          "/js/_registry",
+          "registry.describe",
+          { address },
+        );
+        assert.deepEqual(child, actor);
+        const { bindings } = await client.call("/js/_auth", "auth.catalog", {
+          subject: child.id,
+        });
+        assert.ok(bindings.length > 0);
+        assert.ok(!bindings.some((b) => b.role === "$host::administrator"));
         assert.equal(
           (await client.call(address, "get-state")).state.persistent,
           true,
@@ -300,6 +415,7 @@ test("Session children keep native context across reviews and isolate sibling co
       assert.equal(await prompt(b, recall), right);
       assert.equal((await client.call(b, "session.close")).accepted, true);
       await expectSessions([], 0);
+      if (!real && provider === "codex") await delegatedReview(client, root);
       if (real)
         console.log(provider + " verified independent native session recall");
     }

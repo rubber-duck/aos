@@ -191,6 +191,9 @@ impl Host {
         host.trusted_peers.store(true, Ordering::Relaxed);
         host
     }
+    pub fn delegation_recipient(&self, actor: &ActorRef) -> Result<ActorRef> {
+        self.router.lock().unwrap().delegation_recipient(actor)
+    }
     /// Remote ownership can be observed only at connection granularity today.
     pub fn owner_present(&self, actor: &aos_core::ActorRef) -> bool {
         self.router

@@ -1,12 +1,17 @@
 //! Optional operator service on _auth. The launcher binds authenticated peer
 //! instances and local subjects to a principal. Wire data cannot enroll either.
+mod approvals;
 mod persistence;
 use super::*;
 use aos_core::authorization::Permission;
+use approvals::Approval;
 use serde::Serialize;
 use std::{collections::VecDeque, time::Instant};
 
-pub const REQUESTS: [&str; 3] = [
+pub const REQUESTS: [&str; 6] = [
+    "auth.delegable-grants",
+    "auth.delegate",
+    "auth.revoke-delegation",
     "auth.access.roles",
     "auth.access.request",
     "auth.access.status",
@@ -85,6 +90,8 @@ struct Request {
     decided: Option<u64>,
     #[serde(skip)]
     binding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<Approval>,
 }
 
 struct Workspace {
@@ -93,7 +100,10 @@ struct Workspace {
     revision: u64,
     identities: BTreeMap<String, String>,
     expires: Instant,
-    operators: BTreeSet<String>,
+    // An authenticated operator keeps its management rights even when its
+    // session's approval grant has been withdrawn.
+    operators: BTreeMap<String, Option<String>>,
+    approvals: BTreeMap<String, Approval>,
     listeners: BTreeMap<String, smol::Task<()>>,
     changes: Arc<event_listener::Event>,
     actors: BTreeMap<String, ActorRef>,
@@ -144,8 +154,8 @@ impl Drop for Membership {
                         .get(binding)
                         .is_some_and(|b| b.subject == self.id)
                     {
-                        let _ = policy.revoke_authorized("$host", binding, true);
-                        return false;
+                        policy.retire_binding(binding);
+                        return policy.bindings.contains_key(binding);
                     }
                     true
                 });
@@ -309,8 +319,15 @@ impl Manager {
             .map_err(|_| "Access service already installed".into())
     }
 
-    pub fn expire(&self, principal: &str) {
-        self.workspaces.lock().unwrap().remove(principal);
+    pub fn expire(&self, host: &Host, principal: &str) {
+        if let Some(space) = self.workspaces.lock().unwrap().remove(principal) {
+            let mut policy = host.authorization.policy.lock().unwrap();
+            for id in space.managed {
+                if policy.bindings.contains_key(&id) {
+                    let _ = policy.revoke_authorized("$host", &id, true);
+                }
+            }
+        }
     }
 
     // Only the authenticated handshake can nominate an operator. Its actor ID
@@ -324,7 +341,7 @@ impl Manager {
         profile: &str,
     ) -> Result<Membership> {
         let mut all = self.workspaces.lock().unwrap();
-        if expires <= Instant::now() || all.values().any(|s| s.operators.contains(id)) {
+        if expires <= Instant::now() || all.values().any(|s| s.operators.contains_key(id)) {
             return Err("Expired or duplicate operator".into());
         }
         if let std::collections::btree_map::Entry::Vacant(slot) = all.entry(principal.into()) {
@@ -334,7 +351,8 @@ impl Manager {
                 revision: 0,
                 identities: BTreeMap::new(),
                 expires,
-                operators: BTreeSet::new(),
+                operators: BTreeMap::new(),
+                approvals: BTreeMap::new(),
                 listeners: BTreeMap::new(),
                 changes: Arc::default(),
                 actors: BTreeMap::new(),
@@ -352,6 +370,12 @@ impl Manager {
         if space.profile != profile {
             return Err("Invalid principal".into());
         }
+        let approval = space
+            .saved
+            .approval_root
+            .as_ref()
+            .map(|_| nonce())
+            .transpose()?;
         let grant = host.authorization.policy.lock().unwrap().assign(
             &self.actor.id,
             id,
@@ -361,7 +385,7 @@ impl Manager {
                 descendants: false,
             },
         )?;
-        space.operators.insert(id.into());
+        space.operators.insert(id.into(), approval);
         Ok(Membership {
             host: host.clone(),
             principal: principal.into(),
@@ -401,6 +425,34 @@ impl Manager {
         })
     }
 
+    // Keep approval, membership and grant creation ordered with operator
+    // changes. Unmanaged roots use the host's normal recipient checks.
+    pub(super) fn delegate(
+        &self,
+        host: &Host,
+        from: &ActorRef,
+        request: aos_core::authorization::DelegateRequest,
+    ) -> Result<Value> {
+        let mut spaces = self.workspaces.lock().unwrap();
+        let mut policy = host.authorization.policy.lock().unwrap();
+        let space = spaces
+            .values_mut()
+            .find(|s| s.managed.contains(&request.binding));
+        if let Some(s) = space.as_ref()
+            && (s.expires <= Instant::now()
+                || s.actors.get(&from.id) != Some(from)
+                || s.actors.get(&request.to.id) != Some(&request.to))
+        {
+            return Err("PermissionDenied: expected actors enrolled in the same login".into());
+        }
+        let grant = policy.delegate(&from.id, request)?;
+        if let Some(s) = space {
+            s.managed.insert(grant.id.clone());
+            s.policy_changed();
+        }
+        Ok(json!(grant))
+    }
+
     pub fn handle(
         &self,
         host: &Arc<Host>,
@@ -415,7 +467,7 @@ impl Manager {
             .find(|s| {
                 s.expires > Instant::now()
                     && if admin {
-                        s.operators.contains(&from.id) && from.address.ends_with("/_auth")
+                        s.operators.contains_key(&from.id) && from.address.ends_with("/_auth")
                     } else {
                         s.actors.get(&from.id) == Some(from)
                     }
@@ -454,8 +506,13 @@ impl Manager {
                 }
                 Ok(json!({"count":space.pending.len(),"version":space.version}))
             }
-            "read" => space.page(self, &policy, data["offset"].as_u64().unwrap_or(0) as usize),
-            "change" => space.edit(self, host, &mut policy, data),
+            "read" => space.page(
+                self,
+                &policy,
+                &from.id,
+                data["offset"].as_u64().unwrap_or(0) as usize,
+            ),
+            "change" => space.edit(self, host, &mut policy, from, data),
             "roles" => {
                 let offset = data["offset"].as_u64().unwrap_or(0) as usize;
                 let roles = space
@@ -482,7 +539,13 @@ impl Manager {
                     .chain(&space.history)
                     .find(|r| r.id == data["id"] && r.subject == *from)
                     .ok_or("Unknown request")?;
-                Ok(json!({"id":r.id,"status":r.status,"role":r.role.name}))
+                let mut status = json!({"id":r.id,"status":r.status,"role":r.role.name});
+                if r.status == "approved"
+                    && let Some(id) = &r.binding
+                {
+                    status["grant"] = json!({"issuer":self.actor,"id":id});
+                }
+                Ok(status)
             }
             "request" => space.request(self, &policy, from, data),
             _ => Err("Unknown access operation".into()),
@@ -579,11 +642,15 @@ impl Workspace {
         self.managed
             .iter()
             .filter_map(|id| policy.bindings.get(id))
-            .any(|b| b.subject == subject && b.role == role)
+            .any(|b| !b.retired && b.delegation.is_none() && b.subject == subject && b.role == role)
     }
     fn finish(&mut self, index: usize, status: &'static str, binding: Option<String>) {
         let mut item = self.pending.remove(index);
         item.status = status;
+        item.approval = binding
+            .as_ref()
+            .and_then(|id| self.approvals.get(id))
+            .cloned();
         item.binding = binding;
         item.decided = Some(now());
         self.history.push_front(item);
@@ -609,7 +676,7 @@ impl Workspace {
         });
         self.managed.retain(|id| {
             policy.bindings.get(id).is_some_and(|b| {
-                self.actors.contains_key(&b.subject)
+                (b.retired || self.actors.contains_key(&b.subject))
                     && self.roles.iter().any(|r| {
                         r.id == b.role
                             && manager
@@ -618,6 +685,7 @@ impl Workspace {
                     })
             })
         });
+        self.approvals.retain(|id, _| self.managed.contains(id));
         if before != (self.roles.len(), self.managed.len()) {
             self.policy_changed();
         }
@@ -694,6 +762,7 @@ impl Workspace {
             status: "pending",
             decided: None,
             binding: None,
+            approval: None,
         });
         self.changed();
         Ok(json!({"id":id,"status":"pending"}))
@@ -701,8 +770,15 @@ impl Workspace {
 
     // Keep every reply within one control frame, even for long explanations.
     // The local _auth bridge rejects pages from different snapshots.
-    fn page(&self, manager: &Manager, policy: &Authorization, offset: usize) -> Result<Value> {
-        let mut state = json!({"actors":[],"targets":[],"roles":[],"pending":[],"history":[],"assignments":[],
+    fn page(
+        &self,
+        manager: &Manager,
+        policy: &Authorization,
+        operator: &str,
+        offset: usize,
+    ) -> Result<Value> {
+        let mut state = json!({"actors":[],"targets":[],"roles":[],"pending":[],"history":[],"assignments":[], "issued":[],
+            "approvalRoot":self.saved.approval_root, "approvalGrant":self.operators.get(operator),
             "policyVersion":self.policy_version,"version":self.version});
         let mut index = 0;
         let mut size = 0;
@@ -728,11 +804,19 @@ impl Workspace {
             && self.roles.iter().all(|r| append("roles", json!(r)))
             && self.managed.iter().all(|id| {
                 let b = &policy.bindings[id];
-                append(
-                    "assignments",
-                    json!({"subject":b.subject,"role":b.role,"id":id,"managed":true}),
-                )
+                append("assignments", {
+                    let mut row = json!(b);
+                    row["managed"] = json!(true);
+                    if let Some(record) = self.approvals.get(id) {
+                        row["issued"] = json!(record.id);
+                    }
+                    row
+                })
             })
+            && self
+                .issued()
+                .into_values()
+                .all(|record| append("issued", record))
             && self.pending.iter().all(|r| append("pending", json!(r)))
             && self.history.iter().all(|r| append("history", json!(r)));
         if !complete {
@@ -746,6 +830,7 @@ impl Workspace {
         policy: &mut Authorization,
         subject: &str,
         role: &str,
+        delegable: bool,
     ) -> Result<String> {
         if !self.actors.contains_key(subject) || self.assigned(policy, subject, role) {
             return Err("Actor unavailable or role already assigned".into());
@@ -756,106 +841,114 @@ impl Workspace {
             .find(|r| r.id == role)
             .ok_or("Unknown role")?;
         let target = manager.target(&role.target)?;
-        let grant = policy.assign(&manager.actor.id, subject, &role.id, target.scope())?;
+        let grant = if delegable {
+            policy.assign_delegable(
+                &manager.actor.id,
+                subject,
+                &role.id,
+                target.scope(),
+                policy.is_admin(&manager.actor.id),
+            )?
+        } else {
+            policy.assign(&manager.actor.id, subject, &role.id, target.scope())?
+        };
         self.managed.insert(grant.id.clone());
         Ok(grant.id)
     }
-    fn change(
+    fn issue(
+        &mut self,
+        manager: &Manager,
+        policy: &mut Authorization,
+        subject: &str,
+        role: &str,
+        delegable: bool,
+        approval: Option<Approval>,
+    ) -> Result<String> {
+        let binding = self.assign(manager, policy, subject, role, delegable)?;
+        // The policy lock spans persistence. On conflict leave the request
+        // pending and expose neither a binding nor an approval record.
+        if let Err(e) = self.save_assignment(manager, policy, &binding, approval.as_ref()) {
+            policy.revoke_authorized("$host", &binding, true)?;
+            self.managed.remove(&binding);
+            return Err(e);
+        }
+        if let Some(record) = approval {
+            self.approvals.insert(binding.clone(), record);
+        }
+        Ok(binding)
+    }
+    fn create(
+        &mut self,
+        manager: &Manager,
+        policy: &mut Authorization,
+        data: &Value,
+    ) -> Result<()> {
+        let name = text(data, "name")?;
+        if self.roles.len() >= 32
+            || name.len() > 48
+            || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || name.eq_ignore_ascii_case("administrator")
+            || self.roles.iter().any(|r| r.name.eq_ignore_ascii_case(name))
+        {
+            return Err("Choose a unique role name. Up to 32 server roles per login.".into());
+        }
+        let note = match data.get("note").and_then(Value::as_str) {
+            None | Some("") => String::new(),
+            Some(value) => statement(value)?,
+        };
+        let target = manager.target(text(data, "target")?)?;
+        let actions: Vec<String> =
+            serde_json::from_value(data["actions"].clone()).map_err(|_| "Invalid actions")?;
+        if actions.is_empty()
+            || actions.len() > 16
+            || actions.iter().collect::<BTreeSet<_>>().len() != actions.len()
+        {
+            return Err("Choose 1–16 distinct actions".into());
+        }
+        let permissions = actions
+            .iter()
+            .map(|a| target.permission(a))
+            .collect::<Result<_>>()?;
+        let id = publish(
+            policy,
+            &manager.actor.id,
+            &format!("managed-{}-{name}", nonce()?),
+            permissions,
+        )?;
+        self.roles.push(Definition {
+            id,
+            name: name.into(),
+            note,
+            target: target.actor.id.clone(),
+            actions,
+            revision: 1,
+        });
+        Ok(())
+    }
+    fn revoke(
         &mut self,
         manager: &Manager,
         host: &Host,
         policy: &mut Authorization,
-        data: &Value,
-    ) -> Result<Value> {
-        if data["policyVersion"].as_u64() != Some(self.policy_version) {
-            return Err("Policy changed. Review the current details and try again.".into());
+        binding: &str,
+    ) -> Result<()> {
+        if !self.managed.contains(binding) {
+            return Err("Unknown assignment".into());
         }
-        match text(data, "op")? {
-            "create" => {
-                let name = text(data, "name")?;
-                if self.roles.len() >= 32
-                    || name.len() > 48
-                    || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    || name.eq_ignore_ascii_case("administrator")
-                    || self.roles.iter().any(|r| r.name.eq_ignore_ascii_case(name))
-                {
-                    return Err(
-                        "Choose a unique role name. Up to 32 server roles per login.".into(),
-                    );
-                }
-                let note = match data.get("note").and_then(Value::as_str) {
-                    None | Some("") => String::new(),
-                    Some(value) => statement(value)?,
-                };
-                let target = manager.target(text(data, "target")?)?;
-                let actions: Vec<String> = serde_json::from_value(data["actions"].clone())
-                    .map_err(|_| "Invalid actions")?;
-                if actions.is_empty()
-                    || actions.len() > 16
-                    || actions.iter().collect::<BTreeSet<_>>().len() != actions.len()
-                {
-                    return Err("Choose 1–16 distinct actions".into());
-                }
-                let permissions = actions
-                    .iter()
-                    .map(|a| target.permission(a))
-                    .collect::<Result<_>>()?;
-                let id = publish(
-                    policy,
-                    &manager.actor.id,
-                    &format!("managed-{}-{name}", nonce()?),
-                    permissions,
-                )?;
-                self.roles.push(Definition {
-                    id,
-                    name: name.into(),
-                    note,
-                    target: target.actor.id.clone(),
-                    actions,
-                    revision: 1,
-                });
-            }
-            "assign" => {
-                self.assign(manager, policy, text(data, "subject")?, text(data, "role")?)?;
-            }
-            "revoke" => {
-                let binding = text(data, "binding")?;
-                if !self.managed.contains(binding) {
-                    return Err("Unknown assignment".into());
-                }
-                let admin = policy.is_admin(&manager.actor.id);
-                host.authorization.revoke_binding(
-                    policy,
-                    &manager.actor.id,
-                    binding,
-                    crate::delivery::RevokeMode::Future,
-                    "Operator revoked access",
-                    admin,
-                )?;
-                self.managed.remove(binding);
-            }
-            "approve" | "deny" => {
-                let i = self
-                    .pending
-                    .iter()
-                    .position(|r| r.id == data["id"])
-                    .ok_or("Request already decided or expired")?;
-                if data["op"] == "approve" {
-                    let item = &self.pending[i];
-                    let (subject, role) = (item.subject.id.clone(), item.role.id.clone());
-                    let binding = self.assign(manager, policy, &subject, &role)?;
-                    self.finish(i, "approved", Some(binding));
-                } else {
-                    self.finish(i, "denied", None);
-                }
-            }
-            _ => return Err("Unknown access command".into()),
-        }
-        self.policy_changed();
-        Ok(json!({"changed":true}))
+        let admin = policy.is_admin(&manager.actor.id);
+        host.authorization.revoke_binding(
+            policy,
+            &manager.actor.id,
+            binding,
+            crate::delivery::RevokeMode::Future,
+            "Operator revoked access",
+            admin,
+        )?;
+        self.managed.retain(|id| policy.bindings.contains_key(id));
+        Ok(())
     }
 }
 
@@ -905,7 +998,7 @@ mod tests {
         let snapshot = {
             let all = manager.workspaces.lock().unwrap();
             let policy = host.authorization.policy.lock().unwrap();
-            all["login"].page(manager, &policy, 0).unwrap()
+            all["login"].page(manager, &policy, "operator", 0).unwrap()
         };
         let _other = manager
             .connect(&host, "other", "another-operator", expires, "second")
@@ -915,11 +1008,13 @@ mod tests {
             let mut policy = host.authorization.policy.lock().unwrap();
             let space = spaces.get_mut("login").unwrap();
             let assign = json!({"op":"assign","policyVersion":snapshot["policyVersion"],
-                "subject":agent.actor.id,"role":snapshot["roles"][0]["id"]});
-            space.change(manager, &host, &mut policy, &assign).unwrap();
+                "subject":agent.actor.id,"delegable":true,"role":snapshot["roles"][0]["id"]});
+            space
+                .edit(manager, &host, &mut policy, &manager.actor, &assign)
+                .unwrap();
             assert!(
                 space
-                    .change(manager, &host, &mut policy, &assign)
+                    .edit(manager, &host, &mut policy, &manager.actor, &assign)
                     .unwrap_err()
                     .contains("Policy changed")
             );
@@ -930,7 +1025,57 @@ mod tests {
                 .allowed()
         };
         assert!(allowed());
+        let (worker, _mail) = host
+            .register_with_authority("/test/worker", false, desc(), json!({}), false)
+            .unwrap();
+        let parent = manager.workspaces.lock().unwrap()["login"]
+            .managed
+            .first()
+            .unwrap()
+            .clone();
+        let delegate = || {
+            manager.delegate(
+                &host,
+                &agent.actor,
+                serde_json::from_value(json!({
+                    "binding":parent,"resource":resource,"to":worker.actor
+                }))
+                .unwrap(),
+            )
+        };
+        assert!(delegate().unwrap_err().contains("same login"));
+        let _worker = manager.enroll(&host, "login", &worker.actor, None).unwrap();
+        let child = delegate().unwrap();
+        assert_eq!(child["delegation"]["parent"], parent);
         drop(membership);
+        assert!(
+            host.authorization
+                .check(&worker.actor.id, "health", &resource)
+                .allowed()
+        );
+        {
+            let mut spaces = manager.workspaces.lock().unwrap();
+            let space = spaces.get_mut("login").unwrap();
+            let mut policy = host.authorization.policy.lock().unwrap();
+            space.refresh(manager, &policy);
+            assert_eq!(space.managed.len(), 2);
+            space
+                .edit(
+                    manager,
+                    &host,
+                    &mut policy,
+                    &manager.actor,
+                    &json!({"op":"revoke","binding":parent,"policyVersion":space.policy_version}),
+                )
+                .unwrap();
+            assert!(space.managed.is_empty());
+        }
+        assert!(
+            !host
+                .authorization
+                .check(&worker.actor.id, "health", &resource)
+                .allowed()
+        );
         assert!(host.owner_present(&agent.actor));
         assert!(!allowed());
         assert!(
