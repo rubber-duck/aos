@@ -52,6 +52,9 @@ export async function accessStore(host, peer) {
     get approvalRoot() {
       return data.approvalRoot;
     },
+    hasRole(name) {
+      return data.roles.some((role) => role.name === name);
+    },
     issued() {
       return data.grants.flatMap((g) =>
         g.approval ? [{ ...g.approval, saved: true }] : [],
@@ -61,7 +64,12 @@ export async function accessStore(host, peer) {
       let state = snapshot();
       for (const saved of data.roles) {
         const target = state.targets.find((t) => identity(t) === saved.target);
-        if (!target || state.roles.some((r) => r.name === saved.name)) continue;
+        if (
+          !target ||
+          state.unavailableRoles.includes(saved.name) ||
+          state.roles.some((r) => r.name === saved.name)
+        )
+          continue;
         const role = {
           name: saved.name,
           note: saved.note,
@@ -118,7 +126,7 @@ export async function accessStore(host, peer) {
         );
         const role = rule(
           state,
-          state.roles.find((r) => r.id === binding.role),
+          binding.pinned ?? state.roles.find((r) => r.id === binding.role),
         );
         if (!subject || !role.target) return;
         next.grants = next.grants.filter(

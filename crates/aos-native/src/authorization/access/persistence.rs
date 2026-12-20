@@ -115,7 +115,7 @@ impl Workspace {
                 }
                 Err(e) => {
                     for id in bindings {
-                        let _ = policy.revoke_authorized("$host", &id, true);
+                        let _ = policy.withdraw_binding("$host", &id);
                         self.managed.remove(&id);
                         self.approvals.remove(&id);
                     }
@@ -288,6 +288,16 @@ fn restored_server_grants_require_the_same_verified_subject_and_effect() -> Resu
                 .iter()
                 .all(|id| !policy.bindings[id].delegable)
         );
+        if expected {
+            let id = space.managed.first().unwrap();
+            assert!(
+                policy
+                    .revoke_authorized(&manager.actor.id, id, true)
+                    .unwrap_err()
+                    .contains("Access Control")
+            );
+            assert!(policy.check(&actor.actor.id, "health", &resource).allowed());
+        }
         if !op.is_empty() {
             let command = json!({"op":op,"subject":actor.actor.id,"role":space.roles[0].id,"delegable":true,
                 "binding":space.managed.first(),"policyVersion":space.policy_version});

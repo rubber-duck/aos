@@ -29,6 +29,7 @@ export async function role(host, name, record, actions) {
   });
   return {
     role: published.id,
+    expectedRevision: 1,
     scope: { kind: "resource", id: resource.id, descendants: false },
   };
 }

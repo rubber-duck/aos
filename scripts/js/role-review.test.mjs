@@ -22,7 +22,49 @@ test("Failed launch grants remove the actor and partial assignments", {
       "serve-fixture",
     ]);
     client = await connect(runtime.endpoint);
-    const before = await client.call("/js/_auth", "auth.catalog");
+    const auth = (op, args = {}) =>
+      client.call("/js/_auth", "auth." + op, args);
+    const { resource } = (
+      await client.call("/js/_registry", "registry.describe", {
+        address: "/js/_registry",
+      })
+    ).authorization;
+    const publish = (expectedRevision, actions) =>
+      auth("roles.publish", {
+        name: "launch-revision",
+        expectedRevision,
+        permissions: actions.map((action) => ({
+          action,
+          resourceType: resource.resourceType,
+        })),
+      });
+    const { id: role } = await publish(0, ["describe"]);
+    await auth("roles.activate", { role, revision: 1 });
+    const grant = {
+      role,
+      scope: { kind: "resource", id: resource.id, descendants: false },
+    };
+    const reviewed = { ...grant, expectedRevision: 1 };
+    await publish(1, ["describe", "discover"]);
+    await auth("roles.activate", {
+      role,
+      revision: 2,
+      expectedActiveRevision: 1,
+    });
+    const before = await auth("catalog");
+    const launch = (grants) =>
+      client.call("/js/_packages", "packages.spawn", {
+        name: "@aos/counter",
+        version: "^1.0.0",
+        address: "/js/rejected",
+        authority: "scoped",
+        grants,
+      });
+    await assert.rejects(launch([grant]), /expectedRevision/);
+    await assert.rejects(
+      launch([{ ...grant, expectedRevision: 2 }, reviewed]),
+      /revision conflict/,
+    );
     await assert.rejects(
       client.call("/js/_packages", "packages.spawn", {
         name: "@aos/counter",
@@ -30,8 +72,12 @@ test("Failed launch grants remove the actor and partial assignments", {
         address: "/js/rejected",
         authority: "scoped",
         grants: [
-          { role: "$host::administrator", scope: { kind: "all" } },
-          { role: "missing-role", scope: { kind: "all" } },
+          {
+            role: "$host::administrator",
+            expectedRevision: 1,
+            scope: { kind: "all" },
+          },
+          { role: "missing-role", expectedRevision: 1, scope: { kind: "all" } },
         ],
       }),
       /role has no active revision/,
@@ -40,8 +86,11 @@ test("Failed launch grants remove the actor and partial assignments", {
     assert.deepEqual(after.bindings, before.bindings);
     const listing = await client.call("/js/_registry", "registry.list");
     assert.ok(
-      !listing.actors.some((actor) => actor.address === "/remote/rejected"),
+      !listing.actors.some((actor) => actor.address.endsWith("/rejected")),
     );
+    const { actor } = await launch([{ ...grant, expectedRevision: 2 }]);
+    const { bindings } = await auth("catalog", { subject: actor.id });
+    assert.equal(bindings.find((b) => b.role === role).roleRevision, 2);
   } finally {
     client?.close();
     if (runtime) await runtime.close();
@@ -165,7 +214,7 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
       version: "^1.0.0",
       address,
       authority: "scoped",
-      grants: [{ role: backend, scope: { kind: "all" } }],
+      grants: [{ role: backend, expectedRevision: 1, scope: { kind: "all" } }],
       options: {
         processService: "/js/os/process",
         toolProfile: "chat",
@@ -194,6 +243,7 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
     const denied = { allowed: false, denied: true };
     assert.deepEqual(await attempt(), denied);
     const binding = await auth("roles.assign", {
+      expectedRevision: 1,
       role: publisher,
       subject: actor.id,
       scope: { kind: "resource", id: packages.id, descendants: false },

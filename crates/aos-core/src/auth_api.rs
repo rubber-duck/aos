@@ -42,7 +42,17 @@ pub fn dispatch(
             if operation == "check" {
                 Ok(json!(policy.check(subject, text("action")?, id)))
             } else {
-                Ok(json!(policy.roles_for(subject, id)))
+                Ok(Value::Array(
+                    policy
+                        .roles_for(subject, id)
+                        .iter()
+                        .map(|b| {
+                            let mut view = json!(b);
+                            view["effectiveActions"] = json!(policy.effective_actions(b, id));
+                            view
+                        })
+                        .collect(),
+                ))
             }
         }
         "types.define" => Ok(json!(policy.declare_type(
@@ -88,7 +98,66 @@ pub fn dispatch(
             args["expectedActiveRevision"].as_u64(),
             admin
         )?)),
+        "roles.migrate" => Ok(json!(
+            policy.migrate_authorized(
+                &caller.id,
+                text("binding")?,
+                args["revision"].as_u64().ok_or("revision required")?,
+                args["expectedRevision"]
+                    .as_u64()
+                    .ok_or("expectedRevision required")?,
+                admin
+            )?
+        )),
+        "roles.preview-invalidation" | "roles.invalidate" => {
+            if !admin {
+                return Err("PermissionDenied: authorization administration required".into());
+            }
+            let offset = args
+                .get("offset")
+                .map(|v| v.as_u64().ok_or("invalid offset"))
+                .transpose()?
+                .unwrap_or(0);
+            if operation == "roles.invalidate"
+                || offset != 0
+                || args.get("expectedPolicyVersion").is_some()
+            {
+                let expected = args["expectedPolicyVersion"]
+                    .as_u64()
+                    .ok_or("expectedPolicyVersion required from invalidation preview")?;
+                if policy.revision != expected {
+                    return Err("policy changed, preview invalidation again".into());
+                }
+            }
+            if operation == "roles.preview-invalidation" {
+                return policy.preview_invalidation(
+                    text("role")?,
+                    args["revision"].as_u64().ok_or("revision required")?,
+                    offset,
+                );
+            }
+            policy.invalidate_authorized(
+                &caller.id,
+                text("role")?,
+                args["revision"].as_u64().ok_or("revision required")?,
+                admin,
+            )?;
+            Ok(Value::Null)
+        }
         "roles.assign" => {
+            if !admin {
+                return Err("PermissionDenied: authorization administration required".into());
+            }
+            match (args.get("expectedRevision"), args.get("useActiveRevision")) {
+                (Some(expected), None) => policy.require_active_revision(
+                    text("role")?,
+                    expected
+                        .as_u64()
+                        .ok_or("expectedRevision must be a number")?,
+                )?,
+                (None, Some(Value::Bool(true))) => (),
+                _ => return Err("specify expectedRevision or useActiveRevision: true".into()),
+            }
             let scope = serde_json::from_value::<Scope>(args["scope"].clone())
                 .map_err(|e| e.to_string())?;
             let delegation = match args.get("delegable") {

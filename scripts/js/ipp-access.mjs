@@ -45,7 +45,11 @@ export async function verifyAccess({ page, call, worker, failures }) {
                 ["request-access", "delegate-access"].includes(r.name),
             ),
           )
-          .map(({ role, scope }) => ({ role, scope }));
+          .map(({ role, roleRevision, scope }) => ({
+            role,
+            expectedRevision: roleRevision,
+            scope,
+          }));
         if (grants.length !== 2)
           throw Error("Missing self-service or delegation API");
         const actor = await host.spawn(probe, build, { access }, { grants });
@@ -385,6 +389,55 @@ export async function verifyAccess({ page, call, worker, failures }) {
   assert.equal((await health(probe)).status, "ok");
   await assert.rejects(health(sibling.address), /PermissionDenied/);
   await page.keyboard.press("Escape");
+
+  // The pending catalog follows the default, the existing grant retains its
+  // reviewed permissions and the operator can still inspect and withdraw it.
+  const before = await read();
+  const reporter = before.roles.find((r) => r.name === "reporter-health");
+  const original = before.assignments.find((b) => b.role === reporter.id);
+  assert.equal(original.roleRevision, 1);
+  const resource = before.targets.find(
+    (t) => t.id === reporter.target,
+  ).resource;
+  await call("/local/_auth", "auth.roles.publish", {
+    name: reporter.name,
+    expectedRevision: 1,
+    permissions: [{ resourceType: resource.resourceType, action: "get-state" }],
+  });
+  await call("/local/_auth", "auth.roles.activate", {
+    role: reporter.id,
+    revision: 2,
+    expectedActiveRevision: 1,
+  });
+  const after = await read();
+  assert.equal(after.roles.find((r) => r.id === reporter.id).revision, 2);
+  const pinned = after.assignments.find((b) => b.id === original.id);
+  assert.equal(pinned.pinned.revision, 1);
+  assert.deepEqual(pinned.pinned.actions, ["health"]);
+  assert.deepEqual(pinned.effectiveActions, ["health"]);
+  await assert.rejects(
+    call("/local/_auth", "auth.roles.revoke", {
+      binding: original.id,
+      externallyManaged: true,
+    }),
+    /Access Control/,
+  );
+  const impact = await call("/local/_auth", "auth.roles.preview-invalidation", {
+    role: reporter.id,
+    revision: 1,
+  });
+  assert.ok(
+    impact.affected.some((b) => b.id === original.id && b.externallyManaged),
+  );
+  await assert.rejects(
+    call("/local/_auth", "auth.roles.invalidate", {
+      role: reporter.id,
+      revision: 1,
+      expectedPolicyVersion: impact.policyVersion,
+    }),
+    /managed grant/,
+  );
+  assert.equal((await health(probe)).status, "ok");
 
   // A new active revision must not ride an old request.
   const outdated = await request();

@@ -105,7 +105,7 @@ pub(super) async fn run(admin: &Context, assistant: &Context) -> Result<()> {
     let parent = auth(
         &operator,
         "roles.assign",
-        json!({"subject":assistant.actor.id,"role":files,"scope":scope(&fs),"delegable":true}),
+        json!({"subject":assistant.actor.id,"role":files,"expectedRevision":1,"scope":scope(&fs),"delegable":true}),
     )
     .await?;
     let list = || worker.call("/project/filesystem", "list", json!({}), None);

@@ -76,15 +76,12 @@ function delegationOption() {
 }
 
 function grantedRole(state, binding) {
-  const role = state.roles.find((r) => r.id === binding.role);
-  return binding.delegation
-    ? {
-        ...role,
-        actions: role.actions.filter((action) =>
-          binding.delegation.actions.includes(action),
-        ),
-      }
-    : role;
+  const role =
+    binding.pinned ??
+    state.roles.find(
+      (r) => r.id === binding.role && r.revision === binding.roleRevision,
+    );
+  return { ...role, actions: binding.effectiveActions ?? [] };
 }
 
 function permitted(state, role, subject) {
@@ -123,6 +120,17 @@ function implications(state, role, subject, binding) {
   );
   if (role.note) panel.append(paragraph(role.note));
   panel.append(subtitle("Only this target"), identity(target));
+  if (binding) {
+    if (binding.pinned)
+      panel.append(
+        paragraph("Pinned actions · " + binding.pinned.actions.join(", ")),
+      );
+    panel.append(
+      subtitle(
+        role.actions.length ? "Effective actions" : "No effective actions",
+      ),
+    );
+  }
   for (const action of role.actions) {
     const { effect } = target.actions.find((a) => a.action === action);
     panel.append(
@@ -495,6 +503,10 @@ function roles(state, send, assign) {
     create,
   );
   const list = node("section", "stack", heading("Available roles"));
+  for (const name of state.unavailableRoles ?? [])
+    list.append(
+      paragraph(name + " is unavailable. Its name remains reserved."),
+    );
   for (const r of state.roles) {
     list.append(
       node(

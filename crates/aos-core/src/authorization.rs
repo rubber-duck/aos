@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod delegation;
+mod revisions;
 pub use delegation::{DelegateRequest, Delegation};
 
 type Result<T> = std::result::Result<T, String>;
@@ -49,8 +50,19 @@ pub struct Role {
     pub id: String,
     pub owner: String,
     pub name: String,
+    /// Default for new assignments only.
     pub active_revision: Option<u64>,
     pub revisions: BTreeMap<u64, Vec<Permission>>,
+    #[serde(default)]
+    pub invalidated_revisions: BTreeSet<u64>,
+}
+impl Role {
+    fn permissions(&self, revision: u64) -> Option<&[Permission]> {
+        if self.invalidated_revisions.contains(&revision) {
+            return None;
+        }
+        self.revisions.get(&revision).map(Vec::as_slice)
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +70,12 @@ pub struct Binding {
     pub id: String,
     pub subject: String,
     pub role: String,
+    /// Required, even in a serialized authority snapshot. Never infer a missing pin.
+    pub role_revision: u64,
+    /// The host would reissue this assignment from a separate policy store.
+    /// Runtime-only revision changes cannot update that store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub externally_managed: bool,
     pub scope: Scope,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegable: bool,
@@ -86,6 +104,29 @@ pub struct ResolvedAuthority {
     pub bindings: Vec<Binding>,
 }
 impl ResolvedAuthority {
+    /// An accepted delivery keeps the actions it had at acceptance.
+    pub fn roles_at_acceptance(&self, resource: &str) -> Vec<serde_json::Value> {
+        let Some(actions) = self.grants.get(resource) else {
+            return Vec::new();
+        };
+        self.bindings
+            .iter()
+            .filter_map(|b| {
+                let effective: Vec<_> = actions
+                    .iter()
+                    .filter(|(_, ids)| ids.contains(&b.id))
+                    .map(|(action, _)| action)
+                    .collect();
+                if effective.is_empty() {
+                    return None;
+                }
+                let mut view = serde_json::json!(b);
+                view["effectiveActions"] = serde_json::json!(effective);
+                Some(view)
+            })
+            .collect()
+    }
+
     pub fn check(&self, action: &str, resource: &str) -> Decision {
         let allowed = self
             .grants
@@ -126,6 +167,10 @@ pub struct PolicyEvent {
     pub actor: String,
     pub operation: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_role_revision: Option<u64>,
     /// Preserve the exact delegated limits in the bounded audit after revocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued: Option<Box<Binding>>,
@@ -200,6 +245,16 @@ impl Authorization {
         result
     }
     fn changed(&mut self, actor: &str, operation: &str, target: &str) {
+        self.record_change(actor, operation, target, None, None);
+    }
+    fn record_change(
+        &mut self,
+        actor: &str,
+        operation: &str,
+        target: &str,
+        role_revision: Option<u64>,
+        previous_role_revision: Option<u64>,
+    ) {
         self.revision += 1;
         if self.events.len() == 256 {
             self.events.pop_front();
@@ -209,6 +264,8 @@ impl Authorization {
             actor: actor.into(),
             operation: operation.into(),
             target: target.into(),
+            role_revision,
+            previous_role_revision,
             issued: self
                 .bindings
                 .get(target)
@@ -225,6 +282,7 @@ impl Authorization {
             owner: "$host".into(),
             name: "administrator".into(),
             active_revision: Some(1),
+            invalidated_revisions: BTreeSet::new(),
             revisions: BTreeMap::from([(
                 1,
                 vec![Permission {
@@ -238,6 +296,8 @@ impl Authorization {
             id: format!("binding:{}", self.sequence),
             subject: subject.into(),
             role: id,
+            role_revision: 1,
+            externally_managed: false,
             scope: Scope::All,
             delegable: false,
             delegation: None,
@@ -256,7 +316,8 @@ impl Authorization {
                     && b.scope == Scope::All
             })
             .any(|binding| {
-                self.active_permissions(&binding.role)
+                self.permissions(binding)
+                    .unwrap_or_default()
                     .iter()
                     .any(|p| p.resource_type == "*" && p.action == "*")
             })
@@ -401,8 +462,8 @@ impl Authorization {
             return Err("role permission limit exceeded".into());
         }
         for p in &permissions {
-            if p.resource_type == "*" && p.action == "*" {
-                continue;
+            if p.resource_type == "*" || p.action == "*" {
+                return Err("published roles require explicit permissions".into());
             }
             if !self
                 .types
@@ -430,10 +491,11 @@ impl Authorization {
             name: name.into(),
             active_revision: None,
             revisions: BTreeMap::new(),
+            invalidated_revisions: BTreeSet::new(),
         });
         role.revisions.insert(latest + 1, permissions);
         let result = role.clone();
-        self.changed(actor, "role.publish", &id);
+        self.record_change(actor, "role.publish", &id, Some(latest + 1), None);
         Ok(result)
     }
     pub fn update_resource(
@@ -499,14 +561,98 @@ impl Authorization {
         if role.active_revision != expected_active {
             return Err("active role revision conflict".into());
         }
-        if !role.revisions.contains_key(&revision) {
-            return Err("unknown role revision".into());
+        if role.permissions(revision).is_none() {
+            return Err("unknown or invalidated role revision".into());
         }
         role.active_revision = Some(revision);
         let result = role.clone();
-        self.changed(actor, "role.activate", id);
+        self.record_change(actor, "role.activate", id, Some(revision), expected_active);
         Ok(result)
     }
+    /// Change one binding in place only when the new revision is contained
+    /// in this binding's authority. Never consult other grants to the subject.
+    pub(crate) fn migrate_authorized(
+        &mut self,
+        actor: &str,
+        id: &str,
+        revision: u64,
+        expected: u64,
+        administrator: bool,
+    ) -> Result<Binding> {
+        if !administrator {
+            return Err("PermissionDenied: authorization administration required".into());
+        }
+        let binding = self.bindings.get(id).ok_or("unknown assignment")?;
+        if binding.role_revision != expected {
+            return Err("assignment revision conflict".into());
+        }
+        // Retired ancestors can narrow their descendants without regaining access.
+        if !self.check_chain(binding, |_, _| true) {
+            return Err("inactive assignment or ancestor".into());
+        }
+        if !self.check_chain(binding, |b, _| !b.externally_managed) {
+            return Err("withdraw or replace the managed grant through its policy store".into());
+        }
+        if expected == revision {
+            return Err("assignment already pins this revision".into());
+        }
+        let target = self
+            .roles
+            .get(&binding.role)
+            .and_then(|r| r.permissions(revision))
+            .ok_or("unknown or invalidated role revision")?;
+        // Scope, parent and the delegated action ceiling stay fixed. Compare
+        // every permission even if its provider has no live resources yet.
+        for p in target {
+            if binding.delegation.as_ref().is_some_and(|d| {
+                d.resource_type != p.resource_type || !d.actions.contains(&p.action)
+            }) {
+                continue;
+            }
+            if !self.permits(binding, &p.resource_type, &p.action) {
+                return Err("role expansion requires a new assignment".into());
+            }
+        }
+        let binding = self.bindings.get_mut(id).unwrap();
+        binding.role_revision = revision;
+        let result = binding.clone();
+        self.record_change(actor, "role.migrate", id, Some(revision), Some(expected));
+        Ok(result)
+    }
+
+    pub(crate) fn invalidate_authorized(
+        &mut self,
+        actor: &str,
+        id: &str,
+        revision: u64,
+        administrator: bool,
+    ) -> Result<()> {
+        if !administrator {
+            return Err("PermissionDenied: authorization administration required".into());
+        }
+        self.validate_invalidation(id, revision)?;
+        let role = self.roles.get_mut(id).ok_or("unknown role")?;
+        role.invalidated_revisions.insert(revision);
+        if role.active_revision == Some(revision) {
+            role.active_revision = None;
+        }
+        self.record_change(actor, "role.invalidate", id, Some(revision), None);
+        Ok(())
+    }
+
+    /// Check the selected default in the same exclusive policy access as issuance.
+    pub fn require_active_revision(&self, role: &str, expected: u64) -> Result<()> {
+        let current = self
+            .roles
+            .get(role)
+            .and_then(|r| r.active_revision)
+            .ok_or("role has no active revision")?;
+        if current != expected {
+            return Err("active role revision conflict".into());
+        }
+        Ok(())
+    }
+
     pub fn assign(
         &mut self,
         actor: &str,
@@ -526,19 +672,33 @@ impl Authorization {
         scope: Scope,
         administrator: bool,
     ) -> Result<Binding> {
+        self.issue_assignment(actor, subject, role, scope, administrator, false)
+    }
+
+    fn issue_assignment(
+        &mut self,
+        actor: &str,
+        subject: &str,
+        role: &str,
+        scope: Scope,
+        administrator: bool,
+        delegable: bool,
+    ) -> Result<Binding> {
         if !administrator {
             return Err("PermissionDenied: authorization administration required".into());
         }
         if subject.is_empty() || subject.len() > 512 {
             return Err("invalid subject identity".into());
         }
-        if self
-            .roles
-            .get(role)
-            .and_then(|r| r.active_revision)
-            .is_none()
-        {
-            return Err("role has no active revision".into());
+        let definition = self.roles.get(role).ok_or("role has no active revision")?;
+        let role_revision = definition
+            .active_revision
+            .ok_or("role has no active revision")?;
+        let permissions = definition
+            .permissions(role_revision)
+            .ok_or("invalid role revision")?;
+        if delegable && Self::wildcard_role(permissions) {
+            return Err("PermissionDenied: administrator authority cannot be delegated".into());
         }
         if let Scope::Resource { id, .. } = &scope
             && !self.resources.contains_key(id)
@@ -553,15 +713,24 @@ impl Authorization {
             id: format!("binding:{}", self.sequence),
             subject: subject.into(),
             role: role.into(),
+            role_revision,
             scope,
-            delegable: false,
+            externally_managed: false,
+            delegable,
             delegation: None,
             retired: false,
         };
-        self.changed(actor, "role.assign", &result.id);
+        self.record_change(actor, "role.assign", &result.id, Some(role_revision), None);
         self.bindings.insert(result.id.clone(), result.clone());
         Ok(result)
     }
+    /// Host-only, during issuance while the policy is still held exclusively.
+    pub fn mark_externally_managed(&mut self, id: &str) -> Result<&Binding> {
+        let binding = self.bindings.get_mut(id).ok_or("unknown assignment")?;
+        binding.externally_managed = true;
+        Ok(binding)
+    }
+
     pub fn revoke(&mut self, actor: &str, id: &str) -> Result<()> {
         self.admin(actor)?;
         self.revoke_authorized(actor, id, true)
@@ -571,15 +740,23 @@ impl Authorization {
         if !administrator {
             return Err("PermissionDenied: authorization administration required".into());
         }
+        if self.bindings.get(id).is_some_and(|b| b.externally_managed) {
+            return Err("withdraw the managed grant through Access Control".into());
+        }
+        self.withdraw_binding(actor, id)
+    }
+
+    /// Trusted host cleanup or a withdrawal coordinated with the policy store.
+    /// Never expose this path as an actor-supplied revoke option.
+    pub fn withdraw_binding(&mut self, actor: &str, id: &str) -> Result<()> {
         self.remove_branch(id)?;
         self.changed(actor, "role.revoke", id);
         Ok(())
     }
-    fn active_permissions(&self, id: &str) -> &[Permission] {
+    fn permissions(&self, binding: &Binding) -> Option<&[Permission]> {
         self.roles
-            .get(id)
-            .and_then(|r| r.active_revision.and_then(|v| r.revisions.get(&v)))
-            .map_or(&[], Vec::as_slice)
+            .get(&binding.role)?
+            .permissions(binding.role_revision)
     }
     pub fn in_scope(&self, scope: &Scope, resource: &str) -> bool {
         match scope {
@@ -602,10 +779,32 @@ impl Authorization {
             }
         }
     }
+    /// Evaluate only this branch, without borrowing actions from overlapping grants.
+    pub fn effective_actions<'a>(&'a self, binding: &Binding, resource: &str) -> Vec<&'a str> {
+        if binding.retired || !self.in_scope(&binding.scope, resource) {
+            return Vec::new();
+        }
+        let Some(r) = self.resources.get(resource) else {
+            return Vec::new();
+        };
+        let Some(ty) = self
+            .types
+            .get(&(r.resource_type.clone(), r.type_version.clone()))
+        else {
+            return Vec::new();
+        };
+        ty.actions
+            .iter()
+            .filter(|action| self.permits(binding, &ty.id, action))
+            .map(String::as_str)
+            .collect()
+    }
+
     pub fn roles_for(&self, subject: &str, resource: &str) -> Vec<Binding> {
         self.bindings
             .values()
             .filter(|b| !b.retired && b.subject == subject && self.in_scope(&b.scope, resource))
+            .filter(|b| self.check_chain(b, |_, _| true))
             .cloned()
             .collect()
     }
@@ -631,7 +830,7 @@ impl Authorization {
         if result().is_some() {
             Decision {
                 status: "allowed",
-                reason: "active scoped role permits the action",
+                reason: "pinned scoped role permits the action",
                 policy_version: self.revision,
             }
         } else {
@@ -658,7 +857,7 @@ impl Authorization {
 mod tests {
     use super::*;
     #[test]
-    fn scopes_revisions_and_revocation_are_live_and_default_deny() {
+    fn activation_changes_the_default_without_retargeting_existing_bindings() {
         let mut auth = Authorization::default();
         auth.bootstrap("admin");
         let ty = auth
@@ -714,10 +913,36 @@ mod tests {
         .unwrap();
         assert!(auth.check("alice", "read", &board.id).allowed());
         auth.activate("admin", &role.id, 2, Some(1)).unwrap();
-        assert!(!auth.check("alice", "read", &board.id).allowed());
-        assert!(auth.check("alice", "write", &board.id).allowed());
+        assert_eq!(binding.role_revision, 1);
+        assert!(auth.check("alice", "read", &board.id).allowed());
+        assert!(!auth.check("alice", "write", &board.id).allowed());
+        let next = auth.assign("admin", "bob", &role.id, Scope::All).unwrap();
+        assert_eq!(next.role_revision, 2);
+        assert!(auth.check("bob", "write", &board.id).allowed());
+        assert!(!auth.check("bob", "read", &board.id).allowed());
+        auth.continue_subject("bob", "resumed");
+        assert_eq!(auth.roles_for("resumed", &board.id)[0].role_revision, 2);
+        let mut encoded = serde_json::to_value(&binding).unwrap();
+        assert_eq!(
+            encoded.as_object_mut().unwrap().remove("roleRevision"),
+            Some(1.into())
+        );
+        assert!(serde_json::from_value::<Binding>(encoded).is_err());
+        assert!(
+            auth.publish_role(
+                "admin",
+                "wildcard",
+                vec![Permission {
+                    resource_type: "*".into(),
+                    action: "*".into(),
+                }],
+                0
+            )
+            .is_err()
+        );
         assert!(auth.activate("admin", &role.id, 1, Some(1)).is_err());
         auth.revoke("admin", &binding.id).unwrap();
+        assert!(!auth.check("alice", "read", &board.id).allowed());
         assert!(!auth.check("alice", "write", &board.id).allowed());
         assert!(auth.publish_role("alice", "admin", vec![], 0).is_err());
         assert!(

@@ -226,6 +226,7 @@ async function delegatedReview(client, root) {
     });
     await auth("roles.activate", { role: role.id, revision: 1 });
     const binding = await auth("roles.assign", {
+      expectedRevision: 1,
       subject: actor.id,
       role: role.id,
       scope: { kind: "resource", id: resource.id },

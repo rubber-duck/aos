@@ -114,6 +114,8 @@ export class BrowserHost {
             [
               "roles.assign",
               "roles.activate",
+              "roles.migrate",
+              "roles.invalidate",
               "roles.revoke",
               "delegate",
               "revoke-delegation",
@@ -155,6 +157,9 @@ export class BrowserHost {
       "guard",
       "roles.publish",
       "roles.activate",
+      "roles.migrate",
+      "roles.preview-invalidation",
+      "roles.invalidate",
       "roles.assign",
       "roles.revoke",
       "delegable-grants",
@@ -866,13 +871,16 @@ export class BrowserHost {
               previous: authority.previous,
               next: entry.actor.id,
             });
-          for (const grant of authority.grants ?? [])
+          for (const grant of authority.grants ?? []) {
+            if (!Number.isSafeInteger(grant.expectedRevision))
+              throw Error("Launch grant requires expectedRevision");
             this.core({
               op: "auth",
               caller: this.driver.actor,
               operation: "roles.assign",
               args: { ...grant, subject: entry.actor.id },
             });
+          }
           entry.state = meta.state;
           entry.build = build;
           entry.managedState = authority.managedState;
@@ -1206,6 +1214,19 @@ export class BrowserHost {
       case "upload-text":
         return upload(call, args.host, new TextEncoder().encode(args.text));
       case "spawn": {
+        if (args.scoped === true) {
+          if (
+            typeof args.name !== "string" ||
+            !args.name ||
+            args.name.includes("/") ||
+            args.name.startsWith("_")
+          )
+            throw Error("child name must be one non-system path segment");
+          if (!Array.isArray(args.grants))
+            throw Error("Scoped launch requires grants");
+          if (!Array.isArray(args.profiles) || args.profiles.length)
+            throw Error("Browser launch does not support process profiles");
+        }
         const build = await this.getBuild(
           args.package,
           args.version,
@@ -1215,8 +1236,9 @@ export class BrowserHost {
           `${entry.actor.address}/${args.name}`,
           build,
           args.options,
+          args.scoped === true ? { trusted: false, grants: args.grants } : {},
         );
-        return child.actor.address;
+        return args.scoped === true ? child.actor : child.actor.address;
       }
       case "restart": {
         const build = args.build ? this.builds.get(args.build) : entry.build;

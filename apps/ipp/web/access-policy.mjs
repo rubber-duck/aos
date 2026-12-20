@@ -110,6 +110,8 @@ export function localAccessPolicy(
     return host.core({
       op: "auth",
       caller: host.driver.actor,
+      externallyManaged:
+        operation === "roles.assign" || operation === "roles.revoke",
       operation,
       args,
     });
@@ -132,10 +134,12 @@ export function localAccessPolicy(
       if (resource)
         targets.push({ ...actor, resource, actions: actionsFor(record) });
     }
-    const available = [];
-    for (const { owner, id, name, revisions, activeRevision } of roles) {
-      if (owner !== host.driver.actor.id || !activeRevision) continue;
-      const permissions = revisions[activeRevision];
+    function describeRole(role, revision) {
+      if (!role || role.owner !== host.driver.actor.id || !revision) return;
+      const { id, name, revisions, invalidatedRevisions } = role;
+      if (invalidatedRevisions.includes(revision)) return;
+      const permissions = revisions[revision];
+      if (!permissions) return;
       const target = targets.find(
         (t) => t.resource.resourceType === permissions[0]?.resourceType,
       );
@@ -148,42 +152,63 @@ export function localAccessPolicy(
             target.actions.some((a) => a.action === p.action),
         )
       )
-        continue;
-      available.push({
+        return;
+      return {
         id,
         name,
-        revision: activeRevision,
-        note: notes.get(`${id}/${activeRevision}`),
+        revision,
+        note: notes.get(`${id}/${revision}`),
         target: target.id,
         actions: permissions.map((p) => p.action),
-      });
+      };
     }
+    const available = roles
+      .map((r) => describeRole(r, r.activeRevision))
+      .filter(Boolean);
+    // A name stays reserved when its default is invalidated or its target
+    // disappears. Only report saved roles and inactive definitions to the UI.
+    const unavailableRoles = roles
+      .filter(
+        (r) =>
+          r.owner === host.driver.actor.id &&
+          (!r.activeRevision ||
+            (store?.hasRole(r.name) && !available.some((a) => a.id === r.id))),
+      )
+      .map((r) => r.name);
+    const definitions = new Map(roles.map((r) => [r.id, r]));
     const byId = new Map(bindings.map((b) => [b.id, b]));
     function managedRoot(id) {
       let grant = byId.get(id);
       while (grant?.delegation) grant = byId.get(grant.delegation.parent);
       return managed.has(grant?.id);
     }
-    const assignments = bindings
-      .filter(
-        (b) =>
-          (b.retired || actors.some((a) => a.id === b.subject)) &&
-          available.some(
-            (r) =>
-              r.id === b.role &&
-              targets.some(
-                (t) =>
-                  t.id === r.target &&
-                  t.resource.id === b.scope.id &&
-                  !b.scope.descendants,
-              ),
-          ),
+    const assignments = [];
+    for (const b of bindings) {
+      if (!b.retired && !actors.some((a) => a.id === b.subject)) continue;
+      const pinned = describeRole(definitions.get(b.role), b.roleRevision);
+      if (
+        !pinned ||
+        b.scope.descendants ||
+        !targets.some(
+          (t) => t.id === pinned.target && t.resource.id === b.scope.id,
+        )
       )
-      .map((b) => ({
+        continue;
+      const effectiveActions = b.retired
+        ? []
+        : b.delegation
+          ? (auth("roles", { subject: b.subject, resource: b.scope.id }).find(
+              (row) => row.id === b.id,
+            )?.effectiveActions ?? [])
+          : pinned.actions;
+      assignments.push({
         ...b,
+        pinned,
+        effectiveActions,
         managed: managedRoot(b.id),
         issued: managed.get(b.id)?.approval?.id,
-      }));
+      });
+    }
     const next = new Map(
       assignments
         .filter((b) => b.managed && b.delegation && !b.retired)
@@ -200,12 +225,10 @@ export function localAccessPolicy(
         changed();
       }
     children = next;
-    // A grant can be revoked directly through _auth, outside this panel.
-    // Revalidate the affected application even when it is idle.
+    // Host cleanup can remove a grant while the application is idle.
     for (const [id, grant] of managed) {
       const current = assignments.find((b) => b.id === id);
-      const revision =
-        current && available.find((r) => r.id === current.role)?.revision;
+      const revision = current?.roleRevision;
       if (revision !== grant.revision) {
         if (revision === undefined) managed.delete(id);
         else grant.revision = revision;
@@ -218,6 +241,7 @@ export function localAccessPolicy(
       actors,
       targets,
       roles: available,
+      unavailableRoles,
       assignments,
     };
     for (const request of pending.values()) {
@@ -376,6 +400,7 @@ export function localAccessPolicy(
     const target = state.targets.find((t) => t.id === r.target);
     const binding = auth("roles.assign", {
       role: r.id,
+      expectedRevision: r.revision,
       subject,
       delegable,
       scope: { kind: "resource", id: target.resource.id, descendants: false },
@@ -404,7 +429,9 @@ export function localAccessPolicy(
         const target = state.targets.find((t) => t.id === data.target);
         if (
           !target ||
-          state.roles.some((r) => r.name === name) ||
+          auth("catalog").roles.some(
+            (r) => r.owner === host.driver.actor.id && r.name === name,
+          ) ||
           name.toLowerCase() === "administrator" ||
           !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(name) ||
           !actions.length ||

@@ -157,6 +157,7 @@ test("Revocation cancels retained Claude tasks and reaps the backend", {
       expectedActiveRevision: null,
     });
     const binding = await client.call("/js/_auth", "auth.roles.assign", {
+      expectedRevision: 1,
       role: role.id,
       subject: "semantic-test:1",
       scope: { kind: "all" },

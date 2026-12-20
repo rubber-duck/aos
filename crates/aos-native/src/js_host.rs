@@ -84,10 +84,21 @@ struct InitialAuthority {
     grants: Vec<InitialGrant>,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct InitialGrant {
     pub role: String,
+    pub expected_revision: u64,
     pub scope: aos_core::authorization::Scope,
+}
+impl InitialGrant {
+    pub(crate) fn install(
+        &self,
+        policy: &mut aos_core::authorization::Authorization,
+        subject: &str,
+    ) -> Result<aos_core::authorization::Binding> {
+        policy.require_active_revision(&self.role, self.expected_revision)?;
+        policy.assign_authorized("$host", subject, &self.role, self.scope.clone(), true)
+    }
 }
 pub struct JavaScript {
     provider_dir: std::path::PathBuf,
@@ -314,7 +325,7 @@ impl JavaScript {
         let assigned = (|| -> Result<()> {
             let mut policy = self.host.authorization.policy.lock().unwrap();
             for grant in authority.grants {
-                policy.assign_authorized("$host", &ctx.actor.id, &grant.role, grant.scope, true)?;
+                grant.install(&mut policy, &ctx.actor.id)?;
             }
             Ok(())
         })();
@@ -571,15 +582,7 @@ impl JavaScript {
                     return if operation == "check" {
                         Ok(json!(authority.check(text("action")?, resource)))
                     } else {
-                        Ok(json!(
-                            authority
-                                .bindings
-                                .iter()
-                                .filter(|binding| authority.grants.get(resource).is_some_and(
-                                    |actions| actions.values().any(|ids| ids.contains(&binding.id))
-                                ))
-                                .collect::<Vec<_>>()
-                        ))
+                        Ok(json!(authority.roles_at_acceptance(resource)))
                     };
                 }
                 let result = self

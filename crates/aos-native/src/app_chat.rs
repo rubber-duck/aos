@@ -254,11 +254,7 @@ pub fn profiles(bundle: &std::path::Path) -> Result<Vec<String>> {
 }
 
 fn assign(host: &Host, subject: &ActorRef, grant: InitialGrant) -> Result<()> {
-    host.authorization
-        .policy
-        .lock()
-        .unwrap()
-        .assign_authorized("$host", &subject.id, &grant.role, grant.scope, true)?;
+    grant.install(&mut host.authorization.policy.lock().unwrap(), &subject.id)?;
     Ok(())
 }
 

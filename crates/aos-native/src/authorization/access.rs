@@ -324,7 +324,7 @@ impl Manager {
             let mut policy = host.authorization.policy.lock().unwrap();
             for id in space.managed {
                 if policy.bindings.contains_key(&id) {
-                    let _ = policy.revoke_authorized("$host", &id, true);
+                    let _ = policy.withdraw_binding("$host", &id);
                 }
             }
         }
@@ -807,6 +807,9 @@ impl Workspace {
                 append("assignments", {
                     let mut row = json!(b);
                     row["managed"] = json!(true);
+                    if let Scope::Resource { id, .. } = &b.scope {
+                        row["effectiveActions"] = json!(policy.effective_actions(b, id));
+                    }
                     if let Some(record) = self.approvals.get(id) {
                         row["issued"] = json!(record.id);
                     }
@@ -841,6 +844,7 @@ impl Workspace {
             .find(|r| r.id == role)
             .ok_or("Unknown role")?;
         let target = manager.target(&role.target)?;
+        policy.require_active_revision(&role.id, role.revision)?;
         let grant = if delegable {
             policy.assign_delegable(
                 &manager.actor.id,
@@ -852,6 +856,7 @@ impl Workspace {
         } else {
             policy.assign(&manager.actor.id, subject, &role.id, target.scope())?
         };
+        policy.mark_externally_managed(&grant.id)?;
         self.managed.insert(grant.id.clone());
         Ok(grant.id)
     }
@@ -868,7 +873,7 @@ impl Workspace {
         // The policy lock spans persistence. On conflict leave the request
         // pending and expose neither a binding nor an approval record.
         if let Err(e) = self.save_assignment(manager, policy, &binding, approval.as_ref()) {
-            policy.revoke_authorized("$host", &binding, true)?;
+            policy.withdraw_binding("$host", &binding)?;
             self.managed.remove(&binding);
             return Err(e);
         }
@@ -938,14 +943,15 @@ impl Workspace {
         if !self.managed.contains(binding) {
             return Err("Unknown assignment".into());
         }
-        let admin = policy.is_admin(&manager.actor.id);
+        if !policy.is_admin(&manager.actor.id) {
+            return Err("PermissionDenied: authorization administration required".into());
+        }
         host.authorization.revoke_binding(
             policy,
-            &manager.actor.id,
             binding,
             crate::delivery::RevokeMode::Future,
             "Operator revoked access",
-            admin,
+            |candidate| candidate.withdraw_binding(&manager.actor.id, binding),
         )?;
         self.managed.retain(|id| policy.bindings.contains_key(id));
         Ok(())

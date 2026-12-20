@@ -177,6 +177,7 @@ test("Native agents prioritize replies, interrupt where supported and wake the o
         expectedActiveRevision: null,
       });
       const binding = await client.call(auth, "auth.roles.assign", {
+        expectedRevision: 1,
         role: role.id,
         subject: "semantic-test:1",
         scope: { kind: "resource", id: resource.id, descendants: false },

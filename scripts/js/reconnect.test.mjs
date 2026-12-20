@@ -115,6 +115,7 @@ async function grant(admin, name, address, actions, clients) {
   });
   for (const client of clients)
     await admin.call("/js/_auth", "auth.roles.assign", {
+      expectedRevision: 1,
       role: role.id,
       subject: client.id,
       scope: { kind: "resource", id: resource.id, descendants: false },

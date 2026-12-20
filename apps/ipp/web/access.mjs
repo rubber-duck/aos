@@ -135,6 +135,8 @@ export async function startAccess(host, port, invalidate, onCount, peer) {
         "history",
       ])
         state[key].push(...page[key]);
+      if (page.unavailableRoles)
+        state.unavailableRoles.push(...page.unavailableRoles);
       state.next = page.next;
     }
     publishCount(scope, state.pending.length, state.version);

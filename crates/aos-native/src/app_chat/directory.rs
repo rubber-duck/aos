@@ -48,20 +48,10 @@ impl Endpoint {
         })
     }
     fn grant(&mut self, subject: &str) -> Result<()> {
-        let binding = self
-            .actor
-            .host
-            .authorization
-            .policy
-            .lock()
-            .unwrap()
-            .assign_authorized(
-                "$host",
-                subject,
-                &self.access.role,
-                self.access.scope.clone(),
-                true,
-            )?;
+        let binding = self.access.install(
+            &mut self.actor.host.authorization.policy.lock().unwrap(),
+            subject,
+        )?;
         self.bindings.insert(subject.into(), binding.id);
         Ok(())
     }
@@ -70,14 +60,10 @@ impl Endpoint {
             .library
             .as_ref()
             .ok_or("Missing provider history role")?;
-        let binding = self
-            .actor
-            .host
-            .authorization
-            .policy
-            .lock()
-            .unwrap()
-            .assign_authorized("$host", subject, &grant.role, grant.scope.clone(), true)?;
+        let binding = grant.install(
+            &mut self.actor.host.authorization.policy.lock().unwrap(),
+            subject,
+        )?;
         self.library_bindings.insert(subject.into(), binding.id);
         Ok(())
     }

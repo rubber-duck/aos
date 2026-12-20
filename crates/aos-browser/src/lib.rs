@@ -672,17 +672,7 @@ impl BrowserCore {
                     d.token
                         .check(args["action"].as_str().ok_or("action required")?, resource)
                 )),
-                "roles" => Ok(json!(
-                    d.token
-                        .bindings
-                        .iter()
-                        .filter(|b| d
-                            .token
-                            .grants
-                            .get(resource)
-                            .is_some_and(|a| a.values().any(|ids| ids.contains(&b.id))))
-                        .collect::<Vec<_>>()
-                )),
+                "roles" => Ok(json!(d.token.roles_at_acceptance(resource))),
                 _ => Err("invalid caller operation".into()),
             };
         }
@@ -759,15 +749,25 @@ impl BrowserCore {
                     .map_err(|e| e.to_string())?;
             let binding = args["binding"].as_str().ok_or("binding required")?;
             let mut candidate = self.policy.clone();
-            aos_core::auth_api::dispatch(
-                &mut candidate,
-                &caller,
-                &caller.id,
-                op,
-                args,
-                accepted_admin,
-                &self.host_resource,
-            )?;
+            // Only the trusted embedding can withdraw after the store update.
+            // Actor options are nested in args and can never select this path.
+            if op == "roles.revoke"
+                && !administrative
+                && admin
+                && input["externallyManaged"] == true
+            {
+                candidate.withdraw_binding(&caller.id, binding)?;
+            } else {
+                aos_core::auth_api::dispatch(
+                    &mut candidate,
+                    &caller,
+                    &caller.id,
+                    op,
+                    args,
+                    accepted_admin,
+                    &self.host_resource,
+                )?;
+            }
             self.tokens.revoke(
                 Selector::Binding(binding.into()),
                 mode,
@@ -778,7 +778,7 @@ impl BrowserCore {
             return Ok(self.revoke_deliveries(binding, mode));
         }
         let subject = args["subject"].as_str().unwrap_or(&caller.id);
-        aos_core::auth_api::dispatch(
+        let result = aos_core::auth_api::dispatch(
             &mut self.policy,
             &caller,
             subject,
@@ -786,7 +786,14 @@ impl BrowserCore {
             args,
             accepted_admin,
             &self.host_resource,
-        )
+        )?;
+        // Only the trusted embedding can mark a grant as store-backed.
+        // Actor-supplied arguments live under input["args"].
+        if op == "roles.assign" && input["externallyManaged"] == true {
+            let id = result["id"].as_str().ok_or("missing assignment id")?;
+            return Ok(json!(self.policy.mark_externally_managed(id)?));
+        }
+        Ok(result)
     }
 }
 

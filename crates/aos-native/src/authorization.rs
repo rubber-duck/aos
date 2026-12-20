@@ -83,14 +83,13 @@ impl Service {
     fn revoke_binding(
         &self,
         policy: &mut Authorization,
-        caller: &str,
         binding: &str,
         mode: crate::delivery::RevokeMode,
         reason: &str,
-        administrator: bool,
+        revoke: impl FnOnce(&mut Authorization) -> Result<()>,
     ) -> Result<Value> {
         let mut candidate = policy.clone();
-        candidate.revoke_authorized(caller, binding, administrator)?;
+        revoke(&mut candidate)?;
         self.tokens.lock().unwrap().revoke(
             aos_core::tokens::Selector::Binding(binding.into()),
             mode,
@@ -524,13 +523,13 @@ impl Service {
                     args.get("mode").cloned().unwrap_or(json!("future")),
                 )
                 .map_err(|e| e.to_string())?;
+                let binding = text("binding")?;
                 self.revoke_binding(
                     &mut policy,
-                    &caller.id,
-                    text("binding")?,
+                    binding,
                     mode,
                     args["reason"].as_str().unwrap_or("Role assignment revoked"),
-                    permitted,
+                    |candidate| candidate.revoke_authorized(&caller.id, binding, permitted),
                 )
             }
             "deliveries" => {
@@ -674,6 +673,8 @@ async fn respond(ctx: &Context, request: &aos_core::Envelope) -> Result<()> {
         op,
         "roles.publish"
             | "roles.activate"
+            | "roles.migrate"
+            | "roles.invalidate"
             | "roles.assign"
             | "roles.revoke"
             | "delegate"
@@ -697,6 +698,9 @@ pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
         "guard",
         "roles.publish",
         "roles.activate",
+        "roles.migrate",
+        "roles.preview-invalidation",
+        "roles.invalidate",
         "roles.assign",
         "roles.revoke",
         "delegable-grants",

@@ -1,5 +1,5 @@
-//! One explicit parent per child. A child shares its parent's live role but
-//! carries its own immutable ceiling. An ancestor ID is a revocation dependency.
+//! Each child pins its parent's revision at issuance. Its own ceiling and
+//! every ancestor's current pin continue to limit its authority.
 use super::*;
 use crate::ActorRef;
 use serde_json::{Value, json};
@@ -27,19 +27,46 @@ pub struct DelegateRequest {
 }
 
 impl Authorization {
-    pub(super) fn permits(&self, binding: &Binding, ty: &str, action: &str) -> bool {
-        binding
-            .delegation
-            .as_ref()
-            .is_none_or(|d| d.resource_type == ty && d.actions.contains(action))
-            && self.active_permissions(&binding.role).iter().any(|p| {
-                (p.resource_type == ty || p.resource_type == "*")
-                    && (p.action == action || p.action == "*")
-            })
+    /// Retired issuers may still have live children. Missing or invalidated
+    /// pins and broken ancestry always deny, including during discovery.
+    pub(super) fn check_chain<'a>(
+        &'a self,
+        mut binding: &'a Binding,
+        mut check: impl FnMut(&Binding, &[Permission]) -> bool,
+    ) -> bool {
+        for _ in 0..self.bindings.len() {
+            let Some(permissions) = self.permissions(binding) else {
+                return false;
+            };
+            if !check(binding, permissions) {
+                return false;
+            }
+            let Some(d) = &binding.delegation else {
+                return true;
+            };
+            let Some(parent) = self.bindings.get(&d.parent) else {
+                return false;
+            };
+            binding = parent;
+        }
+        false
     }
 
-    fn wildcard_role(&self, role: &str) -> bool {
-        self.active_permissions(role)
+    pub(super) fn permits(&self, binding: &Binding, ty: &str, action: &str) -> bool {
+        self.check_chain(binding, |binding, permissions| {
+            binding
+                .delegation
+                .as_ref()
+                .is_none_or(|d| d.resource_type == ty && d.actions.contains(action))
+                && permissions.iter().any(|p| {
+                    (p.resource_type == ty || p.resource_type == "*")
+                        && (p.action == action || p.action == "*")
+                })
+        })
+    }
+
+    pub(super) fn wildcard_role(permissions: &[Permission]) -> bool {
+        permissions
             .iter()
             .any(|p| p.resource_type == "*" || p.action == "*")
     }
@@ -47,7 +74,7 @@ impl Authorization {
     fn eligible_actions(&self, b: &Binding, r: &Resource) -> BTreeSet<String> {
         if !b.delegable
             || b.retired
-            || self.wildcard_role(&b.role)
+            || Self::wildcard_role(self.permissions(b).unwrap_or_default())
             || r.owner == "$host"
             || !self.in_scope(&b.scope, &r.id)
         {
@@ -76,13 +103,7 @@ impl Authorization {
         scope: Scope,
         administrator: bool,
     ) -> Result<Binding> {
-        if self.wildcard_role(role) {
-            return Err("PermissionDenied: administrator authority cannot be delegated".into());
-        }
-        let mut b = self.assign_authorized(actor, subject, role, scope, administrator)?;
-        b.delegable = true;
-        self.bindings.insert(b.id.clone(), b.clone());
-        Ok(b)
+        self.issue_assignment(actor, subject, role, scope, administrator, true)
     }
 
     pub fn delegable_grants(
@@ -103,7 +124,7 @@ impl Authorization {
             if actions.is_empty() || !filter.is_subset(&actions) {
                 continue;
             }
-            let item = json!({"id":b.id,"role":b.role,"scope":b.scope,"resource":r,"actions":actions,
+            let item = json!({"id":b.id,"role":b.role,"roleRevision":b.role_revision,"scope":b.scope,"resource":r,"actions":actions,
                 "constraints":{"parent":b.delegation.as_ref().map(|d|&d.parent)}});
             size += serde_json::to_vec(&item).unwrap().len() + 1;
             if size > 44000 {
@@ -172,6 +193,8 @@ impl Authorization {
             id: format!("binding:{}", self.sequence),
             subject: request.to.id.clone(),
             role: parent.role.clone(),
+            role_revision: parent.role_revision,
+            externally_managed: false,
             scope,
             delegable: request.delegable,
             retired: false,
@@ -451,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn role_revisions_never_expand_a_delegation() {
+    fn delegation_inherits_the_selected_pin_even_after_activation() {
         let (mut p, r, _, role) = setup();
         let parent = p
             .assign_delegable("admin", "a", &role, scope(&r), true)
@@ -470,11 +493,185 @@ mod tests {
         )
         .unwrap();
         p.activate("admin", &role, 2, Some(1)).unwrap();
-        assert!(p.check("a", "delete", &r.id).allowed());
-        assert!(p.delegate("a", request(&parent, &r, "new-worker")).is_err());
+        assert!(!p.check("a", "delete", &r.id).allowed());
+        let found = p.delegable_grants("a", &r.id, &BTreeSet::new()).unwrap();
+        assert_eq!(found["grants"][0]["roleRevision"], 1);
+        assert_eq!(found["grants"][0]["actions"], json!(["read", "write"]));
+        let later = p.delegate("a", request(&parent, &r, "new-worker")).unwrap();
+        assert_eq!(later.role_revision, 1);
         for action in ["read", "write", "delete"] {
-            assert!(!p.resolve("b", "files").check(action, &r.id).allowed());
-            assert!(!p.check("b", action, &r.id).allowed());
+            assert_eq!(
+                p.resolve("b", "files").check(action, &r.id).allowed(),
+                action != "delete"
+            );
+            assert_eq!(p.check("b", action, &r.id).allowed(), action != "delete");
         }
+    }
+
+    #[test]
+    fn managed_grants_require_the_store_to_change_the_reviewed_effects() {
+        let (mut p, r, _, role) = setup();
+        let grant = p
+            .assign_delegable("admin", "a", &role, scope(&r), true)
+            .unwrap();
+        p.mark_externally_managed(&grant.id).unwrap();
+        let child = p.delegate("a", request(&grant, &r, "b")).unwrap();
+        p.publish_role("admin", "editor", vec![], 1).unwrap();
+        p.activate("admin", &role, 2, Some(1)).unwrap();
+        for id in [&grant.id, &child.id] {
+            assert!(p.migrate_authorized("admin", id, 2, 1, true).is_err());
+        }
+        assert!(p.invalidate_authorized("admin", &role, 1, true).is_err());
+        assert!(p.check("b", "read", &r.id).allowed());
+        assert!(
+            p.revoke("admin", &grant.id)
+                .unwrap_err()
+                .contains("Access Control")
+        );
+        p.revoke("admin", &child.id).unwrap();
+        assert!(p.check("a", "read", &r.id).allowed());
+        let next = p.delegate("a", request(&grant, &r, "b")).unwrap();
+        p.withdraw_binding("admin", &grant.id).unwrap();
+        assert!(!p.bindings.contains_key(&next.id));
+        p.invalidate_authorized("admin", &role, 1, true).unwrap();
+    }
+
+    #[test]
+    fn child_migration_and_retired_ancestor_limit_only_their_own_branch() {
+        let (mut p, r, _, role) = setup();
+        let root = p
+            .assign_delegable("admin", "a", &role, scope(&r), true)
+            .unwrap();
+        let full = |parent, subject| DelegateRequest {
+            actions: None,
+            delegable: true,
+            ..request(parent, &r, subject)
+        };
+        let child = p.delegate("a", full(&root, "b")).unwrap();
+        let sibling = p.delegate("a", full(&root, "sibling")).unwrap();
+        let leaf = p.delegate("b", full(&child, "c")).unwrap();
+        let other = p.assign("admin", "c", &role, scope(&r)).unwrap();
+        let accepted = p.resolve("c", "files");
+        p.publish_role(
+            "admin",
+            "editor",
+            vec![Permission {
+                resource_type: r.resource_type.clone(),
+                action: "read".into(),
+            }],
+            1,
+        )
+        .unwrap();
+        let version = p.revision;
+        assert!(
+            p.migrate_authorized("admin", &child.id, 1, 1, true)
+                .is_err()
+        );
+        assert_eq!(version, p.revision);
+        p.migrate_authorized("admin", &child.id, 2, 1, true)
+            .unwrap();
+        for holder in ["a", "sibling"] {
+            assert!(p.check(holder, "write", &r.id).allowed());
+        }
+        assert!(!p.check("b", "write", &r.id).allowed());
+        assert!(p.check("c", "write", &r.id).allowed());
+        assert_eq!(p.effective_actions(&leaf, &r.id), ["read"]);
+        assert_eq!(p.effective_actions(&other, &r.id), ["read", "write"]);
+        let actions = |snapshot: ResolvedAuthority| {
+            snapshot
+                .roles_at_acceptance(&r.id)
+                .into_iter()
+                .find(|row| row["id"] == leaf.id)
+                .unwrap()["effectiveActions"]
+                .clone()
+        };
+        assert_eq!(actions(accepted), json!(["read", "write"]));
+        assert_eq!(actions(p.resolve("c", "files")), json!(["read"]));
+        let impact = p.preview_invalidation(&role, 2, 0).unwrap();
+        assert_eq!(impact["total"], 2);
+        let rows = impact["affected"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|b| b["id"] == leaf.id && b["roleRevision"] == 1 && b["parent"] == child.id)
+        );
+        p.retire_binding(&root.id);
+        assert!(p.check("sibling", "write", &r.id).allowed());
+        let retired = p.migrate_authorized("admin", &root.id, 2, 1, true).unwrap();
+        assert!(retired.retired);
+        assert!(!p.check("a", "read", &r.id).allowed());
+        assert_eq!(p.effective_actions(&sibling, &r.id), ["read"]);
+        assert_eq!(p.preview_invalidation(&role, 2, 0).unwrap()["total"], 4);
+    }
+
+    #[test]
+    fn narrowing_is_branch_local_and_invalidation_never_revives_a_grant() {
+        let (mut p, r, _, role) = setup();
+        let parent = p
+            .assign_delegable("admin", "a", &role, scope(&r), true)
+            .unwrap();
+        let mut req = request(&parent, &r, "b");
+        req.actions = None;
+        req.delegable = true;
+        let child = p.delegate("a", req).unwrap();
+        let mut req = request(&child, &r, "c");
+        req.actions = None;
+        let leaf = p.delegate("b", req).unwrap();
+        let accepted = p.resolve("c", "files");
+        p.publish_role(
+            "admin",
+            "editor",
+            vec![Permission {
+                resource_type: r.resource_type.clone(),
+                action: "read".into(),
+            }],
+            1,
+        )
+        .unwrap();
+        p.activate("admin", &role, 2, Some(1)).unwrap();
+        assert!(p.migrate_authorized("a", &parent.id, 2, 1, false).is_err());
+        assert!(p.invalidate_authorized("a", &role, 1, false).is_err());
+        assert!(
+            p.migrate_authorized("admin", &parent.id, 2, 2, true)
+                .is_err()
+        );
+        let updated = p
+            .migrate_authorized("admin", &parent.id, 2, 1, true)
+            .unwrap();
+        assert_eq!((updated.id, updated.role_revision), (parent.id.clone(), 2));
+        let event = p.events.back().unwrap();
+        assert_eq!(
+            (event.previous_role_revision, event.role_revision),
+            (Some(1), Some(2))
+        );
+        assert!(accepted.check("write", &r.id).allowed());
+        assert!(!p.resolve("c", "files").check("write", &r.id).allowed());
+        assert!(p.check("c", "read", &r.id).allowed());
+        assert_eq!(p.bindings[&leaf.id].role_revision, 1);
+        let found = p.delegable_grants("b", &r.id, &BTreeSet::new()).unwrap();
+        assert_eq!(found["grants"][0]["actions"], json!(["read"]));
+        // An independent grant cannot justify widening this parent.
+        p.activate("admin", &role, 1, Some(2)).unwrap();
+        let independent = p.assign("admin", "a", &role, scope(&r)).unwrap();
+        assert!(
+            p.migrate_authorized("admin", &parent.id, 1, 2, true)
+                .is_err()
+        );
+        assert!(p.check("a", "write", &r.id).allowed());
+        assert!(!p.check("c", "write", &r.id).allowed());
+        p.invalidate_authorized("admin", &role, 2, true).unwrap();
+        assert_eq!(p.roles_for("a", &r.id)[0].id, independent.id);
+        assert!(p.check("a", "read", &r.id).allowed());
+        assert!(!p.check("c", "read", &r.id).allowed());
+        assert!(p.resolve("c", "files").grants.is_empty());
+        assert!(p.delegate("b", request(&child, &r, "other")).is_err());
+        assert!(
+            p.migrate_authorized("admin", &parent.id, 1, 2, true)
+                .is_err()
+        );
+        assert!(p.activate("admin", &role, 2, Some(1)).is_err());
+        p.invalidate_authorized("admin", &role, 1, true).unwrap();
+        assert!(!p.check("a", "read", &r.id).allowed());
+        assert!(p.roles[&role].active_revision.is_none());
+        assert!(p.assign("admin", "other", &role, Scope::All).is_err());
     }
 }

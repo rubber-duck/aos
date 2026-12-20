@@ -53,7 +53,7 @@ pub(super) async fn assign(
     let value = auth(
         admin,
         "roles.assign",
-        json!({"subject":subject,"role":role,"scope":scope}),
+        json!({"subject":subject,"role":role,"expectedRevision":1,"scope":scope}),
     )
     .await?;
     Ok(value["id"].as_str().ok_or("missing binding id")?.into())
@@ -255,6 +255,19 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
         json!({"role":reader_role,"revision":2,"expectedActiveRevision":1}),
     )
     .await?;
+    // Both the actor permission and resource guard still use revision 1.
+    reader
+        .call(&board.actor.address, "guarded", json!({}), None)
+        .await?;
+    let narrowed = auth(
+        &admin,
+        "roles.migrate",
+        json!({"binding":resource_binding,"revision":2,"expectedRevision":1}),
+    )
+    .await?;
+    if narrowed["roleRevision"] != 2 || narrowed["id"] != resource_binding {
+        return Err(format!("migration changed the wrong grant: {narrowed}"));
+    }
     denied(
         reader
             .call(&board.actor.address, "guarded", json!({}), None)
@@ -266,7 +279,34 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
         json!({"role":reader_role,"revision":1,"expectedActiveRevision":2}),
     )
     .await?;
-    auth(&admin, "roles.revoke", json!({"binding":resource_binding})).await?;
+    denied(
+        reader
+            .call(&board.actor.address, "guarded", json!({}), None)
+            .await,
+    )?;
+    let replacement = assign(&admin, &reader.actor.id, &reader_role, scope(&resource)).await?;
+    reader
+        .call(&board.actor.address, "guarded", json!({}), None)
+        .await?;
+    let preview = auth(
+        &admin,
+        "roles.preview-invalidation",
+        json!({"role":reader_role,"revision":2}),
+    )
+    .await?;
+    if preview["total"] != 1 || preview["affected"][0]["id"] != resource_binding {
+        return Err("wrong role invalidation impact".into());
+    }
+    auth(
+        &admin,
+        "roles.invalidate",
+        json!({"role":reader_role,"revision":2,"expectedPolicyVersion":preview["policyVersion"]}),
+    )
+    .await?;
+    reader
+        .call(&board.actor.address, "guarded", json!({}), None)
+        .await?;
+    auth(&admin, "roles.revoke", json!({"binding":replacement})).await?;
     denied(
         reader
             .call(&board.actor.address, "guarded", json!({}), None)
@@ -435,7 +475,9 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
         "restricted-administration",
         json!([
             {"resourceType":pr.resource_type,"action":"packages.publish"},
-            {"resourceType":ar.resource_type,"action":"auth.roles.assign"}
+            {"resourceType":ar.resource_type,"action":"auth.roles.assign"},
+            {"resourceType":ar.resource_type,"action":"auth.roles.migrate"},
+            {"resourceType":ar.resource_type,"action":"auth.roles.invalidate"}
         ]),
     )
     .await?;
@@ -470,6 +512,26 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
         return Err("stream ticket survived policy revocation".into());
     }
     denied(reader.call(&host.address("_auth"), "auth.roles.assign", json!({"subject":reader.actor.id,"role":"$host::administrator","scope":{"kind":"all"}}), None).await)?;
+    denied(
+        reader
+            .call(
+                &host.address("_auth"),
+                "auth.roles.migrate",
+                json!({"binding":resource_binding,"expectedRevision":2,"revision":1}),
+                None,
+            )
+            .await,
+    )?;
+    denied(
+        reader
+            .call(
+                &host.address("_auth"),
+                "auth.roles.invalidate",
+                json!({"role":reader_role,"revision":1}),
+                None,
+            )
+            .await,
+    )?;
     let remote = cross_host(service, endpoint, &admin, &file_role, &fr, &sr).await?;
     delegation::run(&admin, &board).await?;
     Ok(

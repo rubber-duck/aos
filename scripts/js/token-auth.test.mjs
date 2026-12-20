@@ -8,12 +8,17 @@ import { chromium } from "@playwright/test";
 import { host, connect } from "./semantic-transport.mjs";
 
 const source = `
-import {defineActor,message,type ActorRef,type ResourceRef} from "@aos";
+import {defineActor,message,type ActorRef,type ResourceRef,type LaunchGrant} from "@aos";
 let resource:ResourceRef, cancelled=false, blocked=false;
-export default defineActor({description:{actorType:"token-probe",description:"Cross-host token integration fixture",messages:Object.fromEntries(["forward","hold","increment","status","try-send"].map(k=>[k,message(["incoming"],k)]).concat([["result",message(["outgoing"],"Result")]]))},initialState:{holding:false as boolean,count:0,accepted:false as boolean,outcomes:[] as string[]},
+export default defineActor({description:{actorType:"token-probe",description:"Cross-host token integration fixture",messages:Object.fromEntries(["forward","hold","increment","status","try-send","launch"].map(k=>[k,message(["incoming"],k)]).concat([["result",message(["outgoing"],"Result")]]))},initialState:{holding:false as boolean,count:0,accepted:false as boolean,outcomes:[] as string[]},
 async start(ctx){resource=(await ctx.auth.identity()).resource;},
 async receive(m,ctx){const p=m.message.payload;
-if(m.message.type==="try-send"){
+if(m.message.type==="launch"){
+ try {
+   const actor=await ctx.spawnScoped({name:"checked",package:"@test/tokens",version:"1.0.0",profiles:p.profiles as string[],grants:p.grants as LaunchGrant[]});
+   await ctx.reply(m,"result",{actor});
+ } catch(e) { await ctx.reply(m,"result",{error:String(e)}); }
+}else if(m.message.type==="try-send"){
  let error="";
  try { await ctx.send(p.to as ActorRef,"health"); } catch (e) { error=(e as Error).message; }
  await ctx.reply(m,"result",{error});
@@ -203,6 +208,7 @@ test("JWT permissions and queued/running revocation across native and browser ho
       const initial = (await admin(target, "get-state")).state.count;
       for (const mode of ["future", "queued", "running"]) {
         const binding = await admin(`${prefix}/_auth`, "auth.roles.assign", {
+          expectedRevision: 1,
           subject,
           role: role.id,
           scope: { kind: "resource", id: resource.id, descendants: false },
@@ -384,6 +390,7 @@ test("ActorRef routes across a mount and retired subscribers do not follow reuse
           revision: 1,
         });
         await h.call("/web/_auth", "auth.roles.assign", {
+          expectedRevision: 1,
           subject,
           role: role.id,
           scope: { kind: "resource", id: resource.id, descendants: false },
@@ -541,6 +548,7 @@ test("Browser resource owner delegates to an exact native actor and revokes its 
       });
       await auth("roles.activate", { role: role.id, revision: 1 });
       const parent = await auth("roles.assign", {
+        expectedRevision: 1,
         subject: browserIdentity.id,
         role: role.id,
         scope: { kind: "resource", id: resource.id, descendants: false },
@@ -574,6 +582,9 @@ test("Browser resource owner delegates to an exact native actor and revokes its 
       const child = await auth("delegate", request);
       assert.equal(child.subject, nativeSource.id);
       assert.equal(child.delegation.parent, parent.id);
+      assert.equal(parent.roleRevision, 1);
+      assert.equal(grants[0].roleRevision, 1);
+      assert.equal(child.roleRevision, 1);
       async function forward(type, n) {
         await nativeCall("/js/source", "forward", {
           to: address,
@@ -588,6 +599,70 @@ test("Browser resource owner delegates to an exact native actor and revokes its 
       }
       assert.equal(await forward("increment", 1), "completed");
       assert.match(await forward("hold", 2), /PermissionDenied/);
+      // Changing the default leaves the old parent usable for both renewals
+      // and new delegations. A stale assignment review must fail.
+      await auth("roles.publish", {
+        name: "counter-reader",
+        expectedRevision: 1,
+        permissions: [{ resourceType: resource.resourceType, action: "hold" }],
+      });
+      await auth("roles.activate", {
+        role: role.id,
+        revision: 2,
+        expectedActiveRevision: 1,
+      });
+      await assert.rejects(
+        auth("roles.assign", {
+          subject: nativeSource.id,
+          role: role.id,
+          scope: parent.scope,
+          expectedRevision: 1,
+        }),
+        /revision conflict/,
+      );
+      const spec = { role: role.id, scope: parent.scope };
+      await page.evaluate(async () => {
+        const h = window.aos;
+        const build = await h.getBuild("@test/tokens", "1.0.0");
+        await h.spawn("/web/factory", build, {}, { trusted: true });
+      });
+      const spawn = async (grants, profiles = []) => {
+        const { actor, error } = await web("/web/factory", "launch", {
+          grants,
+          profiles,
+        });
+        if (error) throw Error(error);
+        return actor;
+      };
+      await assert.rejects(spawn([], ["native"]), /process profiles/);
+      const before = await auth("catalog", {});
+      await assert.rejects(
+        spawn([{ ...spec, useActiveRevision: true }]),
+        /expectedRevision/,
+      );
+      await assert.rejects(
+        spawn([
+          { ...spec, expectedRevision: 2 },
+          { ...spec, expectedRevision: 1 },
+        ]),
+        /revision conflict/,
+      );
+      assert.equal(
+        await page.evaluate(() =>
+          window.aos.entries.has("/web/factory/checked"),
+        ),
+        false,
+      );
+      assert.deepEqual((await auth("catalog", {})).bindings, before.bindings);
+      const launched = await spawn([{ ...spec, expectedRevision: 2 }]);
+      assert.equal(launched.address, "/web/factory/checked");
+      const { bindings } = await auth("catalog", { subject: launched.id });
+      assert.equal(bindings.length, 1);
+      const [launchedGrant] = bindings;
+      assert.equal(launchedGrant.role, role.id);
+      assert.equal(launchedGrant.roleRevision, 2);
+      await auth("roles.revoke", { binding: launchedGrant.id });
+      assert.equal(await forward("increment", 3), "completed");
       // Simulate address reuse before any cleanup. The old policy record is
       // deliberately still present when the replacement attempts access.
       const register = () =>
@@ -617,6 +692,7 @@ test("Browser resource owner delegates to an exact native actor and revokes its 
         );
       const original = await register();
       const local = await auth("delegate", { ...request, to: original });
+      assert.equal(local.roleRevision, 1);
       await invoke();
       assert.notEqual((await register()).id, original.id);
       await assert.rejects(invoke(), /PermissionDenied/);
@@ -667,7 +743,100 @@ test("Browser resource owner delegates to an exact native actor and revokes its 
           return inflight;
         }, request)
         .then((result) => assert.match(result, /PermissionDenied/));
-      assert.match(await forward("increment", 3), /PermissionDenied/);
+      assert.match(await forward("increment", 4), /PermissionDenied/);
+
+      // Warm a cross-host delivery token and narrow its parent. The child
+      // remains pinned to v1, but its effective rights follow the branch.
+      await auth("roles.activate", {
+        role: role.id,
+        revision: 1,
+        expectedActiveRevision: 2,
+      });
+      const fresh = await auth("roles.assign", {
+        ...spec,
+        subject: browserIdentity.id,
+        expectedRevision: 1,
+        delegable: true,
+      });
+      const worker = await auth("delegate", {
+        ...request,
+        binding: fresh.id,
+        actions: ["increment", "hold"],
+      });
+      assert.equal(await forward("increment", 5), "completed");
+      await auth("roles.activate", {
+        role: role.id,
+        revision: 2,
+        expectedActiveRevision: 1,
+      });
+      await auth("roles.migrate", {
+        binding: fresh.id,
+        revision: 2,
+        expectedRevision: 1,
+      });
+      assert.match(await forward("increment", 6), /PermissionDenied/);
+      const rows = await auth("roles", {
+        subject: nativeSource.id,
+        resource: resource.id,
+      });
+      assert.deepEqual(rows.find((r) => r.id === worker.id).effectiveActions, [
+        "hold",
+      ]);
+      const selected = { role: role.id, revision: 2 };
+      const preview = () => auth("roles.preview-invalidation", selected);
+      const impact = await preview();
+      assert.equal(impact.total, 2);
+      assert.equal(
+        impact.affected.find((b) => b.id === worker.id).parent,
+        fresh.id,
+      );
+      assert.equal(impact.clearsDefault, true);
+      await assert.rejects(
+        auth("roles.invalidate", selected),
+        /expectedPolicyVersion/,
+      );
+      await auth("roles.revoke", { binding: fresh.id });
+      await assert.rejects(
+        auth("roles.invalidate", {
+          ...selected,
+          expectedPolicyVersion: impact.policyVersion,
+        }),
+        /policy changed/,
+      );
+      const current = await auth("roles.assign", {
+        subject: nativeSource.id,
+        role: role.id,
+        scope: parent.scope,
+        expectedRevision: 2,
+      });
+      assert.equal(current.roleRevision, 2);
+      assert.equal(await forward("hold", 7), "completed");
+      await assert.rejects(
+        auth("roles.migrate", {
+          binding: current.id,
+          expectedRevision: 2,
+          revision: 1,
+        }),
+        /expansion/,
+      );
+      const final = await preview();
+      assert.deepEqual(
+        final.affected.map((b) => b.id),
+        [current.id],
+      );
+      await auth("roles.invalidate", {
+        ...selected,
+        expectedPolicyVersion: final.policyVersion,
+      });
+      assert.match(await forward("hold", 8), /PermissionDenied/);
+      const catalog = await auth("catalog", { subject: nativeSource.id });
+      const invalid = catalog.roles.find((r) => r.id === role.id);
+      assert.equal(invalid.activeRevision, null);
+      assert.deepEqual(invalid.invalidatedRevisions, [2]);
+      await assert.rejects(
+        auth("roles.activate", { role: role.id, revision: 2 }),
+        /invalidated/,
+      );
     },
   );
 });

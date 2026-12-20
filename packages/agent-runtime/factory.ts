@@ -5,7 +5,7 @@ import {
   type Context,
   type ObjectValue,
   type Permission,
-  type ResourceScope,
+  type LaunchGrant,
 } from "@aos";
 
 // The trusted host chooses the package and its bindings. Opening a conversation
@@ -86,8 +86,8 @@ export default defineActor({
       s.next = Number(s.next) + 1;
       name = "session-" + s.next;
     });
-    const grants: { role: string; scope: ResourceScope }[] = [
-      { role: backend, scope: { kind: "all" } },
+    const grants: LaunchGrant[] = [
+      { role: backend, expectedRevision: 1, scope: { kind: "all" } },
     ];
     if (request.from.address.split("/")[1] === ctx.address.split("/")[1]) {
       const description = await ctx.describe(request.from.address);
@@ -98,6 +98,7 @@ export default defineActor({
           .resource as ObjectValue;
         if (resource.owner !== request.from.id) throw Error("ActorGone");
         grants.push({
+          expectedRevision: 1,
           role: await role(ctx, "completion-" + name, [
             {
               resourceType: resource.resourceType as string,

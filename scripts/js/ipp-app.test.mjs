@@ -3343,6 +3343,122 @@ test("tool activity expands inline and survives reopening the session", {
   assert.deepEqual(desk.failures, []);
 });
 
+test("Access Control restores independent grants past an unavailable role and shows narrowed delegation", {
+  timeout: 120000,
+}, async (t) => {
+  const desk = await room(t, "#assistant");
+  await desk.login();
+  const auth = (op, args = {}) => desk.call("/local/_auth", "auth." + op, args);
+  const read = () => auth("access.read", { host: "/local" });
+  const change = (op, args) => operatorChange(desk, "/local", { op, ...args });
+  const build = JSON.parse(
+    await compileUI("browser", "scripts/js/ipp-access-fixture"),
+  );
+  const spawn = () =>
+    desk.worker().evaluate(async (build) => {
+      const host = globalThis.testHost;
+      const address = "/apps/restore-test";
+      const previous = host.entries.get(address);
+      if (previous) await host.stop(previous);
+      const { access } = host.entries.get("/apps/assistant").options;
+      const entry = await host.spawn(address, build, { access });
+      host.auth.access.restore();
+      return entry.actor;
+    }, build);
+  const first = await spawn();
+  const target = (await read()).targets.find(
+    (t) => t.address === "/apps/notifications",
+  );
+  const create = (name) =>
+    change("create", { name, target: target.id, actions: ["health"] });
+  await create("inactive");
+  await create("survivor");
+  const { roles } = await read();
+  const role = roles.find((r) => r.name === "survivor").id;
+  await change("assign", { role, subject: first.id });
+  const root = async () =>
+    (await read()).assignments.find((b) => b.role === role);
+  const original = await root();
+  await assert.rejects(
+    auth("roles.revoke", { binding: original.id }),
+    /Access Control/,
+  );
+  const inactive = {
+    role: roles.find((r) => r.name === "inactive").id,
+    revision: 1,
+  };
+  const preview = await auth("roles.preview-invalidation", inactive);
+  assert.equal(preview.total, 0);
+  await auth("roles.invalidate", {
+    ...inactive,
+    expectedPolicyVersion: preview.policyVersion,
+  });
+  await assert.rejects(create("inactive"), /unique role name/);
+  const next = await spawn();
+  assert.notEqual(next.id, first.id);
+  assert.ok((await read()).unavailableRoles.includes("inactive"));
+  const restored = await root();
+  assert.equal(restored.subject, next.id);
+  await change("revoke", { binding: restored.id });
+  const worker = await spawn();
+  assert.equal(await root(), undefined);
+
+  // The driver can issue an unmanaged delegation. The operator should see
+  // both the original definition and the actions still usable by this worker.
+  const publish = (expectedRevision, actions) =>
+    auth("roles.publish", {
+      name: "branch",
+      expectedRevision,
+      permissions: actions.map((action) => ({
+        action,
+        resourceType: target.resource.resourceType,
+      })),
+    });
+  const branch = await publish(0, ["health", "get-state"]);
+  await auth("roles.activate", { role: branch.id, revision: 1 });
+  const parent = await auth("roles.assign", {
+    role: branch.id,
+    expectedRevision: 1,
+    subject: (await auth("identity")).subject,
+    scope: { kind: "resource", id: target.resource.id, descendants: false },
+    delegable: true,
+  });
+  const child = await auth("delegate", {
+    binding: parent.id,
+    to: worker,
+    resource: target.resource.id,
+    actions: ["health", "get-state"],
+  });
+  await publish(1, ["health"]);
+  await auth("roles.migrate", {
+    binding: parent.id,
+    expectedRevision: 1,
+    revision: 2,
+  });
+  const displayed = (await read()).assignments.find((b) => b.id === child.id);
+  assert.deepEqual(displayed.pinned.actions, ["health", "get-state"]);
+  assert.deepEqual(displayed.effectiveActions, ["health"]);
+  await desk.page.keyboard.press("a");
+  const dialog = desk.page.getByRole("dialog", { name: "Access control" });
+  await dialog.getByRole("button", { name: "Roles", exact: true }).click();
+  await dialog
+    .getByText("inactive is unavailable. Its name remains reserved.")
+    .waitFor();
+  await dialog
+    .getByRole("button", { name: "Assignments", exact: true })
+    .click();
+  await dialog.getByLabel("Actor", { exact: true }).selectOption(worker.id);
+  const grant = dialog
+    .locator("details")
+    .filter({ hasText: "branch · delegated" });
+  await grant.locator("summary").click();
+  await grant.getByText("Pinned actions · health, get-state").waitFor();
+  assert.deepEqual(await grant.locator(".effect strong").allTextContents(), [
+    "health",
+  ]);
+  assert.deepEqual(desk.failures, []);
+});
+
 test("access center assigns and revokes scoped roles through isolated operator input", {
   timeout: 120000,
 }, async (t) => {

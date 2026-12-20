@@ -154,6 +154,7 @@ fn role(host: &Host, resource: &str, name: &str, actions: &[&str]) -> Result<Ini
     policy.activate_authorized(&target.owner, &role.id, 1, None, true)?;
     Ok(InitialGrant {
         role: role.id,
+        expected_revision: 1,
         scope: Scope::Resource {
             id: target.id,
             descendants: false,

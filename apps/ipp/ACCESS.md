@@ -30,6 +30,12 @@ Open a conversation, select the provider and model under its title and choose **
 3. In **Assignments**, choose the receiving actor and role. Inspect the target, exact actions and any overlapping permissions before selecting **Assign role**.
 4. To withdraw a grant, expand it under **Current roles** and select **Revoke role**. This stops future calls through the grant. Other grants can still permit the same action and accepted work may continue. Launch grants appear for context and stay under launcher control.
 
+An assignment keeps the role revision you reviewed. Activating a different default affects new assignments and expires pending requests against the old default. Expand an assignment to compare its pinned revision with its effective actions on the selected target. A narrower ancestor can leave a delegated grant with fewer actions or none. Check other assignments for overlapping access.
+
+Withdraw or replace a managed assignment in Access Control so the saved policy agrees with the change. The runtime rejects direct revocation of a managed root, migration of a managed branch and invalidation of a revision with managed assignments. An ordinary child can still be revoked separately.
+
+In the browser, a published role name stays reserved when its default is invalidated. **Roles** reports unavailable definitions. Restoration in the same runtime skips them and continues checking independent saved grants against their expected identities and effects. Runtime invalidation alone does not edit the saved profile or persist across fresh hosts.
+
 The panel assigns concrete message permissions on a single live target without descendants. For **/local**, subjects are live application actors at `/apps/<name>`. Targets include these actors, the World Manager and the Shell. The controller excludes user-input commands, internal shelf controls, host services, wildcard grants and administration.
 
 **Allow delegation** is off by default for both manual assignments and approvals. Enable it to let the actor share all or a subset of this grant’s actions. Browser-managed grants can go to other live applications in this browser. Server-managed grants can go to other actors enrolled in this login. The approved request’s `status` response includes `grant: { issuer, id }`. Applications can also [discover eligible parents](../../crates/aos-native/AUTHORIZATION.md#delegation) on demand.

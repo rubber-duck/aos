@@ -131,7 +131,7 @@ export async function reviewRoles(client, profile, { writable = false } = {}) {
       common,
       ...(languageEnabled ? [language] : []),
       ...(backend ? [backend] : []),
-    ].map((role) => ({ role, scope: { kind: "all" } })),
+    ].map((role) => ({ role, expectedRevision: 1, scope: { kind: "all" } })),
     async grantInboxRegistration(actor) {
       // aos_accept_messages reads the worker's own current message contracts.
       const { authorization } = await client.call(
@@ -146,6 +146,7 @@ export async function reviewRoles(client, profile, { writable = false } = {}) {
         { resourceType: resource.resourceType, action: "describe" },
       ]);
       await client.call("/js/_auth", "auth.roles.assign", {
+        expectedRevision: 1,
         role,
         subject: actor.id,
         scope: { kind: "resource", id: resource.id, descendants: false },
@@ -164,7 +165,7 @@ export async function reviewRoles(client, profile, { writable = false } = {}) {
         assert.ok(
           !(
             binding.scope.kind === "all" &&
-            role.revisions[role.activeRevision].some(
+            role.revisions[binding.roleRevision].some(
               (p) => p.resourceType === "*" && p.action === "*",
             )
           ),

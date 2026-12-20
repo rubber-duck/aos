@@ -188,12 +188,37 @@ export interface RoleDefinition {
   owner: string;
   name: string;
   activeRevision: number | null;
+  invalidatedRevisions: number[];
   revisions: Record<string, Permission[]>;
 }
+export type LaunchGrant = {
+  role: string;
+  expectedRevision: number;
+  scope: ResourceScope;
+};
+export type EffectiveRoleBinding = RoleBinding & { effectiveActions: string[] };
+export type InvalidationPreview = {
+  role: string;
+  revision: number;
+  policyVersion: number;
+  clearsDefault: boolean;
+  total: number;
+  affected: {
+    id: string;
+    subject: string;
+    roleRevision: number;
+    parent: string | null;
+    retired: boolean;
+    externallyManaged: boolean;
+    scope: ResourceScope;
+  }[];
+};
 export interface RoleBinding {
   id: string;
   subject: string;
   role: string;
+  roleRevision: number;
+  externallyManaged?: boolean;
   scope: ResourceScope;
   delegable?: boolean;
   delegation?: {
@@ -208,6 +233,7 @@ export interface RoleBinding {
 export type GrantRef = { issuer: ActorRef; id: string };
 export type DelegableGrant = GrantRef & {
   role: string;
+  roleRevision: number;
   scope: ResourceScope;
   resource: ResourceRef;
   actions: string[];
@@ -255,11 +281,11 @@ export class SubjectAuth {
       throw new AuthorizationUnavailable(decision.reason);
     if (decision.status !== "allowed") throw new PermissionDenied(decision);
   }
-  async roles(resource: ResourceRef): Promise<RoleBinding[]> {
+  async roles(resource: ResourceRef): Promise<EffectiveRoleBinding[]> {
     return (await this.invoke("roles", {
       as: this.subject,
       resource: resource.id,
-    })) as unknown as RoleBinding[];
+    })) as unknown as EffectiveRoleBinding[];
   }
 }
 type AuthRequest = (
@@ -375,12 +401,61 @@ export class Auth {
         expectedActiveRevision: number | null;
       }): Promise<RoleDefinition> =>
         (await invoke("roles.activate", change)) as unknown as RoleDefinition,
-      assign: async (binding: {
-        subject: string;
-        role: string;
-        scope: ResourceScope;
-        delegable?: boolean;
+      migrate: async (change: {
+        binding: string;
+        revision: number;
+        expectedRevision: number;
       }): Promise<RoleBinding> =>
+        (await invoke("roles.migrate", change)) as unknown as RoleBinding,
+      previewInvalidation: async ({
+        role,
+        revision,
+      }: {
+        role: string;
+        revision: number;
+      }): Promise<InvalidationPreview> => {
+        type Page = InvalidationPreview & { nextOffset: number | null };
+        const read = async (args: ObjectValue) =>
+          (await invoke("roles.preview-invalidation", args)) as unknown as Page;
+        let { nextOffset, ...preview } = await read({ role, revision });
+        while (nextOffset !== null) {
+          if (!nextOffset || nextOffset !== preview.affected.length)
+            throw Error("Invalid preview page");
+          const page = await read({
+            role,
+            revision,
+            offset: nextOffset,
+            expectedPolicyVersion: preview.policyVersion,
+          });
+          preview.affected.push(...page.affected);
+          nextOffset = page.nextOffset;
+        }
+        if (preview.affected.length !== preview.total)
+          throw Error("Incomplete invalidation preview");
+        return preview;
+      },
+      invalidateRevision: async ({
+        role,
+        revision,
+        policyVersion,
+      }: InvalidationPreview): Promise<void> => {
+        await invoke("roles.invalidate", {
+          role,
+          revision,
+          expectedPolicyVersion: policyVersion,
+        });
+      },
+      assign: async (
+        binding: {
+          subject: string;
+          role: string;
+          scope: ResourceScope;
+          delegable?: boolean;
+        } & (
+          | { expectedRevision: number; useActiveRevision?: never }
+          | { useActiveRevision: true; expectedRevision?: never }
+        ),
+      ): Promise<RoleBinding> =>
         (await invoke(
           "roles.assign",
           binding as unknown as ObjectValue,
@@ -515,6 +590,7 @@ export async function grantActorAccess(
   return ctx.auth.admin.assign({
     subject,
     role: role.id,
+    expectedRevision: 1,
     scope: { kind: "resource", id: resource.id, descendants: false },
   });
 }
@@ -766,15 +842,16 @@ export class Context<S extends ObjectValue = ObjectValue> {
   async sleep(ms: number): Promise<void> {
     await this.op("sleep", { ms });
   }
-  /** Administrative native factory launch. The child receives only the specified
-   * assignments and process profiles. Identity comes from registration itself. */
+  /** Administrative factory launch. The child receives only the specified
+   * assignments and process profiles. Browser factories pass an empty profiles
+   * array. Identity comes from registration itself. */
   async spawnScoped(spec: {
     name: string;
     package: string;
     version: string;
     export?: string;
     options?: ObjectValue;
-    grants: { role: string; scope: ResourceScope }[];
+    grants: LaunchGrant[];
     profiles: string[];
   }): Promise<ActorRef> {
     return (await this.op("spawn", {
