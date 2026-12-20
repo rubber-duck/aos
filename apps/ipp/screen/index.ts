@@ -130,7 +130,21 @@ export default defineWorldActor<Model, IppClient>({
     selectedSystems: ["ipp.animation", "ipp.asset-dependencies", "ipp.canvas"],
     canvas: { extent: [960, 680], unitsPerMetre: 96 },
   },
-  async mount() {},
+  async mount(s) {
+    // Restore only the logical choice. World IDs belong to the old renderer.
+    const selected = s.ctx.options.selection;
+    if (selected === undefined) return;
+    if (
+      typeof selected !== "number" ||
+      !Number.isInteger(selected) ||
+      selected < 0 ||
+      selected > 2
+    )
+      throw Error("Invalid saved color selection");
+    await s.update((model) => {
+      model.selected = selected;
+    });
+  },
   async receive(request, s) {
     const { type, payload: p } = request.message;
     if (type === "screen.layout") {

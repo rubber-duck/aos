@@ -1,6 +1,7 @@
 const form = document.querySelector("form");
 if (form) {
   const code = form.querySelector("input");
+  if (window === top) code.focus();
   const error = form.querySelector("#error");
   const toggle = form.querySelector('button[type="button"]');
   const submit = form.querySelector('button[type="submit"]');

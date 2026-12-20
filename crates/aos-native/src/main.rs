@@ -13,6 +13,7 @@ mod byte_stream;
 mod codex;
 mod codex_scenario;
 mod delivery;
+mod dev_build;
 mod file_ops;
 mod file_scenario;
 mod file_tools;
@@ -57,6 +58,13 @@ fn argument(args: &[String], flag: &str) -> Result<String> {
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("dev-build") => dev_build::run(
+            &PathBuf::from(argument(&args, "--config")?),
+            &PathBuf::from(argument(&args, "--bundle")?),
+            &PathBuf::from(argument(&args, "--builder")?),
+            &PathBuf::from(argument(&args, "--cache")?),
+            &PathBuf::from(argument(&args, "--stage")?),
+        ).await,
         Some("app-build") => app::build(
             &argument(&args, "--platform")?,
             &argument(&args, "--export").unwrap_or_else(|_| ".".into()),

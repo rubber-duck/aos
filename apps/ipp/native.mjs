@@ -44,7 +44,7 @@ function launch(name, args = [], env = process.env) {
 
 // A single AOS host manages the screen actors. Every output gets a separate
 // IPP surface and world, which can be closed without stopping its neighbors.
-export async function createApp({ state } = {}) {
+export async function createApp({ state, onFailure, onClose } = {}) {
   const bytes = await readFile(join(directory, "font.ippf"));
   const font = bytes.buffer.slice(
     bytes.byteOffset,
@@ -60,6 +60,9 @@ export async function createApp({ state } = {}) {
     queue = Promise.resolve(),
     closed = false;
   const windows = new Set();
+  host.exit.then((error) => {
+    if (!closed) onFailure?.(error ?? Error("AOS host exited"));
+  });
   function request(message) {
     const reply = queue.then(async () => {
       host.child.stdin.write(`${JSON.stringify(message)}\n`);
@@ -70,7 +73,7 @@ export async function createApp({ state } = {}) {
     queue = reply.catch(() => {});
     return reply;
   }
-  async function open({ display = true, onFrame = () => {} } = {}) {
+  async function open({ display = true, onFrame = () => {}, selection } = {}) {
     if (closed) throw Error("App closed");
     const window = ++serial;
     const renderer = launch(
@@ -100,12 +103,19 @@ export async function createApp({ state } = {}) {
       })();
       return closing;
     }
+    renderer.exit.then((error) => {
+      if (!closing) onFailure?.(error ?? Error("IPP renderer exited"));
+    });
     windows.add(close);
     try {
       const ready = await renderer.next();
       if (ready.event !== "ready") throw Error("IPP failed to start");
       client = await IppHostClient.connectWebSocket(ready.url);
-      await request({ op: "open", window, options: { url: ready.url } });
+      await request({
+        op: "open",
+        window,
+        options: { url: ready.url, selection },
+      });
       started = true;
       screen = await present(client, call, font, { capture: true });
       if (!display)
@@ -117,7 +127,9 @@ export async function createApp({ state } = {}) {
           const event = await view.next();
           let frame;
           if (event.type === "open") {
-            void open({ onFrame }).catch(console.error);
+            // The supervised development screen has a single checkpoint.
+            if (selection === undefined)
+              void open({ onFrame }).catch(console.error);
             continue;
           }
           if (event.type === "presented") {
@@ -142,7 +154,10 @@ export async function createApp({ state } = {}) {
       }
       void run()
         .catch((e) => {
-          if (!closing && view.child.exitCode !== 0) throw e;
+          if (!closing && view.child.exitCode !== 0) {
+            onFailure?.(e);
+            throw e;
+          }
         })
         .finally(async () => {
           try {
@@ -168,6 +183,7 @@ export async function createApp({ state } = {}) {
       await Promise.all([...windows].map((close) => close()));
     } finally {
       await host.stop();
+      onClose?.();
     }
   }
   return { open, close: stop };

@@ -12,7 +12,11 @@ Validate [durable server identity](../architecture/routing-discovery.md#host-ide
 
 Follow the accepted [world contract](../architecture/ipp-worlds.md). Exercise the same registry-pinned UI package inside native V8 and a browser worker, driven by a native agent and attached to a real IPP desktop world. Validate user input, messages in both directions, unsubmitted draft retention, stable entity identities, unchanged parent attachment receipts, removal of obsolete declarations, failed-build behavior and explicit detach versus destroy. Use the official target-matched SDK and a real IPP host. Separately validate the Rust WASM browser host with colliding aliases, registry queries, schema rejection, bounded inboxes and managed-state restart. Keep external IPP prerequisites and browser service limitations explicit.
 
+Exercise [supervised browser development](../architecture/ipp-worlds.md#supervised-browser-development) against disposable checkouts of both projects. Edit one AOS function, one compiled IPP function and one SDK source through the browser. Confirm the executable, renderer hash and SDK graph change together. Keep the previous world usable through a failed startup, then check the restored app in the new frame, rollback and process-exit recovery.
+
 ## Authorization strategy
+
+Exercise [self-development permissions](../architecture/authorization.md#self-development) with separate operator and restricted browser sessions. Verify project boundaries, immutable grant revisions, exact release selection, cancellation and revocation during use. Confirm a read-only subscriber cannot start a server, obtain a preview credential or report a frame. Exercise recovery without access to the replaceable host’s policy.
 
 Follow the [implementation order](delegation.md#implementation-order) from runtime role pins to the [identity and grant lifecycle](delegation.md#identity-and-grant-lifecycle). Verify a grant to an `ActorId` on a `ResourceId` across authorized restarts of the caller, provider and host. Repeat with an optional recipient `ActorRef` constraint. Only the original execution can use that grant and no execution can delegate it. Test address reuse, a revoked parent, an authorized build change and a stale credential separately.
 

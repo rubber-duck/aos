@@ -1,0 +1,36 @@
+{
+  "aos": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
+    "apps/ipp",
+    "packages/aos",
+    "packages/ipp",
+    "packages/os-process",
+    "runtime/js",
+    "scripts/ipp-sdk.mjs",
+    "node_modules/typescript"
+  ],
+  "browser": [
+    "runtime/browser",
+    "scripts/build-browser.mjs",
+    "node_modules/esbuild",
+    "node_modules/@esbuild"
+  ],
+  "bindgen": "work/build-tools/bin/wasm-bindgen",
+  "mono": "target/font-assets/shure-tech-mono.ippf",
+  "ipp": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
+    "tools",
+    "packages",
+    "node_modules",
+    "package.json",
+    ".python-version",
+    "licences/fonts",
+    "rust-toolchain.toml"
+  ],
+  "v8": "target/debug/gn_out/obj/librusty_v8.a",
+  "font": "target/font-assets/noto-sans.ippf"
+}

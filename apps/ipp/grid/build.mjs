@@ -6,7 +6,7 @@ import { build } from "esbuild";
 
 // Use the same IPP product checkout and React peer as the receiving browser SDK.
 // The actor worker has no network access, so resolve all JS at bundle time.
-export async function buildGrid(ipp, target) {
+export async function buildGrid(ipp, target, development = false) {
   const temp = resolve("work/ipp-grid");
   const bindgen =
     process.env.WASM_BINDGEN ??
@@ -49,7 +49,15 @@ export async function buildGrid(ipp, target) {
     jsx: "automatic",
     minify: true,
     nodePaths: [join(ipp, "node_modules")],
-    alias: { "grid-wasm": join(temp, "lattice.js") },
+    // Supervised builds must pick up changes to the frozen IPP checkout,
+    // including the React layer and its client support, without an old dist/.
+    ...(development ? { conditions: ["development"] } : {}),
+    alias: {
+      "grid-wasm": join(temp, "lattice.js"),
+      ...(development
+        ? { "@ipp/client": join(ipp, "packages/ipp-client/src/index.ts") }
+        : {}),
+    },
     define: { "process.env.NODE_ENV": '"production"', "import.meta.url": '""' },
   });
 }

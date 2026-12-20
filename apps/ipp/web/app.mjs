@@ -9,6 +9,35 @@ import { present } from "./presentation.mjs";
 import { createIsolatedWorker } from "./runtime/browser/actor.mjs";
 import { createVoice } from "./voice.mjs";
 
+// Only the opt-in loopback preview can be embedded. Transfer the logical
+// Shell layout and first presentation receipt across the origin boundary.
+// The preview never receives editor access or permission to switch releases.
+const query = new URLSearchParams(location.search);
+const ticket = query.get("preview");
+const studio = query.get("studio");
+const embedded =
+  parent !== window && ticket && /^http:\/\/127\.0\.0\.1:\d+$/.test(studio);
+function report(type, details = {}) {
+  if (embedded) parent.postMessage({ ticket, type, ...details }, studio);
+}
+const layout = embedded
+  ? new Promise((resolve) => {
+      function receive(event) {
+        if (
+          event.origin !== studio ||
+          event.source !== parent ||
+          event.data?.ticket !== ticket
+        )
+          return;
+        removeEventListener("message", receive);
+        resolve(event.data.layout ?? null);
+      }
+      addEventListener("message", receive);
+      report("connected");
+    })
+  : undefined;
+let world, pin;
+
 const preferencesKey = "aos.status.v1";
 function readPreferences() {
   try {
@@ -40,6 +69,7 @@ function call(name, payload) {
 function shutdown(error) {
   if (closed) return;
   closed = true;
+  if (error !== "Session closed") report("failed", { error: String(error) });
   observer?.disconnect();
   input?.close();
   access?.close();
@@ -193,6 +223,13 @@ async function attach(voice, shortcuts) {
           },
         });
         areas = frame.scene.subgrids;
+        if (first)
+          report("presented", {
+            world,
+            pin,
+            sequence: frame.sequence,
+            drawCalls: frame.drawCalls,
+          });
         first = false;
         modal = !!frame.scene.overlay?.modal;
         overlay = frame.scene.overlay;
@@ -475,6 +512,7 @@ async function receive({ data }) {
       aos.postMessage(
         {
           op: "start",
+          preview: await layout,
           preferences: spatial ? readPreferences() : null,
           access: access?.port,
         },
@@ -496,7 +534,12 @@ async function receive({ data }) {
       break;
     case "isolate":
       return startActor(data);
+    case "layout":
+      report("layout", { layout: data.layout });
+      break;
     case "started":
+      world = data.build;
+      pin = data.pin;
       return attach(data.voice, data.shortcuts);
     case "reply":
       pending.get(data.id)?.resolve(data.value);

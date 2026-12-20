@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>AOS Studio</title>
+    <link rel="icon" href="/mark.svg">
+    <link rel="stylesheet" href="/studio.css">
+  </head>
+  <body>
+    <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="icons">
+      <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 4l-4 16"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M2 5q5-2 10 0 5-2 10 0v15q-5-2-10 0-5-2-10 0ZM12 5v15"/></symbol>
+      <symbol id="i-app" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="15" rx="2"/><path d="M8 21h8m-4-3v3m-2-13 5 3-5 3Z"/></symbol>
+      <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></symbol>
+      <symbol id="i-release" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7ZM2 12l10 5 10-5m-20 5 10 5 10-5"/></symbol>
+      <symbol id="i-hammer" viewBox="0 0 24 24"><path d="m10 11-8 8 3 3 8-8M7 6l4-4 4 2 7 7-5 5-6-6-1-3Z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 6 6"/></symbol>
+      <symbol id="i-page" viewBox="0 0 24 24"><path d="M5 2h10l4 4v16H5ZM14 2v5h5M9 12h6m-6 4h5"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 5h8l2 3h10v12H2Z"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 5h13M8 12h13M8 19h13M3 5h.2M3 12h.2M3 19h.2"/></symbol>
+      <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+      <symbol id="i-prev" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 5v6h-6m6 0a9 9 0 1 0-2 7"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="M8 3 2 9l6 6M2 9h12a6 6 0 1 1 0 12h-2"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="m3 16 14-14 5 5-14 14-6 1Zm10-10 5 5"/></symbol>
+      <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.1"/></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+      <symbol id="i-pane" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M14 3h7v7M21 3 10 14M9 5H3v16h16v-6"/></symbol>
+      <symbol id="i-refs" viewBox="0 0 24 24"><path d="M6 4v10q0 4 4 4h4M6 10h8"/><circle cx="6" cy="4" r="2"/><circle cx="17" cy="10" r="3"/><circle cx="17" cy="18" r="3"/></symbol>
+    </svg>
+    <header class="masthead">
+      <div class="brand"><img src="/mark.svg" width="29" height="29" alt="">AOS <span>Studio</span></div>
+      <nav aria-label="Studio">
+        <button id="show-workspace" aria-current="page"><svg><use href="#i-code"/></svg>Workspace</button>
+        <button id="show-preview"><svg><use href="#i-app"/></svg>Preview</button>
+        <button id="show-releases"><svg><use href="#i-release"/></svg>Releases</button>
+      </nav>
+      <div class="tools">
+        <button id="health" title="View release status"><span class="dot"></span><span id="phase">Connecting</span><code id="current-id"></code></button>
+        <button id="build" class="primary" disabled><svg><use href="#i-hammer"/></svg>Build</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="workspace" aria-label="Workspace" inert>
+        <aside id="explorer" aria-label="Explorer">
+          <div class="projects group">
+            <button id="project-aos" aria-pressed="true"><img src="/mark.svg" width="17" alt="">AOS</button>
+            <button id="project-ipp" aria-pressed="false"><svg><use href="#i-box"/></svg>IPP</button>
+          </div>
+          <div class="scopes">
+            <button id="source-files" aria-pressed="false"><svg><use href="#i-code"/></svg>Source</button>
+            <button id="doc-files" aria-pressed="true"><svg><use href="#i-book"/></svg>Architecture</button>
+          </div>
+          <label class="search"><svg><use href="#i-search"/></svg><input id="search" type="search" maxlength="256" aria-label="Find a file" placeholder="Search docs…" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>
+          <div id="files" class="scroll"></div>
+          <div id="pages" class="bar" hidden>
+            <button id="prev" title="Previous page" aria-label="Previous page"><svg><use href="#i-prev"/></svg></button>
+            <span id="count"></span>
+            <button id="next" title="Next page" aria-label="Next page"><svg><use href="#i-next"/></svg></button>
+          </div>
+        </aside>
+        <section id="document" aria-label="Document">
+          <div id="pathbar" class="bar">
+            <button id="toggle-files" title="Toggle files" aria-label="Toggle files" aria-controls="explorer"><svg><use href="#i-pane"/></svg></button>
+            <button id="back" title="Go back" aria-label="Go back" disabled><svg><use href="#i-prev"/></svg></button>
+            <button id="forward" title="Go forward" aria-label="Go forward" disabled><svg><use href="#i-next"/></svg></button>
+            <div id="crumbs">Connecting to workspace…</div>
+            <button id="refresh" title="Reload file" aria-label="Reload file" disabled><svg><use href="#i-refresh"/></svg></button>
+            <button id="toggle-outline" title="Toggle outline" aria-label="Toggle outline" aria-controls="inspector"><svg><use href="#i-list"/></svg></button>
+          </div>
+          <div class="panes">
+            <div id="reader">
+              <div id="actions" class="bar" hidden>
+                <span id="position"></span>
+                <button id="definition"><svg><use href="#i-link"/></svg>Definition</button>
+                <button id="references"><svg><use href="#i-refs"/></svg>References</button>
+                <button id="diagnostics"><svg><use href="#i-circle"/></svg>Diagnostics</button>
+                <button id="edit-symbol" class="accent"><svg><use href="#i-edit"/></svg>Edit symbol</button>
+              </div>
+              <div id="content" class="scroll" tabindex="0" role="region" aria-label="File contents"></div>
+              <section id="editor" aria-label="Symbol editor" hidden>
+                <div class="editbar bar">
+                  <strong id="symbol-name"></strong>
+                  <button id="discard">Cancel</button>
+                  <button id="revise" hidden>Edit again</button>
+                  <button id="preview-change" class="accent">Preview change</button>
+                  <button id="apply-change" class="primary" hidden>Apply change</button>
+                </div>
+                <textarea id="draft" maxlength="65536" aria-label="Symbol source" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" wrap="off"></textarea>
+                <div id="changes" class="scroll" hidden></div>
+                <div id="validation" class="scroll" aria-live="polite"></div>
+              </section>
+              <section id="results" aria-label="Language results" hidden>
+                <div class="bar"><strong id="result-title"></strong><button id="close-results" title="Close results" aria-label="Close results"><svg><use href="#i-close"/></svg></button></div>
+                <div id="matches" class="scroll"></div>
+              </section>
+            </div>
+            <aside id="inspector" aria-label="Outline">
+              <h2 class="eyebrow" id="outline-title">On this page</h2>
+              <div id="outline" class="scroll"></div>
+            </aside>
+          </div>
+        </section>
+        <button id="scrim" tabindex="-1" aria-label="Dismiss panel"></button>
+      </section>
+
+      <section id="live" class="background" aria-label="Browser preview" inert>
+        <div id="preview"></div>
+        <div id="waiting" class="center">
+          <svg><use href="#i-app"/></svg>
+          <h1>Browser preview</h1>
+          <p id="preview-status">Connecting…</p>
+          <button id="open-releases">View releases <svg><use href="#i-arrow"/></svg></button>
+        </div>
+      </section>
+
+      <section id="releases" class="scroll" aria-label="Releases" hidden>
+        <div class="release-layout">
+          <div class="release-main">
+            <div class="bar"><h1>Releases</h1><button id="manage-access" class="accent" hidden>Manage access</button></div>
+            <div id="permissions" class="bar"></div>
+            <div class="bar" id="release-actions">
+              <button id="restart" disabled><svg><use href="#i-refresh"/></svg>Restart</button>
+              <button id="rollback" disabled><svg><use href="#i-back"/></svg>Rollback</button>
+              <button id="cancel" hidden>Cancel build</button>
+            </div>
+            <div class="bar" id="progress" role="status"></div>
+            <pre id="failure" role="alert" hidden></pre>
+            <details id="activity">
+              <summary>Build log</summary>
+              <pre id="log" class="scroll"></pre>
+            </details>
+            <h2 class="eyebrow">Saved releases</h2>
+            <div id="history"></div>
+          </div>
+          <div class="metadata">
+            <h2 class="eyebrow">Running release</h2>
+            <dl id="runtime"></dl>
+            <h2 class="eyebrow" id="config-title">Build configuration</h2>
+            <dl id="config"></dl>
+          </div>
+        </div>
+      </section>
+    </main>
+    <div id="toast" role="status" hidden></div>
+    <dialog id="sign-in" aria-labelledby="sign-in-title">
+      <form>
+        <img src="/mark.svg" alt="" width="42">
+        <h1 id="sign-in-title">Open AOS Studio</h1>
+        <p>Enter the access code from the development launcher.</p>
+        <label for="access-code">Access code</label>
+        <input id="access-code" type="password" autocomplete="current-password" required aria-describedby="sign-in-error">
+        <p id="sign-in-error" role="alert"></p>
+        <button class="primary" type="submit">Connect <svg><use href="#i-arrow"/></svg></button>
+      </form>
+    </dialog>
+    <dialog id="access-panel" aria-labelledby="access-title">
+      <div class="bar"><h2 id="access-title">Studio access</h2><button id="close-access" aria-label="Close access"><svg><use href="#i-close"/></svg></button></div>
+      <p>Each private link works until you revoke it or restart Studio. All links can see release status.</p>
+      <form id="issue-link">
+        <label>Link name<input id="link-name" maxlength="80" placeholder="For example, IPP reviewer" required autocomplete="off"></label>
+        <div id="grant-projects">
+          <label>AOS project<select id="grant-aos"><option value="">No access</option><option value="read">Read</option><option value="edit">Read and edit</option></select></label>
+          <label>IPP project<select id="grant-ipp"><option value="">No access</option><option value="read">Read</option><option value="edit">Read and edit</option></select></label>
+        </div>
+        <label><input id="grant-build" type="checkbox"> Build and reproduce releases</label>
+        <label><input id="grant-recover" type="checkbox"> Restart and roll back the preview</label>
+        <label>Deploy one release · High risk<select id="grant-deploy"></select></label>
+        <div id="grant-warning" hidden></div>
+        <div class="bar"><button class="primary" id="create-link">Create private link</button></div>
+      </form>
+      <div id="issue-error" role="alert"></div>
+      <label id="private-link" hidden>Private link · Shown once<input readonly id="link-url" autocomplete="off"></label>
+      <h3 class="eyebrow">Active links</h3>
+      <div id="issued-links"></div>
+    </dialog>
+    <dialog id="confirm-action" aria-labelledby="confirm-title">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-text"></p>
+      <div class="bar">
+        <button id="confirm-no">Cancel</button>
+        <button id="confirm-yes" class="primary"></button>
+      </div>
+    </dialog>
+    <script type="module" src="/studio.mjs"></script>
+  </body>
+</html>

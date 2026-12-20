@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 1,
+  "name": "@app/native-builder",
+  "version": "1.0.2",
+  "description": "Build native and optional browser AOS and IPP releases using host-selected offline tools",
+  "exports": {
+    ".": {
+      "native": "./index.ts"
+    }
+  },
+  "dependencies": {
+    "@aos": "1.9.0",
+    "@aos/process": "2.1.0"
+  }
+}

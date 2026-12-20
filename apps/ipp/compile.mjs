@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { sdkPackage } from "../../scripts/ipp-sdk.mjs";
@@ -28,23 +29,31 @@ export async function compileScreen(platform, draft) {
   return compileUI(platform, "apps/ipp/screen", draft);
 }
 
-export async function compileApplications() {
-  const builds = {};
-  for (const name of ["chat", "assistant"]) {
-    builds[name] = JSON.parse(await compileUI("browser", `apps/ipp/${name}`));
-  }
-  return JSON.stringify(builds);
+export async function compileApplications(compileApp = compileUI) {
+  const builds = await Promise.all(
+    ["chat", "assistant"].map(async (name) => [
+      name,
+      JSON.parse(await compileApp("browser", `apps/ipp/${name}`)),
+    ]),
+  );
+  return JSON.stringify(Object.fromEntries(builds));
 }
 
-async function uiDependencies(platform) {
+async function uiDependencies(platform, development = false) {
   const client = product(platform);
   const sdk = await sdkPackage(client);
   sdk.modules["./index.ts"] += 'export { PortTransport } from "./transport";\n';
+  if (development) sdk.manifest.version = pin(platform, sdk.modules);
   return [await source("packages/aos"), await source("packages/ipp"), sdk];
 }
 
-export async function compileAuthoringCatalog() {
-  return compile("browser", await uiDependencies("browser"), ".", true);
+export async function compileAuthoringCatalog(development = false) {
+  return compile(
+    "browser",
+    await uiDependencies("browser", development),
+    ".",
+    true,
+  );
 }
 
 export async function compileUI(platform, directory, draft) {
@@ -54,6 +63,29 @@ export async function compileUI(platform, directory, draft) {
   ];
   if (draft !== undefined) packages.at(-1).modules["./screen.ts"] = draft;
   return compile(platform, packages);
+}
+
+export async function compileBuilder() {
+  const sources = await Promise.all(
+    ["packages/aos", "packages/os-process", "apps/ipp/development"].map(source),
+  );
+  return compile("native", sources);
+}
+
+// A development release gets its own catalog. Never rewrite a published pin.
+function pin(platform, source) {
+  return (
+    `1.0.0-${platform}-` +
+    createHash("sha256").update(JSON.stringify(source)).digest("hex")
+  );
+}
+
+export async function compileDevelopmentUI(platform, directory) {
+  const packages = await uiDependencies(platform, true);
+  const app = await source(directory);
+  app.manifest.dependencies["@ipp/sdk"] = packages.at(-1).manifest.version;
+  app.manifest.version = pin(platform, app);
+  return compile(platform, [...packages, app]);
 }
 
 export async function compileAgent(agent, entry = ".") {
@@ -71,16 +103,26 @@ export async function compileAgent(agent, entry = ".") {
 }
 
 function compile(platform, packages, entry = ".", catalog = false) {
-  return execFileSync(
-    "target/debug/aos-native",
-    [
-      "app-build",
-      "--platform",
-      platform,
-      "--export",
-      entry,
-      ...(catalog ? ["--catalog"] : []),
-    ],
-    { input: JSON.stringify(packages), maxBuffer: 16 * 1024 * 1024 },
-  );
+  // Every app-build has a private registry. Compile independent actors in
+  // parallel and retain the same bounded stdout and stderr per process.
+  return new Promise((ok, fail) => {
+    const child = execFile(
+      "target/debug/aos-native",
+      [
+        "app-build",
+        "--platform",
+        platform,
+        "--export",
+        entry,
+        ...(catalog ? ["--catalog"] : []),
+      ],
+      { encoding: "buffer", maxBuffer: 16 * 1024 * 1024 },
+      (error, output) => (error ? fail(error) : ok(output)),
+    );
+    child.stdin.on("error", (error) => {
+      // If the compiler exited early, let its diagnostics explain why.
+      if (error.code !== "EPIPE") fail(error);
+    });
+    child.stdin.end(JSON.stringify(packages));
+  });
 }

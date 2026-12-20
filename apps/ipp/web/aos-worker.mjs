@@ -149,7 +149,12 @@ async function run(standalone) {
         } else {
           const grant = await startWorldManager(host, manager, build);
           shell = await startShell(host, manager, changed);
-          shell.session = await shellSession(host, alias, session);
+          shell.session = await shellSession(
+            host,
+            alias,
+            session,
+            data.preview,
+          );
           const { toggleStatus, setPending } = await startStatus(
             host,
             shell,
@@ -193,7 +198,13 @@ async function run(standalone) {
             if (shell.prune()) changed();
           };
         }
-        postMessage({ type: "started", build: build.id, voice, shortcuts });
+        postMessage({
+          type: "started",
+          build: build.id,
+          voice,
+          shortcuts,
+          pin: build.graph?.[`${build.package}@${build.version}`]?.["@ipp/sdk"],
+        });
       } else if (data.op === "call") {
         const server = [
           "voice.offer",

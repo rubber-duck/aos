@@ -48,7 +48,7 @@ pub(crate) fn browser_callback(
 pub fn build(platform: &str, export: &str, catalog: bool) -> Result<()> {
     let sources: Vec<Package> = serde_json::from_reader(io::stdin()).map_err(|e| e.to_string())?;
     let state = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mut registry = Packages::new(state.path(), Path::new("."))?;
+    let mut registry = Packages::for_build(state.path(), Path::new("."))?;
     let root = &sources.last().ok_or("Missing application")?.manifest;
     let (name, version) = (root.name.clone(), root.version.clone());
     for package in sources {
@@ -194,6 +194,29 @@ pub async fn start_runtime(
     seed: Option<&Path>,
     dir: &Path,
 ) -> Result<LocalHost> {
+    start_local(host, bundle, seed, dir, |state| {
+        let mut profiles = BTreeMap::new();
+        if !names.is_empty() {
+            let root = bundle.canonicalize().map_err(|e| e.to_string())?;
+            for &name in names {
+                profiles.insert(
+                    name.into(),
+                    crate::process_sandbox::providers::profile(&root, state, name, fixture)?,
+                );
+            }
+        }
+        Ok(profiles)
+    })
+    .await
+}
+
+pub(super) async fn start_local(
+    host: Arc<Host>,
+    bundle: &Path,
+    seed: Option<&Path>,
+    dir: &Path,
+    configure: impl FnOnce(&Path) -> Result<BTreeMap<String, crate::process_actor::Profile>>,
+) -> Result<LocalHost> {
     let state = tempfile::tempdir().map_err(|e| e.to_string())?;
     registry::start(&host)?;
     let listener = smol::net::TcpListener::bind("127.0.0.1:0")
@@ -215,16 +238,8 @@ pub async fn start_runtime(
         None,
     )?;
     websocket::start(&host, streams.clone())?;
-    let mut profiles = BTreeMap::new();
-    if !names.is_empty() {
-        let root = bundle.canonicalize().map_err(|e| e.to_string())?;
-        for &name in names {
-            profiles.insert(
-                name.into(),
-                crate::process_sandbox::providers::profile(&root, state.path(), name, fixture)?,
-            );
-        }
-    }
+    let profiles = configure(state.path())?;
+    let has_processes = !profiles.is_empty();
     let processes = Processes::start(&host, profiles, streams.clone())?;
     let audio = audio::Audio::start(&host, streams.clone(), true)?;
     let packages = dir.join("packages");
@@ -255,7 +270,7 @@ pub async fn start_runtime(
         json!({}),
     )?;
     runtime::start_standard(driver.clone(), inbox);
-    let backend = if names.is_empty() {
+    let backend = if !has_processes {
         vec![]
     } else {
         vec![

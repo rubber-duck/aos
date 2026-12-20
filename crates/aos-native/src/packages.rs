@@ -46,6 +46,7 @@ pub struct Packages {
     root: PathBuf,
     compiler: PathBuf,
     bridge: PathBuf,
+    offline_build: bool,
 }
 fn key(name: &str, version: &str) -> String {
     format!("{name}@{version}")
@@ -112,6 +113,14 @@ impl Packages {
             root: root.into(),
             compiler: repository.join("node_modules/typescript/lib"),
             bridge: repository.join("runtime/js/compiler.js"),
+            offline_build: false,
+        })
+    }
+    // Only the local app-build command creates this short-lived registry.
+    pub fn for_build(root: &Path, repository: &Path) -> Result<Self> {
+        Ok(Self {
+            offline_build: true,
+            ..Self::new(root, repository)?
         })
     }
     pub fn list(&self) -> Value {
@@ -301,9 +310,16 @@ impl Packages {
             }
         }
         let input = json!({"files":files,"imports":imports,"roots":roots});
-        let result: Value =
-            serde_json::from_str(&vm.eval(&format!("JSON.stringify(aosCompile({input}))"))?)
-                .map_err(|e| e.to_string())?;
+        let script = format!("JSON.stringify(aosCompile({input}))");
+        // Offline packaging checks several complete SDK graphs in parallel.
+        // Keep the normal watchdog for actors and live registry requests.
+        let compiled = if self.offline_build {
+            vm.eval_with_timeout(&script, std::time::Duration::from_secs(60))
+                .map_err(|error| format!("Compiling {root}: {error}"))?
+        } else {
+            vm.eval(&script)?
+        };
+        let result: Value = serde_json::from_str(&compiled).map_err(|e| e.to_string())?;
         if result["diagnostics"]
             .as_array()
             .is_none_or(|d| !d.is_empty())

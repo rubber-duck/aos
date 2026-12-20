@@ -43,6 +43,8 @@ struct Server {
     code: String,
     history_code: Option<String>,
     generated: bool,
+    studio: Option<u16>,
+    cookie_prefix: String,
     shell: Arc<crate::app_shell::Shell>,
     sessions: Mutex<BTreeMap<String, Login>>,
     role: String,
@@ -322,7 +324,23 @@ pub async fn serve(
     {
         return Err("AOS_APP_HISTORY_CODE must be a separate 24–256 byte secret".into());
     }
+    // Only supervised development previews can be framed. Isolate their
+    // session cookies from ordinary AOS and the other preview on loopback.
+    let studio = std::env::var("AOS_STUDIO_PORT")
+        .ok()
+        .map(|s| s.parse::<u16>().map_err(|_| "Invalid studio port"))
+        .transpose()?;
+    let cookie_prefix = match studio {
+        Some(0) => return Err("Invalid studio port".into()),
+        Some(_) if port == 0 || chat.is_some() || voice.is_some() => {
+            return Err("Studio previews need a fixed port and no providers".into());
+        }
+        Some(_) => format!("aos_dev_{port}_"),
+        None => "aos_".into(),
+    };
     let server = Arc::new(Server {
+        studio,
+        cookie_prefix,
         history_code,
         launches,
         host,
@@ -423,6 +441,8 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             .and_then(|h| std::str::from_utf8(h.value).ok())
             .unwrap_or("")
     };
+    let session_key = format!("{}session=", server.cookie_prefix);
+    let workspace_key = format!("{}workspace=", server.cookie_prefix);
     let path = request.path.unwrap_or("");
     let host = header("Host");
     if !matches!(host.split(':').next(), Some("localhost" | "127.0.0.1")) {
@@ -446,8 +466,8 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
                 .unwrap_or("")
                 .to_string()
         };
-        let mut slot = cookie_value("aos_workspace=");
-        let previous = cookie_value("aos_session=");
+        let mut slot = cookie_value(&workspace_key);
+        let previous = cookie_value(&session_key);
         tcp.read_exact(&mut buffer[used..header_end + length])
             .await
             .map_err(|e| e.to_string())?;
@@ -540,11 +560,11 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             .detach();
         }
         let mut cookie = format!(
-            "Set-Cookie: aos_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}\r\n",
+            "Set-Cookie: {session_key}{token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}\r\n",
             LIFETIME.as_secs()
         );
         if !slot.is_empty() {
-            cookie.push_str(&format!("Set-Cookie: aos_workspace={slot}; HttpOnly; SameSite=Strict; Path=/login; Max-Age=31536000\r\n"));
+            cookie.push_str(&format!("Set-Cookie: {workspace_key}{slot}; HttpOnly; SameSite=Strict; Path=/login; Max-Age=31536000\r\n"));
         }
         return respond(tcp, "204 No Content", "text/plain", &cookie, b"").await;
     }
@@ -553,7 +573,7 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
     }
     let expiry = header("Cookie")
         .split(';')
-        .find_map(|s| s.trim().strip_prefix("aos_session="))
+        .find_map(|s| s.trim().strip_prefix(&session_key))
         .and_then(|s| server.sessions.lock().unwrap().get(s).cloned())
         .filter(|s| s.expiry > Instant::now());
     if path == "/package-artifact" {
@@ -688,7 +708,16 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
     if let Some(mime) = content_type(&full)
         && let Ok(data) = smol::fs::read(full).await
     {
-        return respond(tcp, "200 OK", mime, "", &data).await;
+        // Browsers enforcing frame-ancestors use it in preference to
+        // X-Frame-Options. Older clients continue to deny embedding.
+        let mut policy = String::new();
+        if path == "/"
+            && let Some(parent) = server.studio
+        {
+            policy =
+                format!("Content-Security-Policy: frame-ancestors http://127.0.0.1:{parent}\r\n");
+        }
+        return respond(tcp, "200 OK", mime, &policy, &data).await;
     }
     respond(tcp, "404 Not Found", "text/plain", "", b"Not found").await
 }

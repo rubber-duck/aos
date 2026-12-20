@@ -7,6 +7,7 @@ The first runtime slice runs a filesystem actor, reader and independent observer
 - [AOS architecture guide](docs/architecture.html) — trace browser and server interactions, look up built-in actors, and see what survives a restart.
 - [Interactive actor explorer](docs/actor-explorer.html) — browse actors, message schemas, packages and walkthroughs in an offline HTML document.
 - [AOS app with server login, browser canvas and native IPP windows](apps/ipp/README.md)
+- [AOS Studio, browser and native rebuilds, and recovery](scripts/self-dev/README.md)
 - [JavaScript actor packages and Codex demo](packages/README.md)
 - [Execution adapters and native OS actor protocols](runtime/README.md)
 - [Legacy Codex adapter and tool limitations](scripts/codex/README.md)

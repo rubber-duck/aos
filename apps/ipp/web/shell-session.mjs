@@ -1,9 +1,10 @@
 // The Shell records layout intentions. Actor identities, IPP handles, input,
 // and live conversations are reconstructed or remain with their owners.
-export async function shellSession(host, alias, session) {
+export async function shellSession(host, alias, session, preview) {
   const call = (action, data) =>
     host.call(alias + "/session", "shell." + action, data ?? {});
   let { version, data } = await call("load");
+  if (preview) data = preview;
   if (data && data.format !== 1) throw Error("Unsupported saved Shell layout");
   let previous,
     pending,
@@ -52,6 +53,7 @@ export async function shellSession(host, alias, session) {
           else throw Error("Application unavailable");
         } catch (error) {
           // Don't replace a good session with an incomplete startup snapshot.
+          if (preview) throw error;
           pause("Could not restore " + app.name, error);
         }
       }
@@ -85,6 +87,20 @@ export async function shellSession(host, alias, session) {
       };
       const next = JSON.stringify(current);
       if (next === previous) return;
+      if (preview !== undefined) {
+        // Installed artifacts belong to this server's private registry.
+        const builtins = apps.filter((app) => !app.build);
+        postMessage({
+          type: "layout",
+          layout: {
+            ...current,
+            apps: builtins,
+            active: builtins.some((app) => app.name === selection?.[0])
+              ? selection
+              : null,
+          },
+        });
+      }
       // Opening a second tab should not invalidate the first tab's revision.
       if (!previous && data) {
         previous = next;

@@ -79,8 +79,10 @@ impl Vm {
         }
     }
     pub fn eval(&mut self, source: &str) -> Result<String> {
-        self.watchdog
-            .set(Watch::Running(Instant::now() + Duration::from_secs(10)));
+        self.eval_with_timeout(source, Duration::from_secs(10))
+    }
+    pub fn eval_with_timeout(&mut self, source: &str, timeout: Duration) -> Result<String> {
+        self.watchdog.set(Watch::Running(Instant::now() + timeout));
         let result = self.evaluate(source);
         self.watchdog.set(Watch::Idle);
         result
@@ -101,6 +103,7 @@ impl Vm {
                 scope.perform_microtask_checkpoint();
                 Ok(text)
             }
+            None if scope.has_terminated() => Err("JavaScript execution timed out".into()),
             None => Err(scope
                 .exception()
                 .map(|e| e.to_rust_string_lossy(scope))
@@ -117,6 +120,15 @@ impl Drop for Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_deadline_instead_of_a_null_exception() {
+        let mut vm = Vm::new();
+        let error = vm
+            .eval_with_timeout("while(true) {}", Duration::from_millis(50))
+            .unwrap_err();
+        assert_eq!(error, "JavaScript execution timed out");
+    }
+
     #[test]
     fn watchdog_can_be_rearmed_and_closed_while_idle() {
         let watch = Arc::new(Watchdog::default());

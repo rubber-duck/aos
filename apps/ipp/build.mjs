@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
-  compileScreen,
+  compileDevelopmentUI,
   compileUI,
   compileApplications,
   compileAgent,
@@ -19,24 +19,28 @@ import {
   product,
   ipp,
 } from "./compile.mjs";
-import { buildGrid } from "./grid/build.mjs";
-const out = await mkdtemp(resolve("work/ipp-app-build-"));
-async function bundle(platform) {
+
+export async function bundle(platform, target, development = false) {
   const start = performance.now();
-  const target = join(out, platform);
+  const compileApp = development ? compileDevelopmentUI : compileUI;
   const client = product(platform);
-  const build = await compileScreen(platform);
+  const [build, world, apps] = await Promise.all([
+    compileApp(platform, "apps/ipp/screen"),
+    platform === "browser" && compileApp("browser", "apps/ipp/world"),
+    platform === "browser" && compileApplications(compileApp),
+  ]);
   await mkdir(join(target, "ipp"), { recursive: true });
   await writeFile(join(target, "screen.json"), build);
   for (const name of await readdir(client)) {
     if (
       name.endsWith(".js") ||
+      (development && name === "contract.bin") ||
       ["SLUG-NOTICE", "build-identity.json"].includes(name)
     )
       await copyFile(join(client, name), join(target, "ipp", name));
   }
   await copyFile(
-    join(ipp, "target/font-assets/noto-sans.ippf"),
+    development ? "/font.ippf" : join(ipp, "target/font-assets/noto-sans.ippf"),
     join(target, "font.ippf"),
   );
   await copyFile(
@@ -47,14 +51,14 @@ async function bundle(platform) {
   await copyFile("runtime/js/actor.js", join(target, "runtime/js/actor.js"));
   await copyFile("apps/ipp/presentation.mjs", join(target, "presentation.mjs"));
   if (platform === "browser") {
-    await writeFile(
-      join(target, "world.json"),
-      await compileUI("browser", "apps/ipp/world"),
-    );
-    await writeFile(join(target, "apps.json"), await compileApplications());
-    await buildGrid(ipp, target);
+    await writeFile(join(target, "world.json"), world);
+    await writeFile(join(target, "apps.json"), apps);
+    const { buildGrid } = await import("./grid/build.mjs");
+    await buildGrid(ipp, target, development);
     await copyFile(
-      join(ipp, "target/font-assets/shure-tech-mono.ippf"),
+      development
+        ? "/mono.ippf"
+        : join(ipp, "target/font-assets/shure-tech-mono.ippf"),
       join(target, "shure-tech-mono.ippf"),
     );
     for (const name of ["tabler.ippf", "TablerIcons-MIT.txt"])
@@ -74,7 +78,7 @@ async function bundle(platform) {
     });
     for (const name of ["aos_browser.js", "aos_browser_bg.wasm"])
       await copyFile(join("work/browser", name), join(target, name));
-  } else {
+  } else if (!development) {
     await writeFile(
       join(target, "authoring.json"),
       await compileAuthoringCatalog(),
@@ -122,6 +126,8 @@ async function bundle(platform) {
       await mkdir(join(target, file, ".."), { recursive: true });
       await copyFile(file, join(target, file));
     }
+  }
+  if (platform === "native") {
     await copyFile(join(client, "gles_host"), join(target, "gles_host"));
     for (const name of ["aos-native", "aos-window"])
       await copyFile(join("target/debug", name), join(target, name));
@@ -131,11 +137,14 @@ async function bundle(platform) {
     `Built ${platform} ${JSON.parse(build).id} in ${Math.round(performance.now() - start)} ms`,
   );
 }
-try {
-  await bundle("browser");
-  await bundle("native");
-  await rm("work/ipp-app", { recursive: true, force: true });
-  await rename(out, "work/ipp-app");
-} finally {
-  await rm(out, { recursive: true, force: true });
+if (import.meta.main) {
+  const out = await mkdtemp(resolve("work/ipp-app-build-"));
+  try {
+    for (const platform of ["browser", "native"])
+      await bundle(platform, join(out, platform));
+    await rm("work/ipp-app", { recursive: true, force: true });
+    await rename(out, "work/ipp-app");
+  } finally {
+    await rm(out, { recursive: true, force: true });
+  }
 }
