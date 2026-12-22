@@ -1,6 +1,10 @@
+import { useMemo } from "react";
 import {
   Animation,
   AnimationAsset,
+  Asset,
+  CustomMaterial,
+  MeshInstance,
   assetRef,
   CanvasWorld,
   createRoot,
@@ -139,6 +143,106 @@ export async function createScene(world, contract, reduced, host) {
               />
             );
           })}
+        </>,
+      );
+    },
+    close: () => root.unmount(),
+  };
+}
+
+// A spatial actor supplies IPPM geometry with linear vertex colors and
+// centered, tilted text planes. The renderer owns the temporary text worlds.
+const identity = (bytes) => bytes;
+function ColoredMesh({ id, data, material }) {
+  return (
+    <>
+      <Asset id={id} data={data} encode={identity} kind={1} />
+      <Entity id={"object-" + id}>
+        <Transform />
+        <MeshInstance source={assetRef(id)} />
+        <CustomMaterial {...material} />
+      </Entity>
+    </>
+  );
+}
+
+function Caption({
+  id,
+  at: [x, y, z],
+  width,
+  height,
+  size,
+  color,
+  text,
+  tilt,
+  font,
+}) {
+  const presentation = useMemo(() => ({ anchor: id }), [id]);
+  const [red, green, blue] = linearColor(color);
+  const scale = 256 / width;
+  const pixels = Math.round(height * scale);
+  const fontSize = size * scale;
+  return (
+    <>
+      <Entity id={id}>
+        <Transform
+          x={x}
+          y={y}
+          z={z}
+          qx={-Math.sin(tilt / 2)}
+          qw={Math.cos(tilt / 2)}
+        />
+        <FlatSurface width={width} height={height} />
+      </Entity>
+      <CanvasWorld
+        create={labelScope}
+        extent={[256, pixels]}
+        unitsPerMetre={scale}
+        presentation={presentation}
+      >
+        <Entity id="caption">
+          <Style
+            x={128 - Array.from(text).length * fontSize * 0.27}
+            y={(pixels - fontSize * 1.14) / 2}
+            red={red}
+            green={green}
+            blue={blue}
+          />
+          <Text source={font} text={text} font_size={fontSize} />
+        </Entity>
+      </CanvasWorld>
+    </>
+  );
+}
+
+// Key by the caller's ID so removing or reordering a neighboring layer
+// retains the other layers' text worlds.
+function SpatialLayer({ view: { id, meshes, labels }, font }) {
+  const prefix = "spatial/" + id + "/";
+  return (
+    <>
+      {meshes.map(({ batchId, ...mesh }, i) => {
+        // IPP keeps the previous mesh visible while its replacement loads.
+        // Keep its material attached even when a selection reorders batches.
+        const key = batchId ?? i;
+        return <ColoredMesh key={key} id={prefix + "mesh-" + key} {...mesh} />;
+      })}
+      {labels.map((label, i) => (
+        <Caption key={i} id={prefix + "label-" + i} {...label} font={font} />
+      ))}
+    </>
+  );
+}
+
+export async function createSpatialScene(world, contract, host) {
+  const root = createRoot(world, { contract, host });
+  return {
+    render({ views, font }) {
+      return root.render(
+        <>
+          {views.map((view) => (
+            <SpatialLayer key={view.id} view={view} font={font} />
+          ))}
         </>,
       );
     },

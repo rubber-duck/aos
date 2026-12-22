@@ -250,6 +250,7 @@ pub async fn serve(
         }
     }
     let applications = json!({
+        "diagrams": { "shortcut":"d", "frame":"spatial", "shell":true },
         "chat": {
             "shortcut":"c","checkpoint": chat.is_some(), "frame":true, "shell":true,
             "options":{"agents":chat.as_ref().map(|c|&c.catalog).cloned().unwrap_or_default()},

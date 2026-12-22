@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 1,
+  "name": "@app/diagrams",
+  "version": "1.0.0",
+  "description": "Lay out Mermaid flowcharts on an interactive spatial shelf",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "1.9.0",
+    "@ipp": "1.0.0",
+    "@ipp/sdk": "1.0.0",
+    "@ipp/graph": "2.1.0"
+  }
+}

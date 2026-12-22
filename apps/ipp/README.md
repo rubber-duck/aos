@@ -1,6 +1,6 @@
 # AOS with IPP output
 
-The browser bundles two applications, [Chat](chat/index.ts) and the [voice assistant](assistant/index.ts). Chat opens on the [shared grid](grid/world.jsx) when the server offers chat providers. The assistant opens on demand. The [world manager](world/index.ts) allocates space and draws shelves, lights and traces. Each application renders its own content into an IPP world. A separate [standalone canvas](screen/screen.ts) provides a small editable colour sample for the native window launcher and screen benchmark.
+The browser bundles [Diagrams](diagrams/index.ts), [Chat](chat/index.ts) and the [voice assistant](assistant/index.ts). Chat opens on the [shared grid](grid/world.jsx) when the server offers chat providers. The assistant opens on demand. The [world manager](world/index.ts) allocates space and draws shelves, lights and traces. Each application renders its own content into an IPP world. A separate [standalone canvas](screen/screen.ts) provides a small editable colour sample for the native window launcher and screen benchmark.
 
 ## Build and launch
 
@@ -43,6 +43,7 @@ With no saved layout, the [default session](http://127.0.0.1:8787/) frames Chat 
 
 - **S** hides or restores the status bar. Click the bar to choose 24-hour time, 12-hour time or no clock, and to show or hide the connection indicator. Click it again to close settings. The Shell saves these settings with the remote layout and uses browser preferences as a first-run fallback.
 - **A** opens [Access control](ACCESS.md). The shield beside the clock shows the number of pending requests. Inside the panel, press **A** to approve or **D** to deny the selected pending request.
+- **D** toggles [Diagrams](#mermaid-diagrams) when the editor and Access control are closed.
 - **C** toggles [agent chat](#agent-chat). The **Chat** viewpoint frames its transcript. Use a chat-enabled server to send prompts.
 - **V** toggles the [assistant waveform](http://127.0.0.1:8787/#assistant). The [assistant actor](assistant/index.ts) owns its mesh, shader and animation.
 - **Home** restores the world view. **P** looks straight down. **1** through **9** jump to a shelf in allocation order. Each jump leaves the camera free. Resizing refits a focused pane until you move the camera.
@@ -76,6 +77,27 @@ The [glass shader](grid/glass.js) gives each wire a separate schedule, varying t
 Rust encodes cumulative route distance into the connector mesh. A narrow trace carries a brighter signal across corners and changes of elevation. A small dot at each endpoint brightens as the signal passes through it. Free vertical spans face the camera around their snapped axes to remain visible through an orbit. Terminal segments stay flush with the ports. The `delay` prop on `Connection` sets a shared timing offset for the trace and both ports. In the orthographic view, the shader tests the camera ray against rows of fixed wires inside the glass. The renderer runs the grid and waveform animations locally. Reduced motion at startup keeps the lights static and camera jumps immediate.
 
 The [camera](grid/camera.js) and its pointer targets use the same orthographic projection. IPP animates focus and preset changes unless reduced motion is enabled. [Pointer gestures](web/navigation.mjs) update the camera directly through the world manager. The camera output stays attached during editing. Use [the standalone canvas](http://127.0.0.1:8787/#screen) for a standalone session. The agent benchmark uses that route to keep measuring the edited screen.
+
+## Mermaid diagrams
+
+[Diagrams](diagrams/index.ts) is a sample consumer. Use [`@ipp/graph`](../../packages/ipp-graph/README.md) to embed one or more graph views in another app. Pass graph data directly or import `parseMermaid` from the same package. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) combines live graph selection and a regular window in one world.
+
+Open [Diagrams](http://127.0.0.1:8787/#diagrams) on first launch, or press **D** in an existing world. Choose **Views → Spatial** to frame the shelf. Paste a flowchart in the bottom field and press **Enter** or the arrow button. Use **Shift+Enter** for a newline. A failed parse leaves the draft and the previous drawing in place. A successful submission clears the input. The source and graph live in the current actor only. Reopening the app loads the sample.
+
+```mermaid
+flowchart LR
+  A[Request] --> B{Cached?}
+  B -->|Yes| C([Respond])
+  B -.->|No| D[(Database)]
+```
+
+For a larger example, paste the [AOS systems map](diagrams/aos.mmd). It shows the browser and native hosts, their shared services, IPP, agents, data stores, media and development tools. Each link names a relationship. Dotted links mark optional integrations and transfers. The map combines supported launch configurations, so an individual server may run only a subset.
+
+Drag on a node or the surrounding grid to orbit and scroll to zoom. Click a node to highlight its connections in amber. The arrows beside its link count step through individual incoming and outgoing links. Click the middle of that control to switch between one link and the overview. Click the node again to clear the focus. **Views → Top** looks down on the graph. **Flat** unfolds groups and stacks onto a common level. **3D** restores the computed volumes. **Sample** reloads the built-in graph.
+
+The [TypeScript reader](../../packages/ipp-graph/mermaid.ts) accepts a subset of Mermaid flowcharts, optionally fenced. Use `graph` or `flowchart` with `TD`, `TB`, `BT`, `LR` or `RL`. It supports common node shapes, text labels, chains, branches, dotted and bidirectional edges and subgraphs. Styles and local direction hints are skipped with a warning. Links must refer to nodes. The Shell paste field accepts 8,192 UTF-16 code units. The graph package accepts longer source directly and imposes no fixed node, edge or subgraph counts. Long captions are shortened for display.
+
+The [layout](../../packages/ipp-graph/layout.ts) infers platforms from connectivity and places named subgraphs on trays. Nest subgraphs under an outer subgraph to specify platform membership. Serial paths and feedback loops can stay on one plane. On dense maps the overview bundles links between platforms. Select a node to inspect links within its platform too. The [drawing code](../../packages/ipp-graph/draw.ts) generates IPP meshes, ports, cables and clickable node faces. The [glass shader](../../packages/ipp-graph/materials.ts) shades each enclosure independently of its contents. The actor supplies shelf-local hit volumes. The Shell [projects](web/projection.mjs) these bounds and [intersects](web/navigation.mjs) the camera ray with the shapes to find the nearest node. Dense routes and captions can overlap, especially around feedback edges.
 
 ## Agent chat
 

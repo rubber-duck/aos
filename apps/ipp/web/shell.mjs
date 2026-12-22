@@ -576,6 +576,10 @@ export async function startShell(host, manager, changed) {
     prune,
     current,
     snapshot,
+    viewpoint: (instance, id) =>
+      instance === active
+        ? applications.get(instance)?.views.find((view) => view.id === id)
+        : undefined,
     dismissMenu,
     activate: (instance) => host.call(address, "shell.activate", { instance }),
     async dispatch(target) {

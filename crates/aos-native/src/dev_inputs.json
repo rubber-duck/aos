@@ -6,6 +6,7 @@
     "apps/ipp",
     "packages/aos",
     "packages/ipp",
+    "packages/ipp-graph",
     "packages/os-process",
     "runtime/js",
     "scripts/ipp-sdk.mjs",

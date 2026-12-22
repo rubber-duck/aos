@@ -1,7 +1,8 @@
+import { boxProjection } from "../web/projection.mjs";
 export { createShellInput } from "./shell-input.jsx";
 import { cameraEffects } from "../web/cyber-glass.mjs";
 import { ramp } from "./scene.jsx";
-export { glassProgram, createScene } from "./scene.jsx";
+export { glassProgram, createScene, createSpatialScene } from "./scene.jsx";
 export { ink, palette, createOverlay, cyberGlassSkin } from "./cyber-glass.jsx";
 export { createWindow } from "./windows.jsx";
 export { rgb } from "./glass.js";
@@ -102,46 +103,22 @@ function Grid({ services, areas, sources, camera, active }) {
   );
 }
 
-// Match the IPP orthographic LookAt basis to project interactive footprints.
 function frame(width, height, view) {
-  const [tx, ty, tz, yaw, pitch, orthoHeight] = view;
-  const lookAt = [tx, ty, tz];
-  const a = (yaw * Math.PI) / 180,
-    b = (pitch * Math.PI) / 180;
-  const ca = Math.cos(a),
-    sa = Math.sin(a),
-    cb = Math.cos(b),
-    sb = Math.sin(b);
-  const scale = height / orthoHeight;
-  const project = ([u, v, s]) => {
-    const [dx, dy, dz] = [u, v, s].map((n, i) => n - lookAt[i]);
-    return [
-      width / 2 + scale * (ca * dx - sa * dz),
-      height / 2 + scale * (sb * (sa * dx + ca * dz) - cb * dy),
-    ];
-  };
-  // Inverse projection on a horizontal plane, in cells per CSS pixel.
-  // The third component follows the viewing ray per unit of elevation.
-  const axisX = [ca / scale, sa / (scale * sb), (sa * cb) / sb];
-  const axisZ = [-sa / scale, ca / (scale * sb), (ca * cb) / sb];
-  function hit(area) {
+  const project = boxProjection(width, height, view);
+  return (area) => {
     const { x, z, id, address, elevation } = area;
     const [w, h, d] = bounds(area).size;
-    const [cx, cy] = project([x + w / 2, elevation - h / 2, z + d / 2]);
-    const rx = ((w * ca + d * Math.abs(sa)) * scale) / 2;
-    const ry = ((h * cb + (w * Math.abs(sa) + d * ca) * sb) * scale) / 2;
+    const { volume, ...rect } = project(
+      [x + w / 2, elevation - h / 2, z + d / 2],
+      [w, h, d],
+    );
     return {
+      ...rect,
       action: `world:${id}`,
       address,
-      x: cx - rx,
-      y: cy - ry,
-      width: rx * 2,
-      height: ry * 2,
-      shelf: { x, z, elevation, w, h, d, axisX, axisZ },
+      shelf: { ...volume, x, z },
     };
-  }
-
-  return hit;
+  };
 }
 
 export function create(host, world, shader, contract, reduced) {

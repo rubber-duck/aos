@@ -1,3 +1,4 @@
+import { boxProjection } from "./projection.mjs";
 import { palette } from "./cyber-glass.mjs";
 import { pickControl } from "./navigation.mjs";
 import { overlayLayout } from "./overlay-layout.mjs";
@@ -197,11 +198,37 @@ export function applications(
         address: state.active,
       });
     const controls = [...next.controls];
+    const projectBox = boxProjection(
+      viewport.width,
+      viewport.height,
+      next.view,
+    );
     for (const area of next.subgrids) {
       const pane = surfaces.get(area.owner);
-      if (pane?.address === area.address)
-        for (const plane of pane.planes ?? [pane])
+      if (pane?.address === area.address) {
+        for (const plane of pane.planes ?? (pane.volumes ? [] : [pane]))
           controls.push(...project(next, area, plane, viewport));
+        for (const {
+          at: [x, y, z],
+          size,
+          shape,
+          action,
+          tip,
+        } of pane.volumes ?? []) {
+          const rect = projectBox(
+            [area.x + x, area.elevation + y, area.z + z],
+            size,
+          );
+          rect.volume.shape = shape;
+          controls.push({
+            ...rect,
+            action,
+            tip,
+            address: area.address,
+            application: area.owner,
+          });
+        }
+      }
       if (area.owner === assistant) {
         const hit = controls.findLast((c) => c.address === area.address);
         if (hit) {
@@ -439,13 +466,18 @@ export function applications(
         await toggle(launch);
         next = await snapshot();
         // Frame a configured launch once. Activation never moves the camera.
-        if (session.applications[launch]?.frame) {
+        const frame = session.applications[launch]?.frame;
+        if (frame) {
           const area = next.subgrids.find(
             (a) => a.owner === root + "/" + launch,
           );
           if (area) {
-            focused = { address: area.address };
-            next = await host.call(manager, "screen.view", jump(area));
+            const hint =
+              typeof frame === "string"
+                ? shell.viewpoint(area.address, frame)
+                : undefined;
+            focused = { address: area.address, hint };
+            next = await host.call(manager, "screen.view", jump(area, hint));
           }
         }
       } else if (!first) {

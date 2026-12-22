@@ -4,50 +4,73 @@
 
 This proposal extends the [AOS application model](../architecture.md) and [IPP integration](ipp-worlds.md). All diagram messages, limits and new components below await review.
 
-Two people open the same architecture diagram at different zoom levels. While one drags a service, the other renames it and an agent connects it to a queue. The service follows the pointer immediately, its label updates during the drag, and its connector follows it. After release, all three participants see the new position, name and connection. Undoing the drag leaves the rename and connection in place.
+Mira pastes a Mermaid flowchart. AOS offers an editable scene with clients above the actors they call and storage below. She drags a service across the Actors plane while Leon, looking straight down in Plan, renames it. An agent connects the service to a queue on another level. The arrow follows the drag. Undoing the move preserves both the rename and the connection.
 
-**Recommendation.** Run one authoritative AOS actor per open diagram on the native host. Give each viewer an independent IPP canvas. Let people and agents edit the same objects through the same operations. A drag produces local frames, optional shared previews and one committed edit. Start with online editing and explicit conflicts. Independent offline branches would require a different merge and history policy.
+**Use one shared graph with a three-dimensional layout.** One server-side TypeScript document actor per open board owns meaning, geometry and edit order. Every viewer owns a camera. Plan, Spatial and a slice through one level all edit the same objects. Flat drawings start on one plane. A spatial drawing can use the full volume, including rotated objects and paths between arbitrary ports. A change of viewpoint never rewrites the drawing.
 
-**What changes in IPP?** Existing input targets and canvas primitives appear sufficient to test a complete drag. AOS must route gestures into the pane and share the root input context with the Shell. Verify the browser adapter's event filter is available in the target build. Consider an editable stroke component only after measuring the first implementation.
+**Implement Mermaid parsing and automatic layout in the TypeScript actor application.** The app can reuse the same [graph and layout modules](diagram-layout.md#typescript-application-modules) for server jobs, local previews and agent-authored diagrams. IPP presents geometry and handles interaction. The Rust host supplies ordinary actor services.
 
-[Protocol](#actor-protocol) · [Worked example](#one-drag-two-other-edits) · [IPP integration](#building-the-ipp-editor) · [Decisions](#decisions-for-review)
+![One Mermaid graph viewed from above and from an oblique angle. The oblique view separates Clients, Actors and Storage by height.](diagram-views.svg)
+
+[Shared model](#shared-graph-layout-and-view) · [Actor protocol](#actor-protocol) · [Automatic 3D layout from Mermaid](diagram-layout.md) · [IPP requirements](#building-the-ipp-editor) · [Decisions](#decisions-for-review)
 
 ## What the user can do
 
-Open a board from a permission-filtered list or follow a reference to an existing one. The board sits on a flat IPP window within a shelf. A toolbar offers Select, Pan, Rectangle, Ellipse, Diamond, Text and Connector. A selection shows resize handles, connection points, label and colour controls. The header shows the board title, collaborators, read-only status and pending edits. A viewer can fit the diagram to the pane without moving the room camera.
+Open a board from a permission-filtered list, follow a reference or import a [Mermaid flowchart](diagram-layout.md#worked-example). The header shows the title, collaborators, read-only status and pending edits. Offer Select, Pan, Orbit, Shape, Text, Group and Connector, with secondary controls in the Shell on narrow panes. A selection exposes ports, size, rotation, position, pinning and style.
 
-Drag to create or move, drag a marquee to select several objects, or use arrow keys to nudge. Drag from an anchor to a highlighted destination to connect. Drag an endpoint to reconnect. Use the same select and connect tools by tapping successive targets. Enter edits a label, Escape cancels the current gesture or draft, and Delete previews any affected edges. A narrow pane moves secondary commands to the Shell. Show remote selections with a name and a distinct outline so identity does not depend on colour.
+- **Plan** looks down on the XZ plane. Draw a flat flowchart, snap to guides, edit labels, use a marquee or nudge a selection. Choose an active height. Show other levels as context, with a level picker when footprints coincide. A drag changes X and Z and preserves each selected object's height and rotation.
+- **Spatial** opens an oblique orthographic view with orbit, pan, fit and optional perspective. Create on the active plane. Drag an existing object on the parallel plane through its centre. Pull the height handle to change levels, enter coordinates or choose another axis, face or rotation ring explicitly. Show the destination, alignment guides and a shadow on the reference plane. A pointer alone cannot determine depth.
+- **Focus** isolates a group, level or selected path. Show boundary stubs to hidden endpoints. An exploded view temporarily increases level spacing and moves labels and connectors with their owners. Use it for inspection. Return to actual coordinates before editing geometry. Collapse and expand groups locally.
+- **Live** is an optional overlay in either view. A viewer can explicitly bind diagram IDs to independently authorized, read-only AOS observations. Show activity on edges and stale or missing observations distinctly. Keep bindings, timestamps and samples out of shared geometry, presence, exports and undo. Stop and clear them on revocation. Drawing or importing an actor name never resolves it or changes routing, permissions or execution.
 
-The first version covers labelled shapes, straight and orthogonal arrows, alignment guides, grid snapping, multi-object edits, undo and redo. Label editing commits a plain string on submit. Character-level co-editing, freehand ink, images, nested groups, imports, automatic layout and offline writes can follow independently. A board represents a drawing. Connecting two boxes that depict AOS actors has no effect on runtime routing or permissions.
+Drag from a highlighted port to another port, or tap both in order. Drag an endpoint to reconnect. Use explicit bends to override routing. Enter edits a plain-text label. Escape cancels the gesture or draft. Delete previews affected connections. Provide a searchable outline with the same select, connect, move, rotate and level controls for keyboard users and obscured items. Show collaborator names as well as colours.
+
+The first useful editor includes shapes, solids, groups, cross-level connections, guarded undo and redo, and an automatic layout preview. Online editing pauses on disconnection. Freehand ink, images, character-level co-editing, offline branches and round-trip source synchronization are separate extensions.
+
+## Shared graph, layout and view
+
+| State | Owner | Contents |
+| --- | --- | --- |
+| Graph | Document actor | Stable IDs, shapes, named ports, directed or undirected edges, groups, labels and optional import identities |
+| Layout | Same actor and revision | Positions, extents, orientations, pin constraints, port anchors, route modes and paths in diagram units |
+| View | Each application instance | Camera, projection, active plane, zoom, slice, exploded spacing, label visibility, focus and selection |
+
+Use one canonical layout initially. This makes a move visible to every collaborator and avoids reconciling multiple arrangements. A separate automatically flattened export can be derived later. Plan projects the actual layout, so two objects above one another can coincide. A slice and outline keep both reachable. A camera bookmark, if shared, must be opt-in for recipients.
+
+Use a right-handed frame with +X right, +Y up and +Z towards the front. Plan looks along −Y with −Z at the top. Its screen axes are (+X, +Z). A new flat board has Y = 0. Positions are centres, sizes are full positive local extents and rotations are unit quaternions in `[x, y, z, w]` order. Specify one uniform conversion to IPP metres at the view boundary. Keep shelf placement, IPP entity IDs, device pixels and room coordinates out of the document. Validate finite ranges, quantize positions to 1/1024 diagram unit and normalize nonzero rotations to a canonical sign before comparing values.
 
 ## Ownership
 
 ```mermaid
 flowchart TB
   subgraph Browser["Each browser"]
-    I["IPP board"] <-->|input and paint| V["App actor"]
+    I["IPP scene"] <-->|input and paint| V["App actor"]
     V <-->|app.call and app.event| C["Controller and services"]
   end
   F["Directory"] -->|open or create| D["Document actor"]
   C <-->|edits and updates| D
   A["Agent"] <-->|edits and updates| D
-  D -->|checkpoint| DB[("Document store")]
+  D <-->|snapshot and proposal| L["Layout actor"]
+  D -->|checkpoint| DB[("Managed state")]
   classDef client fill:#e7f6f3,stroke:#167467,color:#123937
   classDef server fill:#eaf1ff,stroke:#36609c,color:#102e53
   class I,V,C client
-  class F,D,A,DB server
+  class F,D,A,L,DB server
   style Browser fill:#f6faf9,stroke:#91b8b2,color:#123937
 ```
 
 | Owner | Responsibility | Lifetime |
 | --- | --- | --- |
-| Native directory | Allocate opaque document IDs, filter discovery, resolve one live writer per ID and arrange scoped access through the host | Independent of any tab |
-| Document actor | Serialize operations, validate graph invariants, save the model, publish revisions and manage transient subscribers | Closing a view detaches only that view |
-| Browser app actor | Hold the subscribed model, cursor, selection, zoom, drafts, undo targets, gesture state and derived geometry | One local view per open board per app instance |
+| TypeScript directory actor | Allocate opaque document IDs, filter discovery, resolve one live writer per ID and arrange scoped access through a trusted launcher | Independent of any tab |
+| TypeScript document actor | Serialize operations, validate graph invariants, save the model, publish revisions and manage transient subscribers | Closing a view detaches only that view |
+| TypeScript layout actor | Parse bounded input, score placements and route edges against a frozen graph | One active job per worker with bounded memory and a finite lease |
+| Browser app actor | Hold the subscribed model, cursor, camera, active plane, drafts, undo targets, gesture state and derived geometry | One local view per open board per app instance |
 | IPP and the Shell | Present retained entities, route input, provide chrome, focused text entry and accessible keyboard commands | Local to a presentation and its current attachment |
 | Agent | Inspect the logical document, submit a bounded batch and observe the outcome | Needs no IPP session or simulated pointer |
 
-Start with a bundled TypeScript browser app and a native Rust document service alongside [Chat](../../crates/aos-native/src/app_chat/feed.rs). This lets the service use the server's controller bindings, versioned storage and independent delivery tasks. The tradeoff is maintaining an application-specific native service. An actor per shape would turn a group move or delete into coordination across multiple writers. Independent IPP worlds let viewers choose their own camera and focus.
+Package the editor as a bundled TypeScript browser application and the directory, document and layout actors as [AOS package exports](packages.md#package-ownership) built for the native host. Implement the actors with [`defineActor` and `message`](../../packages/aos/index.ts). Importing an ordinary TypeScript module shares code. A separate actor provides an independent execution context. Keep all shapes in the same writer so a group move is one edit.
+
+Use a trusted factory to launch scoped actors with exact package versions, bindings and minimum grants. The [native JavaScript host](../../crates/aos-native/src/js_host.rs) runs each actor in its own V8 isolate and thread. It currently requires administrative authority for `ctx.spawnScoped`. Prelaunch a small bounded set of layout actors and one document for the first experiment. Dynamic creation needs a trusted launch path. Keep administrative rights out of the editor, document and layout actors.
 
 ## Actor protocol
 
@@ -76,44 +99,50 @@ Use one subscribe path after create, resolve, reopening and reconnection. Instal
 3. Install the baseline and send `diagram.ready` with that cursor. Make ready idempotent for this subscription. Be prepared to receive callbacks before its reply. The writer continues during attachment. If the retained range or page lease expires, discard the partial view and subscribe for a fresh snapshot.
 4. Push `diagram.changed {subscription, previous, cursor, revision, edit, author, upsert, remove, title?, titleVersion?}`. Upserts contain complete changed records. Apply one revision as a unit when `previous` equals the installed cursor. Ignore already applied revisions for that subscription. On a gap or `diagram.reset`, resubscribe. Ignore late replies and callbacks from replaced attachments.
 
-Run an ordered delivery task per subscriber, independent of the writer, with one outstanding change. A direct observer replies `diagram.received {subscription, cursor}` after applying the change, including when acknowledging a duplicate. For Web, the session awaits `app.received` through the events adapter. Neither response waits for drawing a frame. Never call back into a blocked actor to complete its own request.
+Keep an ordered queue per subscriber with one outstanding change. Dispatch with `ctx.send` and return control to the writer. A direct observer sends `diagram.received {subscription, cursor}` as a new message after applying the change, including when acknowledging a duplicate. For Web, the session awaits `app.received` through the events adapter and forwards the acknowledgement to the document. Neither response waits for drawing a frame. The writer must never wait inside its handler for an acknowledgement that needs the same inbox.
 
 On history overflow, send `diagram.reset {subscription, reason}` and release the subscription. A timeout leaves delivery uncertain. Stop the failed task. To detect a lost final update even on a live link, the delivery task sends `diagram.idle {subscription, cursor}` every 15 seconds of document inactivity while attached. It uses the acknowledged cursor and the same callback path. A mismatch or 45 seconds without a change or idle signal marks the view stale and triggers resubscription if authorized. This server push avoids polling the document. Stop on unsubscribe, revocation or link loss. An `ActorGone` retires the exact subscription. A replacement must subscribe again.
 
 ### Document and edits
 
-A snapshot contains a versioned title and a set of records. Coordinates are finite diagram units with origin at the top left, positive X right and positive Y down. Bounds are `[x,y,width,height]` with positive extents. Store the order of creation as a stable stacking key within each layer. Render edges behind shapes and labels above their owner. Keep client zoom, pan and IPP identities out of the model.
+A snapshot contains a versioned title and the following records. Each has an opaque ID, kind, creation order, record version and independent field versions. Every record and its ports must fit a page. An optional immutable source key identifies an imported item. The [layout design](diagram-layout.md#import-contract) defines its scope.
 
 | Record | Stored data | Independently guarded fields |
 | --- | --- | --- |
-| Shape | Stable ID, kind, bounds, label, style, stacking key | `bounds`, `label`, `style` |
-| Edge | Stable ID, two endpoints, route mode, optional bends, label, style, stacking key | `connection`, `label`, `style` |
+| Shape | Rectangle, ellipse, diamond, text, box or cylinder with pose, size, ports and optional group | `pose`, `size`, `ports`, `group`, `pins`, `label`, `style` |
+| Group | Logical container, optional parent group and layout hint such as a preferred height | `group`, `hint`, `label`, `style` |
+| Edge | Source and target ports, direction, route mode, optional manual bends, derived automatic route, label and style | `connection`, `label`, `style` |
 
-An endpoint is `{shape, side, t}` where side is north, east, south or west. Measure `t` from 0 to 1 left to right on horizontal sides and top to bottom on vertical sides. Intersect the ray from the centre through that bounding-box point with the real outline. A connection names its shapes even as they move. Store manual bends in document coordinates. Derive automatic elbows and arrowheads locally from the same versioned geometry rules in each view. Agents can inspect topology without reading pixels.
+**Geometry.** A shape's `pose` is a position and rotation. Flat shapes lie in local XZ with a small positive pick thickness. A cylinder's axis is local Y. Each port has an ID unique to the shape, a point normalized by its local half-extents on the actual boundary, and an outward unit normal. Scale the point, rotate it and translate it by the pose. Transform the normal by the inverse transpose and renormalize. Offer standard face centres by default. Validate anchors against the silhouette, including curved sides. Resizing keeps IDs. Removing a port requires reconnecting or removing all its edges in the same edit.
+
+**Containment.** Group membership forms a forest. World-space poses are independent of group membership. Derive enclosures from member bounds. Reparenting preserves the pose. A group transform expands to one atomic change over its descendants. Guard the membership set and all affected poses, sizes and manual paths against the starting revision. Transform internal manual bends with the group and keep external bends fixed. A pin fixes the specified position axes for layout. Manual moves are allowed and update the pin's reference position. A level hint guides layout without constraining a free drag.
+
+**Connections.** Endpoints are `{shape, port}`. Direction is forward, both or none. Preserve parallel edges, feedback and self-loops. Store manual bends as absolute [x, y, z] points. Straight paths need only endpoints. For orthogonal paths the writer maintains [derived interior points and routing status](diagram-layout.md#routing-between-ports) in the edge record. Changing a derived path updates the record version and the feed, leaving the authored connection version intact. Recompute affected paths on undo. During a drag, approximate them locally. Draw from the committed paths after the feed catches up. A slice cannot change a route.
 
 | Command | Meaning |
 | --- | --- |
 | `diagram.apply {requestId, epoch, ops}` | Submit one ordered, all-or-none document edit |
 | `diagram.undo {requestId, epoch, edit}`, `diagram.redo {requestId, epoch, edit}` | Submit a guarded inverse of one's own retained edit or undo |
-| `diagram.outcome {requestId}` | Read the caller's retained result after an uncertain reply |
+| `diagram.outcome {requestId}` | Read the caller's retained write result after an uncertain reply |
 
 The subscription supplies `epoch`, an opaque identifier for the current execution. Use a fresh request ID for each intent. One batch can contain the following operations.
 
 | Operation | Inputs and rules |
 | --- | --- |
-| `shape.add`, `edge.add` | Fresh ID and initial fields. Validate endpoints against the candidate model, including preceding creates in this batch. |
-| `bounds.set`, `label.set`, `style.set` | ID, expected field version and replacement value. A group move supplies one bounds operation per selected shape. |
-| `connection.set` | Edge ID, expected connection version and complete new endpoints, mode and bends. |
-| `items.remove` | Explicit IDs and expected whole-record versions. Include all incident edges. A newly connected edge makes a stale delete fail. |
+| `shape.add`, `group.add`, `edge.add` | Fresh ID and initial fields. Validate references against the candidate model, including preceding creates. |
+| `pose.set`, `size.set`, `ports.set`, `group.set`, `hint.set`, `pins.set`, `label.set`, `style.set` | ID, expected field version and replacement value. A multi-selection supplies one operation per field. Include extra `requires` field versions when the gesture depends on them, for example size during a resize about a fixed face. |
+| `group.transform` | Group ID, expected document revision, pivot, rotation and translation. Expand and validate the entire transform within the batch limit. |
+| `connection.set` | Edge ID, expected connection version and complete new endpoints, direction, mode and bends. Guard both ports fields if relying on the original anchors. |
+| `items.remove` | Explicit IDs and expected whole-record versions. Include all incident edges. Reparent or delete members of a removed group. A newly connected edge makes a stale delete fail. |
 | `title.set` | Expected title version and replacement text. |
 
-Allocate fresh, opaque item IDs in the client so an agent can name both ends of a connection in one batch. Reject collisions and reuse of retired IDs. Reject missing endpoints, self-loops in v1, unknown style fields, nonfinite geometry, repeated writes to the same field and inconsistent deletes. Treat labels as plain text. Validate every operation against a private candidate and validate the final graph before saving. One effective batch increments the document revision once. Stamp each written field and affected record with that revision. Preserve untouched versions. An empty change returns `unchanged` with no new revision.
+Allocate fresh, opaque item IDs in the client so an agent can name both ends of a connection in one batch. Reject collisions, reuse of retired IDs, dangling references, cyclic containment, unknown style fields, invalid geometry, repeated writes to the same field and inconsistent deletes. Treat labels as plain text. Validate every operation against a private candidate and validate the final graph before saving. One effective batch increments the document revision once. Stamp each written field and affected record with that revision. Preserve untouched versions. An empty change returns `unchanged` with no new revision.
 
 Return `diagram.result {requestId, status, edit?, revision?, conflicts?}`. A successful save returns `applied` and a server-issued edit ID. A stale write returns `conflict` with affected IDs, fields and current versions to authorized readers. Other outcomes include `invalid`, `capacity`, `staleEpoch`, `saveFailed`, `expired` and `unknown`. Authorization failures use the host error path. A rejected batch publishes no partial change. An applied reply can precede or follow the corresponding event. Only the ordered feed advances the shared view. A mailbox receipt proves acceptance only.
 
 ### One drag, two other edits
 
-Suppose shape `api` has bounds version 12. Alice starts dragging at document revision 18. Bob renames the shape at 19. At 20 an agent connects two existing shapes by sending this `diagram.apply` payload.
+Suppose box `api` has pose version 12. Alice starts dragging it in Plan at document revision 18. Bob renames the box at 19 in Spatial. At 20 an agent connects two existing shapes by sending this `diagram.apply` payload. The named ports already exist at different heights.
 
 ```json
 {
@@ -124,9 +153,10 @@ Suppose shape `api` has bounds version 12. Alice starts dragging at document rev
       "op": "edge.add",
       "id": "jobs",
       "connection": {
-        "source": { "shape": "api", "side": "east", "t": 0.5 },
-        "target": { "shape": "queue", "side": "west", "t": 0.5 },
-        "mode": "orthogonal",
+        "source": { "shape": "api", "port": "out" },
+        "target": { "shape": "queue", "port": "in" },
+        "direction": "forward",
+        "mode": "straight",
         "bends": []
       },
       "label": "Enqueue",
@@ -136,19 +166,24 @@ Suppose shape `api` has bounds version 12. Alice starts dragging at document rev
 }
 ```
 
-Both changes appear beneath Alice's local preview. On release Alice sends this `diagram.apply` payload.
+Both changes appear beneath Alice's local preview. On release Alice sends this `diagram.apply` payload. Plan preserved Y = 96 and the original rotation.
 
 ```json
 {
   "requestId": "move-73",
   "epoch": "run-4",
   "ops": [
-    { "op": "bounds.set", "id": "api", "expected": 12, "value": [320, 96, 144, 64] }
+    {
+      "op": "pose.set",
+      "id": "api",
+      "expected": 12,
+      "value": { "position": [320, 96, 144], "rotation": [0, 0, 0, 1] }
+    }
   ]
 }
 ```
 
-The actor can accept the move because the bounds version is still 12. It returns `{"requestId":"move-73","status":"applied","edit":"edit-21","revision":21}` to Alice. Bob's viewer receives the following `diagram.changed` payload. IDs and cursors are illustrative.
+The actor can accept the move because the pose version is still 12. It returns `{"requestId":"move-73","status":"applied","edit":"edit-21","revision":21}` to Alice. Bob's viewer receives the following `diagram.changed` payload. IDs and cursors are illustrative.
 
 ```json
 {
@@ -161,26 +196,67 @@ The actor can accept the move because the bounds version is still 12. It returns
   "upsert": [
     {
       "id": "api",
-      "kind": "rectangle",
+      "kind": "box",
       "order": 7,
-      "bounds": [320, 96, 144, 64],
+      "pose": { "position": [320, 96, 144], "rotation": [0, 0, 0, 1] },
+      "size": [144, 48, 64],
+      "ports": [{ "id": "out", "point": [1, 0, 0], "normal": [1, 0, 0] }],
+      "group": null,
+      "pins": [],
       "label": "Public API",
       "style": { "fill": "#20465B" },
       "version": 21,
-      "versions": { "bounds": 21, "label": 19, "style": 7 }
+      "versions": {
+        "pose": 21, "size": 7, "ports": 7, "group": 7,
+        "pins": 7, "label": 19, "style": 7
+      }
     }
   ],
   "remove": []
 }
 ```
 
-Keep Alice's local outline pending until the feed covers her applied revision, even if the reply arrives first. Both viewers recompute the incident edge without another server write. If Bob had resized the box at 19, the bounds guard would fail. Alice sees the latest shape and her proposed outline with options to discard or explicitly reapply using the new bounds. If the shape was deleted, cancel the gesture.
+Both views resolve `api.out` to [392, 96, 144] and redraw the straight link. No edge field changed. Keep Alice's outline pending until the feed covers her applied revision, even if the reply arrives first. If Bob had lifted or rotated the box, the pose guard would fail, including a height change invisible from above. Show the difference in Spatial and offer to discard or explicitly reapply the planar displacement to the latest pose. Cancel if the shape disappeared.
 
 Undo checks the original author's identity and the current versions of the fields it would restore. Undoing a create also checks for intervening edits and new incident edges. Undoing a deletion requires its retained tombstones and valid endpoints. A successful inverse produces a new revision and fresh field versions. Redo targets that inverse. Refuse a stale, foreign or expired inverse with a specific reason. This preserves unrelated collaborators' edits without rewinding the document.
 
+### Layout and import protocol
+
+The document actor handles **Arrange** on an existing board and **Import Mermaid** through the same protocol. Both generate a private preview against a frozen revision. The [TypeScript layout actor](diagram-layout.md#layout-actor-protocol) receives only the authorized inputs and cannot publish edits. It runs the expensive computation outside the writer and the IPP input loop. A browser can preview a draft locally using the same modules. Only the server proposal can be committed.
+
+| Request or event | Behaviour |
+| --- | --- |
+| `diagram.layout.start {requestId, subscription, epoch, baseRevision, input, mode}` | Require an attached, ready editor with layout permission at the current revision. Return `{status:"accepted", job}` after reserving capacity. Input is `{kind:"board", ids?}` or `{kind:"mermaid", stream:{name}}`. Mode is `auto`, `flat` or `spatial`. |
+| `diagram.layout.result {subscription, requestId, job, status, baseRevision, proposal?, summary?, diagnostics?, next?}` | Private push through the subscription. Report ready, invalid, conflict, failed, cancelled or expired. Ready names an immutable proposal, algorithm version, changed counts, chosen layout, comparison and first page token. |
+| `diagram.layout.page {subscription, proposal, next}` | Return `{baseRevision, upsert, remove, next?}` for that proposal. Reconstruct the preview over the matching baseline. Keep the subscribed document live and visually distinguish the preview. |
+| `diagram.layout.cancel {subscription, job}` | Release the caller's job or proposal. Discard late completions. A cancellation cannot retract a completed edit. |
+| `diagram.layout.commit {requestId, subscription, epoch, proposal, baseRevision}` | With a fresh write ID, recheck authority and matching author, subscription, document, epoch, proposal lifetime and exact revision. Return the ordinary `diagram.result`. Store the accepted graph, poses and routes as one guarded edit. |
+
+Bob can request an automatic layout of the [sample flowchart](diagram-layout.md#worked-example) via `diagram.layout.start` after registering the input stream. To rearrange the existing board instead, supply `{"kind":"board"}` as the input and a fresh request ID.
+
+```json
+{
+  "requestId": "import-74",
+  "subscription": "bob-view-2",
+  "epoch": "run-4",
+  "baseRevision": 21,
+  "input": {
+    "kind": "mermaid",
+    "stream": { "name": "/uploads/_streams/flow-74" }
+  },
+  "mode": "auto"
+}
+```
+
+Bind previews to the exact subscription. Discard the private preview on disconnect. The document and committed edits remain independent of it. Limit each subscription to one active job or proposal. Deduplicate starts by author, subscription and request ID while retained. Include the request ID even if the result arrives before the acceptance reply. Direct clients acknowledge the terminal event with `diagram.layout.received {subscription, job}`. Web uses `app.received`. Neither advances the document cursor. A lost terminal delivery retires the subscription. Reattach normally and explicitly request a new preview if needed.
+
+Reject stale proposals with `conflict`, even after an unrelated edit in this first design. Never overwrite another participant's recent move or pin. On commit check retained write receipts before requiring a live proposal so a lost reply can be resolved through `diagram.outcome`. Undo restores the prior authored records using ordinary field guards. For an imported create, subsequent manual edits or links can therefore block undo of the import.
+
+Treat layout as a dedicated bounded operation. It can replace more than 32 fields without streaming partial edits to the board. Validate the entire candidate and reserve room for its inverse before saving. For a change larger than one delivery, record a snapshot boundary in the revision history and send `diagram.reset` to affected viewers. A resume across that boundary must take a fresh paged snapshot. Keep the old scene visible but read-only until the new baseline is complete. A failed parse, expired preview, invalid route constraint or capacity failure leaves the board untouched.
+
 ### Presence and recovery
 
-Opted-in subscribers send `diagram.preview {subscription, seq, gesture, cursorPoint, selection, bounds?}` or `diagram.leave {subscription, seq}` to clear the preview. The server binds a participant ID and display label to the authenticated session. It sends `diagram.presence {subscription, participant, seq, sample?}` to opted-in viewers. Omitting the sample clears the preview. Send a participant list on ready and publish joins and departures. Express pointer positions and tentative bounds in document coordinates. Draw them as overlays. A preview never reserves an object or supplies the final geometry for a command.
+Opted-in subscribers send `diagram.preview {subscription, seq, gesture, revision, selection, point?, plane?, poses?}` or `diagram.leave {subscription, seq}` to clear the preview. The server binds a participant ID and display label to the authenticated session. It sends `diagram.presence {subscription, participant, seq, sample?}` to opted-in viewers. Omitting the sample clears the preview. Send a participant list on ready and publish joins and departures. Express the hit point, construction plane and tentative poses in diagram coordinates. Omit the point on a miss. Reproject for each local camera. Indicate the level of a collaborator outside the visible slice, suppress stale object previews and keep overlays out of picking. Camera following is opt-in and separate from an edit. A preview never reserves an object or supplies the final geometry for a command.
 
 Coalesce movement to at most 20 samples per second per sender while input changes. Keep only the newest pending sample per participant, drop older sequence numbers and expire idle outlines after two seconds using the receiver's clock. Clear them on release, cancel, replacement or detach. Drop previews before delaying a document update. Keep presence outside history, checkpoints and the revision sequence. These are starting limits for measurement.
 
@@ -190,24 +266,27 @@ A browser link loss follows the [existing surface teardown](ipp-worlds.md). Disc
 
 ### Storage, limits and inspection
 
-Use one versioned private record per board, keyed by the server, with schema version, title, revision, records, retired IDs, creation identity and bounded receipts and inverses. Start with [the native document store](../../crates/aos-native/src/app_state.rs) and its explicit `save_bounded` limit. Its ordinary save caps data at 48,000 bytes. A separate board limit and single writer are essential. Full-record writes simplify recovery at the cost of write amplification. Measure them before introducing a journal.
+Use [TypeScript managed state](packages.md#framework-state-and-observation) with one stable address and package slot per board. Keep the title, revision, records, retired IDs, creation identity and bounded receipts and inverses in a single versioned record. Declare `stateVersion`, provide `migrate` for changes and project only safe summary fields through `inspect`. Keep subscription handles, IPP objects, job queues and drafts outside managed state.
 
-Validate, save the candidate against the expected storage version, install it, enqueue one change and return the applied result. A definite failed save leaves the old view in place. On ambiguous storage completion or a version mismatch, stop writes and reload before deciding the outcome. A stopped writer cannot be replaced until it has relinquished the store. A chosen restart restores checked data and requires migration for incompatible schemas. This does not establish crash durability or exactly-once execution.
+Recheck guards against the current state inside a single awaited `ctx.update`. Install the validated candidate and receipt together. After the save succeeds, enqueue one domain change or reset and return the applied result. The SDK's inspection delta covers only the summary. Keep the resumable diagram feed separate. A definite failed save leaves the old view in place. On ambiguous storage completion or a version mismatch, stop writes and reload before deciding the outcome. A stopped writer cannot be replaced until it has relinquished the store. This does not establish crash durability or exactly-once execution.
 
-Start with 32 operations per batch, 32 KiB of encoded data per page or change, 256 recent changes, up to 128 edits of undo and receipt history, a 30-second snapshot lease and 4 MiB per checkpoint. Bound pinned snapshots, subscriber queues and history by bytes as well as counts. Evict old inverses and receipts before rejecting for capacity. Retired IDs still consume space. Use the capacity test to decide whether long-lived boards need another ID scheme.
+Start with 32 expanded operations per ordinary batch, 32 KiB of encoded data per page or change, 256 recent changes in memory, up to 128 edits of undo and receipt history and a 30-second snapshot lease. The [native managed-state backend](../../crates/aos-native/src/persistent_files.rs) limits the complete encoded record to **1 MiB**, including wrappers. Count the graph, tombstones, receipts and inverses against that budget. Evict older history first and reject an oversized candidate with `capacity`. A named stream does not increase checkpoint capacity. Measure full-record writes and review a larger storage design before increasing this limit.
 
-Check the complete wrapped messages against the [64 KiB control limit](../../crates/aos-core/src/lib.rs). Before saving, reject any edit whose resulting change cannot be delivered. Page snapshots by complete record. Future binary assets travel by named streams, separately from JSON operations and the local IPP binary channel.
+Check complete wrapped messages against the [64 KiB control limit](../../crates/aos-core/src/lib.rs). Page snapshots and proposal diffs by complete record. Count derived path updates in the delivery budget. Use the same snapshot boundary for any oversized revision, including undo. Reject an unpageable record before saving. Keep previews in bounded memory outside the checkpoint, initially for 60 seconds after completion. Store accepted import identities, constraints, routing version and geometry so reopening never runs a layout solver. Source files and binary assets travel by named streams separately from control JSON and the local IPP binary channel.
 
 Expose only authorized summary data such as revision, element count and health through `get-state`. Keep checkpoint contents private. Record the authenticated initiating actor, request, causation, outcome and resulting revision in activity, without recording keystrokes or preview traffic. Distinguish router acceptance, application completion and a viewer's frame receipt. A gap in activity is not evidence that no edit occurred.
 
 ## Access and collaboration across hosts
 
-Follow [AOS authorization](authorization.md#actions-and-policy-ownership). Declare directory actions separately from each document's incoming actions. The authorization service owns role mappings and assignments. A reader can resolve, subscribe, page, acknowledge readiness and detach. Editors also need read access, can apply edits and can undo or redo their own edits. Publishing presence is a separate permission. Creation and grant administration each require independent authority. Neither an address, link, displayed name nor a role string in JSON grants access.
+Follow [AOS authorization](authorization.md#actions-and-policy-ownership). Declare directory actions separately from each document's incoming actions. The authorization service owns role mappings and assignments. A reader can resolve, subscribe, page, acknowledge readiness and detach. Editors also need read access, can apply edits and can undo or redo their own edits. Publishing presence and requesting layout are separate permissions. Layout commit additionally requires edit authority. Reading a private proposal requires its author binding, subscription and current board access. Import requires an authorized source stream. Creation and grant administration each require independent authority. Neither an address, link, displayed name nor a role string in JSON grants access.
 
 - **Web viewers.** Add a pinned `diagrams` app to [compilation](../../apps/ipp/compile.mjs) and [launcher routes](../../crates/aos-native/src/app_server.rs). Call [application services](../../apps/ipp/web/services.mjs) with directory path `diagrams` or child path `diagrams/d7`. Derive the path from the validated ID. AOS does not translate arbitrary addresses inside application payloads. The adapter verifies the exact app registration and build and delegates via the authenticated controller. The document authorizes the controller for that board.
+- **Web imports.** Use the [browser SDK's upload operation](../../runtime/browser/host.mjs) where its ownership rules permit. Bind the UTF-8 upload to this app registration, authenticated controller, document and request. An upload owned by one actor cannot be assumed readable by the layout actor. Verify the consumer binding or arrange a scoped handoff through the app service. Require explicit EOF and release resources on completion, failure or cancellation. The JSON call path alone does not establish that handoff.
 - **Web callbacks.** Allow `diagram.subscribe` and `diagram.unsubscribe` as child subscriptions. The adapter injects `listener` on both and `callbackId` on subscribe. Declare these extra fields only for authenticated Web calls. Bind the subscription to the controller's full reference, login, exact listener and [verified events endpoint](../../crates/aos-native/src/app.rs). Other commands use the child action allowlist. The session returns events through `app.event {app, action, path, listener, data}` with `app:"diagrams"`, `action:"diagram.subscribe"` and `data:{type,payload}`. Reject replaced listeners, stale event sources and mismatched subscriptions.
 - **Direct agents.** Use the resolved actor reference for requests and the authenticated sender's full `ActorRef` for callbacks. Declare reverse message permissions and any required peer route separately. An agent needs its own grants. It cannot inherit the initiating user's access or name another callback in the payload.
-- **Revocation.** Recheck read authority before each page and pushed delivery, including presence. Stop the corresponding delivery task on loss of access. Withdraw edit controls and discard unsent previews on loss of edit authority. Apply the [accepted-delivery rules](authorization.md#accepted-deliveries-and-cancellation) to queued or running work. Revocation cannot retract data already delivered.
+- **Revocation.** Recheck read authority before each page and pushed delivery, including presence and private layout results. Stop the corresponding delivery task on loss of access. Withdraw edit controls and discard unsent previews on loss of edit authority. Apply the [accepted-delivery rules](authorization.md#accepted-deliveries-and-cancellation) to queued or running work. Revocation cannot retract data already delivered.
+
+The TypeScript actor can check the current request with `ctx.auth.caller`. An asynchronous layout result comes from a worker, so that check alone cannot establish the original viewer's continued access. Verify the authenticated subscription and current delivery grant at the controller or host boundary before releasing data. Require this check for direct subscriptions as well. If a trusted check is unavailable, stop delivery. Prove these bindings with real revocation tests before enabling cross-login collaboration.
 
 ### Sharing a board
 
@@ -219,69 +298,67 @@ On reconnect, require a new grant unless the host can verify a supported binding
 
 ## Building the IPP editor
 
-**The first experiment needs AOS input integration.** Test existing IPP primitives before changing IPP core. The likely reusable addition is an editable line strip. This assessment comes from source review of AOS and the sibling IPP checkout at `64eac586` with local edits. Runtime integration remains untested.
+**Use a real IPP scene for both views.** Give the diagram its own camera inside the app. Compose that output into the pane on its allocated subgrid. Plan selects an orthographic camera above the same entities. Spatial changes the camera and exposes depth controls. This costs a camera pass and requires input mapping through the pane, but keeps navigation independent of the World Manager and bounds the diagram visually. A later in-room presentation could attach geometry directly to the shelf. The [world contract](ipp-worlds.md) gives the room camera to the World Manager and provides no geometric clipping at a shelf boundary.
 
-| Layer | Available today | Proposed work |
+This inventory comes from source review of AOS and the sibling IPP checkout at `64eac586` with local edits. The complete AOS presentation path still needs a working experiment.
+
+| Boundary | Available today | Proposed work |
 | --- | --- | --- |
-| IPP GUI | `GuiInputTarget` publishes local pointer down, move, up and cancel, wheel, key and text through an exclusive target subscription. The router owns capture and attachment validity. | Exercise a real target inside the window under both presentation roots. Keep gesture interpretation in the app. |
-| AOS presentation | [Window planes](../../apps/ipp/grid/windows.jsx) project rectangular controls. [Navigation](../../apps/ipp/web/navigation.mjs) owns shelf drags, scroll and camera gestures. [Pane presses](../../apps/ipp/web/apps.mjs) carry an action name. | Support one opt-in interactive content region on the front pane and route its input through IPP. Preserve existing button and scrolling paths. |
-| AOS Shell | [Shell input](../../apps/ipp/grid/shell-input.jsx) opens a GUI context for the text editor. [Presentation](../../apps/ipp/presentation.mjs) can switch between a camera and a composited canvas. | Share one input context for the selected root, even without an open text field. Bind and retire it on root, viewport and attachment changes. |
-| IPP Canvas | Retained boxes, text, drawing assets, affine styles, rectangular clips and painter order | Draw nodes and handles with these primitives. Compare segmented connectors with a generic stroke component. |
-| Diagram app | [Subgrid, Shell and window helpers](../../packages/ipp/README.md) | Add a board view inside the pane, local geometry and hit testing, tools, pending edits and collaborator overlays. |
+| Scene and composition | [Subgrids](../../apps/ipp/grid/subgrid.jsx), [mesh controls](../../apps/ipp/grid/controls.jsx), camera outputs, `FlatSurface`, spatial and output attachments. [Presentation](../../apps/ipp/presentation.mjs) can switch between a direct room camera and [Shell composition](../../apps/ipp/web/overlay-canvas.mjs). | AOS mounts a camera output in a stable [pane slot](../../apps/ipp/grid/windows.jsx), scales its viewport, tracks the exact attachment receipts and retires it on detach. Validate nested composition and depth isolation under both roots. |
+| Spatial input | IPP supports opt-in `PickingGeometry`, `GeometryPickQuery`, explicit child-camera paths and `CameraProjectQuery` onto a world plane. Hits identify a world, entity incarnation, part, path, position and publication. | AOS bridges the selected presentation to the scoped app viewport. Resolve pointer coordinates, child view and capture together. Expose only hits from that instance. Test projections before adding engine APIs. |
+| Controls and text | IPP `GuiInputTarget` handles local pointer events, wheel, keys and text. [Shell input](../../apps/ipp/grid/shell-input.jsx) opens a GUI context for the editor. [Navigation](../../apps/ipp/web/navigation.mjs) handles room gestures. | Share one input context for the selected root, arbitrate gestures before room navigation and keep native composition and clipboard support in the existing label editor. |
+| Paths and annotations | [Shelf connectors](../../apps/ipp/grid/src/lib.rs) use specialized meshes. IPP Plot prepares strokes, camera-facing labels and projected spacing. Canvas supports retained text, boxes, clips and immutable drawings. | Prototype with meshes and projected text. Provide reusable paths and annotations for arbitrary scene entities in IPP, with the contracts below. |
+| Editor | [Application, subgrid and Shell helpers](../../packages/ipp/README.md) | The diagram app owns graph interpretation, snapping, grouping, layout choices, route planning, undo, local selection, level visibility and collaborator overlays. IPP receives geometry and styles. |
 
 ### Route one gesture to one owner
 
-Launch the app with its own subgrid and Shell grants. Open the temporary child world using the injected IPP endpoint and matching SDK. Add a content slot to [the pane renderer](../../apps/ipp/grid/windows.jsx) that mounts a clipped, stable `InputTarget` under the header and beside the toolbar. Subscribe from the authoring client with `subscribeGuiEffects` for that exact target. Keep the target stationary when the diagram pans. Only the diagram subtree moves. A projected region decides whether the Shell offers a gesture to IPP. IPP resolves the actual control and local point through the presented surface.
+1. Launch the app with its subgrid and Shell grants. Open the temporary world with the injected endpoint and matching SDK. Mount a separate diagram scene and camera through the pane. Keep an instance-local table from presentation binding, attachment path, entity incarnation and part to the corresponding diagram ID and port. Retain the transform and viewport used for that frame.
+2. Give modals and focused text fields priority, then GUI handles and the diagram region. Let the room handle input elsewhere. On down, reserve the pointer while resolving the target. For a tool, use the IPP GUI target and `subscribeGuiEffects`. For geometry, map the pointer to normalized, top-left coordinates in the explicit child camera. A root query cannot guess which child was intended. Do not send both actions or replay a rejected down to room navigation.
+3. Pick with the active camera and matching view. A hit's optional `viewPlane` faces the camera. Use the chosen construction plane for placement, including on an empty scene. Project down and subsequent moves onto the same plane, preserve the grab offset and snap in document space. For an axis, choose a plane containing that axis and project the displacement onto it. If the ray is nearly parallel, freeze the last valid position and offer a numeric or alternate-view control.
+4. Capture until release or cancellation, even outside the pane. Continue mapping outside coordinates against the captured view. Wheel zooms around the pointer. Pan and orbit only the diagram camera. Freeze camera motion during an object drag. Cancel on Escape, focus or capture loss, app deactivation, subscription loss, resized viewport, replaced root or attachment. Ignore late replies and releases. Reconcile a stale publication before committing. A successful latest-state query alone cannot identify the displayed frame.
+5. Keep the gesture, render queue and IPP handles local. On close, retire input, cancel previews, detach from the document, then release the scene, pane, subgrid and client. Bind the Shell's text input key to the instance, board and selected record and guard the label version from the start of editing.
 
-Keep the subscription handle, pointer identity, entity mapping and render queue local. On closure, retire the input subscription and pending work, detach from the document, then release the pane, subgrid and client. A late callback must match the current view and target before drawing.
-
-A modal or focused text field has priority. Otherwise reserve the board's primary pointer at down, suppress room gestures for that pointer through release, and retain ownership outside the original bounds. A rejected or obsolete target cancels the gesture. Do not replay a missed down into the camera. Cancel previews on Escape, target blur, capture loss, app deactivation, subscription loss or viewport replacement. Ignore a late up from an old capture. Wheel over the board zooms about the pointer. Pan with the hand tool. The room keeps its own navigation elsewhere. Route keyboard shortcuts only to the focused destination.
-
-Use the Shell's keyed text input for the selected label and keep its expected label version from the start of editing. Bind the key to the instance, board and item. Submit only if the binding remains current. Native composition, clipboard and text selection stay in the existing editor. The diagram does not need a new IME.
+The current `acceptCanvasEvent` hook in `packages/ipp-react/src/gui/platform/input.ts` is a local IPP change used by AOS. Verify the matched adapter ships equivalent filtering before capture and continues routing captured moves and releases. Use explicit tool modes so the first gesture path needs neither pointer pressure nor modifier flags.
 
 ### Paint and pick from the same geometry
 
-Use a flat canvas with document-to-board mapping `p = zoom × d + pan`. Invert it for pointer hit tests. Apply IPP projection once, before this inverse. Keep handles, snap tolerances and minimum pick widths in board units. Pick handles first, then shapes in reverse paint order, then the nearest edge within tolerance. Use the same clipped rectangles, ellipse and diamond outlines and routed segments for hit tests and paint.
+Maintain an ID-to-entity map for retained nodes, ports, labels, edge segments and controls. Index incident edges and their spatial bounds. Update only affected entities in one ordered IPP batch per local frame. Coalesce redraw requests through [app invalidation](../../apps/ipp/web/services.mjs). If a local batch fails, rebuild from the subscribed state. A paint failure cannot reverse a committed edit.
 
-Maintain an ID-to-entity map for retained nodes, labels and edges, plus an incident-edge index. Update only the changed objects and affected connections in an ordered IPP batch. A drag overrides only candidate bounds. Keep incoming labels and routes live. Coalesce redraw requests through [app invalidation](../../apps/ipp/web/services.mjs). If a local batch fails, rebuild the affected view from the subscribed state. A paint failure cannot roll back a diagram edit.
+Use meshes for solids and thin planes for flat shapes. Render ports and handles at a readable projected size. Test handles first, then the nearest eligible surface or path. Pick geometry is separate from visual transparency and ordinary visibility. Use `PresentationGate` to exclude hidden branches from both drawing and picking. Exclude decorative slabs, ghosted levels, movement previews and collaborator cursors from hits. Derive a visible surface proxy for each shape and a tolerance around each displayed line. Favor the nearest depth, with creation order and stable ID as ties. Offer explicit cycling for coincident items. Show arrows and dashed interruptions at depth crossings so a crossing never implies a junction.
 
-For straight arrows, connect the two resolved boundary points. For automatic orthogonal paths, leave each anchor along its outward axis, try horizontal-first and vertical-first elbows, avoid re-entering either endpoint, then choose the shortest valid route with a stable tie break. If neither candidate fits, route around the combined bounds or flag an overlap for manual correction. Allow manual bends when other nodes obstruct a path.
+### Proposed IPP additions
 
-Start with thin rotated `CanvasBox` segments, a reusable arrowhead drawing and opaque joins. Use fixed drawing assets for repeated silhouettes. `CanvasDrawing` references immutable compiled contours. Re-encoding a drawing asset on every pointer movement would require continual asset creation and cleanup.
+The following are proposed interfaces. The first experiment can use existing IPP primitives. Prioritize a correct composed-view interaction path, then replace the most expensive or visually inaccurate fallbacks.
 
-### Proposed IPP addition
+| Capability | Reusable contract | First implementation and test |
+| --- | --- | --- |
+| Camera viewport interaction | An IPP adapter helper binds a selected root, exact camera attachment path, publication, viewport and normalized pointer. Map into the child even over empty space and beyond its bounds during capture. Support world point to screen projection with depth and clip status for batches of handles. | First compose existing queries and known transforms in AOS. Verify screen → plane → screen under DPI changes, perspective, clipping and replaced attachments. Add only missing mapping or projection support in IPP. Stale input must fail closed. |
+| Mutable 3D polyline | A retained `SpatialPolyline` takes bounded local XYZ points, width in world units or output pixels, joins, caps, depth policy and optional distance along the path for dashes or pulses. Replacing points preserves identity. Expose segment identity and screen-space tolerance for picking. | Start with segment meshes and separate arrowheads. Check zero-length spans, near-plane clipping, translucent joins, bounds, occlusion and pick alignment across zoom. Compare allocations with the existing mesh path. A 2D `CanvasPolyline` is optional for purely planar overlays. |
+| Anchored annotations | Project a world anchor to camera-facing text, optional leader and selectable outline. Expose measured bounds, screen offset, minimum readable size, depth-tested or overlay policy and deterministic collision priority. | Start with projected Canvas text and a stable priority for selection, ports, names and detail. Reuse IPP Plot's label and text preparation where practical. Test overlap, occlusion and jitter through an orbit. Use versioned font metrics for layout, never one viewer's screen measurements. |
+| Manipulation tools | Reusable axis, plane, ring and scale handles in the IPP GUI kit. Report begin, constrained update, end and cancel in a supplied local frame. Separate visual width from pick tolerance. | Start with app-drawn handles and existing projection. Test rotated bases, side-on axes and keyboard equivalents. The app supplies snap targets and decides when to emit one edit. |
 
-If frame measurements or visible seams justify it, add a general **`CanvasPolyline`** leaf to IPP. A diagram keeps the endpoint semantics, routing and hit rules. IPP paints the supplied points.
-
-| Contract | Proposed behaviour |
-| --- | --- |
-| Input | Ordered local `[x,y]` rows, positive width, cap and join styles. Use inherited `CanvasStyle` colour, opacity, transform, clip and layer. Start with butt or round caps and bevel or round joins. |
-| Mutation | Replace a bounded point array in one ordinary component update. Preserve entity identity. Reject nonfinite or over-limit data. Ignore consecutive duplicates. Fewer than two distinct points paint nothing. |
-| Rendering | Compute conservative stroke bounds and invalidate only changed geometry. Cover joins once for translucent strokes. Reuse prepared geometry across camera movement. Keep arrowheads and semantic picking in the app. |
-| Integration | Review reuse of IPP's retained Plot stroke preparation. Expose a normal generated component and React binding with matching native and WASM contracts. Check persistence, deletion, clipping and rendered pixels on supported backends. |
-
-In the IPP checkout, inspect `packages/ipp-client/src/gui-types.ts`, `packages/ipp-react/src/gui/target-input.ts`, `crates/ipp-core/src/services/gui_input/router/routing.rs`, `crates/ipp-core/src/world/systems/canvas/component.rs` and `tests/data/scenarios/stroke-surfaces.ts`. The latter exercises plot strokes. It does not expose a general editable canvas line.
-
-**IPP adapter dependency.** The `acceptCanvasEvent` hook in `packages/ipp-react/src/gui/platform/input.ts` is a local, uncommitted IPP change used by AOS Shell input. Verify the matched adapter includes equivalent gesture arbitration. If missing, propose that it filter new events before capture and continue routing captured moves and releases. Keep the handling of modal priority and camera shortcuts in AOS. The current pointer payload lacks modifier flags and pressure. The proposed tools can use explicit modes and single-pointer gestures.
+Review `packages/ipp-client/src/types.ts`, `packages/ipp-client/src/gui-types.ts`, `packages/ipp-react/src/gui/target-input.ts`, `tests/rendering/scenarios/cameras-and-picking.ts`, `tests/rendering/scenarios/composed-camera.ts` and `docs/architecture/rendering.md` in IPP. The composed-camera scenario exercises a child hit, a plane projection and stale attachment rejection. It does not establish that the exact AOS stack works. New component contracts need matching native and WASM bindings, retained updates, teardown and completed-frame tests.
 
 ## Validation and decisions
 
 ### First experiment
 
-Present two labelled boxes and one bound arrow inside a real AOS Web window. Drag a box, cross the pane boundary, return and release. Repeat at a rotated camera angle and after resizing. Inspect actual completed IPP frames, local input coordinates, target identity, untouched camera pose, connector alignment and the single emitted edit. Repeat with a Shell modal, focus transfer and a lost capture. Cancellation must emit zero edits. Verify with both the direct camera root and the [Shell composition](../../apps/ipp/web/overlay-canvas.mjs). This isolates the largest integration risk before implementing the full tool set.
+Present the [worked example](diagram-layout.md#worked-example) in a real AOS Web pane. Connect ports on different levels, orbit to see the vertical segment, drag the middle box across the pane boundary and release. Repeat in Plan, with the camera oblique and after a resize. Inspect completed frames, hit IDs, grab offsets, endpoint alignment, level visibility and the unchanged room camera. Expect one edit per completed drag and zero after cancellation. Repeat with a modal, a hidden foreground object, stale attachment and both presentation roots.
 
 ### End-to-end evidence
 
-- Run two authenticated browser controllers and a separately scoped agent against one native document actor over the real mount. Exercise the [three-edit example](#one-drag-two-other-edits), conflicting group moves, reconnecting an edge, stale deletion and undo after a remote rename. Compare all logical models and rendered endpoints at the same revision.
+- Run two authenticated browser controllers in Plan and Spatial and a separately scoped agent against one TypeScript document actor on the native host over the real mount. Exercise the [three-edit example](#one-drag-two-other-edits), hidden height conflicts, group changes, stale deletes, port removal and guarded undo. Compare models and resolved world endpoints at the same revision. Cameras and screen positions should differ.
+- Parse the [layout fixtures](diagram-layout.md#how-to-evaluate-the-layout) and compare flat and spatial results. Preview while another editor moves a pinned node. Verify rejection without a partial move. Accept a fresh proposal larger than a delta, force a snapshot reset, undo it and compare all restored records. Cancel during input transfer and after computation. Revoke access to the stream independently of board access.
 - Disconnect during snapshot paging, after save but before reply, and during a drag. Force a slow subscriber past retention, replace an actor at the same address, revoke access during catch-up and restart the writer. Verify fresh authorization, independent progress, reset or resume, no repeated command and no stale callback reaching a replacement.
-- Inject a failed checkpoint and an oversized edit. Verify no partial feed update. Attempt to forge a callback, access another board by guessed ID and issue a write as a reader. Verify denial and no data leak. Repeat across distinct logins before enabling cross-login sharing.
-- Compare segmented and retained strokes at increasing board sizes and node degrees. Record input-to-completed-frame latency, changed entities, asset allocations, checkpoint time and network bytes per drag. Compare against the same view at rest. Choose a stroke extension only if it improves measured cost or visual correctness.
+- Inject a failed checkpoint and an oversized edit. Attempt to forge a callback, access another board or proposal by guessed ID, import as a reader and discover a runtime actor through an imported label. Verify denial and no data leak. Repeat across independent logins before enabling cross-login sharing.
+- Measure input-to-completed-frame latency, changed entities, allocations, route calculation, checkpoint time and network bytes as board size and node degree increase. Compare mesh and retained strokes at rest and during drag. Measure the extra camera pass and label costs separately.
 
 ### Decisions for review
 
-1. **One online writer per board.** This makes validation, conflict reporting and agent edits straightforward. Editing pauses while disconnected. Reconsider replicated state if offline concurrent editing becomes a requirement.
-2. **Field-level concurrency with guarded undo.** Independent changes survive, while simultaneous edits to the same field require a user decision. Shared live text would need a finer-grained protocol.
-3. **Independent IPP views and a reusable input region.** Extend the AOS integration first. Decide on `CanvasPolyline` after the gesture experiment. Keep graph semantics outside IPP.
-4. **Sharing boundary.** Validate same-workspace collaboration first. Cross-login sharing requires an explicit identity and grant-management design. Decide whether this is required for the first release.
+1. **One shared spatial layout.** Plan and Spatial edit the same geometry. Accept overlapping footprints in Plan with explicit level selection, or fund a separate editable arrangement and its reconciliation rules.
+2. **One online writer and field guards.** Independent changes survive. Same-pose conflicts require a decision. A whole-revision guard for layout trades more retries for a clear guarantee about what is applied.
+3. **Automatic layout.** Start with an application-owned TypeScript flowchart parser, layered placement and 3D routing. Review the supported syntax, placement quality and worker budgets using the [comparison fixtures](diagram-layout.md#how-to-evaluate-the-layout).
+4. **IPP integration.** Test the private camera and input path first. Review the new path, annotation and manipulation contracts against measured fallback limitations. Keep diagram semantics in AOS.
+5. **Sharing boundary.** Validate same-workspace collaboration first. Independent logins require the proposed grant-management path. Decide whether this is required for the first release.
 
 The design draws on [GLSP's local movement feedback](https://github.com/eclipse-glsp/glsp-core/blob/main/packages/client/client/src/features/tools/change-bounds/change-bounds-tool.ts) and [server-side operations](https://github.com/eclipse-glsp/glsp-core/blob/main/packages/server/server/src/common/gmodel/change-bounds-operation-handler.ts), plus Excalidraw's [binding](https://github.com/excalidraw/excalidraw/blob/master/packages/element/src/binding.ts) and [elbow routing](https://github.com/excalidraw/excalidraw/blob/master/packages/element/src/elbowArrow.ts). These are implementation references. Neither editor is a runtime dependency.

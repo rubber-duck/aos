@@ -1674,7 +1674,7 @@ test("chat starts alone with corner menus and keeps the composer usable at phone
   const builds = await page.evaluate(async () =>
     Object.keys(await (await fetch("/apps.json")).json()).sort(),
   );
-  assert.deepEqual(builds, ["assistant", "chat"]);
+  assert.deepEqual(builds, ["assistant", "chat", "diagrams"]);
   const fit = async (width, height) => {
     await page.setViewportSize({ width, height });
     await next("screen.layout");
@@ -4426,4 +4426,177 @@ test("every harness resumes its native session and only dialogue enters the drea
     "conflict",
   );
   assert.equal((await readdir(pending)).length, 20);
+});
+test("Diagrams and the authoring catalog use one graph package for Mermaid input", async () => {
+  const { diagrams } = JSON.parse(
+    await readFile("work/ipp-app/browser/apps.json", "utf8"),
+  );
+  const { packages } = JSON.parse(
+    await readFile("work/ipp-app/native/authoring.json", "utf8"),
+  );
+  const id =
+    diagrams.graph[`${diagrams.package}@${diagrams.version}`]["@ipp/graph"];
+  assert.ok(packages[id].modules["./mermaid.ts"]);
+  assert.deepEqual(diagrams.graph[id], {});
+  for (const catalog of [packages, diagrams.graph])
+    assert.ok(
+      !Object.keys(catalog).some((key) => key.startsWith("@aos/mermaid@")),
+    );
+});
+
+test("an ordinary IPP window embeds two independent graphs from direct data", {
+  timeout: 150000,
+}, async (t) => {
+  const panel = JSON.parse(
+    await compileUI("browser", "scripts/js/ipp-graph-fixture"),
+  );
+  assert.ok(panel.graph["@ipp/graph@2.1.0"]);
+  assert.ok(
+    !Object.keys(panel.graph).some((id) => id.startsWith("@app/diagrams@")),
+  );
+  const root = await mkdtemp(join(tmpdir(), "aos-graph-panel-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await cp("work/ipp-app/browser", root, { recursive: true });
+  await writeFile(join(root, "apps.json"), JSON.stringify({ jobs: panel }));
+  const server = await startAppServer(root);
+  t.after(() => server.close());
+  const desk = await room(t, "#app/jobs", { server });
+  await desk.page.emulateMedia({ reducedMotion: "reduce" });
+  await desk.login();
+  const state = async () => (await desk.call("/apps/jobs", "get-state")).state;
+  const actions = () =>
+    desk.current.scene.controls
+      .filter((c) => c.volume)
+      .map((c) => c.action)
+      .sort();
+  const all = [
+    "graph:east:queue",
+    "graph:east:worker",
+    "graph:west:queue",
+    "graph:west:worker",
+  ];
+  assert.deepEqual(actions(), all);
+  await desk.press("graph:east:worker");
+  assert.deepEqual((await state()).selection, {
+    viewId: "east",
+    nodeId: "worker",
+  });
+  await desk.press("compare");
+  assert.deepEqual(actions(), all.slice(2));
+  assert.equal((await state()).selection, null);
+  await desk.page.setViewportSize({ width: 980, height: 700 });
+  await desk.next("screen.layout");
+  await desk.press("graph:west:worker");
+  assert.deepEqual((await state()).selection, {
+    viewId: "west",
+    nodeId: "worker",
+  });
+  await desk.press("compare");
+  assert.deepEqual(actions(), all);
+  assert.deepEqual(desk.failures, []);
+});
+
+test("Diagrams renders a pasted Mermaid graph and retains a rejected draft", {
+  timeout: 90000,
+}, async (t) => {
+  const desk = await room(t, "#diagrams");
+  const { page, press, next } = desk;
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await desk.login();
+  const scene = () => desk.current.scene;
+  const labels = () => scene().overlay.parts.map((p) => p.label);
+  const field = shellEditor(desk);
+  assert.equal(scene().subgrids[0].owner, "/apps/diagrams");
+  assert.ok(labels().includes("9 nodes / 11 links"));
+  const initial = scene().grid.pose;
+  assert.equal(initial[4], 20);
+  const sample = await page.screenshot({
+    clip: { x: 240, y: 160, width: 480, height: 350 },
+  });
+  assert.equal(
+    scene().controls.filter((c) => c.action?.startsWith("graph:board:")).length,
+    9,
+  );
+  await press("graph:board:Cache");
+  assert.ok(labels().includes("3 links"));
+  await press("link-next");
+  assert.ok(labels().includes("1/3 <- Router"));
+  await press("link-prev");
+  assert.ok(labels().includes("3/3 <- Edge"));
+  await press("link-toggle");
+  assert.ok(labels().includes("3 links"));
+  assert.deepEqual(scene().grid.pose, initial);
+  assert.notDeepEqual(
+    await page.screenshot({
+      clip: { x: 240, y: 160, width: 480, height: 350 },
+    }),
+    sample,
+  );
+  const graph =
+    "flowchart LR\nA[Start] --> B{Ready?}\nB -->|Yes| C[(Save)]\nB -.->|No| A";
+  await field.inputValue();
+  await page.evaluate((text) => navigator.clipboard.writeText(text), graph);
+  await field.press("Control+v");
+  await field.wait(graph);
+  await field.press("Enter");
+  await next("screen.input");
+  assert.ok(labels().includes("3 nodes / 3 links"));
+  assert.equal(
+    scene().controls.filter((c) => c.action?.startsWith("graph:board:")).length,
+    3,
+  );
+  assert.equal(await field.inputValue(), "");
+  assert.notDeepEqual(
+    await page.screenshot({
+      clip: { x: 240, y: 160, width: 480, height: 350 },
+    }),
+    sample,
+  );
+  const large = ["flowchart LR"];
+  for (let i = 0; i < 20; i++) {
+    large.push(`subgraph g${i}`, `a${i} & b${i} --> c${i} & d${i}`, "end");
+    if (i) large.push(`c${i - 1} & d${i - 1} --> a${i} & b${i}`);
+  }
+  await field.fill(large.join("\n"));
+  await field.press("Enter");
+  await next("screen.input");
+  assert.ok(labels().includes("80 nodes / 156 links"));
+  assert.equal(
+    scene().controls.filter((c) => c.action?.startsWith("graph:board:")).length,
+    80,
+  );
+  const invalid = "flowchart TB\nX --> Y[";
+  await field.fill(invalid);
+  await field.press("Enter");
+  await next("screen.input");
+  assert.ok(labels().includes("Line 2 Unclosed label"));
+  assert.ok(labels().includes("80 nodes / 156 links"));
+  assert.equal(await field.inputValue(), invalid);
+  await field.fill("graph TD; A --> B");
+  await field.press("Enter");
+  await next("screen.input");
+  assert.ok(labels().includes("2 nodes / 1 link"));
+  assert.ok(!labels().includes("Line 2 Unclosed label"));
+  await field.press("Escape");
+  await press("flat");
+  const flat = await page.screenshot({
+    clip: { x: 240, y: 160, width: 480, height: 350 },
+  });
+  await press("spatial");
+  assert.notDeepEqual(
+    await page.screenshot({
+      clip: { x: 240, y: 160, width: 480, height: 350 },
+    }),
+    flat,
+  );
+  await press("menu:views");
+  await press("viewpoint:plan");
+  assert.equal(scene().grid.pose[4], 70);
+  await press("sample");
+  assert.ok(labels().includes("9 nodes / 11 links"));
+  await page.keyboard.press("d");
+  await next("screen.toggle");
+  assert.equal(scene().subgrids.length, 0);
+  assert.ok(!field.isVisible());
+  assert.deepEqual(desk.failures, []);
 });

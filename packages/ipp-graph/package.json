@@ -1,0 +1,10 @@
+{
+  "manifestVersion": 1,
+  "name": "@ipp/graph",
+  "version": "2.1.0",
+  "description": "Graph layout, routing, Mermaid import and embeddable spatial views for AOS Web",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {}
+}

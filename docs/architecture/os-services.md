@@ -4,7 +4,7 @@ Accepted and implemented October 29, 2026. Native OS access uses filesystem and 
 
 ## Processes and their streams
 
-Accepted November 9, 2026: process isolation belongs to the native `os/process` service. Actors select host-owned executable profiles; they cannot supply or weaken a sandbox policy. A portable policy describes filesystem mounts, network access and resource limits, while platform backends implement enforcement. Capability discovery reports what is supported. A profile requiring unavailable enforcement must fail closed, never fall back to an unrestricted process. The initial backend targets Linux; macOS and Windows enforcement remain unimplemented and must reject required profiles. Raw streams and process lifecycle messages retain the same interface.
+Accepted November 9, 2026: process isolation belongs to the native `os/process` service. Actors select host-owned executable profiles; they cannot supply or weaken a sandbox policy. A portable policy describes filesystem mounts, network access and resource limits, while platform backends implement enforcement. Capability discovery reports what is supported. A profile requiring unavailable enforcement must fail closed, never fall back to an unrestricted process. Memory and process limits are optional and off by default for provider profiles, as decided on December 22, 2026. The initial backend targets Linux; macOS and Windows enforcement remain unimplemented and must reject required profiles. Raw streams and process lifecycle messages retain the same interface.
 
 For single-user local deployments, the operator obtains and installs each unmodified provider CLI and signs in through the vendor's own flow outside AOS. The host profile selects that existing installation. Installing an AOS adapter or resolving its client-library dependencies must leave the provider executable outside the AOS distribution and package registry. The vendor CLI consumes its own existing sign-in state inside the sandbox. The operator handles installation updates and any required reauthentication outside AOS.
 
@@ -19,6 +19,22 @@ Named pipes resolve through `_streams`. Their separate WebSocket connections car
 There are at most 64 open process sessions. Local owner removal and peer disconnection release owned sessions; remote actor termination without disconnect is not yet propagated. Unrestricted Unix children start in an owned process group, which is killed on termination, timeout or direct-child exit; descendants that deliberately leave that group are outside its cleanup guarantee. Required Linux sandboxes use a PID namespace and, when resource limits are required, an owned cgroup scope, so detached descendants are also contained and reaped. Other platforms reap unrestricted direct children only and reject required isolation. Crash recovery remains unsupported.
 
 `@aos/process` provides the raw `Process` client and a separate `FramedProcess` helper for JSONL and LSP Content-Length traffic. The helper bounds frames to 2 MiB, validates headers and truncation, serializes writes, drains stderr independently and retains its latest 64 KiB for diagnostics. Codex and JavaScript LSP actors use this helper. Framing decisions belong to those clients, not native profiles.
+
+### Proposed macOS backend
+
+**Proposal for review · 22 December 2026.** Agents should run on macOS as well as Linux. Nothing here is built. The process protocol and the policy stay the same, and a new backend enforces the policy with Seatbelt through `/usr/bin/sandbox-exec`. [Codex](https://github.com/openai/codex/blob/main/codex-rs/core/README.md) and [Claude Code](https://code.claude.com/docs/en/sandbox-environments) use Seatbelt for their own macOS sandboxes. Apple marks `sandbox-exec` as deprecated, so the backend stays behind the same interface and can be replaced.
+
+| Protection | Linux today | macOS |
+| --- | --- | --- |
+| Files | A private view containing only mounted paths | Rules that deny every path except those listed. The agent sees real paths, so its home, work and temporary folders are private directories instead of `/home/actor` and `/work` |
+| Network | A private network with one route, to the host's proxy | Rules that deny everything except the same proxy |
+| Memory and process count | Optional kernel limit on the whole process tree, off by default | Not available. An Apple engineer [confirms](https://developer.apple.com/forums/thread/856087) that macOS cannot limit memory for a group of processes |
+| Cleanup | The kernel stops every descendant | The host stops the process group and any descendants it has tracked. One that detaches quickly could escape, but it stays inside the sandbox rules |
+| Claude sign-in | A read-only credential file | Kept in the [Keychain](https://code.claude.com/docs/en/authentication). The operator creates a token with `claude setup-token` and gives it to the host profile |
+
+File and network rules are mandatory and refuse the launch when they cannot be applied. Memory and process limits are off by default on every platform. macOS does not offer them, so a profile that asks for them there is refused.
+
+The backend is accepted when the existing sandbox tests pass on a real Mac for files, network, environment and missing-backend refusal, and a new test covers detached descendants.
 
 ## Filesystem, temporary space and managed state
 

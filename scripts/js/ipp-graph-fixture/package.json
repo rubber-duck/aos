@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 1,
+  "name": "@test/graph-panel",
+  "version": "1.0.0",
+  "description": "Compose two independent graph views and a settings pane in one world",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "1.9.0",
+    "@ipp": "1.0.0",
+    "@ipp/sdk": "1.0.0",
+    "@ipp/graph": "2.1.0"
+  }
+}

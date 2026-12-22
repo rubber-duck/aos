@@ -1,7 +1,10 @@
 //! Provider profiles are host configuration, separate from model-supplied args.
 use super::{Limits, Mount, Network, Policy, resolve_program};
 use crate::{process_actor::Profile, runtime::Result};
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 /// Only a native actor's own data directory is writable. Never mount the
 /// operator's HOME. The profile still supplies isolated settings and auth.
@@ -180,11 +183,21 @@ fn policy(repository: &Path, name: &str, fixture: bool, program: &Path) -> Resul
         .map(String::from)
         .collect(),
     };
-    policy.limits = Some(Limits {
-        memory_bytes: 4 * 1024 * 1024 * 1024,
-        processes: 512,
-    });
+    policy.limits = resource_limits(std::env::var_os("AOS_SANDBOX_LIMITS").as_deref())?;
     Ok(policy)
+}
+
+/// Off unless the operator opts in. Once requested, limits are required: a host
+/// that cannot apply them refuses the launch.
+fn resource_limits(setting: Option<&OsStr>) -> Result<Option<Limits>> {
+    match setting.map(|value| value.to_str()) {
+        None | Some(Some("" | "0")) => Ok(None),
+        Some(Some("1")) => Ok(Some(Limits {
+            memory_bytes: 4 * 1024 * 1024 * 1024,
+            processes: 512,
+        })),
+        Some(_) => Err("AOS_SANDBOX_LIMITS must be 0 or 1".into()),
+    }
 }
 
 // Muse's official launcher keeps its active release beside itself. Pin just
@@ -387,5 +400,21 @@ pub async fn codex_stdio(repository: &Path, fixture: bool, extra: &[String]) -> 
         Ok(())
     } else {
         Err(format!("Sandboxed Codex exited with {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_limits_are_opt_in() {
+        let limits = |value: Option<&str>| resource_limits(value.map(OsStr::new));
+        for off in [None, Some(""), Some("0")] {
+            assert!(limits(off).unwrap().is_none());
+        }
+        let on = limits(Some("1")).unwrap().unwrap();
+        assert_eq!((on.memory_bytes, on.processes), (4 << 30, 512));
+        assert!(limits(Some("yes")).is_err());
     }
 }

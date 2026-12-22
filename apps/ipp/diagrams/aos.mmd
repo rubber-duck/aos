@@ -1,0 +1,335 @@
+flowchart TD
+%% AoS architecture, December 2026. A capability map across launch profiles.
+%% Read as source, action, target. Dots mark optional integrations or transfers.
+%% Host services appear once even if both hosts implement them.
+subgraph client[Browser host]
+  web[Browser]
+  worker[Worker]
+  idb[(IndexedDB)]
+end
+subgraph windows[IPP world]
+  world[World grid]
+  shell[Shell]
+  render[IPP]
+  diagrams[Diagrams]
+  visual[IPP Graph]
+  mermaid[Mermaid]
+end
+subgraph ui[Spatial UI]
+  subgrid[Subgrid]
+  window[Window]
+  ippsdk[IPP SDK]
+end
+subgraph apps[Applications]
+  chat[Chat]
+  assistant[Assistant]
+  access[Access UI]
+  status[Status]
+  alerts[Notifications]
+  picker[App launcher]
+end
+subgraph network[Transport]
+  bridge[App bridge]
+  peer[Peer link]
+  server[App server]
+  websocket[WebSocket]
+  login[Web login]
+  policy[Access policy]
+end
+subgraph host[Actor runtime]
+  native[Native host]
+  router[Router]
+  v8[V8]
+end
+subgraph protocol[Core services]
+  auth[_auth]
+  registry[_registry]
+  roles[Roles]
+  grants[Grants]
+  revoke[Revocation]
+  schema[Schemas]
+  tokens[JWT]
+  delivery[Delivery]
+end
+subgraph observe[Observation]
+  feeds[Outboxes]
+  deltas[State deltas]
+  events[Activity]
+  mailbox[Mailbox]
+  receipts[Receipts]
+  recent[(Recent log)]
+end
+subgraph build[Packages]
+  packages[_packages]
+  compiler[TS compiler]
+  sdk[Actor SDK]
+  catalog[(Catalog)]
+  resolver[Resolver]
+  launch[Tab launch]
+end
+subgraph chatgroup[Conversations]
+  sessions[Chat server]
+  history[(History)]
+  dreams[(Dream queue)]
+end
+subgraph ai[Agents]
+  agent[Agent runtime]
+  tools[Agent tools]
+  inbox[Inbox]
+  review[Reviews]
+  voice[Voice]
+  realtime[Realtime]
+end
+subgraph helpers[Agent support]
+  skills[Skills]
+  work[Work state]
+  mcp[MCP bridge]
+  fileapi[File SDK]
+  procapi[Process SDK]
+  factory[Session factory]
+end
+subgraph providers[Adapters]
+  codex[Codex]
+  claude[Claude]
+  agy[Antigravity]
+  muse[Muse]
+end
+subgraph os[OS services]
+  fs[(Files)]
+  proc[os/process]
+  sandbox[Sandbox]
+  cargo[Cargo]
+  git[Git]
+  scratch[(Scratch)]
+end
+subgraph stores[Persistence]
+  sql[(Turso)]
+  kb[(Grafeo)]
+  docs[(App state)]
+  managed[(State FS)]
+  replica[(Replica)]
+  vectors[(Embeddings)]
+end
+subgraph media[Streams and audio]
+  streams[_streams]
+  rtc[WebRTC]
+  audio[os/audio]
+  opus[Opus]
+  webaudio[Web Audio]
+  cpal[CPAL]
+end
+subgraph lang[Language tools]
+  rust[Rust]
+  python[Python]
+  tsls[TypeScript]
+  analyzer[rust-analyzer]
+  pyright[Pyright]
+  tsserver[TS server]
+end
+subgraph dev[Development]
+  studio[Studio]
+  builder[Builder]
+  editor[TS editor]
+  screen[IPP screen]
+  release[(Releases)]
+  supervisor[Supervisor]
+end
+web -->|spawns| worker
+web -->|saves to| idb
+web -->|hosts| world
+web -->|runs WASM| router
+web -->|opens| peer
+web -->|registers| registry
+web -->|enforces| auth
+web -->|forwards to| packages
+worker -->|uses| sdk
+shell -->|activates| world
+world -->|renders| render
+diagrams -->|uses| visual
+diagrams -->|joins| world
+diagrams -->|uses| shell
+visual -->|parses| mermaid
+visual -->|renders| render
+chat -->|joins| world
+chat -->|uses| shell
+chat -->|calls| bridge
+assistant -->|joins| world
+assistant -->|calls| bridge
+access -->|reviews| auth
+bridge -->|uses| peer
+peer -->|connects| native
+peer -->|checks| tokens
+server -->|runs| native
+server -->|serves| web
+server -->|saves to| docs
+peer -->|connects| server
+native -->|uses| router
+native -->|embeds| v8
+native -->|starts| fs
+native -->|opens| sql
+native -->|opens| kb
+native -->|hosts| registry
+native -->|enforces| auth
+native -->|hosts| packages
+native -->|hosts| streams
+native -.->|offers| proc
+router -->|checks| auth
+router -->|checks| schema
+router -->|dispatches| delivery
+native -->|hosts| feeds
+auth -->|signs| tokens
+auth -->|guards| delivery
+registry -->|describes| schema
+sdk -->|observes| feeds
+sdk -->|discovers| registry
+sdk -->|calls| auth
+sdk -->|calls| packages
+sdk -->|writes to| managed
+sdk -->|opens| streams
+packages -->|uses| compiler
+packages -->|pins| sdk
+packages -->|spawns| v8
+packages -.->|launches| launch
+v8 -->|runs| agent
+v8 -->|loads| sdk
+server -.->|hosts| sessions
+sessions -->|reads| history
+sessions -->|writes| dreams
+sessions -->|saves to| docs
+sessions -->|starts| agent
+agent -->|schedules| inbox
+agent -->|tracks| review
+agent -->|offers| tools
+codex -->|uses| agent
+claude -->|uses| agent
+agy -->|uses| agent
+muse -->|uses| agent
+codex -->|calls| proc
+claude -->|calls| proc
+agy -->|calls| proc
+muse -->|calls| proc
+sessions -->|selects| codex
+sessions -->|selects| claude
+sessions -->|selects| agy
+sessions -->|selects| muse
+agent -.->|opts into| realtime
+server -.->|hosts| voice
+voice -->|delegates to| codex
+voice -->|delegates to| claude
+voice -->|uses| realtime
+realtime -->|calls| proc
+realtime -->|uses| rtc
+rtc -->|carries| opus
+streams -->|negotiates| rtc
+audio -->|encodes| opus
+audio -->|publishes| streams
+tools -->|edits| fs
+tools -.->|queries| rust
+tools -.->|queries| python
+tools -.->|queries| tsls
+proc -->|enforces| sandbox
+proc -->|pipes to| streams
+fs -->|uses| streams
+fs -->|mounts| managed
+kb -->|searches| vectors
+kb -.->|exports via| streams
+kb -.->|seeds| replica
+rust -->|calls| proc
+python -->|calls| proc
+tsls -->|calls| proc
+rust -->|reads| fs
+python -->|reads| fs
+tsls -->|reads| fs
+studio -->|edits with| editor
+studio -->|runs| builder
+studio -->|previews| server
+studio -->|uses| auth
+builder -->|builds via| proc
+builder -->|stages| render
+builder -->|stages| native
+builder -->|bundles| screen
+builder -->|calls| compiler
+screen -->|renders| render
+editor -.->|runs in| worker
+web -->|starts| shell
+web -->|starts| status
+web -->|starts| alerts
+worker -->|runs| diagrams
+worker -->|runs| chat
+worker -->|runs| assistant
+world -->|uses| ippsdk
+ippsdk -->|drives| render
+diagrams -->|uses| subgrid
+diagrams -->|uses| ippsdk
+subgrid -->|calls| world
+chat -->|uses| window
+chat -->|notifies| alerts
+window -->|uses| ippsdk
+shell -->|lists| picker
+status -->|uses| shell
+alerts -->|uses| shell
+web -->|opens| access
+peer -->|uses| websocket
+login -->|uses| server
+server -->|accepts| websocket
+access -->|reviews| policy
+policy -->|configures| auth
+policy -->|saves to| docs
+registry -->|describes| packages
+packages -->|writes| catalog
+packages -->|uses| resolver
+resolver -->|reads| catalog
+launch -->|spawns| worker
+launch -->|targets| peer
+fs -->|provides| scratch
+proc -.->|runs| cargo
+proc -.->|runs| git
+rust -->|uses| analyzer
+python -->|uses| pyright
+tsls -->|uses| tsserver
+proc -->|starts| analyzer
+proc -->|starts| pyright
+proc -->|starts| tsserver
+assistant -->|uses| webaudio
+assistant -->|connects| rtc
+audio -->|uses| cpal
+voice -->|observes| feeds
+review -->|publishes to| feeds
+studio -->|directs| supervisor
+supervisor -->|selects| release
+builder -->|produces| release
+supervisor -->|restarts| server
+builder -->|builds| ippsdk
+auth -->|defines| roles
+auth -->|checks| grants
+grants -->|pin| roles
+policy -->|manages| grants
+auth -->|handles| revoke
+revoke -->|invalidates| tokens
+revoke -->|can cancel| delivery
+delivery -->|queues in| mailbox
+delivery -->|issues| receipts
+delivery -->|records in| recent
+feeds -->|publishes| deltas
+feeds -->|publishes| events
+worker -->|exposes| feeds
+sdk -->|tracks| receipts
+agent -->|loads| skills
+agent -->|tracks| work
+work -->|updates| deltas
+work -->|uses| sdk
+review -->|updates| work
+factory -->|creates| agent
+factory -->|uses| sdk
+agent -->|uses| procapi
+agent -->|handles| mcp
+agy -->|uses| mcp
+muse -->|uses| mcp
+tools -->|uses| fileapi
+tools -->|uses| procapi
+procapi -->|calls| proc
+procapi -->|reads| streams
+fileapi -->|calls| fs
+fileapi -->|reads| streams
+chat -.->|uses| sessions
+assistant -.->|uses| voice

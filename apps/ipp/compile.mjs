@@ -31,7 +31,7 @@ export async function compileScreen(platform, draft) {
 
 export async function compileApplications(compileApp = compileUI) {
   const builds = await Promise.all(
-    ["chat", "assistant"].map(async (name) => [
+    ["chat", "assistant", "diagrams"].map(async (name) => [
       name,
       JSON.parse(await compileApp("browser", `apps/ipp/${name}`)),
     ]),
@@ -39,12 +39,16 @@ export async function compileApplications(compileApp = compileUI) {
   return JSON.stringify(Object.fromEntries(builds));
 }
 
-async function uiDependencies(platform, development = false) {
+async function uiDependencies(platform, development = false, app) {
   const client = product(platform);
   const sdk = await sdkPackage(client);
   sdk.modules["./index.ts"] += 'export { PortTransport } from "./transport";\n';
   if (development) sdk.manifest.version = pin(platform, sdk.modules);
-  return [await source("packages/aos"), await source("packages/ipp"), sdk];
+  const packages = [await source("packages/aos"), await source("packages/ipp")];
+  // Include graph in the authoring catalog and in apps that request it.
+  if (!app || app.manifest.dependencies?.["@ipp/graph"])
+    packages.push(await source("packages/ipp-graph"));
+  return [...packages, sdk];
 }
 
 export async function compileAuthoringCatalog(development = false) {
@@ -57,12 +61,12 @@ export async function compileAuthoringCatalog(development = false) {
 }
 
 export async function compileUI(platform, directory, draft) {
-  const packages = [
-    ...(await uiDependencies(platform)),
-    await source(directory),
-  ];
-  if (draft !== undefined) packages.at(-1).modules["./screen.ts"] = draft;
-  return compile(platform, packages);
+  const app = await source(directory);
+  if (draft !== undefined) app.modules["./screen.ts"] = draft;
+  return compile(platform, [
+    ...(await uiDependencies(platform, false, app)),
+    app,
+  ]);
 }
 
 export async function compileBuilder() {
@@ -81,8 +85,8 @@ function pin(platform, source) {
 }
 
 export async function compileDevelopmentUI(platform, directory) {
-  const packages = await uiDependencies(platform, true);
   const app = await source(directory);
+  const packages = await uiDependencies(platform, true, app);
   app.manifest.dependencies["@ipp/sdk"] = packages.at(-1).manifest.version;
   app.manifest.version = pin(platform, app);
   return compile(platform, [...packages, app]);

@@ -2,9 +2,9 @@ function cells(axis, dx, dy) {
   return axis[0] * dx + axis[1] * dy;
 }
 
-// Intersect the viewing ray with the shelf box. The ray is parameterized by
+// Intersect the viewing ray with a shelf or app volume. The ray is parameterized by
 // height above its midplane, so the highest intersection is nearest the eye.
-function shelfHit({ axisX, axisZ, w, h, d, elevation }, dx, dy) {
+function boxHit({ axisX, axisZ, w, h, d, elevation, shape }, dx, dy) {
   let low = -h / 2,
     high = h / 2;
   for (const [axis, span] of [
@@ -21,26 +21,68 @@ function shelfHit({ axisX, axisZ, w, h, d, elevation }, dx, dy) {
     low = Math.max(low, Math.min(a, b));
     high = Math.min(high, Math.max(a, b));
   }
+  if (high < low) return -Infinity;
+  // Clip the same ray against a cylinder or extruded diamond. Work in
+  // normalized local coordinates so elliptical caps pick correctly too.
+  if (
+    shape === "cylinder" ||
+    shape === "circle" ||
+    shape === "diamond" ||
+    shape === "lozenge"
+  ) {
+    const x = (2 * cells(axisX, dx, dy)) / w,
+      vx = (2 * axisX[2]) / w;
+    const other = shape === "cylinder" || shape === "lozenge";
+    const y = other ? (2 * cells(axisZ, dx, dy)) / d : 0,
+      vy = other ? (2 * axisZ[2]) / d : 2 / h;
+    if (shape === "diamond" || shape === "lozenge") {
+      for (const sign of [-1, 1]) {
+        const v = vx + sign * vy,
+          p = x + sign * y;
+        if (Math.abs(v) < 1e-10) {
+          if (Math.abs(p) > 1) return -Infinity;
+        } else {
+          const a = (-1 - p) / v,
+            b = (1 - p) / v;
+          low = Math.max(low, Math.min(a, b));
+          high = Math.min(high, Math.max(a, b));
+        }
+      }
+    } else {
+      const a = vx * vx + vy * vy,
+        b = x * vx + y * vy,
+        c = x * x + y * y - 1;
+      if (a < 1e-12) {
+        if (c > 0) return -Infinity;
+      } else {
+        const r = b * b - a * c;
+        if (r < 0) return -Infinity;
+        low = Math.max(low, (-b - Math.sqrt(r)) / a);
+        high = Math.min(high, (-b + Math.sqrt(r)) / a);
+      }
+    }
+  }
   return high >= low ? elevation - h / 2 + high : -Infinity;
 }
 
 // Use the same pick for initial pointer capture and the worker's press check.
 export function pickControl(controls, x, y) {
-  let shelf,
+  let hit,
     nearest = -Infinity;
   for (let i = controls.length - 1; i >= 0; i--) {
     const c = controls[i];
     const dx = x - c.x - c.width / 2;
     const dy = y - c.y - c.height / 2 - dx * (c.slope ?? 0);
     if (Math.abs(dx) > c.width / 2 || Math.abs(dy) > c.height / 2) continue;
-    if (!c.shelf) return c;
-    const height = shelfHit(c.shelf, dx, dy);
+    const volume = c.volume ?? c.shelf;
+    if (!volume) return c;
+    const height = boxHit(volume, dx, dy);
     if (height > nearest) {
       nearest = height;
-      shelf = c;
+      hit = c;
     }
   }
-  return shelf;
+  return hit;
 }
 
 // Pick a gesture owner on pointerdown. A captured pane retains the pointer
@@ -99,7 +141,7 @@ export function navigation(
     if (target?.editor) return;
     if (!pointers.size) {
       owner = target;
-      blocked = !!owner;
+      blocked = !!owner && !owner.volume;
       dragged = event.button !== 0;
       dragScroll =
         owner?.scroll && !dragged ? beginScroll(owner, event) : undefined;
@@ -108,7 +150,7 @@ export function navigation(
       if (owner?.scroll?.thumb) dragged = true;
     } else {
       dragged = true;
-      blocked ||= !!target;
+      blocked ||= !!target && !target.volume;
       dragScroll = undefined;
       dragShelf = undefined;
     }
@@ -147,7 +189,11 @@ export function navigation(
     }
     // Never let a GUI drag turn into an orbit. While moving across a GUI
     // from the grid, consume motion there without accumulating a jump.
-    if (blocked || target) return;
+    if (
+      blocked ||
+      (target && !target.volume && !(owner?.volume && target.shelf))
+    )
+      return;
     canvas.style.cursor = "grabbing";
     if (pointers.size === 2) {
       const other = Array.from(pointers.values()).find(
