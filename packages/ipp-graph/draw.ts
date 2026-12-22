@@ -2,7 +2,7 @@ import type { DepthOptions } from "./depth";
 import { arrange, type Point } from "./layout";
 import { add, Geometry, mul, pane, cable } from "./geometry";
 import { symbol } from "./symbol";
-import type { Graph } from "./model";
+import type { Graph, Links } from "./model";
 type Label = {
   text: string;
   at: Point;
@@ -24,7 +24,7 @@ export type GraphOptions = {
   mode?: "flat" | "spatial";
   focus?: string;
   /** Combine links between platforms. Original routes remain available through arrange. */
-  links?: "auto" | "all" | "bundled";
+  links?: Links;
   /** Show a single connection, indexed within the focused node's visible links. */
   connection?: number;
   depth?: DepthOptions;
@@ -64,6 +64,7 @@ function brackets(mesh: Geometry, at: Point, size: Point) {
 
 export function graphView(graph: Graph, options: GraphOptions) {
   const { id, origin = [0, 0, 0], size, focus, mode = "spatial" } = options;
+  const links = options.links ?? graph.layout?.links;
   if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id))
     throw Error("Invalid graph view ID");
   if (
@@ -92,8 +93,8 @@ export function graphView(graph: Graph, options: GraphOptions) {
   const grouped =
     spatial &&
     boxes.length > 0 &&
-    (options.links === "bundled" ||
-      (options.links !== "all" &&
+    (links === "bundled" ||
+      (links !== "all" &&
         ((trays.length > boxes.length && layers.length > 1) ||
           (paths.length > 1.5 * nodes.length &&
             bundles.some((b) => b.links.length > 1)))));

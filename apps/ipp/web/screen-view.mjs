@@ -1,0 +1,493 @@
+import { pickControl } from "./navigation.mjs";
+import { boxProjection, planeProjection } from "./projection.mjs";
+import { formatMermaid, parseMermaid, readNodes } from "./semantics.mjs";
+
+const budget = 100;
+const history = 200;
+const quote = (label) => JSON.stringify(label);
+
+// What the user sees, as text for an assistant. Applications describe their
+// own elements. This adds where each one is on screen, what the user points
+// at, and a short number that stands for it as long as this screen exists.
+export function screenView(identify) {
+  const numbers = new Map();
+  const known = new Map();
+  const graphs = new Map();
+  const gone = [];
+  let input,
+    pointer,
+    marked = [],
+    reveal,
+    revision = 0,
+    summary = "",
+    current = { list: [], byNumber: new Map() };
+
+  function numberOf(key) {
+    if (!numbers.has(key)) numbers.set(key, numbers.size + 1);
+    return numbers.get(key);
+  }
+  // A graph rarely changes between two reads, and parsing it is the slow part.
+  function graphOf(source) {
+    if (!graphs.has(source)) {
+      if (graphs.size >= 16) graphs.delete(graphs.keys().next().value);
+      let graph;
+      try {
+        graph = parseMermaid(source);
+      } catch {
+        // The label and position still help when the text is not a graph.
+      }
+      graphs.set(source, graph);
+    }
+    return graphs.get(source);
+  }
+
+  function compose() {
+    const list = [];
+    if (!input) return { list, byNumber: new Map() };
+    const { areas, surfaces, camera, viewport, active } = input;
+    const box = boxProjection(viewport.width, viewport.height, camera);
+    function add(entry) {
+      entry.number = numberOf(entry.key);
+      entry.children = [];
+      const { rect } = entry;
+      entry.visible =
+        !!rect &&
+        rect.x < viewport.width &&
+        rect.x + rect.width > 0 &&
+        rect.y < viewport.height &&
+        rect.y + rect.height > 0;
+      list.push(entry);
+      entry.parent?.children.push(entry);
+      return entry;
+    }
+    for (const area of areas) {
+      const owner = identify(area.owner);
+      const surface = surfaces.get(area.owner);
+      const shown = surface?.address === area.address ? surface : undefined;
+      const solid = box(
+        [
+          area.x + area.width / 2,
+          area.elevation + (shown?.height ?? 2) / 2,
+          area.z + area.depth / 2,
+        ],
+        [area.width, shown?.height ?? 2, area.depth],
+      );
+      const app = add({
+        key: `${identify(area.address)}`,
+        role: "application",
+        label: area.title || area.owner,
+        area,
+        rect: { ...solid, volume: undefined },
+        focused: area.address === active,
+        silent: true,
+      });
+      function collect(nodes, parent, plane) {
+        for (const node of nodes) {
+          const entry = add({
+            key: `${owner}#${node.id}`,
+            role: node.role,
+            kind: node.kind,
+            label: node.label,
+            state: node.state,
+            parent,
+            area,
+            rect: node.at && plane ? plane.rect(node.at) : undefined,
+          });
+          if (node.source) graph(entry, node, shown.volumes ?? []);
+          collect(node.children ?? [], entry, plane);
+        }
+      }
+      function graph(entry, { id, source, view, state }, volumes) {
+        entry.graph = graphOf(source);
+        if (!entry.graph) return;
+        entry.members = new Map();
+        const places = new Map(volumes.map((v) => [v.action, v]));
+        for (const node of entry.graph.nodes) {
+          const volume = places.get(`graph:${view}:${node.id}`);
+          const rect =
+            volume &&
+            box(
+              [
+                area.x + volume.at[0],
+                area.elevation + volume.at[1],
+                area.z + volume.at[2],
+              ],
+              volume.size,
+            );
+          if (rect) rect.volume.shape = volume.shape;
+          entry.members.set(
+            node.id,
+            add({
+              key: `${owner}#${id}/${node.id}`,
+              role: "item",
+              label: node.label,
+              parent: entry,
+              area,
+              rect,
+              volume,
+              state: state?.focus === node.id ? { selected: true } : undefined,
+            }),
+          );
+        }
+        const rects = entry.children.map((c) => c.rect).filter(Boolean);
+        if (!rects.length) return;
+        const x = Math.min(...rects.map((r) => r.x)),
+          y = Math.min(...rects.map((r) => r.y));
+        entry.rect = {
+          x,
+          y,
+          width: Math.max(...rects.map((r) => r.x + r.width)) - x,
+          height: Math.max(...rects.map((r) => r.y + r.height)) - y,
+        };
+        entry.visible = entry.children.some((c) => c.visible);
+      }
+      if (!shown) continue;
+      // An application can describe only itself. Its address comes from the
+      // registry and its report cannot name another one.
+      const seen = new Set();
+      const report = (nodes, plane) => {
+        const { nodes: valid } = readNodes(nodes);
+        const fresh = valid.filter(({ id }) => !seen.has(id) && seen.add(id));
+        if (fresh.length) app.silent = false;
+        collect(fresh, app, plane);
+      };
+      for (const pane of shown.planes ?? [])
+        if (pane.elements)
+          report(pane.elements, planeProjection(viewport, camera, area, pane));
+      report(shown.elements);
+    }
+    return { list, byNumber: new Map(list.map((e) => [e.number, e])) };
+  }
+
+  function pointedAt({ list }) {
+    if (!pointer || input.modal) return;
+    // A tray icon or menu on top of the scene is not part of any application.
+    if (pickControl(input.controls, pointer.x, pointer.y)?.overlay) return;
+    const targets = list
+      .filter((e) => e.rect && e.parent)
+      .map((entry) => ({ ...entry.rect, entry }));
+    // Prefer one node over the outline of the whole graph around it.
+    const solids = targets.filter((t) => t.volume);
+    return (
+      pickControl(solids, pointer.x, pointer.y) ??
+      pickControl(
+        targets.filter((t) => !t.volume),
+        pointer.x,
+        pointer.y,
+      )
+    )?.entry;
+  }
+
+  function line(entry) {
+    const { role, kind, label, state = {} } = entry;
+    const facts = [];
+    const flags = [];
+    for (const [key, value] of Object.entries(state)) {
+      if (value === true)
+        flags.push(key === "attention" ? "needs attention" : key);
+      else if (role === "graph" && key === "focus") continue;
+      else if (value !== false)
+        facts.push(key === "status" ? String(value) : `${key} ${value}`);
+    }
+    if (entry.focused) flags.push("focused");
+    if (entry.pointed) flags.push("pointed at");
+    if (entry.rect && !entry.visible) flags.push("off screen");
+    if (entry.silent) flags.push("does not describe its contents");
+    return (
+      `${kind || role} ${quote(label)}` +
+      (facts.length ? ` · ${facts.join(" · ")}` : "") +
+      (flags.length ? ` [${flags.join(", ")}]` : "")
+    );
+  }
+
+  // Work out what changed since the last look. Nothing runs while nobody
+  // reads, however often the screen itself is drawn.
+  function look() {
+    const next = compose();
+    const pointed = pointedAt(next);
+    if (pointed) pointed.pointed = true;
+    const name = (e) => `${e.number} ${e.kind || e.role} ${quote(e.label)}`;
+    const place = (e) =>
+      e.parent ? `${name(e)} in ${name(e.parent)}` : name(e);
+    const selected = next.list.filter((e) => e.state?.selected === true);
+    const header = [
+      input?.modal &&
+        "A dialog is open over the applications. Its contents are not shown here.",
+      pointed && `pointed at: ${place(pointed)}`,
+      selected.length &&
+        `selected: ${selected.slice(0, 5).map(place).join(", ")}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    let changed = header !== summary;
+    const at = revision + 1;
+    for (const entry of next.list) {
+      const text = line(entry);
+      const edges =
+        entry.graph && formatMermaid(entry.graph, { name: namer(entry) });
+      const old = known.get(entry.number);
+      entry.text = text;
+      if (old?.text === text && old.edges === edges) continue;
+      known.set(entry.number, { text, edges, revision: at });
+      changed = true;
+    }
+    for (const number of known.keys())
+      if (!next.byNumber.has(number)) {
+        known.delete(number);
+        gone.push({ number, revision: at });
+        changed = true;
+      }
+    gone.splice(0, gone.length - history);
+    summary = header;
+    if (changed) revision = at;
+    current = next;
+    return next;
+  }
+
+  const namer = (entry) => (id) => String(entry.members.get(id)?.number ?? id);
+
+  // Choose what fits, most relevant first. A parent always comes with its
+  // children, so every line has its context.
+  function choose(list, root) {
+    const chosen = new Set();
+    function take(entry) {
+      for (let e = entry; e && !chosen.has(e); e = e.parent) chosen.add(e);
+    }
+    const inside = (entry) => {
+      if (!root) return true;
+      for (let e = entry; e; e = e.parent) if (e === root) return true;
+      return false;
+    };
+    const candidates = list.filter(inside);
+    const app = (entry) => {
+      let e = entry;
+      while (e.parent) e = e.parent;
+      return e;
+    };
+    const important = (e) => e.pointed || e.state?.selected === true;
+    const near = new Set();
+    for (const e of candidates.filter((c) => important(c) && c.parent?.graph)) {
+      const { graph, members } = e.parent;
+      for (const { source, target } of graph.edges) {
+        const a = members.get(source),
+          b = members.get(target);
+        if (a === e) near.add(b);
+        if (b === e) near.add(a);
+      }
+    }
+    const ranks = [
+      (e) => !e.parent || e === root,
+      important,
+      (e) => near.has(e),
+      (e) => e.state?.attention === true,
+      (e) => (root || app(e).focused) && e.visible,
+      (e) => root || app(e).focused,
+      // Someone typing in Chat usually asks about what is open beside it.
+      (e) => e.visible,
+    ];
+    for (const rank of ranks)
+      for (const entry of candidates) {
+        if (chosen.size >= budget) return chosen;
+        if (rank(entry)) take(entry);
+      }
+    return chosen;
+  }
+
+  function print(chosen, roots) {
+    const out = [];
+    function rest(entry, shown, pad) {
+      const count = entry.children.length - shown.length;
+      if (!count) return;
+      const loud = entry.children.filter(
+        (c) => !chosen.has(c) && c.state?.attention === true,
+      ).length;
+      out.push(
+        `${pad}${shown.length ? "and " : ""}${count} ${shown.length ? "more" : count === 1 ? "element" : "elements"}` +
+          `${loud ? `, ${loud} needing attention` : ""}, read element ${entry.number}`,
+      );
+    }
+    function write(entry, depth) {
+      const pad = "  ".repeat(depth);
+      out.push(`${pad}${entry.number} ${entry.text}`);
+      const shown = entry.children.filter((c) => chosen.has(c));
+      if (entry.graph && shown.length) {
+        const ids = new Set(
+          [...entry.members].filter(([, e]) => chosen.has(e)).map(([id]) => id),
+        );
+        const { layout, warnings, ...graph } = entry.graph;
+        const whole = ids.size === graph.nodes.length;
+        const nodes = graph.nodes.filter((n) => ids.has(n.id));
+        // Keep the groups that still have something in them.
+        const parents = new Map(graph.groups.map((g) => [g.id, g.group]));
+        const used = new Set();
+        for (const { group } of nodes)
+          for (let g = group; g; g = parents.get(g)) used.add(g);
+        const text = formatMermaid(
+          {
+            ...graph,
+            nodes,
+            groups: graph.groups.filter((g) => used.has(g.id)),
+            edges: graph.edges.filter(
+              (e) => ids.has(e.source) && ids.has(e.target),
+            ),
+            ...(whole && { layout }),
+          },
+          { name: namer(entry) },
+        );
+        for (const row of text.trimEnd().split("\n"))
+          out.push(`${pad}  ${row}`);
+        // Mermaid has no place for these, so list the ones that stand out.
+        for (const e of shown)
+          if (e.pointed || Object.keys(e.state ?? {}).length)
+            out.push(`${pad}  ${e.number} ${e.text}`);
+      } else for (const child of shown) write(child, depth + 1);
+      rest(entry, shown, `${pad}  `);
+    }
+    for (const root of roots) write(root, 0);
+    return out;
+  }
+
+  function find(number) {
+    const entry = current.byNumber.get(number);
+    if (!entry)
+      throw Error(
+        `Element ${number} is not on screen. Read the screen again for current numbers.`,
+      );
+    return entry;
+  }
+
+  return {
+    update(next) {
+      input = next;
+    },
+    point(at) {
+      pointer =
+        Number.isFinite(at?.x) && Number.isFinite(at?.y) ? at : undefined;
+    },
+    /** Everything, one element in full, or only what changed since a read. */
+    read({ element, since } = {}) {
+      const { list } = look();
+      const title = `screen ${revision}`;
+      const marks = marked
+        .map((m) => numbers.get(m.key))
+        .filter((n) => current.byNumber.has(n));
+      const header = [
+        summary,
+        marks.length && `highlighted: ${marks.join(", ")}`,
+      ].filter(Boolean);
+      const oldest = gone.length === history ? gone[0].revision : 0;
+      if (
+        element === undefined &&
+        Number.isSafeInteger(since) &&
+        since > 0 &&
+        since <= revision &&
+        since >= oldest
+      ) {
+        const changed = list.filter(
+          (e) => known.get(e.number).revision > since,
+        );
+        if (changed.length <= budget / 2) {
+          const left = gone.filter((g) => g.revision > since);
+          return {
+            revision,
+            text: [
+              `${title}, changes since ${since}`,
+              ...header,
+              ...changed.map((e) => `${e.number} ${e.text}`),
+              left.length && `gone: ${left.map((g) => g.number).join(", ")}`,
+              !changed.length && !left.length && "Nothing else changed.",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          };
+        }
+      }
+      const root = element === undefined ? undefined : find(element);
+      const chosen = choose(list, root);
+      const roots = root ? [root] : list.filter((e) => !e.parent);
+      return {
+        revision,
+        text: [
+          title,
+          ...header,
+          ...print(chosen, roots),
+          !list.length && "No applications are open.",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      };
+    },
+    /** Highlight these elements, replacing the previous highlight. */
+    focus(elements, note) {
+      look();
+      const entries = [...new Set(elements)].map(find);
+      marked = entries.map(({ key }, i) => ({
+        key,
+        note: i === 0 ? note : undefined,
+      }));
+      return {
+        focused: entries.map((e) => e.number),
+        offscreen: entries.filter((e) => !e.visible).map((e) => e.number),
+      };
+    },
+    clear() {
+      marked = [];
+    },
+    /** Where the highlighted elements are in the frame being drawn. */
+    marks() {
+      if (!marked.length) return [];
+      const { list } = compose();
+      const byKey = new Map(list.map((e) => [e.key, e]));
+      // What a note should rather not cover.
+      const others = list
+        .filter((e) => e.visible && e.parent && !e.children.length)
+        .map((e) => e.rect);
+      return marked.flatMap(({ key, note }) => {
+        const entry = byKey.get(key);
+        return entry?.rect
+          ? [
+              {
+                rect: entry.rect,
+                visible: entry.visible,
+                note,
+                ...(note && { others }),
+                label: entry.label,
+              },
+            ]
+          : [];
+      });
+    },
+    // The camera belongs to the page's own queue of frames. Leave the request
+    // here and let the next frame pick it up.
+    requestReveal(number) {
+      look();
+      find(number);
+      reveal?.fail(Error("Replaced by a newer request"));
+      return new Promise((done, fail) => {
+        reveal = { element: number, done, fail };
+      });
+    },
+    takeReveal() {
+      const request = reveal;
+      reveal = undefined;
+      return request;
+    },
+    locate(number) {
+      look();
+      const entry = current.byNumber.get(number);
+      if (!entry) return {};
+      const { area, volume } = entry;
+      return {
+        area,
+        target: volume && {
+          at: [
+            area.x + volume.at[0],
+            area.elevation + volume.at[1],
+            area.z + volume.at[2],
+          ],
+          size: volume.size,
+        },
+      };
+    },
+  };
+}

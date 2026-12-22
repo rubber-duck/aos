@@ -1,4 +1,10 @@
-import { normalize, type Graph, type Edge, type Topology } from "./model";
+import {
+  membership,
+  normalize,
+  type Graph,
+  type Edge,
+  type Topology,
+} from "./model";
 
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw Error("Incomplete diagram topology");
@@ -253,20 +259,52 @@ function infer(graph: Topology): DepthLayer[] {
     .map((p) => p.layer);
 }
 
+// Keep the author's layers and infer the rest from what they left out.
+function plan(graph: Topology): DepthLayer[] {
+  const chosen = graph.layout?.layers;
+  if (!chosen?.length) return infer(graph);
+  const members = membership(graph);
+  const layers: DepthLayer[] = chosen.map(
+    ({ id, label = id, members: names }) => ({
+      id,
+      label,
+      nodeIds: names.flatMap((name) => members.get(name) ?? []),
+    }),
+  );
+  const assigned = new Set(layers.flatMap((l) => l.nodeIds));
+  const nodes = graph.nodes.filter((n) => !assigned.has(n.id));
+  if (!nodes.length) return layers;
+  const rest = infer({
+    ...graph,
+    nodes,
+    edges: graph.edges.filter(
+      (e) => !assigned.has(e.source) && !assigned.has(e.target),
+    ),
+  });
+  const ids = new Set(layers.map((l) => l.id));
+  for (const layer of rest) {
+    let { id } = layer;
+    while (ids.has(id)) id += "-";
+    ids.add(id);
+    layers.push({ ...layer, id });
+  }
+  return layers;
+}
+
 export function inferDepthLayers(graph: Graph): DepthLayer[] {
-  return infer(normalize(graph));
+  return plan(normalize(graph));
 }
 
 export function depthPlan(graph: Topology, options: DepthOptions) {
-  const { spacing = 1, slice, layers } = options;
+  const { spacing = graph.layout?.spacing ?? 1, slice, layers } = options;
   if (!Number.isFinite(spacing) || spacing < 1)
     throw Error("Invalid depth spacing");
-  const plan = layers ?? infer(graph);
+  const all = layers ?? plan(graph);
   const ids = new Set<string>(),
     assigned = new Set<string>();
   const visible = new Set(graph.nodes.map((n) => n.id));
   const active: DepthLayer[] = [];
-  for (const layer of plan) {
+  for (const layer of all) {
     if (!layer.id || ids.has(layer.id))
       throw Error("Missing or duplicate layer ID");
     ids.add(layer.id);

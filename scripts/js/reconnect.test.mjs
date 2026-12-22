@@ -153,11 +153,14 @@ test("another browser takes over the same file-edit child after the submitter lo
   ]);
   admin = await connect(native.endpoint);
   const manifest = JSON.parse(
-    await readFile("examples/file-edit/package.json", "utf8"),
+    await readFile("scripts/js/fixtures/file-edit/package.json", "utf8"),
   );
   const modules = {};
   for (const path of Object.values(manifest.exports))
-    modules[path] = await readFile(join("examples/file-edit", path), "utf8");
+    modules[path] = await readFile(
+      join("scripts/js/fixtures/file-edit", path),
+      "utf8",
+    );
   await admin.call("/js/_packages", "packages.publish", {
     package: { manifest, modules },
   });

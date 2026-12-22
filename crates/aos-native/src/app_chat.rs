@@ -358,6 +358,9 @@ impl Chat {
                 &["registry.list", "registry.describe", "discover", "describe"],
             )?,
             service_role("_packages", &["packages.list", "discover", "describe"])?,
+            // Finding the screen service allows nothing on it. Reading,
+            // highlighting and moving the view are roles a user approves.
+            service_role("shell", &["discover", "describe"])?,
             service_role(
                 "_auth",
                 &[

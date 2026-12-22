@@ -185,9 +185,11 @@ export function overlayLayout(
 
   // Icons always reserve one touch target. Changing the count must not
   // displace adjacent controls, even when it crosses the 9+ threshold.
-  function trayIcon(owner, { icon, text: title, action, badge }, x, y) {
+  function trayIcon(owner, { icon, text: title, action, badge, tone }, x, y) {
     const count = typeof badge === "number" && badge > 0;
-    box(x + 9, y + 10, 24, 24, badge ? cyan : ink, 1, icon + "Icon");
+    const color = tone === "amber" ? amber : cyan;
+    const lit = badge || ["amber", "accent"].includes(tone);
+    box(x + 9, y + 10, 24, 24, lit ? color : ink, 1, icon + "Icon");
     if (badge) {
       layer++;
       if (count) {

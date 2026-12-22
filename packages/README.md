@@ -15,9 +15,11 @@ AOS loads TypeScript packages, checks and emits them with official TypeScript 6,
 | `@rust` | Rust-analyzer project actors, raw LSP sessions and semantic tool bindings |
 | `@python` | Pyright project actors, Python semantic edits and raw sessions |
 | `@typescript` | TypeScript/JavaScript and TSX/JSX project actors, semantic edits and raw sessions |
+| [`@aos/semantic-vocabulary`](semantic-vocabulary/README.md) | What an interface means: roles, state and actions an assistant can read. Draws nothing |
+| [`@aos/semantic-ipp`](semantic-ipp/README.md) | Draws that vocabulary with IPP, in windows and as 3D graphs |
 | `@aos/counter` | Small persisted, observable actor and generated-package scenario fixture |
 | [`@ipp`](ipp/README.md) | Optional retained IPP world actors, registry-pinned UI code and explicit reload |
-| [`@ipp/graph`](ipp-graph/README.md) | Graph data, Mermaid flowchart import, automatic layout, routing and embeddable spatial graph views |
+| [`@ipp/graph`](ipp-graph/README.md) | Graph data, Mermaid in and out with layout annotations, automatic layout, routing and embeddable spatial graph views |
 
 Each directory contains its AOS `package.json` manifest and TypeScript modules. These are AOS packages, not npm workspaces. The launcher bootstraps them into its own catalog. Published source versions are immutable: change the version when changing a package in an existing catalog, or use a fresh development state directory. Fresh resolutions use highest matching versions; running actors keep their immutable build graph.
 

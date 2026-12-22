@@ -8,11 +8,21 @@ Part of [Collaborative diagrams in AOS](collaborative-diagrams.md). The [documen
 
 ## Spatial grouping in the viewer
 
-The [AOS Web viewer](../../apps/ipp/diagrams/index.ts) uses the [TypeScript graph library](../../packages/ipp-graph/README.md#automatic-depth) for parsing, layout and rendering. The viewer can read the original [AOS map](../../apps/ipp/diagrams/aos.mmd) without coordinates or new syntax. Closely connected subgraphs share a platform. Individual modules retain their names and occupy trays. Ordinary Mermaid nesting can supply the platform boundaries explicitly.
+The [TypeScript graph library](../../packages/ipp-graph/README.md#automatic-depth) parses, lays out and draws graphs for any AOS Web application. It can read the original [AOS map](../../scripts/js/fixtures/graphs/aos.mmd) without coordinates or new syntax. Closely connected subgraphs share a platform. Individual modules retain their names and occupy trays. Ordinary Mermaid nesting can supply the platform boundaries explicitly.
 
 In the spatial overview one orthogonal connector between two platform rims can represent several directed links. A focused node, its neighbors and relevant bundles are highlighted. Stepping through the links shows a single directed or undirected route with its actual endpoints. Selection stays local to the viewer and carries no claim about live traffic or collaborator presence.
 
 **Flat** recomputes an unfolded drawing so that stacked nodes become individually visible. **Top** changes only the camera and can hide lower levels. These are exploratory views in a session-local actor. The document protocol, persistent edits and scored candidate search below remain proposals.
+
+## Layout annotations
+
+**Mermaid is also how an assistant reads and writes a graph.** The [semantic view](semantic-view.md#what-the-assistant-reads) shows every graph on screen as Mermaid. An agent that builds an interface passes the same text to `graphElement`.
+
+Plain Mermaid has no words for depth, so [comments beginning with `%% @`](../../packages/ipp-graph/README.md#layout-annotations) choose platforms, their rows, the order within a row, the emphasized node, the spacing and how links are drawn. Three rules keep this small:
+
+- **The text stays valid Mermaid.** Other tools draw it and ignore the comments, so there is no second format.
+- **Annotations say what belongs where, never coordinates.** The library still computes positions, sizes and routes, so a graph stays readable after an edit.
+- **Everything is optional.** Whatever is not annotated is inferred as before, and a mistake names its line.
 
 ## Worked example
 
@@ -64,7 +74,7 @@ Plan drops the height only for display. Switching cameras neither lays out the g
 
 ## TypeScript application modules
 
-The [`@ipp/graph` package](../../packages/ipp-graph/README.md) accepts application data directly or parses Mermaid flowcharts through `parseMermaid`. Both paths share the same graph model, layout, routing, meshes, labels and node selection. Its browser bridge binds to an existing IPP world. The Diagrams actor owns the sample, paste field, camera choices and focus. Other apps can place multiple independent graph views beside ordinary windows. No graph library owns a shelf, Shell activation or document lifetime.
+The [`@ipp/graph` package](../../packages/ipp-graph/README.md) accepts application data directly or parses Mermaid flowcharts through `parseMermaid`. Both paths share the same graph model, layout, routing, meshes, labels and node selection. Its browser bridge binds to an existing IPP world. An application owns its data, camera choices and focus, and can place several independent graph views beside ordinary windows. No graph library owns a shelf, Shell activation or document lifetime.
 
 The following module split describes the proposed collaborative layout service. Candidate scoring, pins and document revisions remain separate from the current local renderer.
 

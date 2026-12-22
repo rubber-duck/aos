@@ -33,3 +33,40 @@ export function boxProjection(width, height, view) {
     };
   };
 }
+
+// A window is a vertical plane in its owner's local world. Regions on it are
+// in canvas units and become skewed rectangles under the same camera.
+export function planeProjection(viewport, view, area, pane) {
+  const [tx, ty, tz, yaw, pitch, h] = view;
+  // From above there is nothing left of a vertical plane to read or press.
+  if (pitch > 83) return;
+  const a = (yaw * Math.PI) / 180,
+    b = (pitch * Math.PI) / 180;
+  const zoom = viewport.height / h,
+    sa = Math.sin(a),
+    ca = Math.cos(a),
+    sb = Math.sin(b),
+    cb = Math.cos(b);
+  const x = area.x + pane.x - tx,
+    y = area.elevation + pane.y + pane.height - ty,
+    z = area.z + pane.z - tz;
+  const left = viewport.width / 2 + zoom * (ca * x - sa * z);
+  const top = viewport.height / 2 + zoom * (sb * (sa * x + ca * z) - cb * y);
+  const slope = (sa * sb) / ca;
+  const across = (zoom * ca) / pane.units,
+    scale = (zoom * cb) / pane.units;
+  return {
+    /** CSS pixels per canvas unit, measured down the window. */
+    scale,
+    rect(region) {
+      const width = region.width * across;
+      return {
+        x: left + region.x * across,
+        y: top + region.y * scale + slope * (region.x * across + width / 2),
+        width,
+        height: region.height * scale,
+        slope,
+      };
+    },
+  };
+}

@@ -6,7 +6,7 @@ The Cargo workspace contains the portable `aos-core` protocol/routing library an
 
 ## Setup
 
-Browser host builds also require `wasm-bindgen-cli` exactly `0.2.129`: install with `cargo install wasm-bindgen-cli --version 0.2.129 --locked --root work/build-tools`. `npm run build:browser` builds Rust WASM and emits its browser glue into ignored `work/browser`. CI installs the same version. `npm run test:browser` runs real Chromium host/worker scenarios; `npm run test:ipp` additionally requires the compatible external IPP artifacts described in the [world example](../../examples/ipp/README.md).
+Browser host builds also require `wasm-bindgen-cli` exactly `0.2.129`: install with `cargo install wasm-bindgen-cli --version 0.2.129 --locked --root work/build-tools`. `npm run build:browser` builds Rust WASM and emits its browser glue into ignored `work/browser`. CI installs the same version. `npm run test:browser` runs real Chromium host/worker scenarios; `npm run test:ipp` additionally requires the compatible external IPP artifacts described in the [world example](../../scripts/js/fixtures/ipp/README.md).
 
 Development builds optimize the Ed25519 curve backend while retaining application debug information. Unoptimized curve arithmetic in WASM can make token verification slow enough to fall behind live byte-stream traffic; the same Cargo profile applies to native and browser builds.
 

@@ -19,7 +19,7 @@ export async function accessShield(page, count) {
 }
 
 export async function verifyAccess({ page, call, worker, failures }) {
-  const assistant = "/apps/assistant";
+  const chat = "/apps/chat";
   const probe = "/apps/reporter";
   const notifications = "/apps/notifications";
   const build = JSON.parse(
@@ -28,9 +28,9 @@ export async function verifyAccess({ page, call, worker, failures }) {
   // Reuse the launcher's self-service and delegation message permissions.
   const spawn = (address = probe) =>
     worker().evaluate(
-      async ([assistant, probe, build]) => {
+      async ([chat, probe, build]) => {
         const host = globalThis.testHost;
-        const entry = host.entries.get(assistant);
+        const entry = host.entries.get(chat);
         const { access } = entry.options;
         const { bindings, roles } = await host.call(
           "/local/_auth",
@@ -55,7 +55,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
         const actor = await host.spawn(probe, build, { access }, { grants });
         return actor.actor;
       },
-      [assistant, address, build],
+      [chat, address, build],
     );
   const actor = await spawn();
   const sibling = await spawn("/apps/second-reporter");
@@ -117,7 +117,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
   assert.ok(!roles.some((r) => r.name === "administrator"));
   await denied();
   assert.match(
-    (await attempt("access.request", { ...details, subject: assistant })).error,
+    (await attempt("access.request", { ...details, subject: chat })).error,
     /Expected/,
   );
   assert.match(
@@ -139,16 +139,16 @@ export async function verifyAccess({ page, call, worker, failures }) {
   assert.match((await request()).error, /already pending/);
   await assert.rejects(
     worker().evaluate(
-      ([assistant, id]) => {
+      ([chat, id]) => {
         const host = globalThis.testHost;
         return host.rpc(
-          host.entries.get(assistant),
+          host.entries.get(chat),
           "/local/access",
           "access.status",
           { id },
         );
       },
-      [assistant, first.id],
+      [chat, first.id],
     ),
     /Unknown request/,
   );
@@ -374,17 +374,17 @@ export async function verifyAccess({ page, call, worker, failures }) {
   await press("Create role");
   await wait("Role created. Choose Assignments to grant it.");
   await press("Assignments");
-  await choose("Actor", assistant);
+  await choose("Actor", chat);
   await choose("Role", "reporter-health");
   await press("Assign role");
   await wait("Role assigned.");
   const health = (target) =>
     worker().evaluate(
-      ([assistant, target]) => {
+      ([chat, target]) => {
         const host = globalThis.testHost;
-        return host.rpc(host.entries.get(assistant), target, "health");
+        return host.rpc(host.entries.get(chat), target, "health");
       },
-      [assistant, target],
+      [chat, target],
     );
   assert.equal((await health(probe)).status, "ok");
   await assert.rejects(health(sibling.address), /PermissionDenied/);

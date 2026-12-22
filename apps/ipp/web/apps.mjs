@@ -1,64 +1,44 @@
-import { boxProjection } from "./projection.mjs";
+import { boxProjection, planeProjection } from "./projection.mjs";
 import { palette } from "./cyber-glass.mjs";
 import { pickControl } from "./navigation.mjs";
 import { overlayLayout } from "./overlay-layout.mjs";
+import { drawMarks } from "./screen-marks.mjs";
+import { voiceMeter } from "./voice-meter.mjs";
 
-// A canvas lives on a vertical plane in its owner's local world. Its input
-// regions are in canvas units and share the room camera's LookAt basis.
+// Input regions are in canvas units on a plane in their owner's local world.
 function project(scene, area, pane, viewport) {
-  const [tx, ty, tz, yaw, pitch, h] = scene.view;
-  if (pitch > 83) return [];
-  const a = (yaw * Math.PI) / 180,
-    b = (pitch * Math.PI) / 180;
-  const scale = viewport.height / h,
-    sa = Math.sin(a),
-    ca = Math.cos(a),
-    sb = Math.sin(b),
-    cb = Math.cos(b);
-  const x = area.x + pane.x - tx,
-    y = area.elevation + pane.y + pane.height - ty,
-    z = area.z + pane.z - tz;
-  const left = viewport.width / 2 + scale * (ca * x - sa * z);
-  const top = viewport.height / 2 + scale * (sb * (sa * x + ca * z) - cb * y);
-  const slope = (sa * sb) / ca;
-  const pixelsPerUnit = (scale * cb) / pane.units;
-  const rect = (action, dx, dy, w, h) => {
-    const width = w * scale * ca,
-      height = h * scale * cb;
-    return {
-      action,
-      address: area.address,
-      x: left + dx * scale * ca,
-      y: top + dy * scale * cb + slope * (dx * scale * ca + width / 2),
-      width,
-      height,
-      slope,
-    };
-  };
+  const plane = planeProjection(viewport, scene.view, area, pane);
+  if (!plane) return [];
+  const { rect, scale } = plane;
+  const place = (action, region) => ({
+    action,
+    address: area.address,
+    ...rect(region),
+  });
+  const { units, width, height } = pane;
   return [
-    rect(`activate:${area.id}`, 0, 0, pane.width, pane.height),
+    place(`activate:${area.id}`, {
+      x: 0,
+      y: 0,
+      width: width * units,
+      height: height * units,
+    }),
     ...pane.controls.map((c) => ({
-      ...rect(
-        c.action,
-        c.x / pane.units,
-        c.y / pane.units,
-        c.width / pane.units,
-        c.height / pane.units,
-      ),
+      ...place(c.action, c),
       application: area.owner,
       ...(c.tip && { tip: c.tip }),
       ...(c.hover && {
         hover: c.hover.map((row) => ({
           ...row,
-          top: row.top * pixelsPerUnit,
-          height: row.height * pixelsPerUnit,
+          top: row.top * scale,
+          height: row.height * scale,
         })),
       }),
       ...(c.scroll && {
         scroll: {
           ...c.scroll,
-          step: c.scroll.step * pixelsPerUnit,
-          thumb: (c.scroll.thumb ?? 0) * pixelsPerUnit,
+          step: c.scroll.step * scale,
+          thumb: (c.scroll.thumb ?? 0) * scale,
         },
       }),
     })),
@@ -75,14 +55,16 @@ export function applications(
   toggleStatus,
   services,
   access,
+  view,
 ) {
   const root = "/apps";
   const { session, dirty } = services;
-  const assistant = `${root}/assistant`;
   const surfaces = new Map();
   let viewport,
     scene,
     phase = voice ? "idle" : "unsupported",
+    level = {},
+    moved = -Infinity,
     focused;
   async function spawn(name) {
     const grants = [allocation, access.requests, access.delegation];
@@ -155,13 +137,7 @@ export function applications(
     if (entry) await host.stop(entry);
   }
   async function toggle(group) {
-    if (group === "assistant") {
-      if (host.entries.has(assistant)) await close(assistant);
-      else {
-        await spawn("assistant");
-        await layout(assistant);
-      }
-    } else if (
+    if (
       Object.hasOwn(session.applications, group) ||
       group.startsWith("app/")
     ) {
@@ -229,17 +205,21 @@ export function applications(
           });
         }
       }
-      if (area.owner === assistant) {
-        const hit = controls.findLast((c) => c.address === area.address);
-        if (hit) {
-          hit.action = "assistant";
-          hit.voice = true;
-        }
-      }
     }
     const overlay = overlayLayout(state, viewport);
+    if (voice) voiceMeter(overlay, voice.address, phase, level);
     if (overlay.modal) controls.length = 0;
     controls.push(...overlay.controls);
+    view.update({
+      areas: next.subgrids,
+      surfaces,
+      camera: next.view,
+      active: state.active,
+      modal: !!overlay.modal,
+      viewport,
+      controls,
+    });
+    if (!overlay.modal) drawMarks(overlay, view.marks(), viewport);
     scene = { ...next, controls, voice: phase, overlay };
     shell.session.record(next, state.active);
     return scene;
@@ -299,6 +279,39 @@ export function applications(
     if (result?.surface) surfaces.set(owner, result.surface);
   }
   const snapshot = () => host.call(manager, "screen.snapshot");
+  // An assistant can bring something into view, but never against the user's
+  // own hand on the camera.
+  async function show({ element, done, fail }) {
+    try {
+      if (performance.now() - moved < 1500)
+        throw Error("The user is moving the view. Ask before trying again.");
+      const { area, target } = view.locate(element);
+      if (!area) throw Error("That element is no longer on screen");
+      focused = target ? undefined : { address: area.address };
+      const [, , , yaw, pitch, height] = scene.view;
+      await host.call(
+        manager,
+        "screen.view",
+        target
+          ? {
+              address: area.address,
+              pose: [
+                ...target.at,
+                yaw,
+                Math.min(pitch, 60),
+                Math.max(
+                  4,
+                  Math.min(height, Math.max(9, 5 * Math.max(...target.size))),
+                ),
+              ],
+            }
+          : jump(area),
+      );
+      done();
+    } catch (error) {
+      fail(error);
+    }
+  }
   return async function screen(name, payload) {
     if (name === "screen.hint") {
       const { hover } = payload;
@@ -355,7 +368,13 @@ export function applications(
       overlay.hint = { text, left, top };
       return { ...scene, overlay };
     }
+    if (name === "screen.point") {
+      view.point(payload);
+      return {};
+    }
     if (name === "screen.snapshot") {
+      const reveal = view.takeReveal();
+      if (reveal) await show(reveal);
       const batch = [...dirty];
       dirty.clear();
       for (const [owner, id] of batch) {
@@ -431,10 +450,13 @@ export function applications(
     }
     if (name === "world.info") return host.call(manager, name, payload);
     if (name === "screen.level" || name === "screen.voice") {
-      if (name === "screen.voice") phase = payload.phase;
-      if (host.entries.has(assistant))
-        await host.call(assistant, name, payload);
-      return name === "screen.level" ? {} : decorate(await snapshot());
+      if (name === "screen.level") level = payload;
+      else {
+        phase = payload.phase;
+        level = {};
+        await voice?.setPhase(phase);
+      }
+      return decorate(await snapshot());
     }
     if (name === "screen.layout") {
       const first = !viewport;
@@ -506,6 +528,7 @@ export function applications(
       return decorate(await snapshot());
     }
     if (name === "screen.press" || name === "screen.dismiss") {
+      if (name === "screen.dismiss") view.clear();
       // A background notice may change the overlay while a world or tray
       // press is queued. Re-pick its exact instance and action below.
       if (
@@ -567,6 +590,8 @@ export function applications(
       }
       return decorate(await snapshot());
     }
+    if (name === "screen.navigate" || name === "screen.view")
+      moved = performance.now();
     if (name === "screen.view" && payload.address) {
       const area = scene.subgrids.find((a) => a.address === payload.address);
       focused = area ? { address: area.address } : undefined;

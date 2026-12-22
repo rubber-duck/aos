@@ -1,6 +1,6 @@
 import { rank, type DepthLayer } from "./depth";
 import type { Enclosure, Placed, Point } from "./layout";
-import type { Edge, Topology } from "./model";
+import { membership, type Edge, type Topology } from "./model";
 
 export const spatialView = { yaw: 22, pitch: 20 };
 // In the opening oblique view, shear out the slope of X to work in
@@ -39,6 +39,15 @@ type Platform = {
 function byId(a: { id: string }, b: { id: string }) {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
+// Anything the author placed comes first. The rest keeps the usual order.
+export function chosenOrder(
+  order: Map<string, number>,
+  a: { id: string },
+  b: { id: string },
+) {
+  const last = order.size;
+  return (order.get(a.id) ?? last) - (order.get(b.id) ?? last);
+}
 function offset(item: Placed | Enclosure, x: number, y: number, z: number) {
   item.at[0] += x;
   item.at[1] += y;
@@ -58,10 +67,12 @@ function modulePart(
   degree: Map<string, number>,
   hub: Placed | undefined,
   children: Map<string, Set<string>>,
+  order: Map<string, number>,
 ): Part {
   const nodes = members.filter((n) => n !== hub);
   nodes.sort(
     (a, b) =>
+      chosenOrder(order, a, b) ||
       a.row - b.row ||
       (degree.get(b.id) ?? 0) - (degree.get(a.id) ?? 0) ||
       byId(a, b),
@@ -135,6 +146,8 @@ function platform(
   degree: Map<string, number>,
   boundary: Set<string>,
   children: Map<string, Set<string>>,
+  order: Map<string, number>,
+  hubs: readonly string[] | undefined,
 ): Platform {
   const members = layer.nodeIds.map((id) => lookup.get(id) as Placed);
   const modules = new Map<string, Placed[]>();
@@ -146,12 +159,13 @@ function platform(
   const impact = (n: Placed) => degree.get(n.id) ?? 0;
   const mean = members.reduce((s, n) => s + impact(n), 0) / members.length;
   const hub = members
-    .filter(
-      (n) =>
-        n.kind === "box" &&
-        boundary.has(n.id) &&
-        impact(n) > 1.55 * mean &&
-        modules.size > 1,
+    .filter((n) =>
+      hubs
+        ? hubs.includes(n.id)
+        : n.kind === "box" &&
+          boundary.has(n.id) &&
+          impact(n) > 1.55 * mean &&
+          modules.size > 1,
     )
     .sort((a, b) => impact(b) - impact(a) || byId(a, b))[0];
   const parts = Array.from(modules, ([id, ns]) => ({
@@ -162,10 +176,12 @@ function platform(
       degree,
       ns.includes(hub) ? hub : undefined,
       children,
+      order,
     ),
   })).sort(
     (a, b) =>
       Number(b.nodes.includes(hub)) - Number(a.nodes.includes(hub)) ||
+      chosenOrder(order, a, b) ||
       b.width - a.width ||
       byId(a, b),
   );
@@ -344,6 +360,28 @@ function bandsFor(
   return bands;
 }
 
+// Rows are exactly what the author wrote, whatever the graph's direction. A
+// subgraph names the platform it ended up on. Anything unnamed goes in front.
+function chosenRows(
+  platforms: Platform[],
+  rows: readonly (readonly string[])[],
+  graph: Topology,
+) {
+  const members = membership(graph);
+  const left = new Set(platforms);
+  const bands = rows.map((row) =>
+    row.flatMap((name) => {
+      const ids = members.get(name) ?? [];
+      const found =
+        platforms.find((p) => p.id === name) ??
+        platforms.find((p) => p.members.some((n) => ids.includes(n.id)));
+      return found && left.delete(found) ? [found] : [];
+    }),
+  );
+  bands.push([...left]);
+  return bands.filter((band) => band.length);
+}
+
 // Prefer clear runs through the gap. A cable behind a caption can
 // still be distracting through glass, so test the opening projection.
 function obstructionCost(platforms: Platform[]) {
@@ -485,6 +523,8 @@ export function spatialPlatforms(
   const lookup = new Map(nodes.map((n) => [n.id, n]));
   const labels = new Map(graph.groups.map((g) => [g.id, g.label]));
   const relations = connections(layers, graph.edges);
+  const { rows, hubs, order: sequence } = graph.layout ?? {};
+  const order = new Map(sequence?.map((id, i) => [id, i]));
   const platforms = shown.map((l) =>
     platform(
       l,
@@ -493,6 +533,8 @@ export function spatialPlatforms(
       relations.degree,
       relations.boundary,
       relations.children,
+      order,
+      hubs,
     ),
   );
   if (shown.length !== layers.length) {
@@ -502,9 +544,11 @@ export function spatialPlatforms(
     relations.directed = [];
   }
   const horizontal = graph.direction === "LR" || graph.direction === "RL";
-  const bands = bandsFor(platforms, relations, horizontal);
-  if (graph.direction === "BT") bands.reverse();
-  if (!horizontal) {
+  const bands = rows
+    ? chosenRows(platforms, rows, graph)
+    : bandsFor(platforms, relations, horizontal);
+  if (graph.direction === "BT" && !rows) bands.reverse();
+  if (!horizontal && !rows) {
     // Of the two equivalent horizontal reflections, prefer the one whose
     // within-tier dependencies read from left to right.
     const left = new Map<string, number>();
@@ -521,7 +565,8 @@ export function spatialPlatforms(
     }
     if (balance < 0) for (const band of bands) band.reverse();
   }
-  if (graph.direction === "RL") for (const band of bands) band.reverse();
+  if (graph.direction === "RL" && !rows)
+    for (const band of bands) band.reverse();
   const depths = bands.map((b) => Math.max(...b.map((p) => p.deck.size[2])));
   const heights = bands.map((b) => Math.max(...b.map((p) => p.height)));
   const zs = [0],

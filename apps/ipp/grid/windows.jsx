@@ -88,7 +88,17 @@ function projected(slot, layout, range) {
     });
   }
   if (!depth) controls.push(...layout.controls);
-  return { x, y, z, width, height, units, controls };
+  return {
+    x,
+    y,
+    z,
+    width,
+    height,
+    units,
+    controls,
+    // What the front page means, for the Shell's text view.
+    ...(!depth && layout.elements && { elements: layout.elements }),
+  };
 }
 
 // The app authors each canvas inside its own world. Only placement and

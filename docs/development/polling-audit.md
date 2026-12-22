@@ -8,7 +8,7 @@ The December 2026 audit traced recurring status reads, queue scans and lifecycle
 - **Access Control.** [Browser authorization](../../runtime/browser/host.mjs) subscribes to [server authorization](../../crates/aos-native/src/authorization/access.rs) once per operator connection. The initial result carries the count and version. An empty invalidation prompts an authorized count read. [The tray](../../apps/ipp/web/access.mjs) rejects stale versions and the open view refreshes even when the count stays the same. [Chat](../../apps/ipp/chat/index.ts) observes permission changes independently of transcript activity.
 - **Browser session.** [The world worker](../../apps/ipp/web/aos-worker.mjs) verifies the session on attachment. Loading an application checks its build identity. Signed authorization snapshots reset a 15-second deadline for a silent server. The worker no longer requests session state on a timer.
 - **Child processes.** [The host](../../crates/aos-native/src/process_actor.rs) wakes attached waiters on child exit and retains the terminal result for late callers. A [tool collection](../../packages/agent-tools/process.ts) waits within its yield budget. The explicit tool name `process_poll` remains available. Exit and EOF on the two pipes are independent. See the [process contract](../architecture/os-services.md).
-- **Voice.** [The server](../../crates/aos-native/src/app_voice.rs) follows the agent's state and reports termination to the connected browser session. [Negotiation](../../packages/agent-runtime/realtime.ts) waits for SDP, readiness or failure. [Media queues](../../crates/aos-native/src/media/queue.rs) wake on data, capacity and closure. Browser microphone sampling still drives the waveform.
+- **Voice.** [The server](../../crates/aos-native/src/app_voice.rs) follows the agent's state and reports termination to the connected browser session. [Negotiation](../../packages/agent-runtime/realtime.ts) waits for SDP, readiness or failure. [Media queues](../../crates/aos-native/src/media/queue.rs) wake on data, capacity and closure. Browser microphone sampling still drives the level meter in the tray.
 - **Chat.** [The session client](../../apps/ipp/chat/session.ts) follows one cursor-based subscription. A finite catch-up page or an explicit history query does not start a recurring read.
 
 ## Runtime waits and streams
@@ -34,5 +34,5 @@ These are separate measures of idle activity. They exclude rendering, network tr
 
 ## Deliberate exceptions
 
-- The [IPP desktop example](../../examples/ipp/desktop/index.ts) can only query attachment retirement by receipt. After detach it backs off from 16 to 250 ms with an eight-second budget.
+- The [IPP desktop example](../../scripts/js/fixtures/ipp/desktop/index.ts) can only query attachment retirement by receipt. After detach it backs off from 16 to 250 ms with an eight-second budget.
 - Token heartbeats, clocks, rendering, active audio pacing, output batching, shutdown and negotiation deadlines, and bounded failure retries serve independent purposes. They do not sample another actor's state on an idle interval.

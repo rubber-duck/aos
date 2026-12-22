@@ -291,7 +291,7 @@ async function room(t, route = "", options) {
   async function key(k) {
     await page.keyboard.press(k);
     await next(
-      k === "c" || k === "v" || k === "s"
+      k === "c" || k === "s"
         ? "screen.toggle"
         : k === "Escape"
           ? "screen.dismiss"
@@ -1194,7 +1194,7 @@ test("Shell swaps foreground contributions without moving the camera and keeps b
   assert.deepEqual(desk.failures, []);
 });
 
-test("optional actors open and retire independently without leaving decorations", {
+test("an optional actor opens and retires without leaving decorations", {
   timeout: 90000,
 }, async (t) => {
   const desk = await room(t, "#app/activity", { chatFixture: true });
@@ -1203,21 +1203,17 @@ test("optional actors open and retire independently without leaving decorations"
   await desk.page.keyboard.press("z");
   await desk.key("Home");
   statusOnly(desk.current);
-  await desk.key("v");
-  const [assistant] = desk.current.scene.subgrids;
-  assert.equal(assistant.owner, "/apps/assistant");
-  assert.deepEqual(desk.current.scene.traces, []);
   for (let i = 0; i < 2; i++) {
     await desk.key("c");
-    assert.equal(desk.current.scene.subgrids.length, 2);
-    assert.equal(desk.current.scene.traces.length, 0);
-    await desk.key("c");
-    assert.deepEqual(desk.current.scene.subgrids, [assistant]);
+    assert.deepEqual(
+      desk.current.scene.subgrids.map((a) => a.owner),
+      ["/apps/chat"],
+    );
     assert.deepEqual(desk.current.scene.traces, []);
+    await desk.key("c");
+    assert.deepEqual(desk.current.scene.subgrids, []);
+    statusOnly(desk.current);
   }
-  await desk.key("v");
-  assert.deepEqual(desk.current.scene.subgrids, []);
-  statusOnly(desk.current);
   assert.equal(await desk.page.locator("iframe").count(), 1);
   assert.deepEqual(desk.failures, []);
 });
@@ -1328,7 +1324,15 @@ test("Cyber Glass defaults to bloom alone and keeps the Shell sharp", {
     connectTo: shelf.address,
   });
   await call("/world/shell", "shell.activate", { instance: shelf.address });
-  await desk.key("v");
+  await call("/world", "world.allocate", {
+    x: -10,
+    z: 6,
+    width: 20,
+    depth: 4,
+    elevation: 0.75,
+    color: palette.accent,
+  });
+  await desk.key("Home");
   const { camera, view, grid } = desk.current.scene;
   assert.equal(grid.reflections, undefined);
   assert.equal(grid.bloom, true);
@@ -1379,7 +1383,6 @@ test("Cyber Glass defaults to bloom alone and keeps the Shell sharp", {
     assert.deepEqual(scene.view, view);
     assert.deepEqual(scene.grid, { ...grid, bloom });
     assert.equal(desk.current.drawCalls, calls, "no mirrored geometry");
-    assert.ok(scene.controls.some((c) => c.action === "assistant"));
   };
   const glow = await world();
   const tray = await shell();
@@ -1547,10 +1550,20 @@ test("touch moves a shelf in plan view and new apps can open around it", {
     }),
     /free, whole-cell/,
   );
-  await key("v");
-  const [same, assistant] = desk.current.scene.subgrids;
-  assert.deepEqual(same, moved);
-  assert.equal(assistant.z, moved.z + moved.depth);
+  await call("/world", "world.allocate", { width: 20, depth: 4 });
+  const { subgrids } = await call("/world", "screen.snapshot");
+  assert.deepEqual(
+    subgrids.find((a) => a.id === chat.id),
+    moved,
+  );
+  const added = subgrids.find((a) => a.id !== chat.id);
+  assert.ok(
+    added.x + added.width <= moved.x ||
+      moved.x + moved.width <= added.x ||
+      added.z + added.depth <= moved.z ||
+      moved.z + moved.depth <= added.z,
+    "a new shelf leaves the moved one alone",
+  );
   await key("Home");
   await desk.press("world:" + chat.id);
   assert.equal(desk.current.scene.overlay.active, chat.address);
@@ -1674,7 +1687,7 @@ test("chat starts alone with corner menus and keeps the composer usable at phone
   const builds = await page.evaluate(async () =>
     Object.keys(await (await fetch("/apps.json")).json()).sort(),
   );
-  assert.deepEqual(builds, ["assistant", "chat", "diagrams"]);
+  assert.deepEqual(builds, ["chat"]);
   const fit = async (width, height) => {
     await page.setViewportSize({ width, height });
     await next("screen.layout");
@@ -1826,7 +1839,7 @@ async function voicePage(t, init, argument, chatFixture = false) {
   });
   await context.addInitScript(init, argument);
   const page = await context.newPage();
-  await page.goto(server.url + "#assistant");
+  await page.goto(server.url + "#world");
   await page.fill("input", server.code);
   await page.click("button[type=submit]");
   await phase(page, "idle");
@@ -1837,7 +1850,7 @@ async function phase(page, name) {
   await page.waitForSelector(`canvas[data-voice="${name}"]`);
 }
 
-test("waveform handles denied and cancelled microphone prompts without starting Codex", {
+test("the tray microphone handles denied and cancelled microphone prompts without starting Codex", {
   timeout: 60000,
 }, async (t) => {
   const page = await voicePage(t, () => {
@@ -1863,7 +1876,10 @@ test("waveform handles denied and cancelled microphone prompts without starting 
     );
   });
   assert.equal(await page.evaluate(() => window.requests), 0);
-  const target = center(await page.evaluate(() => window.scene), "assistant");
+  const target = center(
+    await page.evaluate(() => window.scene),
+    "voice:toggle",
+  );
   await page.mouse.click(target.x, target.y);
   await phase(page, "denied");
   await page.keyboard.press("Enter");
@@ -2362,9 +2378,9 @@ test("chat creates independent provider sessions and keeps drafts, transcripts a
   assert.equal(desk.current.selected.turns, 1);
   await desk.key("ArrowRight");
   assert.notDeepEqual(desk.current.scene.view, view);
-  await desk.key("v");
-  await desk.press("menu:apps");
-  await desk.press("activate:/world/2");
+  const shelf = await call("/world", "world.allocate", { width: 4, depth: 4 });
+  await call("/world/shell", "shell.activate", { instance: shelf.address });
+  await desk.key("Home");
   assert.equal(await field.isVisible(), false);
   await desk.press("menu:apps");
   await desk.press("activate:/world/1");
@@ -3346,7 +3362,7 @@ test("tool activity expands inline and survives reopening the session", {
 test("Access Control restores independent grants past an unavailable role and shows narrowed delegation", {
   timeout: 120000,
 }, async (t) => {
-  const desk = await room(t, "#assistant");
+  const desk = await room(t, "#chat", { chatFixture: true });
   await desk.login();
   const auth = (op, args = {}) => desk.call("/local/_auth", "auth." + op, args);
   const read = () => auth("access.read", { host: "/local" });
@@ -3360,7 +3376,7 @@ test("Access Control restores independent grants past an unavailable role and sh
       const address = "/apps/restore-test";
       const previous = host.entries.get(address);
       if (previous) await host.stop(previous);
-      const { access } = host.entries.get("/apps/assistant").options;
+      const { access } = host.entries.get("/apps/chat").options;
       const entry = await host.spawn(address, build, { access });
       host.auth.access.restore();
       return entry.actor;
@@ -3462,7 +3478,7 @@ test("Access Control restores independent grants past an unavailable role and sh
 test("access center assigns and revokes scoped roles through isolated operator input", {
   timeout: 120000,
 }, async (t) => {
-  const desk = await room(t, "#assistant");
+  const desk = await room(t, "#chat", { chatFixture: true });
   await desk.login();
   await verifyAccess(desk);
 });
@@ -3615,7 +3631,7 @@ test("attention stays with the application through activation and cannot delegat
   const data = await call("/local/_auth", "auth.catalog");
   const role = data.roles.find((r) => r.name === "shell-attention");
   const binding = data.bindings.find((b) => b.role === role.id);
-  await call("/local/_auth", "auth.roles.revoke", { binding: binding.id });
+  await operatorChange(desk, "/local", { op: "revoke", binding: binding.id });
   await desk.key("Home");
   assert.deepEqual(await attention(), []);
   assert.deepEqual(desk.failures, []);
@@ -4427,21 +4443,18 @@ test("every harness resumes its native session and only dialogue enters the drea
   );
   assert.equal((await readdir(pending)).length, 20);
 });
-test("Diagrams and the authoring catalog use one graph package for Mermaid input", async () => {
-  const { diagrams } = JSON.parse(
+test("the authoring catalog offers the graph library and the semantic vocabulary", async () => {
+  const { chat } = JSON.parse(
     await readFile("work/ipp-app/browser/apps.json", "utf8"),
   );
   const { packages } = JSON.parse(
     await readFile("work/ipp-app/native/authoring.json", "utf8"),
   );
-  const id =
-    diagrams.graph[`${diagrams.package}@${diagrams.version}`]["@ipp/graph"];
-  assert.ok(packages[id].modules["./mermaid.ts"]);
-  assert.deepEqual(diagrams.graph[id], {});
-  for (const catalog of [packages, diagrams.graph])
-    assert.ok(
-      !Object.keys(catalog).some((key) => key.startsWith("@aos/mermaid@")),
-    );
+  assert.ok(packages["@ipp/graph@2.2.0"].modules["./mermaid.ts"]);
+  assert.ok(packages["@aos/semantic-ipp@1.0.0"]);
+  // An application carries only what its own manifest asks for.
+  assert.ok(chat.graph["@aos/semantic-vocabulary@1.0.0"]);
+  assert.ok(!chat.graph["@ipp/graph@2.2.0"]);
 });
 
 test("an ordinary IPP window embeds two independent graphs from direct data", {
@@ -4450,10 +4463,7 @@ test("an ordinary IPP window embeds two independent graphs from direct data", {
   const panel = JSON.parse(
     await compileUI("browser", "scripts/js/ipp-graph-fixture"),
   );
-  assert.ok(panel.graph["@ipp/graph@2.1.0"]);
-  assert.ok(
-    !Object.keys(panel.graph).some((id) => id.startsWith("@app/diagrams@")),
-  );
+  assert.ok(panel.graph["@ipp/graph@2.2.0"]);
   const root = await mkdtemp(join(tmpdir(), "aos-graph-panel-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await cp("work/ipp-app/browser", root, { recursive: true });
@@ -4496,107 +4506,227 @@ test("an ordinary IPP window embeds two independent graphs from direct data", {
   assert.deepEqual(desk.failures, []);
 });
 
-test("Diagrams renders a pasted Mermaid graph and retains a rejected draft", {
-  timeout: 90000,
-}, async (t) => {
-  const desk = await room(t, "#diagrams");
-  const { page, press, next } = desk;
-  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+// A window and a 3D graph that describe themselves through the vocabulary.
+async function semanticDesk(t, options) {
+  const root = await mkdtemp(join(tmpdir(), "aos-semantic-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await cp("work/ipp-app/browser", root, { recursive: true });
+  const apps = JSON.parse(await readFile(join(root, "apps.json"), "utf8"));
+  apps.ops = JSON.parse(
+    await compileUI("browser", "scripts/js/fixtures/semantic-panel"),
+  );
+  await writeFile(join(root, "apps.json"), JSON.stringify(apps));
+  const server = await startAppServer(root, options);
+  t.after(() => server.close());
+  const desk = await room(t, "#app/ops", { server });
+  await desk.page.emulateMedia({ reducedMotion: "reduce" });
   await desk.login();
-  const scene = () => desk.current.scene;
-  const labels = () => scene().overlay.parts.map((p) => p.label);
-  const field = shellEditor(desk);
-  assert.equal(scene().subgrids[0].owner, "/apps/diagrams");
-  assert.ok(labels().includes("9 nodes / 11 links"));
-  const initial = scene().grid.pose;
-  assert.equal(initial[4], 20);
-  const sample = await page.screenshot({
-    clip: { x: 240, y: 160, width: 480, height: 350 },
-  });
-  assert.equal(
-    scene().controls.filter((c) => c.action?.startsWith("graph:board:")).length,
-    9,
+  return desk;
+}
+const shellView = "/local/shell";
+const numberOf = (text, pattern) => {
+  const found = new RegExp(`(\\d+) ${pattern}`).exec(text);
+  assert.ok(found, `${pattern} in\n${text}`);
+  return Number(found[1]);
+};
+
+test("the Shell reads as text, follows the pointer and highlights without taking input", {
+  timeout: 150000,
+}, async (t) => {
+  const desk = await semanticDesk(t);
+  const { page, call, press } = desk;
+  const read = async (payload) =>
+    (await call(shellView, "shell.read", payload)).text;
+  const waitForText = async (pattern) => {
+    for (let n = 0; n < 60; n++) {
+      const text = await read();
+      if (pattern.test(text)) return text;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.fail(`${pattern} in\n${await read()}`);
+  };
+  const first = await read();
+  t.diagnostic(first);
+  assert.match(first, /application "Ingest" \[focused\]/);
+  assert.match(first, /database "events-db" · storage 92% \[needs attention\]/);
+  assert.match(first, /flowchart LR/);
+  assert.match(first, /%% @layer \S+ "Stores": \d+, \d+/);
+  assert.doesNotMatch(first, /off screen/);
+
+  // Resting the real pointer on a node makes it the thing being asked about.
+  const parser = center(desk.current.scene, "graph:pipeline:Parser");
+  await page.mouse.move(parser.x, parser.y);
+  await waitForText(
+    /^pointed at: \d+ item "Parser" in \d+ graph "Ingest pipeline"$/m,
   );
-  await press("graph:board:Cache");
-  assert.ok(labels().includes("3 links"));
-  await press("link-next");
-  assert.ok(labels().includes("1/3 <- Router"));
-  await press("link-prev");
-  assert.ok(labels().includes("3/3 <- Edge"));
-  await press("link-toggle");
-  assert.ok(labels().includes("3 links"));
-  assert.deepEqual(scene().grid.pose, initial);
-  assert.notDeepEqual(
-    await page.screenshot({
-      clip: { x: 240, y: 160, width: 480, height: 350 },
+  await press("graph:pipeline:Events");
+  assert.equal((await call("/apps/ops", "get-state")).state.focus, "Events");
+  const selected = await waitForText(/^selected: .*"events-db"/m);
+  const events = numberOf(selected, 'item "events-db" in');
+
+  const layer = () => desk.current.scene.overlay;
+  const shot = () => page.screenshot({ type: "png" });
+  const plain = await shot();
+  const { revision } = await call(shellView, "shell.read");
+  const controls = desk.current.scene.controls.length;
+  assert.deepEqual(
+    await call(shellView, "shell.focus", {
+      elements: [events],
+      note: "Almost full",
     }),
-    sample,
+    { focused: [events], offscreen: [] },
   );
-  const graph =
-    "flowchart LR\nA[Start] --> B{Ready?}\nB -->|Yes| C[(Save)]\nB -.->|No| A";
-  await field.inputValue();
-  await page.evaluate((text) => navigator.clipboard.writeText(text), graph);
-  await field.press("Control+v");
-  await field.wait(graph);
-  await field.press("Enter");
-  await next("screen.input");
-  assert.ok(labels().includes("3 nodes / 3 links"));
-  assert.equal(
-    scene().controls.filter((c) => c.action?.startsWith("graph:board:")).length,
-    3,
+  await page.waitForFunction(() => window.frame.scene.overlay.marks);
+  await desk.refresh();
+  assert.ok(layer().parts.some((p) => p.label === "Almost full"));
+  assert.notDeepEqual(await shot(), plain);
+  // A highlight is a picture only. The node under it still takes the click.
+  assert.equal(desk.current.scene.controls.length, controls);
+  await press("graph:pipeline:Events");
+  assert.match(await read(), new RegExp(`^highlighted: ${events}$`, "m"));
+  await press("clean");
+  const changes = await read({ since: revision });
+  assert.match(changes, /database "events-db" · healthy/);
+  assert.doesNotMatch(changes, /flowchart/);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !window.frame.scene.overlay.marks);
+  await assert.rejects(
+    call(shellView, "shell.focus", { elements: [9999] }),
+    /not on screen/,
   );
-  assert.equal(await field.inputValue(), "");
-  assert.notDeepEqual(
-    await page.screenshot({
-      clip: { x: 240, y: 160, width: 480, height: 350 },
-    }),
-    sample,
+
+  // Look away, then let an assistant bring the node back into view.
+  await page.waitForTimeout(1600);
+  for (let n = 0; n < 6; n++) await desk.key("ArrowRight");
+  await assert.rejects(
+    call(shellView, "shell.reveal", { element: events }),
+    /mov/i,
   );
-  const large = ["flowchart LR"];
-  for (let i = 0; i < 20; i++) {
-    large.push(`subgraph g${i}`, `a${i} & b${i} --> c${i} & d${i}`, "end");
-    if (i) large.push(`c${i - 1} & d${i - 1} --> a${i} & b${i}`);
-  }
-  await field.fill(large.join("\n"));
-  await field.press("Enter");
-  await next("screen.input");
-  assert.ok(labels().includes("80 nodes / 156 links"));
-  assert.equal(
-    scene().controls.filter((c) => c.action?.startsWith("graph:board:")).length,
-    80,
-  );
-  const invalid = "flowchart TB\nX --> Y[";
-  await field.fill(invalid);
-  await field.press("Enter");
-  await next("screen.input");
-  assert.ok(labels().includes("Line 2 Unclosed label"));
-  assert.ok(labels().includes("80 nodes / 156 links"));
-  assert.equal(await field.inputValue(), invalid);
-  await field.fill("graph TD; A --> B");
-  await field.press("Enter");
-  await next("screen.input");
-  assert.ok(labels().includes("2 nodes / 1 link"));
-  assert.ok(!labels().includes("Line 2 Unclosed label"));
-  await field.press("Escape");
-  await press("flat");
-  const flat = await page.screenshot({
-    clip: { x: 240, y: 160, width: 480, height: 350 },
-  });
-  await press("spatial");
-  assert.notDeepEqual(
-    await page.screenshot({
-      clip: { x: 240, y: 160, width: 480, height: 350 },
-    }),
-    flat,
-  );
-  await press("menu:views");
-  await press("viewpoint:plan");
-  assert.equal(scene().grid.pose[4], 70);
-  await press("sample");
-  assert.ok(labels().includes("9 nodes / 11 links"));
-  await page.keyboard.press("d");
-  await next("screen.toggle");
-  assert.equal(scene().subgrids.length, 0);
-  assert.ok(!field.isVisible());
+  await page.waitForTimeout(1600);
+  await call(shellView, "shell.reveal", { element: events });
+  await desk.refresh();
+  const { x, y } = center(desk.current.scene, "graph:pipeline:Events");
+  assert.ok(x > 200 && x < 760 && y > 100 && y < 580, `${x}, ${y}`);
   assert.deepEqual(desk.failures, []);
+});
+
+test("an observer of the screen text gets it once, then only when it changes", {
+  timeout: 150000,
+}, async (t) => {
+  const desk = await semanticDesk(t);
+  const updates = () =>
+    desk.worker().evaluate(() => globalThis.screenUpdates.map((u) => u.text));
+  await desk.worker().evaluate(async (address) => {
+    const host = globalThis.testHost;
+    globalThis.screenUpdates = [];
+    const watcher = host.register(
+      "/apps/watcher",
+      {
+        actorType: "watcher",
+        description: "Collect screen text",
+        messages: {
+          "state-changed": {
+            directions: ["incoming"],
+            description: "Screen text",
+            schema: { type: "object" },
+          },
+        },
+      },
+      async ({ message }) => {
+        globalThis.screenUpdates.push(message.payload.set);
+      },
+      false,
+    );
+    const { role } = await import("/instances.mjs");
+    const outbox = `${address}/_state-changes`;
+    const record = host.core({ op: "description", address: outbox });
+    const grant = await role(host, "watch-screen", record, [
+      "subscribe",
+      "unsubscribe",
+    ]);
+    await host.call(`${host.namespace}/_auth`, "auth.roles.assign", {
+      ...grant,
+      subject: watcher.actor.id,
+    });
+    await host.rpc(watcher, outbox, "subscribe", {});
+  }, shellView);
+  await desk.page.waitForTimeout(700);
+  const initial = await updates();
+  assert.ok(initial.length >= 1);
+  assert.match(initial[0], /events-db/);
+  assert.equal(
+    (await desk.call(shellView, "get-state")).state.text,
+    initial.at(-1),
+  );
+  await desk.page.waitForTimeout(700);
+  assert.equal((await updates()).length, initial.length, "quiet while idle");
+  await desk.press("clean");
+  await desk.page.waitForTimeout(700);
+  const later = await updates();
+  assert.ok(later.length > initial.length);
+  assert.match(later.at(-1), /database "events-db" · healthy/);
+  assert.deepEqual(desk.failures, []);
+});
+
+test("a chat agent sees and marks only the screen that asked, after each role is approved", {
+  timeout: 240000,
+}, async (t) => {
+  const historyHome = await mkdtemp(join(tmpdir(), "aos-screens-"));
+  t.after(() => rm(historyHome, { recursive: true, force: true }));
+  const desk = await semanticDesk(t, { chatFixture: true, historyHome });
+  // Another operator with the same application, in a different state.
+  const { server } = desk;
+  const other = await room(t, "#app/ops", {
+    server: { ...server, code: server.historyCode },
+  });
+  await other.page.emulateMedia({ reducedMotion: "reduce" });
+  await other.login();
+  await other.press("clean");
+  await desk.key("c");
+  const address = await startChat(desk);
+  const chat = (prompt) => fixtureTurn(desk, address, prompt);
+  const shell = (type, payload = {}) =>
+    chat(`shell ${type} ${JSON.stringify(payload)}`);
+  const approve = async (role) =>
+    operatorChange(desk, "/server", {
+      op: "approve",
+      id: (await chat("request role " + role)).id,
+    });
+  assert.equal((await shell("shell.read")).denied, true);
+  await approve("screen-reader");
+  const seen = await shell("shell.read");
+  assert.equal(seen.type, "shell.result", JSON.stringify(seen));
+  assert.match(seen.text, /application "Ingest"/);
+  assert.match(seen.text, /flowchart LR/);
+  assert.match(seen.text, /database "events-db" · storage 92%/);
+  assert.match(seen.text, /message from the user "chat-fixture/);
+  // Reading does not include drawing, and drawing does not include moving.
+  const node = numberOf(seen.text, 'database "events-db"');
+  const target = { elements: [node], note: "This one" };
+  assert.equal((await shell("shell.focus", target)).denied, true);
+  await approve("screen-highlighter");
+  assert.deepEqual((await shell("shell.focus", target)).focused, [node]);
+  await desk.page.waitForFunction(() => window.frame.scene.overlay.marks);
+  assert.equal((await shell("shell.reveal", { element: node })).denied, true);
+  await other.refresh();
+  assert.ok(!other.current.scene.overlay.marks);
+  assert.equal(
+    (await shell("shell.focus", { elements: [9999] })).type,
+    "error",
+  );
+  // Approval here gave the other login nothing. Once approved there, a
+  // prompt from that login reaches its own screen.
+  await other.key("c");
+  const theirs = await startChat(other);
+  const ask = (prompt) => fixtureTurn(other, theirs, prompt);
+  assert.equal((await ask("shell shell.read {}")).denied, true);
+  await operatorChange(other, "/server", {
+    op: "approve",
+    id: (await ask("request role screen-reader")).id,
+  });
+  const elsewhere = await ask("shell shell.read {}");
+  assert.equal(elsewhere.type, "shell.result", JSON.stringify(elsewhere));
+  assert.match(elsewhere.text, /database "events-db" · healthy/);
+  assert.deepEqual(desk.failures, []);
+  assert.deepEqual(other.failures, []);
 });

@@ -1,6 +1,6 @@
 # AOS with IPP output
 
-The browser bundles [Diagrams](diagrams/index.ts), [Chat](chat/index.ts) and the [voice assistant](assistant/index.ts). Chat opens on the [shared grid](grid/world.jsx) when the server offers chat providers. The assistant opens on demand. The [world manager](world/index.ts) allocates space and draws shelves, lights and traces. Each application renders its own content into an IPP world. A separate [standalone canvas](screen/screen.ts) provides a small editable colour sample for the native window launcher and screen benchmark.
+The browser bundles [Chat](chat/index.ts), which opens on the [shared grid](grid/world.jsx) when the server offers chat providers. Agents build and launch other applications. Voice belongs to the Shell and has no application of its own. The [world manager](world/index.ts) allocates space and draws shelves, lights and traces. Each application renders its own content into an IPP world. A separate [standalone canvas](screen/screen.ts) provides a small editable colour sample for the native window launcher and screen benchmark.
 
 ## Build and launch
 
@@ -43,16 +43,15 @@ With no saved layout, the [default session](http://127.0.0.1:8787/) frames Chat 
 
 - **S** hides or restores the status bar. Click the bar to choose 24-hour time, 12-hour time or no clock, and to show or hide the connection indicator. Click it again to close settings. The Shell saves these settings with the remote layout and uses browser preferences as a first-run fallback.
 - **A** opens [Access control](ACCESS.md). The shield beside the clock shows the number of pending requests. Inside the panel, press **A** to approve or **D** to deny the selected pending request.
-- **D** toggles [Diagrams](#mermaid-diagrams) when the editor and Access control are closed.
 - **C** toggles [agent chat](#agent-chat). The **Chat** viewpoint frames its transcript. Use a chat-enabled server to send prompts.
-- **V** toggles the [assistant waveform](http://127.0.0.1:8787/#assistant). The [assistant actor](assistant/index.ts) owns its mesh, shader and animation.
+- **V** or **Enter** starts and stops a [voice conversation](web/voice-control.mjs) on a voice-enabled server.
 - **Home** restores the world view. **P** looks straight down. **1** through **9** jump to a shelf in allocation order. Each jump leaves the camera free. Resizing refits a focused pane until you move the camera.
 
 Drag the exposed top or rim of a shelf with the primary mouse button or one finger to move it in whole cells. Press **P** for a top-down layout view. The window and its connections follow the shelf at the same elevation. Crossing occupied cells or the room boundary leaves the shelf at its last valid position. Moving a shelf keeps the camera and active application in place. Click or tap to activate it.
 
 Start on the bare grid to orbit by dragging, hold **Shift** and drag or use the right mouse button to pan, and scroll to zoom. App panes, shelf controls and Shell widgets capture gestures over them. A drag that starts on a control stays with it until release or cancellation, even outside its bounds. On touchscreens drag with one finger to orbit and use two fingers to pan or pinch. Arrow keys pan and **+** and **−** zoom. The camera stays on the readable side of windows. App controls stay active during navigation except at near-vertical viewing angles.
 
-On a voice-enabled server, select the waveform or press **Enter** to start a conversation and grant microphone access. The waveform responds to microphone volume in cyan and reply volume in amber. Reduced motion keeps the color feedback. Select the waveform again or press **Esc** to stop. Closing the assistant, hiding the page or losing the server connection also stops browser audio. Stopping speech leaves any delegated text work running.
+On a voice-enabled server, select the microphone in the tray or press **V** or **Enter** to start a conversation and grant microphone access. A small meter shows microphone and reply volume. Select the microphone again or press **Esc** to stop. Hiding the page or losing the server connection also stops browser audio. Working in an application does not. Stopping speech leaves any delegated text work running.
 
 Voice requires a signed-in Codex CLI with realtime access on the Linux server, its required sandbox, a browser with Web Audio and WebRTC, and a network path from the browser to the realtime provider. The access code grants use of the server operator’s Codex account for this demo. Keep it private. One tab at a time can speak to the same sandboxed Codex actor. Its text work is read-only with no project binding. To serve the app with voice disabled, launch `work/ipp-app/native/aos-native app-serve --bundle work/ipp-app/browser --port 8787` directly.
 
@@ -60,7 +59,7 @@ The [room](world/room.ts) binds its IPP camera directly to the presentation surf
 
 The spatial apps and Shell share [Cyber Glass](grid/cyber-glass.jsx), an IPP Liquid Glass skin with Shure Tech Mono at a 0.54 em advance. The [palette](web/cyber-glass.mjs) supplies sRGB colors to the browser and actors. Use `ippGrid.palette` for chrome colors and `ippGrid.ink` for linear IPP paint. Actor decorations can override the default tint. The standalone benchmark and HTML login keep their own presentation.
 
-The spatial camera enables bloom by default. With keyboard focus in the world, **B** toggles bloom without moving the camera. Start at [Chat without bloom](http://127.0.0.1:8787/?fx=off#chat) for comparison. **V** adds the assistant waveform. The World Manager applies the [theme gain](web/cyber-glass.mjs) through IPP's camera. The demo leaves the camera reflection passes disabled. IPP resolves multisampled edges where supported before applying bloom, then composites the Shell.
+The spatial camera enables bloom by default. With keyboard focus in the world, **B** toggles bloom without moving the camera. Start at [Chat without bloom](http://127.0.0.1:8787/?fx=off#chat) for comparison. The World Manager applies the [theme gain](web/cyber-glass.mjs) through IPP's camera. The demo leaves the camera reflection passes disabled. IPP resolves multisampled edges where supported before applying bloom, then composites the Shell.
 
 Use [`@ipp/window`](../../packages/ipp/window.ts) for a single page header or a stack with per-window status, a sidebar and optional context. The helper returns the available body rectangle and produces hit regions. The [browser renderer](grid/windows.jsx) uses the IPP React kit's `windowStackLayout`, `WindowStack`, `WindowHeader` and `WindowSidebar`. Each mounted window has a flat child canvas. Its projected bounds occlude the planes behind it. The renderer publishes the visible headers and the front body's controls to the manager. Windows and the Shell share a [Tabler outline font subset](assets/README.md) and [named glyphs](grid/symbols.js). IPP renders these locally using the same text pipeline as labels.
 
@@ -68,36 +67,26 @@ In a window layout, give a rectangle a `finish` such as `page`, `key`, `selected
 
 Each shelf has an opaque, depth-writing slab with a selection line filtered in screen pixels. Tile seams continue down the sides at the same world coordinates. A separate translucent mesh carries light under the slab. It reaches the supporting plane without drawing a border on it. The `below` prop defaults to ground level. Stacked plates use the top of the previous layer. A shelf resting directly on its support has no gap to fill.
 
-An optional axis on a [spatial chart](grid/scene.jsx) puts all tick labels on one angled IPP canvas. Window and column light spills onto horizontal grid planes. The materials shade this contact light locally. The Assistant's animated filaments emit light for the bloom pass.
+An optional axis on a [spatial chart](grid/scene.jsx) puts all tick labels on one angled IPP canvas. Window and column light spills onto horizontal grid planes. The materials shade this contact light locally.
 
 Fixed vertical wires carry signals inside the cubes and more faintly under the shelves. Each packet takes four seconds from the first light to the last of the tail. The bright dot waits at the foot until the line has emerged, travels continuously from tail to tip, then dims at the ceiling as the line drains. Signals accelerate through the middle and slow on approach. The gaps in the trail move with the packet. At a distance the shader merges gaps too small to resolve and keeps the surrounding glow continuous.
 
 The [glass shader](grid/glass.js) gives each wire a separate schedule, varying the wait and line length between trips. The schedule repeats seamlessly after 128 seconds. Interactions brighten signals already in flight without restarting them.
 
-Rust encodes cumulative route distance into the connector mesh. A narrow trace carries a brighter signal across corners and changes of elevation. A small dot at each endpoint brightens as the signal passes through it. Free vertical spans face the camera around their snapped axes to remain visible through an orbit. Terminal segments stay flush with the ports. The `delay` prop on `Connection` sets a shared timing offset for the trace and both ports. In the orthographic view, the shader tests the camera ray against rows of fixed wires inside the glass. The renderer runs the grid and waveform animations locally. Reduced motion at startup keeps the lights static and camera jumps immediate.
+Rust encodes cumulative route distance into the connector mesh. A narrow trace carries a brighter signal across corners and changes of elevation. A small dot at each endpoint brightens as the signal passes through it. Free vertical spans face the camera around their snapped axes to remain visible through an orbit. Terminal segments stay flush with the ports. The `delay` prop on `Connection` sets a shared timing offset for the trace and both ports. In the orthographic view, the shader tests the camera ray against rows of fixed wires inside the glass. The renderer runs the grid animations locally. Reduced motion at startup keeps the lights static and camera jumps immediate.
 
 The [camera](grid/camera.js) and its pointer targets use the same orthographic projection. IPP animates focus and preset changes unless reduced motion is enabled. [Pointer gestures](web/navigation.mjs) update the camera directly through the world manager. The camera output stays attached during editing. Use [the standalone canvas](http://127.0.0.1:8787/#screen) for a standalone session. The agent benchmark uses that route to keep measuring the edited screen.
 
-## Mermaid diagrams
+## What an assistant sees
 
-[Diagrams](diagrams/index.ts) is a sample consumer. Use [`@ipp/graph`](../../packages/ipp-graph/README.md) to embed one or more graph views in another app. Pass graph data directly or import `parseMermaid` from the same package. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) combines live graph selection and a regular window in one world.
+The Shell can describe the screen as text and highlight anything on it. The [semantic view](../../docs/architecture/semantic-view.md) explains the design, the permissions and what is still missing.
 
-Open [Diagrams](http://127.0.0.1:8787/#diagrams) on first launch, or press **D** in an existing world. Choose **Views → Spatial** to frame the shelf. Paste a flowchart in the bottom field and press **Enter** or the arrow button. Use **Shift+Enter** for a newline. A failed parse leaves the draft and the previous drawing in place. A successful submission clears the input. The source and graph live in the current actor only. Reopening the app loads the sample.
+- Applications describe their own elements with the [semantic vocabulary](../../packages/semantic-vocabulary/README.md). The [text view](web/screen-view.mjs) adds what is off screen, what you point at and a number for each element.
+- The [screen service](web/screen-service.mjs) at `/local/shell` in the browser answers `shell.read`, `shell.focus` and `shell.reveal`. Chat agents send the same messages to `/local/shell` on the server, which passes them to the browser that sent the prompt.
+- Each action needs its own role: `screen-reader`, `screen-highlighter` or `screen-camera`. Approve them in [Access control](ACCESS.md).
+- Press **Esc** to remove a highlight.
 
-```mermaid
-flowchart LR
-  A[Request] --> B{Cached?}
-  B -->|Yes| C([Respond])
-  B -.->|No| D[(Database)]
-```
-
-For a larger example, paste the [AOS systems map](diagrams/aos.mmd). It shows the browser and native hosts, their shared services, IPP, agents, data stores, media and development tools. Each link names a relationship. Dotted links mark optional integrations and transfers. The map combines supported launch configurations, so an individual server may run only a subset.
-
-Drag on a node or the surrounding grid to orbit and scroll to zoom. Click a node to highlight its connections in amber. The arrows beside its link count step through individual incoming and outgoing links. Click the middle of that control to switch between one link and the overview. Click the node again to clear the focus. **Views → Top** looks down on the graph. **Flat** unfolds groups and stacks onto a common level. **3D** restores the computed volumes. **Sample** reloads the built-in graph.
-
-The [TypeScript reader](../../packages/ipp-graph/mermaid.ts) accepts a subset of Mermaid flowcharts, optionally fenced. Use `graph` or `flowchart` with `TD`, `TB`, `BT`, `LR` or `RL`. It supports common node shapes, text labels, chains, branches, dotted and bidirectional edges and subgraphs. Styles and local direction hints are skipped with a warning. Links must refer to nodes. The Shell paste field accepts 8,192 UTF-16 code units. The graph package accepts longer source directly and imposes no fixed node, edge or subgraph counts. Long captions are shortened for display.
-
-The [layout](../../packages/ipp-graph/layout.ts) infers platforms from connectivity and places named subgraphs on trays. Nest subgraphs under an outer subgraph to specify platform membership. Serial paths and feedback loops can stay on one plane. On dense maps the overview bundles links between platforms. Select a node to inspect links within its platform too. The [drawing code](../../packages/ipp-graph/draw.ts) generates IPP meshes, ports, cables and clickable node faces. The [glass shader](../../packages/ipp-graph/materials.ts) shades each enclosure independently of its contents. The actor supplies shelf-local hit volumes. The Shell [projects](web/projection.mjs) these bounds and [intersects](web/navigation.mjs) the camera ray with the shapes to find the nearest node. Dense routes and captions can overlap, especially around feedback edges.
+Use [`@ipp/graph`](../../packages/ipp-graph/README.md) to put 3D graphs in an application, from data or from Mermaid text with layout annotations. The Shell [projects](web/projection.mjs) the volumes an application supplies and [intersects](web/navigation.mjs) the camera ray with the shapes to find the nearest node.
 
 ## Agent chat
 
@@ -249,7 +238,7 @@ The AOS worker runs the Rust WASM router and owns the server link. The page brok
 
 ## Verify and measure
 
-`npm run test:app` rebuilds and checks the real hosts, multiple native surfaces, browser sign-in, worker rendering, interactions, reconnect and loss of the server. It also checks a native window when `DISPLAY` is set. `npm run test:ipp` separately exercises the world actor lifecycle with the [existing IPP integration artifacts](../../examples/ipp/README.md).
+`npm run test:app` rebuilds and checks the real hosts, multiple native surfaces, browser sign-in, worker rendering, interactions, reconnect and loss of the server. It also checks a native window when `DISPLAY` is set. `npm run test:ipp` separately exercises the world actor lifecycle with the [existing IPP integration artifacts](../../scripts/js/fixtures/ipp/README.md).
 
 Run `cargo test --locked -p aos-ipp-grid` for coordinate, port and mesh checks. The browser test in `npm run test:app` checks the status bar with no applications, the bare grid with the bar hidden, saved preferences, motion preferences, allocation at the origin, ownership, trace cleanup, actor launch and shutdown, camera gestures and in-place editing. A [test-only actor](../../scripts/js/ipp-world-fixture/index.ts) exercises glass rendering, scoped access, Shell contributions and traces between applications. The regular suite checks microphone denial and cancellation without contacting Codex. For a live check, run `AOS_TEST_VOICE_WAV=/path/to/greeting.wav npm run test:app` with a short, non-sensitive spoken request for a reply. This sends the supplied audio to Codex using the server subscription. It verifies nonzero levels in both directions, exclusion of a second tab and release of the browser tracks. Test the physical microphone and speakers on the target device separately.
 

@@ -5,9 +5,12 @@ import { role, startWorldManager } from "./instances.mjs";
 import { startNotifications } from "./notifications.mjs";
 import { connectRegistry } from "./registry.mjs";
 import { BrowserHost } from "./runtime/browser/host.mjs";
+import { startScreenService } from "./screen-service.mjs";
+import { screenView } from "./screen-view.mjs";
 import { startServices } from "./services.mjs";
 import { incoming, startShell } from "./shell.mjs";
 import { startStatus } from "./status.mjs";
+import { startVoice } from "./voice-control.mjs";
 
 // Only the page can create the opaque-origin sandbox. Give the AOS host
 // a private channel for the ordinary startActor protocol.
@@ -129,7 +132,7 @@ async function run(standalone) {
   };
   peer.onSnapshot();
   link.addEventListener("close", () => clearTimeout(deadline));
-  let screen, shell, painted;
+  let screen, shell, screenService, painted;
   let busy = 0;
   function changed() {
     if (
@@ -163,6 +166,7 @@ async function run(standalone) {
             (value) => postMessage({ type: "status-preferences", value }),
             () => postMessage({ type: "open-access" }),
           );
+          const talk = voice ? await startVoice(host, shell) : undefined;
           await startNotifications(host, shell);
           const services = await startServices(host, alias, session, () =>
             postMessage({ type: "overlays" }),
@@ -182,16 +186,36 @@ async function run(standalone) {
             shell,
             createWorker,
           );
+          const view = screenView(
+            (address) => host.entries.get(address)?.actor.id ?? address,
+          );
+          screenService = await startScreenService(host, view, () =>
+            postMessage({ type: "overlays" }),
+          );
+          if (session.screenSource) {
+            const { address } = screenService;
+            const record = host.core({ op: "description", address });
+            const grant = await role(host, "screen-view", record, [
+              "shell.read",
+              "shell.focus",
+              "shell.reveal",
+            ]);
+            await host.call(`${host.namespace}/_auth`, "auth.roles.assign", {
+              ...grant,
+              subject: session.screenSource,
+            });
+          }
           screen = applications(
             host,
             manager,
             grant,
             loadApps,
-            voice,
+            talk,
             shell,
             toggleStatus,
             services,
             access,
+            view,
           );
           host.policyChanged = () => {
             host.auth.access.prune();
@@ -224,6 +248,8 @@ async function run(standalone) {
               )
             : await screen(data.name, data.payload);
           if (value.overlay) painted = value.overlay.revision;
+          if (value.overlay || data.name === "screen.point")
+            screenService?.changed();
           postMessage({ type: "reply", id: data.id, value });
         } finally {
           busy--;

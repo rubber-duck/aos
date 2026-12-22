@@ -240,6 +240,35 @@ async function review(turnId, prompt, blocks) {
           : result.payload,
       );
     }
+    if (prompt.startsWith("chat-fixture: request role "))
+      prompt = JSON.stringify(
+        await call(turnId, "aos_request_role", {
+          role: prompt.split(" ").at(-1),
+          purpose: "Answer questions about what is on screen.",
+          reason: "The user pointed at something and asked about it.",
+        }),
+      );
+    if (prompt.startsWith("chat-fixture: shell ")) {
+      const [, type, payload] = /^chat-fixture: shell (\S+) (.*)$/s.exec(
+        prompt,
+      );
+      const to = "/local/shell";
+      const { allowedActions } = await call(turnId, "aos_describe", {
+        address: to,
+      });
+      const allowed = allowedActions.includes(type);
+      const result = await call(
+        turnId,
+        "aos_send",
+        { to, type, expectReply: true, payload: JSON.parse(payload) },
+        !allowed,
+      );
+      prompt = JSON.stringify(
+        allowed
+          ? { type: result.type, ...result.payload }
+          : { denied: true, allowedActions },
+      );
+    }
     if (prompt === "chat-fixture: request publish") {
       const { roles } = await call(turnId, "aos_list_roles", {});
       const request = await call(turnId, "aos_request_role", {

@@ -6,6 +6,11 @@ import {
   type WindowStack,
   type WindowScroll,
 } from "@ipp/window";
+import {
+  element,
+  type Region,
+  type SemanticNode,
+} from "@aos/semantic-vocabulary";
 import { transcript } from "./transcript";
 import type { ObjectValue } from "@aos";
 import { type Chat, type ChatModel, pending } from "./model";
@@ -68,6 +73,11 @@ export function chatLayout(
 ) {
   const parts: ObjectValue[] = [],
     controls: ObjectValue[] = [];
+  // What the window means, next to how it is painted. IDs come from the
+  // conversation, so an element keeps its number while the list scrolls.
+  const elements: SemanticNode[] = [];
+  const pressable = (action: string, label: string, at: Region) =>
+    elements.push(element("button", action, label, { at }));
   let stack: WindowStack | undefined;
   const bottom = height * 60;
   const portrait = height > 6;
@@ -124,6 +134,7 @@ export function chatLayout(
     const icon = portrait ? 34 : 21;
     const facet = h * 1.35;
     controls.push({ action, x: 24, y, width: 432, height: h });
+    pressable(action, label, { x: 24, y, width: 432, height: h });
     box(24, y, 432, h, ink.surface, 1, "composer");
     box(456 - facet, y, facet, h, ink.focus, 2, "sendFacet");
     text(24 + size, y + (h - size * 1.1) / 2, label, size, ink.accent, true);
@@ -147,6 +158,7 @@ export function chatLayout(
   ) {
     const h = portrait ? 54 : 30;
     controls.push({ x, y, width, height: h, action });
+    pressable(action, label, { x, y, width, height: h });
     box(x, y, width, h, ink.surface, 2, "key");
     const size = Math.min(
       portrait ? 21 : 14,
@@ -311,6 +323,18 @@ export function chatLayout(
         list.row("open:" + chat.id, i + list.first, 394);
         const waiting = pending(chat.status);
         const unread = state.unread.has(chat.id);
+        elements.push(
+          element("item", "chat:" + chat.id, chat.title || "New chat", {
+            kind: "conversation",
+            at: { x: 12, y, width: 445, height: size },
+            state: {
+              selected: state.cursor === list.first + i,
+              attention: unread,
+              status: waiting ? "running" : unread ? "unread" : "",
+              detail: `${agent.label}, ${chat.count} ${chat.count === 1 ? "turn" : "turns"}`,
+            },
+          }),
+        );
         box(
           16,
           y + 11,
@@ -386,6 +410,15 @@ export function chatLayout(
       back: { ...toChats, action: "back", label: "New chat" },
     });
     const size = portrait ? 70 : 45;
+    elements.push(
+      element("choice", "pick:" + state.view, "Choose " + state.view, {
+        at: { x: 0, y: 60, width: 480, height: bottom - 60 },
+        state: {
+          selected: choices.find((c) => c.id === selected)?.label,
+          options: choices.map((c) => c.label).join(", "),
+        },
+      }),
+    );
     const list = rows(choices.length, size);
     choices.slice(list.first, list.end).forEach(({ id, label }, i) => {
       const y = list.row(state.view + ":" + id, list.first + i);
@@ -482,6 +515,15 @@ export function chatLayout(
       );
     items.slice(list.first, list.end).forEach((item, i) => {
       const y = list.row("select:" + item.id, list.first + i);
+      elements.push(
+        element("item", "session:" + item.id, item.title || "Untitled", {
+          kind: "saved session",
+          at: { x: 12, y, width: 445, height: size },
+          state: {
+            detail: [item.workspace, item.model].filter(Boolean).join(", "),
+          },
+        }),
+      );
       const date = item.updated
         ? new Date(item.updated).toLocaleDateString("en-GB", {
             month: "short",
@@ -554,6 +596,13 @@ export function chatLayout(
     const details = [state.provider.label, item.workspace, item.model]
       .filter(Boolean)
       .join(" · ");
+    elements.push(
+      element("item", "session:" + item.id, item.title || "Untitled", {
+        kind: "saved session",
+        at: { x: 24, y: 60, width: 432, height: portrait ? 158 : 72 },
+        state: { detail: details },
+      }),
+    );
     const title = shorten(item.title, portrait ? 64 : 44);
     const wrap = portrait && title.length > 32;
     text(
@@ -733,6 +782,44 @@ export function chatLayout(
         ? "Shared session across messages"
         : "Each message starts a new session";
     text(inset, noteY, shorten(detail, portrait ? 39 : 59), small, ink.neutral);
+    for (const [id, label, selected, options, y, end] of [
+      [
+        "provider",
+        "Provider",
+        agent.label,
+        state.providers.map((p) => p.label),
+        start,
+        providerEnd,
+      ],
+      [
+        "model",
+        "Model",
+        setting(state.model),
+        state.models.map((m) => setting(m.id)),
+        providerEnd,
+        modelEnd,
+      ],
+      [
+        "effort",
+        "Reasoning effort",
+        setting(state.effort),
+        state.efforts.map(setting),
+        modelEnd,
+        submit - 8,
+      ],
+    ] as const)
+      elements.push(
+        element("choice", id, label, {
+          at: { x: 8, y, width: 464, height: end - y },
+          state: {
+            selected,
+            options:
+              options.length <= 12
+                ? options.join(", ")
+                : `${options.length} options`,
+          },
+        }),
+      );
     rule(providerEnd);
     text(
       inset,
@@ -893,6 +980,17 @@ export function chatLayout(
     );
     stack = chrome.stack;
     const { content } = chrome;
+    const { headerHeight } = stackSize(height);
+    elements.push(
+      element("item", "chat:" + chat.id, chat.title || "New chat", {
+        kind: "conversation",
+        at: { x: 0, y: 0, width: 480, height: headerHeight },
+        state: {
+          status: pending(chat.status) ? "running" : chat.status,
+          detail: `${agent.label} ${setting(chat.model)}, ${chat.count} ${chat.count === 1 ? "turn" : "turns"}`,
+        },
+      }),
+    );
     let y = content.y;
     const inset = content.x + 16;
     if (state.panel === "history") {
@@ -1082,6 +1180,33 @@ export function chatLayout(
     const start = Math.round(offset);
     state.visibleStart = start;
     const hits = paint(parts, ink, y, start, capacity, metadata);
+    for (const hit of hits) {
+      const message = state.messages[hit.index];
+      const mine = typeof message.prompt === "string";
+      const said = String((mine ? message.prompt : message.text) ?? "");
+      elements.push(
+        element(
+          "item",
+          `message:${chat.id}:${hit.index}`,
+          said || "(no text)",
+          {
+            kind: mine ? "message from the user" : `reply from ${agent.label}`,
+            at: {
+              x: content.x,
+              y: hit.y,
+              width: 457 - content.x,
+              height: hit.height,
+            },
+            state: {
+              status:
+                mine || typeof message.text === "string"
+                  ? ""
+                  : String(message.status ?? ""),
+            },
+          },
+        ),
+      );
+    }
     const range = scrollbar(chat.id, y, step, total, capacity, offset);
     controls.push({
       action: "transcript",
@@ -1133,11 +1258,31 @@ export function chatLayout(
   else if (state.view === "create") create();
   else if (state.view === "thread") thread();
   else picker();
+  // Icon buttons carry their meaning in a tip.
+  for (const {
+    action,
+    tip,
+    x,
+    y,
+    width,
+    height: h,
+  } of controls as unknown as ({
+    action: string;
+    tip?: string;
+  } & Region)[])
+    if (tip && !elements.some((e) => e.id === action))
+      pressable(action, tip, { x, y, width, height: h });
   if (state.notice) {
     const noticeY =
       state.view === "create"
         ? bottom - (portrait ? 136 : 90)
         : bottom - (portrait ? 120 : 88);
+    elements.push(
+      element("text", "notice", state.notice, {
+        at: { x: 12, y: noticeY, width: 456, height: 26 },
+        state: { attention: true },
+      }),
+    );
     box(12, noticeY, 456, 26, ink.page, 5);
     parts.push({
       x: 16,
@@ -1153,6 +1298,7 @@ export function chatLayout(
       if (c.action !== "return" && c.action !== "switch")
         c.action = "other:" + c.action;
     }
+    for (const e of elements) e.id = "other:" + e.id;
   }
-  return { parts, controls, height, stack };
+  return { parts, controls, elements, height, stack };
 }

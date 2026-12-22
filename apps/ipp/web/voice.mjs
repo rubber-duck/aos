@@ -1,5 +1,6 @@
 // Audio stays between the browser and the realtime peer. Only signaling and
-// two smoothed level controls cross the AOS bridge.
+// two coarse level indicators cross the AOS bridge.
+export const levels = 4;
 function meter(context, stream, playback) {
   const analyser = context.createAnalyser();
   analyser.fftSize = 1024;
@@ -15,7 +16,7 @@ function meter(context, stream, playback) {
     const rms = Math.sqrt(sum / samples.length);
     const level = Math.min(1, Math.sqrt(Math.max(0, rms - 0.003) * 8));
     envelope = Math.max(level, envelope * 0.78);
-    return Math.round(envelope * 100) / 100;
+    return envelope < 0.02 ? 0 : Math.ceil(envelope * levels) / levels;
   };
 }
 

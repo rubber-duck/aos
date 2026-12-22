@@ -31,7 +31,7 @@ export async function compileScreen(platform, draft) {
 
 export async function compileApplications(compileApp = compileUI) {
   const builds = await Promise.all(
-    ["chat", "assistant", "diagrams"].map(async (name) => [
+    ["chat"].map(async (name) => [
       name,
       JSON.parse(await compileApp("browser", `apps/ipp/${name}`)),
     ]),
@@ -44,11 +44,19 @@ async function uiDependencies(platform, development = false, app) {
   const sdk = await sdkPackage(client);
   sdk.modules["./index.ts"] += 'export { PortTransport } from "./transport";\n';
   if (development) sdk.manifest.version = pin(platform, sdk.modules);
-  const packages = [await source("packages/aos"), await source("packages/ipp")];
-  // Include graph in the authoring catalog and in apps that request it.
-  if (!app || app.manifest.dependencies?.["@ipp/graph"])
-    packages.push(await source("packages/ipp-graph"));
-  return [...packages, sdk];
+  // The authoring catalog has everything. An app gets what it asks for.
+  const wanted = Object.keys(app?.manifest.dependencies ?? {});
+  const drawn = wanted.includes("@aos/semantic-ipp");
+  const packages = ["aos", "ipp"];
+  if (!app || drawn || wanted.includes("@aos/semantic-vocabulary"))
+    packages.push("semantic-vocabulary");
+  if (!app || drawn || wanted.includes("@ipp/graph"))
+    packages.push("ipp-graph");
+  if (!app || drawn) packages.push("semantic-ipp");
+  return [
+    ...(await Promise.all(packages.map((name) => source(`packages/${name}`)))),
+    sdk,
+  ];
 }
 
 export async function compileAuthoringCatalog(development = false) {

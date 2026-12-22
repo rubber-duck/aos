@@ -1,0 +1,130 @@
+import { incoming } from "./shell.mjs";
+
+const integer = (minimum) => ({ type: "integer", minimum });
+const messages = {
+  "shell.read": {
+    ...incoming("Read what is on screen as text, with a number per element"),
+    schema: {
+      type: "object",
+      properties: { element: integer(1), since: integer(1) },
+      additionalProperties: false,
+    },
+  },
+  "shell.focus": {
+    ...incoming("Highlight elements by number. An empty list clears it"),
+    schema: {
+      type: "object",
+      properties: {
+        elements: { type: "array", maxItems: 12, items: integer(1) },
+        note: { type: "string", maxLength: 120 },
+      },
+      required: ["elements"],
+      additionalProperties: false,
+    },
+  },
+  "shell.reveal": {
+    ...incoming("Move the camera to one element"),
+    schema: {
+      type: "object",
+      properties: { element: integer(1) },
+      required: ["element"],
+      additionalProperties: false,
+    },
+  },
+};
+
+// The part of the Shell an assistant talks to. Reading, highlighting and
+// moving the camera are separate actions, so each can be granted alone.
+// It sits under the host's own name, like every service another host may
+// reach through its link. Worlds and applications do not.
+export async function startScreenService(host, view, repaint) {
+  const address = `${host.namespace}/shell`;
+  const feed = "_state-changes";
+  let queued;
+  const service = host.register(
+    address,
+    {
+      actorType: "screen-view",
+      description:
+        "What is on this screen, for an assistant to read and point at",
+      messages,
+    },
+    async (request) => {
+      const { type, payload } = request.message;
+      let result;
+      if (type === "shell.read") result = view.read(payload);
+      else if (type === "shell.focus") {
+        const { elements, note } = payload;
+        const text = note?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+        if (elements.length) result = view.focus(elements, text || undefined);
+        else {
+          view.clear();
+          result = { focused: [], offscreen: [] };
+        }
+        repaint();
+      } else if (type === "shell.reveal") {
+        const shown = view.requestReveal(payload.element);
+        repaint();
+        let timer;
+        try {
+          await Promise.race([
+            shown,
+            new Promise((_, fail) => {
+              timer = setTimeout(
+                () => fail(Error("This screen is not being drawn right now")),
+                5000,
+              );
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        result = { revealed: payload.element };
+      } else throw Error("Unsupported Shell view action");
+      await host.reply(service, request, "shell.result", result);
+    },
+    false,
+  );
+  const observers = new Map();
+  service.observers.set(feed, observers);
+  // The same outbox as any other actor: subscribe, read the state once, then
+  // apply changes. Movement is settled into at most four updates a second.
+  const publish = () => host.view(service, view.read());
+  const outbox = host.register(
+    `${address}/${feed}`,
+    {
+      actorType: "outbox",
+      description: "Changes to this screen's text view",
+      messages: {
+        subscribe: incoming("Receive changes to the screen text"),
+        unsubscribe: incoming("Stop receiving changes"),
+      },
+    },
+    async (request) => {
+      const adding = request.message.type === "subscribe";
+      if (adding) {
+        observers.set(request.from.id, request.from);
+        await publish();
+      } else host.forgetObserver(service, feed, request.from);
+      await host.reply(
+        outbox,
+        request,
+        adding ? "subscribed" : "unsubscribed",
+        { active: observers.size > 0 },
+      );
+    },
+    true,
+    true,
+  );
+  return {
+    actor: service.actor,
+    address,
+    changed() {
+      if (queued || !observers.size) return;
+      queued = setTimeout(() => {
+        queued = undefined;
+        publish().catch((error) => host.errors.push(String(error)));
+      }, 250);
+    },
+  };
+}

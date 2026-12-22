@@ -6,4 +6,4 @@ Read the child's state to obtain the file entry, the SHA-256 digest it last obse
 
 A client returning after a lost reply can query the same child, subscribe to its state changes and read the file through a fresh named stream. A client that only holds observation permissions can inspect the edit. Applying a further edit requires permission for the child's `edit.lines` action.
 
-The maintained [two-browser scenario](../../scripts/js/reconnect.test.mjs) uses separate Chromium contexts, a live native server and a disposable file. Run `npm run test:browser` with the [project build dependencies](../../docs/development/building.md). The fixture controller provisions scoped browser access. The scenario covers browser connection loss while the native server stays running.
+The maintained [two-browser scenario](../../reconnect.test.mjs) uses separate Chromium contexts, a live native server and a disposable file. Run `npm run test:browser` with the [project build dependencies](../../../../docs/development/building.md). The fixture controller provisions scoped browser access. The scenario covers browser connection loss while the native server stays running.

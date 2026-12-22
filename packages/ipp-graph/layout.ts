@@ -1,4 +1,4 @@
-import { spatialPlatforms, type Bundle } from "./platforms";
+import { chosenOrder, spatialPlatforms, type Bundle } from "./platforms";
 import { rank, depthPlan, type DepthOptions } from "./depth";
 import { normalize, type Graph, type Edge, type Node } from "./model";
 export type Point = [number, number, number];
@@ -53,6 +53,7 @@ function planar(
   horizontal: boolean,
   reverse: boolean,
   spatial: boolean,
+  order: Map<string, number>,
 ) {
   const vertical = spatial ? 1 : 2;
   const along = horizontal ? 0 : vertical,
@@ -67,7 +68,7 @@ function planar(
     horizontal ? 2.45 : 1.75,
   );
   for (const [row, band] of bands.entries()) {
-    band.sort(byId);
+    band.sort((a, b) => chosenOrder(order, a, b) || byId(a, b));
     const side = centers(
       band.map((n) => n.size[across]),
       horizontal ? 1.55 : 1.75,
@@ -125,7 +126,14 @@ export function arrange(
       graph,
       spacing,
     ));
-  } else planar(nodes, horizontal, reverse, spatial);
+  } else
+    planar(
+      nodes,
+      horizontal,
+      reverse,
+      spatial,
+      new Map(graph.layout?.order?.map((id, i) => [id, i])),
+    );
   const paths = routeAll(edges, nodes, horizontal, spatial);
   return { nodes, boxes, paths, layers, trays, bundles };
 }

@@ -21,12 +21,18 @@ export {
   spatialView,
 } from "./layout";
 export { type DepthLayer, type DepthOptions, inferDepthLayers } from "./depth";
-export { type Flowchart, parseMermaid } from "./mermaid";
+export {
+  type Flowchart,
+  formatMermaid,
+  mermaidNames,
+  parseMermaid,
+} from "./mermaid";
 export type {
   Direction,
   Graph,
   GraphEdge,
   GraphGroup,
+  GraphLayout,
   GraphNode,
   Shape,
 } from "./model";

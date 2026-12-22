@@ -252,16 +252,16 @@ test("Browser edits both projects, rotates the IPP SDK and world, and retains th
     .frameLocator("#preview iframe")
     .locator("canvas[aria-label='AOS IPP surface']");
   await canvas.focus();
-  await page.keyboard.press("v");
+  await page.keyboard.press("c");
   await page.waitForFunction(
     () =>
       JSON.parse(sessionStorage.getItem("aos.studio.layout"))?.apps.length ===
       0,
   );
-  await page.keyboard.press("v");
+  await page.keyboard.press("c");
   await page.waitForFunction(() =>
     JSON.parse(sessionStorage.getItem("aos.studio.layout"))?.apps.some(
-      (app) => app.name === "assistant",
+      (app) => app.name === "chat",
     ),
   );
   const rejected = await activate(broken, "failed");
@@ -342,14 +342,12 @@ test("Browser edits both projects, rotates the IPP SDK and world, and retains th
     );
   assert.ok(surface);
   assert.ok(
-    (await surface.evaluate(() => window.drawnApps)).includes(
-      "/apps/assistant",
-    ),
+    (await surface.evaluate(() => window.drawnApps)).includes("/apps/chat"),
   );
   assert.ok(
     await page.evaluate(() =>
       JSON.parse(sessionStorage.getItem("aos.studio.layout")).apps.some(
-        (app) => app.name === "assistant",
+        (app) => app.name === "chat",
       ),
     ),
   );

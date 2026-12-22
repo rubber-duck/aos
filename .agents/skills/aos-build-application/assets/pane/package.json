@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@aos": "1.9.0",
+    "@aos/semantic-ipp": "1.0.0",
     "@ipp": "1.0.0",
     "@ipp/sdk": "1.0.0"
   }

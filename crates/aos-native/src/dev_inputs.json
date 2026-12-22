@@ -8,6 +8,8 @@
     "packages/ipp",
     "packages/ipp-graph",
     "packages/os-process",
+    "packages/semantic-ipp",
+    "packages/semantic-vocabulary",
     "runtime/js",
     "scripts/ipp-sdk.mjs",
     "node_modules/typescript"

@@ -165,6 +165,10 @@ pub async fn serve(
         .map(|(path, runtime)| app_voice::Voice::start(runtime, path, chat_fixture))
         .transpose()?;
     let policy = crate::app_state::Documents::open(&durable.dir, "auth").await?;
+    let screen = chat_bundle
+        .as_ref()
+        .map(|_| crate::app_screen::start(&host, launches.clone()))
+        .transpose()?;
     if chat_bundle.is_some() {
         let registry = access::Target::new(
             &host,
@@ -190,7 +194,7 @@ pub async fn serve(
         access::Manager::install(
             &host,
             policy,
-            vec![registry],
+            vec![registry, crate::app_screen::target(&host)?],
             &[
                 (
                     "registry-publisher",
@@ -204,6 +208,9 @@ pub async fn serve(
                     "_packages",
                     "packages.launch",
                 ),
+                crate::app_screen::ROLES[0],
+                crate::app_screen::ROLES[1],
+                crate::app_screen::ROLES[2],
             ],
         )?;
     } else {
@@ -250,7 +257,6 @@ pub async fn serve(
         }
     }
     let applications = json!({
-        "diagrams": { "shortcut":"d", "frame":"spatial", "shell":true },
         "chat": {
             "shortcut":"c","checkpoint": chat.is_some(), "frame":true, "shell":true,
             "options":{"agents":chat.as_ref().map(|c|&c.catalog).cloned().unwrap_or_default()},
@@ -273,6 +279,9 @@ pub async fn serve(
     )?;
     if voice.is_some() {
         session.state.lock().unwrap()["voiceSource"] = json!(session.actor.id);
+    }
+    if let Some(screen) = &screen {
+        session.state.lock().unwrap()["screenSource"] = json!(screen.actor.id);
     }
     if let Some(chat) = &chat {
         session.state.lock().unwrap()["eventSource"] = json!(session.actor.id);

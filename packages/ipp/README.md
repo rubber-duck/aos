@@ -1,6 +1,6 @@
 # IPP world actors
 
-`@ipp` gives a registry-published application its AOS context and a real IPP SDK world client. [Architecture](../../docs/architecture/ipp-worlds.md) owns world lifetime, attachment and reload decisions. [Examples](../../examples/ipp/README.md) exercise an agent, desktop and UI across native and browser hosts.
+`@ipp` gives a registry-published application its AOS context and a real IPP SDK world client. [Architecture](../../docs/architecture/ipp-worlds.md) owns world lifetime, attachment and reload decisions. [Test fixtures](../../scripts/js/fixtures/ipp/README.md) exercise an agent, desktop and UI across native and browser hosts.
 
 Import `defineWorldActor` from `@ipp`. Supply an ordinary actor description, initial managed model, `connect(transport)` using the target-matched SDK, explicit IPP system selection and `mount(session)`. The session contains `ctx`, `host`, `world`, `reference`, the current `model`, serialized `update`, and `run` for GUI callbacks. Declare stable entity symbols using `own`; provide `remove` to reconcile obsolete owned declarations after reload. `unmount` retires subscriptions and may save uncommitted GUI fields before the connection closes. Raw SDK changes remain the application's responsibility.
 

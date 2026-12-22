@@ -1,0 +1,43 @@
+# @aos/semantic-ipp
+
+Draws the [semantic vocabulary](../semantic-vocabulary/README.md) with IPP. Each element is drawn, made pressable and described in one step, so what an assistant reads matches what is on screen. The [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) is a complete application.
+
+## In a window
+
+```ts
+import { drawElements } from "@aos/semantic-ipp";
+
+const { elements, left } = drawElements(surface, area, [
+  { type: "choice", id: "range", label: "Range", action: "range",
+    options: [{ id: "hour", label: "Hour" }, { id: "day", label: "Day" }], selected: "hour" },
+  { type: "item", id: "orders-db", label: "orders-db", kind: "database",
+    status: "storage 92%", attention: true, action: "open:orders-db" },
+  { type: "button", id: "clean", label: "Free up space", action: "clean" },
+]);
+const { planes } = await pane.render({ ...surface, elements, height });
+```
+
+`surface` holds the `parts` and `controls` arrays you already pass to the window, plus `ippGrid.ink`. Elements go from top to bottom in `area`. A press arrives as `app.press` with your `action`, and a choice adds the option, as in `range:day`. Elements that do not fit are neither drawn nor described, and `left` counts them.
+
+## As a 3D graph
+
+```ts
+const graph = graphElement({
+  id: "pipeline",
+  label: "Ingest pipeline",
+  graph: `flowchart LR
+    Gateway --> Parser --> Events[(events-db)]
+    %% @layer stores "Stores": Events`,
+  focus,
+  origin: [10, 0, 0],
+  size: [12, 6, 8],
+});
+await scene.render(font, [graph.view]);
+// Return graph.node in surface.elements and scene.volumes in surface.volumes.
+```
+
+`graph` is Mermaid or [`@ipp/graph`](../ipp-graph/README.md) data. [Layout annotations](../ipp-graph/README.md#layout-annotations) choose platforms, rows and order. `graph.pressed(scene.pick(action))` gives the ID of the pressed node.
+
+## What it cannot draw
+
+`gaps` lists the vocabulary's elements without a drawing here: `image` and `input`. The Shell owns text entry through its own input field. A new element in the vocabulary appears in `gaps` and breaks nothing.

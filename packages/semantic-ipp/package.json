@@ -1,0 +1,13 @@
+{
+  "manifestVersion": 1,
+  "name": "@aos/semantic-ipp",
+  "version": "1.0.0",
+  "description": "Draw the semantic vocabulary in an IPP window and on its shelf",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos/semantic-vocabulary": "^1.0.0",
+    "@ipp/graph": "^2.2.0"
+  }
+}

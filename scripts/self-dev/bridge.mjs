@@ -42,7 +42,7 @@ function mount(view, active) {
     url.searchParams.set("preview", view.ticket);
     // A new tab opens an interactive built-in app. Later switches restore
     // the tab's own layout, including an intentionally empty world.
-    const launch = sessionStorage.getItem(layoutKey) ? "" : "assistant&";
+    const launch = sessionStorage.getItem(layoutKey) ? "" : "chat&";
     url.hash = `${launch}code=${view.code}`;
     iframe.src = url.href;
     record = { iframe, view };

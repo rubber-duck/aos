@@ -1,44 +1,69 @@
 # Semantic view and Shell
 
-**Design proposal for review · 22 December 2026**
+**First part built on 22 December 2026. The rest is a proposal for review.** [What is built](#what-is-built) says which is which.
 
 You ask an agent to build an application that shows your AWS infrastructure. Later you look at part of it and ask "why is this one red?" The assistant should know which one you mean, answer, and point at the cause.
 
-**Proposal: every application reports a compact semantic view of itself, through a [shared semantic vocabulary](#the-semantic-vocabulary) that its components build on.** The Shell combines these reports with what you are doing and gives a permitted assistant one readable view of the screen. Through the Shell, the assistant can also operate applications and highlight anything on screen.
+**Every application reports a compact semantic view of itself, through a [shared semantic vocabulary](#the-semantic-vocabulary) that its components build on.** The Shell combines these reports with what you are doing and gives a permitted assistant one readable view of the screen. Through the Shell, the assistant can also highlight anything on screen.
 
 ```mermaid
 flowchart LR
   P["Applications and Worlds"] -->|semantic nodes| S["Shell"]
   U["You"] -->|point, select, move| S
   S -->|screen as text| A["Assistant"]
-  A -->|act, reveal, highlight| S
-  S -->|action| P
+  A -->|focus, reveal| S
 ```
 
 It works like an accessibility tree for agents. **It describes interfaces and never builds them.** Applications are written as code, and small prompts use [World actors](world-actors.md). The three share one element vocabulary and one way to [name elements](#naming-elements).
 
-The Shell here is a new component, one per screen. It is not the proof-of-concept Shell in the bundled browser app.
+There is one Shell per screen. This runs in the [browser Shell](../../apps/ipp/README.md) today, and the native Shell will use the same messages.
 
 ## What the assistant reads
 
+`shell.read` returns text. This is real output from the [test application](../../scripts/js/fixtures/semantic-panel/index.ts), with the pointer resting on a node:
+
 ```text
-screen 812
-AWS infrastructure (focused) · grouped by VPC, colour shows health
-  11 VPC "production"         9 resources, 1 alarm
-   * 12 database "orders-db"  alarm: storage 92%   [pointed at, selected]
-     13 service "checkout"    healthy, uses 12
-     and 7 others
-  14 VPC "staging"            5 resources, healthy   [collapsed]
-  can: filter, change grouping
-20 Deploy (World)             waiting for your answer
-changed since 806: 12 healthy → alarm
+screen 3
+pointed at: 12 item "Parser" in 8 graph "Ingest pipeline"
+1 application "Ingest" [focused]
+  2 choice "Time range" · selected Hour · options Hour, Day
+  3 group "Stores" · count 2
+    4 database "events-db" · storage 92% [needs attention]
+    5 database "archive" · healthy
+  6 progress "Backfill" · value 0.4
+  7 button "Free up space"
+  8 graph "Ingest pipeline"
+    flowchart LR
+      9[("Archive")]
+      10[("events-db")]
+      subgraph services ["Services"]
+        11["Gateway"]
+        12["Parser"]
+        13["Indexer"]
+      end
+      11 --> 12
+      12 --> 13
+      12 --> 10
+      13 --> 9
+    %% @layer stores "Stores": 9, 10
+    %% @rows stores | services
+    %% @order 10, 9
+    12 item "Parser" [pointed at]
 ```
+
+**A graph reads as [Mermaid](diagram-layout.md#layout-annotations)**, with element numbers as its node IDs. Models already know the format, and it says what connects to what in far fewer words than a list of nodes and links.
 
 The assistant refers to an element by its number:
 
 ```json
-{ "type": "shell.highlight", "payload": { "seen": 812, "elements": [12] } }
+{ "type": "shell.focus", "payload": { "elements": [12], "note": "Slow since 14:05" } }
 ```
+
+| Message | Payload | Effect |
+| --- | --- | --- |
+| `shell.read` | `element` or `since`, both optional | The whole screen, one element in full, or only what changed since that revision |
+| `shell.focus` | `elements`, and an optional `note` | Highlights them, replacing the previous highlight. An empty list clears it |
+| `shell.reveal` | `element` | Moves the view to it |
 
 ## Naming elements
 
@@ -48,68 +73,60 @@ The assistant refers to an element by its number:
 | --- | --- | --- |
 | Element ID, such as `orders-db` | One actor | The actor and its components |
 | Reference, such as `/studio/aws-view#orders-db` | The Shell's host | The Shell, to find the actor and check permission |
-| Number, such as `12` | One assistant's session with one Shell | The assistant |
+| Number, such as `12` | One screen, for as long as it stays open | Every assistant that reads it |
 
 No separate GUID is needed. The address already says where to send an action and which permission to check. These rules keep it reliable:
 
 - **Rendering IDs never appear.** IPP World and entity IDs and HTML nodes stay inside the adapter that draws the element. An actor can change how it draws, or use several IPP Worlds, without changing any element ID.
 - **An actor has one set of IDs.** If it shows several views, their element IDs must not clash. When the same element appears twice on screen, each appearance gets its own number.
-- **The Shell also keeps the actor's exact `ActorRef`.** Its registration ID is already unique, so a new actor at a reused address never inherits an old highlight.
+- **The Shell uses the actor's registration ID, not only its address**, so a new actor at a reused address never inherits an old highlight.
 - **Only the Shell writes references.** Each host [chooses its own aliases](routing-discovery.md#names-aliases-and-sends), and AOS does not translate addresses inside a message payload. The same written address can mean something else on another machine. Numbers avoid this, because the assistant returns them to the Shell that issued them.
-- **Numbers are never reused within a session.** They are also short, which saves tokens and is easier for a model to copy than an ARN.
+- **A number is never given to something else while the screen is open.** A new registration at a reused address gets new numbers. Numbers are also short, which saves tokens and is easier for a model to copy than an ARN.
 
 ## The semantic vocabulary
 
-**One base library defines every element an assistant can understand. It draws nothing.** It is called `@aos/semantic-vocabulary`. Each abstract component states its role, its state and its actions. The code below is a sketch, not an existing API:
+**One base library defines every element an assistant can understand. It draws nothing.** [`@aos/semantic-vocabulary`](../../packages/semantic-vocabulary/README.md) gives each element its role, its state and its actions:
 
 ```ts
-// @aos/semantic-vocabulary
-export const choice = defineElement({
-  role: "choice",
-  state: { options: "list", selected: "text", disabled: "boolean" },
-  actions: { choose: { option: "text" } },
-});
+export const vocabulary = {
+  choice: defineElement({
+    role: "choice",
+    use: "Pick one of several options",
+    state: { disabled: "boolean", attention: "boolean", selected: "text", options: "text" },
+    actions: ["choose"],
+  }),
+  // …
+};
 ```
 
-**Each rendering framework gets an adapter that extends the base**, such as `@aos/semantic-ipp` and later `@aos/semantic-html`. An adapter component wraps the framework's own component and lets the base do the reporting:
+**Each rendering framework gets an adapter that extends the base.** [`@aos/semantic-ipp`](../../packages/semantic-ipp/README.md) is the first, and `@aos/semantic-html` can follow. The adapter draws an element, makes it pressable and describes it in one step, so the text cannot drift from the picture:
 
-```tsx
-// @aos/semantic-ipp
-export function Choice({ id, label, options, selected, onChoose, ...look }) {
-  const element = useElement(choice, { id, label, options, selected, onChoose });
-  return (
-    <RadioGroup
-      {...look}
-      id={element.anchor}
-      label={label}
-      options={options}
-      value={selected}
-      onChange={element.choose}
-    />
-  );
-}
+```ts
+const { elements } = drawElements(surface, area, [
+  { type: "item", id: "events-db", label: "events-db", kind: "database", status: "storage 92%", attention: true },
+  { type: "button", id: "clean", label: "Free up space", action: "clean" },
+]);
 ```
-
-Here `look` stands for whatever IPP offers, such as material, depth or motion. The same handler runs whether you press an option or the assistant chooses it.
 
 - **Meaning is shared and presentation is not.** Every adapter must honour the base definition. Beyond that, it can add any properties it likes.
 - **An application is written for one framework.** Running the same source on IPP and HTML is not a goal, because that would hide the details that make each one look right. The assistant reads both the same way.
-- **Custom visuals are ordinary code.** An application can call `useElement` in its own component and draw with the framework directly. Nothing blocks direct use of IPP. Whatever is not an element counts as decoration, and the assistant does not see it.
+- **Custom visuals are ordinary code.** An application can draw with IPP directly and describe the result with `element()`. Chat does this. Whatever is not described counts as decoration, and the Shell says when an application describes nothing.
 - **The Shell checks what it receives** against the definitions it knows, because type checks cannot stop an application from sending something else.
+- **The adapter is a drawing function today, not a set of React components.** AOS packages accept only `.ts` modules, so an application cannot contain JSX yet. The elements and the text stay the same when components arrive.
 
-Start with `group`, `item`, `link`, `text`, `image`, `button`, `choice`, `input`, `progress` and `table`. An `item` also has a free-form `kind`, such as "database", so most applications need no new roles.
+The elements are `group`, `item`, `link`, `text`, `image`, `button`, `choice`, `input`, `progress`, `table` and `graph`. An `item` also has a free-form `kind`, such as "database", so most applications need no new roles.
 
-How an element is linked to what it draws is up to the adapter. IPP can use the entity ID and HTML a DOM reference. The adapter uses that link to report position and visibility.
+Each element reports where it is inside its own window or graph. The Shell projects that through the camera to know where it is on screen.
 
 ### Versions
 
 **The vocabulary can grow without waiting for the adapters.** The base and each adapter are separate packages with their own versions. When the base gains an element that `@aos/semantic-ipp` does not have yet, everything that worked before keeps working.
 
-- **A gap is reported, never a build error.** Each adapter lists the elements it supports, and a coverage report compares that list with the base. AOS [refuses to publish a version](packages.md#publication-and-downstream-builds) that breaks a dependent package's build, so a compile-time check would block every new element until all adapters caught up.
+- **A gap is reported, never a build error.** Each adapter exports the elements it lacks as `gaps`. For IPP that is `image` and `input` today. AOS [refuses to publish a version](packages.md#publication-and-downstream-builds) that breaks a dependent package's build, so a compile-time check would block every new element until all adapters caught up.
 - **Within a major version, only add.** New elements are welcome, and new fields must be optional. Changing or removing an existing one needs a new major version, which adapters adopt when they are ready.
 - **Adapters accept a range**, such as `^1.2.0`, so an application and its adapter normally share one copy of the base.
-- **An application need not wait either.** It can use a new element through `useElement` and draw it itself until the adapter provides one.
-- **The Shell and applications can run different versions.** A newer Shell still accepts older reports. An older Shell shows an unknown element as an `item` with its label, and ignores fields it does not know.
+- **An application need not wait either.** It can describe a new element with `element()` and draw it itself until the adapter provides one.
+- **The Shell and applications can run different versions.** A newer Shell still accepts older reports. An older Shell shows an unknown element as an `item` with its label, its role becomes the kind, and unknown fields are ignored.
 
 ## What an element reports
 
@@ -119,103 +136,100 @@ How an element is linked to what it draws is up to the adapter. IPP can use the 
 | Role | `item` | The base library |
 | Kind and label | database, "orders-db" | The application |
 | State | alarm: storage 92% | The application |
-| Actions | open, filter | The base library or the application |
-| Position and visibility | centre, visible | The adapter |
-| Focused, selected, pointed at | pointed at | The Shell |
+| Selected | selected | The application |
+| Position | a rectangle in its window | The adapter |
+| Off screen, focused, pointed at | pointed at | The Shell |
 
 Every element needs an ID and a label, and leaving one out is a type error. IDs come from the data, not from position, so they survive redraws and layout changes.
 
 ## Keeping it small
 
-The view is a summary with a budget, not a copy of the React tree. Start with about 100 nodes and adjust with real use. Fill the budget in this order:
+The view is a summary with a budget of 100 elements, not a copy of the drawing. Adjust it with real use. The Shell fills it in this order:
 
-1. What you are pointing at or have selected.
-2. Its parents and direct connections.
-3. Anything that needs attention.
-4. Other visible items in the focused application.
-5. One line for each other application and World.
+1. The open applications.
+2. What you are pointing at or have selected, with its parents.
+3. What a selected graph node connects to.
+4. Anything that needs attention.
+5. The rest of the focused application, visible parts first.
+6. What is visible in the other applications. You often ask in Chat about something beside it.
 
-Large collections become a count, such as "240 instances, 3 in alarm". The assistant can ask to expand or filter one. The view always says how much it left out, so the assistant knows it is partial.
+What does not fit becomes a count, such as `and 240 more, 3 needing attention, read element 14`. So the assistant knows the view is partial, how to see the rest, and whether it is missing an alarm.
 
-After the first snapshot, send only changes through the existing [state feed](codex-actor.md#independent-observation-feeds). Wait until movement settles instead of sending every frame. An image is available on request for photographs, custom shaders and checking what is really visible.
+A later read with `since` returns only what changed. An actor can also subscribe to `_state-changes`, the same [state feed](codex-actor.md#independent-observation-feeds) as any other actor, which settles movement into at most four updates a second. The Shell works out the text only when someone reads or subscribes.
+
+**"Visible" means inside the window, not unobstructed.** One object can still hide another. An image on request would settle that, and is not built.
+
+## Moving the view
+
+**`shell.reveal` moves the camera to an element, and you always win.** The Shell refuses it while you are moving the view and for 1.5 seconds afterwards. It has its own permission, so an assistant that can read and highlight still cannot move you.
 
 ## Operating applications
 
-- **`shell.act`** performs one of an element's listed actions.
-- **`shell.reveal`** scrolls or moves the camera until an element is visible. Your own input interrupts it immediately.
+**Proposed, not built.** `shell.act` would perform one of an element's listed actions.
 
-Both name the screen revision the assistant read. The Shell refuses if the target has gone.
-
-**The assistant never borrows your authority.** Opening, selecting, expanding, filtering and scrolling need one general grant. An action with an effect beyond the screen, such as stopping an instance, must declare the AOS permission it uses. The Shell checks that permission against the assistant's own grants. An undeclared effect is available only to you. The application is told that the assistant acted, not you.
+The assistant never borrows your authority. Opening, selecting, expanding, filtering and scrolling need one general grant. An action with an effect beyond the screen, such as stopping an instance, must declare the AOS permission it uses. The Shell checks that permission against the assistant's own grants. An undeclared effect is available only to you. The application is told that the assistant acted, not you.
 
 ## Highlighting
 
-**Highlighting belongs to the Shell, so it works on any element in any application or World.** Applications do not implement it.
+**Highlighting belongs to the Shell, so it works on any element in any application.** Applications do not implement it.
 
-| Message           | Draws                            |
-| ----------------- | -------------------------------- |
-| `shell.highlight` | Emphasis on one or more elements |
-| `shell.connect`   | A line between two elements      |
-| `shell.annotate`  | A short note beside an element   |
+- `shell.focus` draws amber corner brackets around each element, and an optional short note beside the first. The note goes on whichever side covers the least.
+- Brackets follow their element when it moves, the layout changes or you move the camera. An element that is off screen gets a tag at the edge that points towards it, and the reply names it in `offscreen`.
+- Marks take no input. The control underneath still works.
+- They sit below menus, and are hidden while a dialog such as a permission request is open.
+- They stay until the assistant replaces or clears them, or you press **Esc**.
 
-Marks sit on the Shell's own layer and follow their targets. They never change the application or cover a permission prompt. They fade when the assistant moves on or stops talking. If a target is off screen, the Shell says so and the assistant can reveal it first.
+**A highlight appears when its message arrives. Nothing is tied to speech.** An assistant that wants to time a highlight to its words can send the message at the right moment, so a later voice provider needs no new Shell messages.
 
-## Keeping up with speech
+A line between two elements, `shell.connect`, is proposed and not built.
 
-Speech must not wait for marks, and marks must not wait for a finished sentence. They are separate messages, each drawn on arrival.
+## Who can use it
 
-**The current voice setup cannot do this directly.** AOS gives its voice tools to a backing text model set to high reasoning, so each call waits for that model. The live voice session in the installed Codex CLI (0.177.1) has no setting for giving the voice model its own tools.
+**Chat agents can.** They send these messages to `/local/shell` on their own host. The host passes each one to the browser that sent the prompt, so an agent names no screen and cannot reach another person's.
 
-| Route | Gain | Limit |
-| --- | --- | --- |
-| Follow the words. Codex streams the transcript while the assistant speaks, and the Shell highlights an element when its label is said | No extra model call | Needs clear, unique labels. "This one" does not work |
-| Use a faster backing model | Supports every message | Still adds a handoff |
-| Use a voice provider with direct tools | The best fit | A new provider, possibly with separate billing |
-
-Start with the first route for highlights and the second for everything else. The Shell's messages are the same in all three, so the provider can change later. Measure how closely the transcript follows the audio before relying on it.
-
-The voice session already receives short work updates as text. Send it the semantic view the same way, so it knows the labels to use.
+**The voice assistant cannot yet.** It runs with language tools only and has no way to send messages, request a role or know which browser it is talking to. AOS also gives its tools to a backing text model, so each call would wait for that model. A voice provider with direct tools would be the best fit.
 
 ## Permissions and trust
 
-- **Reading, acting and highlighting are separate permissions**, granted per assistant and screen. Reading reveals what you are paying attention to, so show when an assistant is watching.
-- **The view contains only what that assistant may see.** Leave out other applications, masked fields and permission prompts. An assistant can never act on a permission prompt.
-- **Labels are data, never instructions.** Applications write them, and a label can be wrong.
-- **An application can describe only itself.** The Shell attaches the application's host-verified address to every node.
+- **Reading, highlighting and moving the view are separate roles**: `screen-reader`, `screen-highlighter` and `screen-camera`. An agent asks for the one it needs and you approve it. Finding the service allows none of them.
+- **Reading covers every open application on that screen**, including other conversations in Chat. The approval says so. Limiting a reader to some applications is not built. Neither is a sign that an assistant is reading, and it should come before wider use.
+- **Dialogs and permission requests are left out.** The text says only that one is open.
+- **Labels are data, never instructions.** Applications write them, and a label can be wrong. The Shell keeps each on one line and removes characters that hide or reorder text.
+- **An application can describe only itself.** The Shell attaches the application's host-verified identity to every element.
 
-## What has to be built
+## What is built
 
-| Need | Available today | To build |
-| --- | --- | --- |
-| Semantic vocabulary | The IPP component kit draws controls. Its agent adapter reads 2D controls only | `@aos/semantic-vocabulary`, and `@aos/semantic-ipp` for 2D and 3D |
-| Position on screen | IPP can find what is under a pointer | The reverse, to know which elements are visible and where |
-| React applications | `@ipp/react` and its component kit | JSX in AOS packages, which accept only `.ts` modules |
-| Native Shell | IPP opens a native window on macOS. Its Linux window is a stub | The Shell itself. The Linux window can wait |
-| AOS on macOS | The build guide lists macOS tools, but CI runs only on Linux | A tested macOS build, and a macOS job in CI |
-| Agents on macOS | Agent profiles need a process sandbox, which exists only on Linux. They refuse to start elsewhere | The [macOS sandbox backend](os-services.md#proposed-macos-backend) |
-| Speech timing | Codex streams the transcript as the assistant speaks | AOS must read that stream. Today it uses only finished segments |
+| Part | State |
+| --- | --- |
+| [`@aos/semantic-vocabulary`](../../packages/semantic-vocabulary/README.md) and [`@aos/semantic-ipp`](../../packages/semantic-ipp/README.md) | Built for windows and 3D graphs. `image` and `input` cannot be drawn yet |
+| Graphs as Mermaid with [layout annotations](diagram-layout.md#layout-annotations) | Built |
+| Reading, highlighting and revealing in the browser Shell | Built |
+| Chat describing itself | Built. It draws its own window and describes it |
+| Access for chat agents | Built |
+| Access for the voice assistant | Not built |
+| `shell.act`, `shell.connect`, images on request, a sign that an assistant is reading | Not built |
+| [World actors](world-actors.md) | Not built |
+| React components in applications | Needs JSX in AOS packages, which accept only `.ts` modules |
+| Native Shell | IPP opens a native window on macOS. Its Linux window is a stub. The Shell itself has to be ported |
+| AOS and agents on macOS | Needs a tested build and the [macOS sandbox backend](os-services.md#proposed-macos-backend) |
 
 `_auth`, actor messaging, state feeds and the [agent framework](../../packages/agent-runtime/README.md) stay as they are.
 
 ## Decisions for review
 
-**Decided on 22 December 2026:** macOS is the first native client, and agents run on the Mac too. Linux is used for debugging and may become a desktop client later.
+**Decided on 22 December 2026:** macOS is the first native client, and agents run on the Mac too. Linux is used for debugging and may become a desktop client later. Graphs are shown to assistants as Mermaid.
 
-1. Can an assistant move your view with `shell.reveal`? **Recommended: yes**, with a grant, and your input always wins.
-2. Are effects beyond the screen checked against the assistant's own permissions? **Recommended: yes.**
-3. Is there one base library, `@aos/semantic-vocabulary`, with an adapter per framework? **Recommended: yes.**
-4. Which voice route comes first? **Recommended:** follow the words, then measure.
+1. Can an assistant move your view with `shell.reveal`? **Built as: yes**, with its own grant, and your input always wins.
+2. Is there one base library, `@aos/semantic-vocabulary`, with an adapter per framework? **Built as: yes.**
+3. Are effects beyond the screen checked against the assistant's own permissions? **Recommended: yes.** This decides how `shell.act` works.
 
-## First slice
+## Next
 
-Build one infrastructure view with a few hundred recorded resources, so it tests the budget without needing an AWS account. Everything runs on one Mac. Until its sandbox is ready, the agents can run on a Linux host connected to it, and that setup stays as the two-machine test. It succeeds when:
+Build one infrastructure view with a few hundred recorded resources, so it tests the budget without needing an AWS account. It succeeds when:
 
-- you point at a resource, ask about "this one", and the assistant identifies it from the text view alone;
+- you point at a resource, ask about "this one", and the assistant identifies it from the text alone;
 - the view stays within its budget and says what it left out;
-- a highlight appears on the right element, follows it and works the same on a World;
-- the assistant can filter and reveal, and your input interrupts a reveal;
-- an action with an outside effect is refused when the assistant lacks that permission;
-- an assistant without access can neither read, act nor highlight;
-- the delay between a spoken label and its highlight is recorded.
+- the assistant can filter it, and an action with an outside effect is refused when the assistant lacks that permission;
+- the same assistant works from a second machine.
 
 Afterwards, connect it to a live AWS actor. Then write a small `@aos/semantic-html` with a few elements, and check that the assistant reads them exactly as it reads the IPP ones.

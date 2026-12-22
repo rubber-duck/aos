@@ -1,14 +1,16 @@
 {
   "manifestVersion": 1,
-  "name": "@app/assistant",
+  "name": "@test/semantic-panel",
   "version": "1.0.0",
-  "description": "A voice controlled waveform on a spatial shelf",
+  "description": "A window and a 3D graph built from the semantic vocabulary",
   "exports": {
     ".": "./index.ts"
   },
   "dependencies": {
     "@aos": "1.9.0",
+    "@aos/semantic-ipp": "1.0.0",
     "@ipp": "1.0.0",
+    "@ipp/graph": "2.2.0",
     "@ipp/sdk": "1.0.0"
   }
 }

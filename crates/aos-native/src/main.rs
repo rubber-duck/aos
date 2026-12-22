@@ -2,6 +2,7 @@ mod actors;
 mod app;
 mod app_chat;
 mod app_launch;
+mod app_screen;
 mod app_server;
 mod app_shell;
 mod app_state;

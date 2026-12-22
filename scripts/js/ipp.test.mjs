@@ -162,9 +162,12 @@ test("IPP desktop and agent-created UI: native and browser actors, bidirectional
       peer,
       await sdkPackage(join(ipp, "target/integration-artifacts/client")),
     );
-    const ui = await sourcePackage("examples/ipp/ui");
+    const ui = await sourcePackage("scripts/js/fixtures/ipp/ui");
     for (const directory of ["desktop", "agent"])
-      await publish(peer, await sourcePackage(`examples/ipp/${directory}`));
+      await publish(
+        peer,
+        await sourcePackage(`scripts/js/fixtures/ipp/${directory}`),
+      );
     await publish(peer, ui);
     await peer.call("/js/_packages", "packages.spawn", {
       name: "@demo/desktop",

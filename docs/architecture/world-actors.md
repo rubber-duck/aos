@@ -1,6 +1,6 @@
 # World actors
 
-**Design proposal for review · 22 December 2026**
+**Design proposal for review · 22 December 2026.** Not built. The [vocabulary and Shell view](semantic-view.md#what-is-built) it relies on are.
 
 A World actor lets an agent put a small piece of interface in front of you with one message: a question, a form, progress or a table of live data. The agent says what it needs, and the Shell decides how it looks.
 

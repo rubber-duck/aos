@@ -8,7 +8,7 @@ import { build } from "esbuild";
 const { outputFiles } = await build({
   stdin: {
     contents:
-      'export {parseMermaid, inferDepthLayers, arrange, spatialView, graphCenter, graphView, createGraphScene} from "@ipp/graph"; export {sample} from "./apps/ipp/diagrams/sample";',
+      'export {formatMermaid, parseMermaid, inferDepthLayers, arrange, spatialView, graphCenter, graphView, createGraphScene} from "@ipp/graph"; export {sample} from "./scripts/js/fixtures/graphs/sample";',
     resolveDir: process.cwd(),
   },
   alias: {
@@ -19,6 +19,7 @@ const { outputFiles } = await build({
   write: false,
 });
 const {
+  formatMermaid,
   parseMermaid,
   inferDepthLayers,
   arrange,
@@ -309,7 +310,7 @@ function highlightedVertices(view, form) {
 
 test("Moving focus between hubs and plaques keeps the same panes in each mesh", async () => {
   const graph = parseMermaid(
-    await readFile("apps/ipp/diagrams/aos.mmd", "utf8"),
+    await readFile("scripts/js/fixtures/graphs/aos.mmd", "utf8"),
   );
   const idle = graphView(graph, frame);
   const batchLayout = (view) =>
@@ -578,7 +579,7 @@ test("Nested Mermaid modules share one surface even with three rows of unequal h
 });
 
 test("Unmodified AoS Mermaid infers platforms and aggregates only actual connections", async () => {
-  const source = await readFile("apps/ipp/diagrams/aos.mmd", "utf8");
+  const source = await readFile("scripts/js/fixtures/graphs/aos.mmd", "utf8");
   assert.ok(source.length <= 8192);
   const graph = parseMermaid(source);
   const { nodes, paths, layers, boxes, trays, bundles } = arrange(graph);
@@ -729,4 +730,165 @@ test("The sparse example keeps link detail and every orientation uses right angl
     assert.ok(graphView(graph, { ...frame, links: "bundled" }).bundled);
     assert.ok(!graphView(graph, { ...frame, links: "all" }).bundled);
   }
+});
+
+// A graph means the same thing if only the order of its declarations moved.
+function meaning({ warnings, nodes, groups, ...graph }) {
+  const sorted = (list) =>
+    [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return { ...graph, nodes: sorted(nodes), groups: sorted(groups) };
+}
+
+const shop = `flowchart LR
+  subgraph front [Storefront]
+    Web --> Cart
+  end
+  subgraph back [Services]
+    Orders --> Billing
+    Orders -.->|retry| Queue
+  end
+  Cart -->|"place, pay"| Orders
+  Billing --> Ledger[(Ledger)]
+`;
+
+test("Mermaid written from a graph reads back as the same graph", async () => {
+  const systems = await readFile("scripts/js/fixtures/graphs/aos.mmd", "utf8");
+  for (const source of [sample, systems, shop]) {
+    const graph = parseMermaid(source);
+    const text = formatMermaid(graph);
+    assert.deepEqual(meaning(parseMermaid(text)), meaning(graph));
+    assert.equal(formatMermaid(parseMermaid(text)), text);
+  }
+  // Direct data can hold IDs and labels that Mermaid reserves.
+  const awkward = {
+    direction: "TB",
+    groups: [{ id: "the group", label: 'A "quoted" [group] #1' }],
+    nodes: [
+      { id: "end", label: "a|b;c <br> d", kind: "diamond" },
+      { id: "job:1", label: "job:1", group: "the group" },
+      { id: "job_1", label: "Second", kind: "circle" },
+    ],
+    edges: [
+      { source: "end", target: "job:1", label: 'x | "y"', arrow: "both" },
+      { source: "job:1", target: "job_1", dotted: true, arrow: "none" },
+    ],
+    layout: { order: ["job_1", "end"], hubs: ["job:1"] },
+  };
+  const read = parseMermaid(formatMermaid(awkward));
+  assert.deepEqual(read.nodes.map((n) => n.label).sort(), [
+    "Second",
+    "a|b;c <br> d",
+    "job:1",
+  ]);
+  assert.equal(read.groups[0].label, 'A "quoted" [group] #1');
+  assert.deepEqual(
+    read.edges.map((e) => [e.label, e.arrow, e.dotted]),
+    [
+      ['x | "y"', "both", false],
+      ["", "none", true],
+    ],
+  );
+  assert.equal(new Set(read.nodes.map((n) => n.id)).size, 3);
+  assert.deepEqual(read.layout.order, ["job_1", "end_"]);
+  // An assistant sees its own short numbers in place of the IDs.
+  const numbers = new Map(
+    ["front", "back", "Web", "Cart"].map((id, i) => [id, `${i + 10}`]),
+  );
+  const numbered = formatMermaid(parseMermaid("flowchart LR; Web --> Cart"), {
+    name: (id) => numbers.get(id),
+  });
+  assert.match(numbered, /12\["Web"\]/);
+  assert.match(numbered, /12 --> 13/);
+  assert.equal(parseMermaid(numbered).edges[0].source, "12");
+});
+
+test("layout annotations stay comments and choose platforms, rows, order and hub", () => {
+  const notes = `%% @layer money "Money": Billing, Ledger
+%% @rows money | front, back
+%% @order Queue, Orders
+%% @hub Orders
+%% @spacing 1.5
+%% @links all
+`;
+  const plain = parseMermaid(shop);
+  // Annotations can come before the header and name things declared later.
+  const graph = parseMermaid(notes + shop);
+  assert.deepEqual(
+    { ...graph, layout: undefined },
+    { ...plain, layout: undefined },
+  );
+  assert.equal(graph.warnings, 0);
+  assert.deepEqual(meaning(parseMermaid(formatMermaid(graph))), meaning(graph));
+
+  const layers = inferDepthLayers(graph);
+  assert.deepEqual(
+    layers.map(({ id, label, nodeIds }) => [id, label, [...nodeIds].sort()]),
+    [
+      ["money", "Money", ["Billing", "Ledger"]],
+      ["front", "Storefront", ["Cart", "Web"]],
+      ["back", "Services", ["Orders", "Queue"]],
+    ],
+  );
+  const placed = arrange(graph);
+  const node = (id, from = placed) => from.nodes.find((n) => n.id === id);
+  // First row: higher and further back. Second row: front to the left.
+  assert.ok(node("Billing").at[1] > node("Web").at[1]);
+  assert.ok(node("Billing").at[2] < node("Web").at[2]);
+  assert.ok(node("Web").at[0] < node("Queue").at[0]);
+  assert.deepEqual(
+    placed.nodes.filter((n) => n.hub).map((n) => n.id),
+    ["Orders"],
+  );
+  assert.deepEqual(
+    arrange(parseMermaid(shop)).nodes.filter((n) => n.hub),
+    [],
+  );
+  assert.equal(graphView(graph, frame).bundled, false);
+  assert.equal(graphView(graph, { ...frame, links: "bundled" }).bundled, true);
+
+  const near = arrange({ ...graph, layout: { ...graph.layout, spacing: 1 } });
+  const gap = (from) => node("Web", from).at[2] - node("Billing", from).at[2];
+  assert.ok(gap(placed) > gap(near) * 1.2);
+  // Options from the host still win.
+  assert.deepEqual(arrange(graph, true, { spacing: 1 }), near);
+
+  // Order also applies to a plain chain without platforms.
+  const fan = "flowchart TD\nA --> B & C & D\n";
+  const x = (source) => {
+    const { nodes } = arrange(parseMermaid(source), false);
+    return ["B", "C", "D"]
+      .sort((a, b) => node(a, { nodes }).at[0] - node(b, { nodes }).at[0])
+      .join("");
+  };
+  assert.equal(x(fan), "BCD");
+  assert.equal(x(`${fan}%% @order D, B`), "DBC");
+});
+
+test("a mistake in an annotation names its line instead of being ignored", () => {
+  for (const [note, message] of [
+    ["@layer money Billing", /Line 1 Expected @layer/],
+    [
+      '@layer money "Money": Bilings',
+      /Line 1 Unknown node or subgraph Bilings/,
+    ],
+    ["@rows money | front", /Line 1 Unknown node or subgraph money/],
+    ["@order Web, Web", /Line 1 Duplicate position/],
+    ["@hub front", /Line 1 Only a node can be a hub/],
+    ["@spacing 0.5", /Line 1 Spacing/],
+    ["@spacing", /Line 1 Spacing/],
+    ["@links some", /Line 1 Use auto/],
+    ["@order Web,,Cart", /Line 1 Expected names/],
+  ])
+    assert.throws(() => parseMermaid(`%% ${note}\n${shop}`), message, note);
+  assert.throws(
+    () => parseMermaid(`${shop}%% @layer a: Web\n%% @layer b: front`),
+    /Line 12 Duplicate layer assignment/,
+  );
+  assert.throws(
+    () => parseMermaid(`${shop}%% @hub Web\n%% @hub Cart`),
+    /Line 12 Use @hub once/,
+  );
+  // Other comments belong to the author. An unknown keyword may be a typo.
+  assert.equal(parseMermaid(`%% ask @sam about this\n${shop}`).warnings, 0);
+  assert.equal(parseMermaid(`%% @layre money: Web\n${shop}`).warnings, 1);
 });

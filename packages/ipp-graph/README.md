@@ -1,6 +1,6 @@
 # @ipp/graph
 
-Embed graph views in an AOS Web world. Add `"@ipp/graph": "2.1.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. [Diagrams](../../apps/ipp/diagrams/index.ts) uses the built-in [Mermaid reader](mermaid.ts) with a text field and camera presets.
+Embed graph views in an AOS Web world. Add `"@ipp/graph": "2.2.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
 
 ## Render and interact
 
@@ -36,7 +36,39 @@ const graph = parseMermaid("flowchart LR; Queue --> Worker --> DB[(Results)]");
 const view = graphView(graph, { id: "jobs", size: [12, 6, 8] });
 ```
 
-The [viewer guide](../../apps/ipp/README.md#mermaid-diagrams) describes the supported subset. Parsing throws for invalid input. Keep the last accepted graph until parsing succeeds. The Diagrams app uses the Shell’s 8,192 UTF-16 code unit input field. Direct calls to `parseMermaid` can accept longer text.
+The reader accepts a subset of Mermaid flowcharts, optionally fenced. Use `graph` or `flowchart` with `TD`, `TB`, `BT`, `LR` or `RL`. It supports common node shapes, text labels, chains, branches, dotted and bidirectional edges and subgraphs. Styles and local direction hints are skipped with a warning. Links must refer to nodes. Parsing throws for invalid input and names the line. Keep the last accepted graph until parsing succeeds. Long captions are shortened for display.
+
+`formatMermaid(graph)` writes any graph back as Mermaid, including its layout. Reading the result gives the same graph. Pass `{ name }` to replace the node IDs. The Shell uses this to show an assistant its own [element numbers](../../docs/architecture/semantic-view.md#what-the-assistant-reads).
+
+## Layout annotations
+
+**Mermaid comments can steer the 3D layout.** The text stays ordinary Mermaid, so every other tool still draws it and ignores the comments. Anything you leave out is worked out [automatically](#automatic-depth).
+
+```mermaid
+flowchart LR
+  Shop --> Orders
+  Orders --> Billing
+  Orders --> Queue
+  Billing --> Ledger[(Ledger)]
+  %% @layer front "Storefront": Shop, Orders
+  %% @layer money "Money": Billing, Ledger
+  %% @rows money | front
+  %% @order Queue, Orders
+  %% @hub Orders
+  %% @spacing 1.5
+  %% @links all
+```
+
+| Annotation | Effect |
+| --- | --- |
+| `@layer id "Label": A, B` | Puts these nodes or subgraphs on one platform. The label is optional |
+| `@rows a \| b, c` | Orders platforms from back to front. A comma puts platforms side by side |
+| `@order A, B` | Places these first within their row, in this order |
+| `@hub A` | Emphasizes these nodes. `none` turns emphasis off |
+| `@spacing 1.5` | Scales the distance between platforms |
+| `@links auto`, `all` or `bundled` | Chooses how links between platforms are drawn |
+
+Annotations can come before the nodes they name. A mistake, such as an unknown node, fails with its line number. An unknown `@word` counts as a warning, and other comments are ignored. The same settings are available in code as `graph.layout`, and options passed to `graphView` win over both.
 
 ## Data and placement
 
@@ -50,7 +82,7 @@ The [viewer guide](../../apps/ipp/README.md#mermaid-diagrams) describes the supp
 
 [Depth inference](depth.ts) uses group membership and topology. Straight chains and isolated cycles stay on one plane. In an ungrouped flowchart, parallel branches and joins can separate stages. In a grouped diagram, a named subgraph stays together. The library combines closely connected groups when they share at least three distinct endpoint pairs and their connectivity exceeds the degree-based expectation. The resulting label comes from the group with the most connected member. These labels describe a representative module and may need a more specific name in your domain.
 
-For explicit boundaries, nest ordinary Mermaid subgraphs. Once the source uses nesting, the outer groups define the platforms. No coordinates or extra grammar are needed.
+For explicit boundaries, nest ordinary Mermaid subgraphs. Once the source uses nesting, the outer groups define the platforms. To choose platforms without changing the subgraphs, use a [layout annotation](#layout-annotations).
 
 ```mermaid
 flowchart TD
@@ -83,4 +115,4 @@ const detail = graphView(graph, {
 
 Use `inferDepthLayers` from `@ipp/graph` to reuse a plan across filtered views. An app can also supply `depth.layers` directly. Each layer has an `id`, `label` and `nodeIds`. Assign every visible node once. Absent IDs are ignored. `spacing` scales the distance between platform centers along Z and defaults to 1. A `slice` keeps the nominated layer and links with both endpoints on it. `arrange(graph, true, depth)` returns decks in `boxes`, module `trays`, `layers`, individual `paths` and inter-platform `bundles`. Each bundle's `links` indexes `paths` in both directions. Its `source` and `target` are a stable pair of layer IDs, with direction retained on each original path.
 
-In spatial mode `links: "auto"` bundles dense connections and multi-module platforms. `links: "all"` draws the individual paths. `links: "bundled"` draws only connections between platforms, so a single platform can have no visible cables. Each run follows one world axis. Oblique views project right angles onto the screen at different angles. Set `focus` to obtain the node's visible `connections` in edge order. Pass a zero-based `connection` to show that route alone with the same framing. Use the returned connection's `label` in the host UI, as in the [viewer](../../apps/ipp/diagrams/links.ts).
+In spatial mode `links: "auto"` bundles dense connections and multi-module platforms. `links: "all"` draws the individual paths. `links: "bundled"` draws only connections between platforms, so a single platform can have no visible cables. Each run follows one world axis. Oblique views project right angles onto the screen at different angles. Set `focus` to obtain the node's visible `connections` in edge order. Pass a zero-based `connection` to show that route alone with the same framing. Use the returned connection's `label` in the host UI.

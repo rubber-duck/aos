@@ -1,5 +1,6 @@
 //! Package delivery to one authenticated browser. The agent supplies neither
 //! a destination nor an authority descriptor. Control stays on the actor link.
+//! Shell messages from an agent follow the same route to the same browser.
 use crate::{
     packages::Build,
     runtime::{Context, Result},
@@ -96,21 +97,48 @@ impl Launches {
         Some(artifact.bytes)
     }
 
+    fn destination(&self, request: &Envelope) -> Result<Browser> {
+        self.state
+            .lock()
+            .unwrap()
+            .turns
+            .get(&(request.from.id.clone(), request.correlation.clone()))
+            .cloned()
+            .ok_or_else(|| "No connected browser for this turn".into())
+    }
+
     pub async fn deliver(
         &self,
         registry: &Context,
         request: &Envelope,
         build: Build,
     ) -> Result<Value> {
-        let browser = self
-            .state
-            .lock()
-            .unwrap()
-            .turns
-            .get(&(request.from.id.clone(), request.correlation.clone()))
-            .cloned()
-            .ok_or("No connected browser for this turn")?;
+        let browser = self.destination(request)?;
         self.install(registry, Some(request), browser, build).await
+    }
+
+    /// Pass a message on to one fixed service of the browser behind this turn.
+    pub async fn forward(
+        &self,
+        actor: &Context,
+        request: &Envelope,
+        service: &str,
+        answer: &str,
+    ) -> Result<Value> {
+        let address = format!("{}{service}", self.destination(request)?.alias);
+        let message = &request.message;
+        let reply = actor
+            .call(
+                &address,
+                &message.kind,
+                message.payload.clone(),
+                Some(request),
+            )
+            .await?;
+        if reply.from.address != address || reply.message.kind != answer {
+            return Err("Unexpected answer from the browser".into());
+        }
+        Ok(reply.message.payload)
     }
 
     pub fn delivered(&self, controller: &str, id: &str, name: &str) -> bool {

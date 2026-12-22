@@ -22,7 +22,7 @@ export function overlayCanvas(host, createOverlay, input) {
       overlay.revision,
       width,
       height,
-      JSON.stringify(overlay.hint),
+      JSON.stringify([overlay.hint, overlay.live, overlay.marks]),
     ].join("/");
     if (!world) {
       ({ reference } = await host.createWorld({

@@ -73,6 +73,14 @@ export async function bundle(platform, target, development = false) {
       join(target, "ipp/runtime.wasm"),
     );
     await cp("apps/ipp/web", target, { recursive: true });
+    // Native-only builds have no esbuild, so load it here.
+    const { build: bundleModule } = await import("esbuild");
+    await bundleModule({
+      entryPoints: ["apps/ipp/semantics.ts"],
+      outfile: join(target, "semantics.mjs"),
+      format: "esm",
+      bundle: true,
+    });
     await cp("runtime/browser", join(target, "runtime/browser"), {
       recursive: true,
     });

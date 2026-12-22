@@ -244,11 +244,16 @@ async function attach(voice, shortcuts) {
         status.hidden = true;
       })
       .catch(shutdown);
+    return drawing;
   }
   refresh = () => draw(() => screen.refresh());
   if (spatial && voice)
-    conversation = createVoice(call, (phase) =>
-      draw(() => screen.voice(phase)),
+    conversation = createVoice(
+      (name, payload) =>
+        name === "screen.level"
+          ? draw(() => screen.level(payload))
+          : call(name, payload),
+      (phase) => draw(() => screen.voice(phase)),
     );
   function controlAt(x, y) {
     return pickControl(controls, x, y);
@@ -299,13 +304,30 @@ async function attach(voice, shortcuts) {
     if (immediate || !hint) show();
     else hoverTimer = setTimeout(show, 200);
   }
+  // Tell the Shell where the pointer came to rest, so an assistant can tell
+  // what "this one" means. Nothing is drawn. A touch counts until the next.
+  let pointTimer;
+  function point(at) {
+    clearTimeout(pointTimer);
+    pointTimer = setTimeout(() => {
+      if (!closed && !first) void call("screen.point", at).catch(() => {});
+    }, 150);
+  }
   if (spatial) {
     canvas.addEventListener("pointermove", (e) => {
-      if (!e.buttons && e.pointerType !== "touch") hover(e.offsetX, e.offsetY);
+      if (e.pointerType !== "touch") {
+        if (!e.buttons) hover(e.offsetX, e.offsetY);
+        point({ x: e.offsetX, y: e.offsetY });
+      }
     });
     canvas.addEventListener("pointerleave", (e) => {
-      if (e.pointerType !== "touch") hover(-1, -1);
+      if (e.pointerType === "touch") return;
+      hover(-1, -1);
+      point({});
     });
+    canvas.addEventListener("pointerdown", (e) =>
+      point({ x: e.offsetX, y: e.offsetY }),
+    );
     canvas.addEventListener("pointerdown", () => clearTimeout(hoverTimer));
   }
   function activate(x, y) {
@@ -315,8 +337,9 @@ async function attach(voice, shortcuts) {
       return;
     }
     // Browser capture and playback must begin inside the user's gesture.
-    if (target?.voice && conversation) conversation.toggle();
-    else if (target) conversation?.stop();
+    // Pressing anything else keeps the conversation going, so you can point
+    // at something while you talk about it.
+    if (target?.voice) return conversation?.toggle();
     if (target?.editor) return;
     if (target?.inputAction === "submit") return input.send();
     if (target?.inputAction === "attach") return input.attach();
@@ -403,13 +426,12 @@ async function attach(voice, shortcuts) {
         return;
       }
       if (key === "escape" && menu) draw(() => screen.dismiss());
-      else if (key === "escape") conversation?.stop();
-      else if (key === "home" || key === "p")
-        draw(() => screen.view(key === "home" ? "world" : "plan"));
-      else if (key === "v") {
+      else if (key === "escape") {
         conversation?.stop();
-        draw(() => screen.toggle("assistant"));
-      } else if (key === "b") {
+        if (overlay?.marks) draw(() => screen.dismiss());
+      } else if (key === "home" || key === "p")
+        draw(() => screen.view(key === "home" ? "world" : "plan"));
+      else if (key === "b") {
         effects.bloom = !effects.bloom;
         const settings = { ...effects };
         draw(() => screen.effects(settings));
@@ -419,10 +441,8 @@ async function attach(voice, shortcuts) {
         access.open();
       } else if (key === "s") {
         draw(() => screen.toggle("status"));
-      } else if (key === "enter" && conversation) {
-        if (!controls.some((c) => c.voice))
-          draw(() => screen.toggle("assistant"));
-        conversation.toggle();
+      } else if (key === "enter" || key === "v") {
+        conversation?.toggle();
       } else if (/^[1-9]$/.test(key)) {
         const area = areas[Number(key) - 1];
         if (area) draw(() => screen.view("focus", area.address));

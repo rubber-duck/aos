@@ -5,6 +5,7 @@ import {
   type ObjectValue,
   type ResourceRef,
 } from "@aos";
+import { drawElements, type Element } from "@aos/semantic-ipp";
 import * as contract from "@ipp/sdk";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
 import { openSubgrid } from "@ipp/subgrid";
@@ -33,60 +34,60 @@ let area: Awaited<ReturnType<typeof openSubgrid<IppClient>>>;
 let pane: Awaited<ReturnType<typeof ippGrid.createWindow>> | undefined;
 let compact = false;
 
+// Say what the window contains. Each element is drawn, made pressable and
+// described to the Shell, so an assistant can read it and point at it.
+function content(count: number): Element[] {
+  return [
+    {
+      type: "text",
+      id: "completed",
+      label: count + (count === 1 ? " completed job" : " completed jobs"),
+      large: true,
+      tone: "accent",
+    },
+    {
+      type: "button",
+      id: "mark",
+      label: "Mark complete",
+      action: "increment",
+    },
+  ];
+}
+
 function layoutFor(count: number) {
   // The pane is 8 cells across. Paint and hit rectangles use 60 units per cell.
   const width = 480,
     height = compact ? 12 : 6;
-  const ink = ippGrid.ink;
-  const parts: ObjectValue[] = [
-    {
-      x: 0,
-      y: 0,
-      width,
-      height: height * 60,
-      layer: 0,
-      color: ink.page,
-      finish: "page",
-    },
-  ];
-  const controls: ObjectValue[] = [];
-  const content = windowHeader(
-    { parts, controls, ink, width, height: height * 60, compact },
-    { title: "Tally" },
-  );
-  const y = content.y + content.height * 0.22;
-  const size = compact ? 26 : 18;
-  parts.push(
-    { x: 28, y, label: "Completed jobs", size, color: ink.neutral, layer: 3 },
-    {
-      x: 24,
-      y: y + size + 8,
-      label: String(count),
-      size: size * 2,
-      color: ink.accent,
-      layer: 3,
-      bold: true,
-    },
-  );
-  const button = {
-    x: 24,
-    y: height * 60 - (compact ? 104 : 72),
-    width: width - 48,
-    height: compact ? 76 : 48,
+  const surface = {
+    parts: [
+      {
+        x: 0,
+        y: 0,
+        width,
+        height: height * 60,
+        layer: 0,
+        color: ippGrid.ink.page,
+        finish: "page",
+      },
+    ] as ObjectValue[],
+    controls: [] as ObjectValue[],
+    ink: ippGrid.ink,
+    width,
+    height: height * 60,
+    compact,
   };
-  parts.push(
-    { ...button, layer: 2, color: ink.surface, finish: "key" },
-    {
-      x: button.x + 16,
-      y: button.y + (button.height - size * 1.1) / 2,
-      label: "+  Mark complete",
-      size,
-      color: ink.accent,
-      layer: 3,
-    },
+  const body = windowHeader(surface, { title: "Tally" });
+  const { elements } = drawElements(
+    surface,
+    { x: 24, y: body.y + 24, width: width - 48, height: body.height - 48 },
+    content(count),
   );
-  controls.push({ ...button, action: "increment" });
-  return { parts, controls, height };
+  return {
+    parts: surface.parts,
+    controls: surface.controls,
+    elements,
+    height,
+  };
 }
 
 async function mount(ctx: Context) {

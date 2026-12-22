@@ -17,4 +17,5 @@ export const symbols = Object.freeze({
   bellIcon: "\uea35",
   appsIcon: "\uedba",
   viewsIcon: "\ueb8d",
+  micIcon: "\ueaf0",
 });

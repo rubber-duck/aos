@@ -47,10 +47,10 @@ export async function shellSession(host, alias, session, preview) {
             });
             await host.entries.get(receipt.browserAddress)?.startup;
           } else if (Object.hasOwn(session.apps, app.name))
-            await toggle(
-              app.name === "assistant" ? app.name : "app/" + app.name,
-            );
-          else throw Error("Application unavailable");
+            await toggle("app/" + app.name);
+          // A release can retire a bundled application. Nothing is left to
+          // bring back, so an old layout must not stop later ones saving.
+          else console.info("No longer bundled", app.name);
         } catch (error) {
           // Don't replace a good session with an incomplete startup snapshot.
           if (preview) throw error;

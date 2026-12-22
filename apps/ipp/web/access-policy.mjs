@@ -48,6 +48,22 @@ function actionsFor({ actor, description }) {
       "Open a modal dialog",
       "Display a modal that captures input on the actor’s active shelf. Requires a Shell contribution.",
     );
+  } else if (actor.address === "/local/shell") {
+    add(
+      "shell.read",
+      "Read the screen",
+      "Read, as text, what every open application describes and what you point at. Dialogs and permission requests are left out.",
+    );
+    add(
+      "shell.focus",
+      "Highlight on the screen",
+      "Draw brackets and one short note over any application. Escape removes them.",
+    );
+    add(
+      "shell.reveal",
+      "Move the view",
+      "Move the camera to one element. Your own movement comes first.",
+    );
   } else if (actor.address === "/world") {
     add(
       "world.allocate",
@@ -60,7 +76,7 @@ function actionsFor({ actor, description }) {
       "Post notifications",
       "Post messages visible across the room, including over other applications.",
     );
-  } else if (actor.address !== "/apps/status") {
+  } else if (!["/apps/status", "/apps/voice"].includes(actor.address)) {
     for (const [action, message] of Object.entries(description.messages)) {
       if (
         message.directions.includes("incoming") &&
@@ -124,7 +140,10 @@ export function localAccessPolicy(
     for (const record of host.core({ op: "records" })) {
       const { actor } = record;
       if (application(actor.address)) actors.push(actor);
-      else if (!["/world", "/world/shell"].includes(actor.address)) continue;
+      else if (
+        !["/world", "/world/shell", "/local/shell"].includes(actor.address)
+      )
+        continue;
       const resource = resources.find(
         (r) =>
           r.owner === actor.id &&
