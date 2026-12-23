@@ -7,6 +7,7 @@ mod app_server;
 mod app_shell;
 mod app_state;
 mod app_voice;
+mod app_worlds;
 mod audio;
 mod authorization;
 mod authorization_scenario;

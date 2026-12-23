@@ -3,6 +3,7 @@ import { startAccess } from "./access.mjs";
 import { applications } from "./apps.mjs";
 import { role, startWorldManager } from "./instances.mjs";
 import { startNotifications } from "./notifications.mjs";
+import { startReading } from "./reading.mjs";
 import { connectRegistry } from "./registry.mjs";
 import { BrowserHost } from "./runtime/browser/host.mjs";
 import { startScreenService } from "./screen-service.mjs";
@@ -11,6 +12,7 @@ import { startServices } from "./services.mjs";
 import { incoming, startShell } from "./shell.mjs";
 import { startStatus } from "./status.mjs";
 import { startVoice } from "./voice-control.mjs";
+import { startWorlds } from "./worlds.mjs";
 
 // Only the page can create the opaque-origin sandbox. Give the AOS host
 // a private channel for the ordinary startActor protocol.
@@ -38,12 +40,14 @@ async function load(path) {
 function failed(error) {
   postMessage({ type: "failure", error: String(error) });
 }
-async function run(standalone) {
+// A native client keeps these files itself, so its server is not the origin
+// they were loaded from.
+async function run({ standalone = false, server, speech = true }) {
   const storage = `aos-screen-${crypto.randomUUID()}`;
   const host = await BrowserHost.create({
     namespace: "/local",
     localRoots: standalone ? [] : ["/world", "/apps"],
-    wasmModule: "/aos_browser.js",
+    wasmModule: "./aos_browser.js",
     bridge: await (await load("/runtime/js/actor.js")).text(),
     storage,
     packageDelivery: !standalone,
@@ -52,8 +56,8 @@ async function run(standalone) {
   // Each surface owns a fresh IPP runtime. Retire its world references when
   // this connection to IndexedDB closes, including on worker termination.
   indexedDB.deleteDatabase(storage);
-  const url = new URL("/aos", location.href);
-  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = new URL("/aos", server);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.search = `?controller=${host.driver.actor.id}&auth=${host.auth.actor.id}`;
   const alias = await host.connect(url.href, "/server");
   const link = host.peers.get(alias).ws;
@@ -84,7 +88,7 @@ async function run(standalone) {
   const peer = host.peers.get(alias);
   peer.operator = session.access === true;
   peer.accessSource = session.accessSource;
-  const voice = session.voice === true;
+  const voice = speech && session.voice === true;
   let voiceEvents;
   if (voice) {
     const address = host.namespace + "/voice-events";
@@ -166,6 +170,11 @@ async function run(standalone) {
             (value) => postMessage({ type: "status-preferences", value }),
             () => postMessage({ type: "open-access" }),
           );
+          const reading =
+            session.screenSource &&
+            (await startReading(host, shell, () =>
+              postMessage({ type: "open-access" }),
+            ));
           const talk = voice ? await startVoice(host, shell) : undefined;
           await startNotifications(host, shell);
           const services = await startServices(host, alias, session, () =>
@@ -189,9 +198,14 @@ async function run(standalone) {
           const view = screenView(
             (address) => host.entries.get(address)?.actor.id ?? address,
           );
-          screenService = await startScreenService(host, view, () =>
-            postMessage({ type: "overlays" }),
-          );
+          const repaint = () => postMessage({ type: "overlays" });
+          screenService = await startScreenService(host, view, repaint, {
+            gateway: session.screenSource,
+            reading,
+          });
+          const worlds =
+            session.worldSource &&
+            (await startWorlds(host, alias, session, repaint));
           if (session.screenSource) {
             const { address } = screenService;
             const record = host.core({ op: "description", address });
@@ -216,6 +230,7 @@ async function run(standalone) {
             services,
             access,
             view,
+            worlds,
           );
           host.policyChanged = () => {
             host.auth.access.prune();
@@ -264,5 +279,4 @@ async function run(standalone) {
   };
   postMessage({ type: "connected" });
 }
-globalThis.onmessage = ({ data }) =>
-  run(data.standalone === true).catch(failed);
+globalThis.onmessage = ({ data }) => run(data).catch(failed);

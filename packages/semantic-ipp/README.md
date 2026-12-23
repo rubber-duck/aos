@@ -38,6 +38,12 @@ await scene.render(font, [graph.view]);
 
 `graph` is Mermaid or [`@ipp/graph`](../ipp-graph/README.md) data. [Layout annotations](../ipp-graph/README.md#layout-annotations) choose platforms, rows and order. `graph.pressed(scene.pick(action))` gives the ID of the pressed node.
 
-## What it cannot draw
+## Text entry and pictures
 
-`gaps` lists the vocabulary's elements without a drawing here: `image` and `input`. The Shell owns text entry through its own input field. A new element in the vocabulary appears in `gaps` and breaks nothing.
+`input` draws a field and what you pass as `value`. Pressing it sends `action`. The Shell owns the keyboard, so [ask it for text](../../.agents/skills/aos-build-application/SKILL.md) and draw the result. The description says whether the field is empty, never what it contains.
+
+`image` takes `pixels` as straight-alpha sRGB, four bytes each, up to 16 MB. It shrinks to fit and never grows. Its label is all an assistant learns about it.
+
+## Gaps
+
+`gaps` lists the vocabulary's elements without a drawing here. It is empty today. A new element in the vocabulary appears in `gaps` and breaks nothing.

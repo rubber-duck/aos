@@ -1,7 +1,10 @@
 //! Single-operator voice gateway. Only the authenticated controller that
 //! opened a conversation may update it. SDP goes to that caller alone.
 use crate::{
-    app::LocalHost,
+    app::{LocalHost, actor_role},
+    app_launch::{Call, Launches},
+    app_worlds::Worlds,
+    authorization::access::{Membership, REQUESTS},
     packages::Build,
     runtime::{Context, Result},
 };
@@ -83,6 +86,11 @@ struct Agent {
     fixture: bool,
     owner: Option<ActorRef>,
     observation: Option<Observation>,
+    launches: Arc<Launches>,
+    worlds: Option<Arc<Worlds>>,
+    /// For the length of a conversation, the agent belongs to the caller's
+    /// login and its messages reach the caller's browser. Neither outlives it.
+    presence: Option<(Call, Membership)>,
 }
 impl Agent {
     async fn call(&self, kind: &str, payload: Value) -> Result<Value> {
@@ -94,7 +102,35 @@ impl Agent {
             .message
             .payload)
     }
+    fn join(&mut self, controller: &str) -> Result<()> {
+        let host = &self.host.driver.host;
+        let Some(access) = host.authorization.access.get() else {
+            return Ok(());
+        };
+        let agent = self.host.service.context(AGENT)?.actor.clone();
+        let login = self.launches.login(controller).ok_or("Disconnected")?;
+        // Approvals are saved for this operator and exact build. The next
+        // conversation gets them back without asking again.
+        let identity = json!(["aos-voice", self.build.id]).to_string();
+        let membership = access.enroll(host, &login, &agent, Some(identity))?;
+        let call = self
+            .launches
+            .call(&agent.id, controller)
+            .ok_or("Disconnected")?;
+        if let Some(worlds) = &self.worlds {
+            worlds.adopt(&self.launches.workspace(controller)?, &agent)?;
+        }
+        self.presence = Some((call, membership));
+        Ok(())
+    }
     async fn stop(&mut self) {
+        // Leave the login first. The next caller can be somebody else.
+        self.presence = None;
+        if let Some(worlds) = &self.worlds
+            && let Ok(agent) = self.host.service.context(AGENT)
+        {
+            worlds.release(&agent.actor);
+        }
         if let Some(watch) = self.observation.take() {
             let _ = watch
                 .gateway
@@ -125,15 +161,45 @@ impl Agent {
             }
             let callback = crate::app::browser_callback(&actor.host, request, "voice-events")?;
             if self.host.service.context(AGENT).is_err() {
-                self.host.service.spawn_scoped(AGENT.into(),self.build.clone(),json!({
+                let host = &actor.host;
+                let mut grants = self.host.backend.clone();
+                let mut options = json!({
                     "processService":"/local/os/process","readOnly":true,"toolProfile":"language-only","fixture":self.fixture,
                     "voice":{"browser":true,"audioService":"/local/os/audio","streamService":"/local/_streams"}
-                }), self.host.backend.clone(), vec!["codex".into(), "codex-voice".into()],None).await?;
+                });
+                if host.authorization.access.get().is_some() {
+                    // Finding these services allows nothing on them.
+                    for (path, actions) in [
+                        ("_registry", &["registry.describe"][..]),
+                        ("shell", &[][..]),
+                        ("worlds", &[][..]),
+                        ("_auth", &REQUESTS[..]),
+                    ] {
+                        let service = host.record(&host.address(path))?.actor;
+                        let actions = [actions, &["discover", "describe"]].concat();
+                        grants.push(actor_role(host, &service, "voice-agent", &actions)?);
+                    }
+                    options["voice"]["screen"] = json!({
+                        "shell":host.address("shell"),"worlds":host.address("worlds"),"access":host.address("_auth")
+                    });
+                }
+                self.host
+                    .service
+                    .spawn_scoped(
+                        AGENT.into(),
+                        self.build.clone(),
+                        options,
+                        grants,
+                        vec!["codex".into(), "codex-voice".into()],
+                        None,
+                    )
+                    .await?;
             }
             if !actor.host.owner_present(&request.from) {
                 return Err("Voice caller disconnected".into());
             }
             self.owner = Some(request.from.clone());
+            self.join(&request.from.id)?;
             let session = request.message.payload["session"]
                 .as_str()
                 .unwrap_or(&request.id)
@@ -178,7 +244,12 @@ impl Agent {
 
 pub struct Voice(smol::lock::Mutex<Agent>);
 impl Voice {
-    pub fn start(host: Arc<LocalHost>, bundle: PathBuf, fixture: bool) -> Result<Arc<Self>> {
+    pub fn start(
+        host: Arc<LocalHost>,
+        bundle: PathBuf,
+        fixture: bool,
+        launches: Arc<Launches>,
+    ) -> Result<Arc<Self>> {
         let build: Build = serde_json::from_slice(
             &std::fs::read(bundle.join("codex.json")).map_err(|e| e.to_string())?,
         )
@@ -192,7 +263,13 @@ impl Voice {
             fixture,
             owner: None,
             observation: None,
+            launches,
+            worlds: None,
+            presence: None,
         }))))
+    }
+    pub async fn show(&self, worlds: Arc<Worlds>) {
+        self.0.lock().await.worlds = Some(worlds);
     }
     pub async fn disconnect(&self, subject: &str) {
         let mut agent = self.0.lock().await;

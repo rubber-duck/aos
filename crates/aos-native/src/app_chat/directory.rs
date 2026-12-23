@@ -111,6 +111,7 @@ pub(super) struct Room {
     pub(super) endpoint: Endpoint,
     pub(super) feed: feed::Feed,
     summary: Value,
+    answers: smol::channel::Sender<(String, String)>,
 }
 #[derive(Default)]
 pub(super) struct Directory {
@@ -398,7 +399,9 @@ impl Chat {
         let session = self
             .open(&address, &summary, native, &checkpoint, source.as_ref())
             .await?;
+        let (answers, answered) = bounded(8);
         let mut conversation = Conversation {
+            answers: Default::default(),
             dirty: checkpoint.version == 0 || checkpoint.interrupted,
             checkpoint,
             summary: summary.clone(),
@@ -458,6 +461,7 @@ impl Chat {
                     login,
                     endpoint,
                     summary: summary.clone(),
+                    answers,
                 },
             );
             Ok(child)
@@ -469,25 +473,49 @@ impl Chat {
                 return Err(error);
             }
         };
+        if let Some(worlds) = self.worlds.get()
+            && let Err(error) = self
+                .workspace(subject)
+                .and_then(|(_, workspace)| worlds.adopt(&workspace, &child.actor))
+        {
+            eprintln!("A conversation lost its Worlds: {error}");
+        }
         let chat = self.clone();
         smol::spawn(async move {
             let mut deleted = false;
             loop {
                 // Native commands, agent output and completion wake the same
                 // serialized conversation, even with no attached viewer.
+                if conversation.answer().await {
+                    let _ = conversation.save();
+                    chat.update(&id, &conversation, 0);
+                }
                 let next = smol::future::or(
-                    async { inbox.recv().await.ok().map(|m| (true, m)) },
-                    async {
-                        smol::future::or(
-                            conversation.runtime.inbox.recv(),
-                            conversation.runtime.events.recv(),
-                        )
-                        .await
-                        .ok()
-                        .map(|m| (false, m))
-                    },
+                    async { inbox.recv().await.ok().map(|m| Some((true, m))) },
+                    smol::future::or(
+                        async {
+                            smol::future::or(
+                                conversation.runtime.inbox.recv(),
+                                conversation.runtime.events.recv(),
+                            )
+                            .await
+                            .ok()
+                            .map(|m| Some((false, m)))
+                        },
+                        async {
+                            let Ok(answer) = answered.recv().await else {
+                                return std::future::pending().await;
+                            };
+                            conversation.answers.push_back(answer);
+                            Some(None)
+                        },
+                    ),
                 )
                 .await;
+                let next = match next {
+                    Some(None) => continue,
+                    other => other.flatten(),
+                };
                 let Some((command, request)) = next else {
                     break;
                 };
@@ -551,6 +579,18 @@ impl Chat {
         })
         .detach();
         Ok(json!({"status":"created","chat":summary}))
+    }
+    /// Whether this exact registration is a conversation that takes prompts.
+    pub fn holds(&self, agent: &ActorRef) -> bool {
+        let d = self.directory.lock().unwrap();
+        d.rooms.values().any(|r| &r.endpoint.actor.actor == agent)
+    }
+    pub fn answer(&self, agent: &ActorRef, controller: &str, prompt: String) {
+        let d = self.directory.lock().unwrap();
+        if let Some(room) = d.rooms.values().find(|r| &r.endpoint.actor.actor == agent) {
+            // A full queue keeps the answer in its World, where it is saved.
+            let _ = room.answers.try_send((controller.to_owned(), prompt));
+        }
     }
     fn update(&self, id: &str, conversation: &Conversation, offset: usize) {
         if let Some(room) = self.directory.lock().unwrap().rooms.get_mut(id) {

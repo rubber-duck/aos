@@ -1,6 +1,6 @@
 # World actors
 
-**Design proposal for review · 22 December 2026.** Not built. The [vocabulary and Shell view](semantic-view.md#what-is-built) it relies on are.
+**First version built on 23 December 2026. The design is still open for review.** [What is built](#what-is-built) lists where it differs from the first proposal.
 
 A World actor lets an agent put a small piece of interface in front of you with one message: a question, a form, progress or a table of live data. The agent says what it needs, and the Shell decides how it looks.
 
@@ -32,7 +32,9 @@ The reply arrives at once with the new World's address. When you submit, the age
 {
   "type": "world.answered",
   "payload": {
-    "world": "/studio/worlds/42",
+    "world": "/studio/worlds/8c1f0a6b2d4e7f93",
+    "title": "Deploy",
+    "status": "answered",
     "values": { "target": "Staging", "note": "Fixes login" }
   }
 }
@@ -40,9 +42,11 @@ The reply arrives at once with the new World's address. When you submit, the age
 
 | Message | Sent by | Effect |
 | --- | --- | --- |
-| `world.show` | Agent, to the host's World service | Creates a World as a [child actor](../architecture.md#jobs-as-child-actors) and shows it |
+| `world.show` | Agent, to `/local/worlds` on its host | Creates a World as an actor of its own and shows it |
 | `world.update` | Agent, to the World | Adds, replaces or removes elements by ID |
-| `world.answered` | World, to the agent | Reports your values, or that you dismissed it |
+| `world.record` | Agent, to the World | Saves an answer it heard you say |
+| `world.answered` | World, to the agent | Reports your values |
+| `get-state` | Agent, to the World | Reads its elements, status and answer |
 | `world.close` | Agent, to the World | Removes it |
 
 ## Elements
@@ -76,9 +80,9 @@ All five come from the shared [semantic vocabulary](semantic-view.md#the-semanti
 }
 ```
 
-- **The source** is any actor that answers `table.read` with a page of rows and publishes changes through its [state feed](codex-actor.md#independent-observation-feeds).
-- **The World** reads the rows you are looking at and passes them to the screen.
-- **The agent** delegates its own read access to the World, so a World can never show data its agent may not read. This uses existing [delegation](authorization.md#delegation-and-retirement) and needs a grant that can be passed on.
+- **The source** is any actor that answers `table.read` with `table.rows`. If it has a [state feed](codex-actor.md#independent-observation-feeds), the table follows its changes. Without one it shows the rows as they were read.
+- **The World** reads the eight rows you are looking at and passes them to the screen. The next page is read when you ask for it.
+- **The agent** must hold `table.read` on the source itself. The host checks that before and after every read, so a World never shows data its agent may not read. The World reads with a narrow grant of its own, and the agent's grant does not have to be one it can pass on.
 
 ## Speed
 
@@ -91,32 +95,40 @@ Starting target: visible within 100 ms of the Shell receiving the message. Confi
 
 ## Rules
 
-- **Answers are saved.** An agent that was away can read them later. The first submission wins, including when two screens show the same World, and `world.update` cannot change it.
+- **Answers are saved.** An agent that was away can read them later, also after the server restarts. The first submission wins, including when two screens show the same World, and `world.update` cannot change it.
+- **An answer belongs to the question you saw.** If the agent changes the question while you answer, the old answer is refused. The Shell also ignores a press in the first moments after a change.
+- **Dismissing is not an answer.** It starts no new turn. The agent sees it when it reads the World.
 - **Spoken answers are labelled.** An agent can record what it heard you say. The World marks that answer as reported by the agent.
 - **A World cannot grant permission.** Its answers carry no authority. Approvals appear only in the trusted client through `_auth`.
 - **A World cannot ask for secrets.** There is no password input. Every World shows its agent's host-verified identity.
-- **A World outlives its agent.** It stays readable, shows that its agent has gone and can be closed by you.
+- **A World outlives a chat agent.** You can still read and close it. A voice conversation's Worlds close when it ends.
 
 ## Permissions
 
-An agent needs one grant to show Worlds on a host. Each World is its own protected resource, and its agent receives access to that World only. Changing World A gives no rights over World B. These rules work with today's [grants](authorization.md).
+An agent needs one grant to show Worlds on a host. Each World is its own protected resource, and its agent receives access to that World only. Changing World A gives no rights over World B. These rules work with today's [grants](authorization.md). The role is `world-presenter`.
+
+Every signed-in screen of the workspace that sent the prompt shows its Worlds. No other workspace sees them.
 
 ## Left out on purpose
 
 Earlier drafts had presentation settings, replaceable components, nested Worlds and 3D placement. Applications cover those needs better, and each one would make this slower to use. Highlighting belongs to the [Shell](semantic-view.md#highlighting), so it works everywhere.
 
+## What is built
+
+The [World service](../../crates/aos-native/src/app_worlds.rs) keeps the Worlds and the [Shell](../../apps/ipp/web/worlds.mjs) draws them. All five elements, `near`, live tables and saved answers work for chat agents and the voice assistant, in the browser and the native client.
+
+| Limit | Value |
+| --- | --- |
+| Elements in a World | 10 |
+| Open Worlds in a workspace | 6 |
+| Worlds kept in a workspace, including answered ones | 16 |
+| Worlds on a host | 64 |
+
+- **No actor offers table data yet.** Nothing on the application server answers `table.read`, and agents there can only launch browser packages, so they have no source to name. The reads, the access checks and the updates are tested against a test actor.
+- **Speed.** The Shell needs about 20 ms to compose a new World, which it draws before it redraws any application. The rest is drawing. On the Linux test machine the total was 0.6 to 1.2 s in a browser that draws in software, and about 0.4 s in the native client, which copies each picture there. The 100 ms target is still to be checked on a Mac or in a browser with a graphics chip.
+- **Cards that do not fit fold to their title.** The newest opens first, then the others from the oldest. Press a folded card to open it.
+
 ## Decisions for review
 
-1. Are these five element types the right start? **Recommended: yes.** Add one only when agents keep building applications for the same small need.
-2. Does table data reach the screen through the World, using delegated access? **Recommended: yes.** It costs one extra step but keeps permission checks in one place.
-
-## First slice
-
-Build `text`, `choice`, `input` and `progress`, then `table`. The slice succeeds when:
-
-- an agent shows a choice with one message and receives the answer;
-- the agent can restart and still read an answer given while it was away;
-- a second submission does not replace the first;
-- an agent cannot update or close another agent's World;
-- a table shows live rows that never pass through the agent, and shows none when the agent lacks access to them;
-- the measured time to appear is recorded.
+1. Are these five element types the right start? **Built as: yes.** Add one only when agents keep building applications for the same small need.
+2. Does table data reach the screen through the World, checked against the agent's own access? **Built as: yes.** It costs one extra step but keeps permission checks in one place.

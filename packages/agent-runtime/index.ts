@@ -424,6 +424,10 @@ export function nativeAgent(provider: Provider, connect: Connect) {
           { type: "object", additionalProperties: false },
         ),
         "session.closing": message(["outgoing"], "Session shutdown accepted"),
+        "world.answered": message(
+          ["incoming"],
+          "The user answered or closed a World this agent showed",
+        ),
         review: message(["incoming"], "Queue a task", {
           type: "object",
           properties: {
@@ -513,6 +517,10 @@ export function nativeAgent(provider: Provider, connect: Connect) {
       const type = request.message.type;
       if (type === "stream.webrtc.changed") {
         await voice?.mediaChanged(request.from, request.message.payload);
+        return;
+      }
+      if (type === "world.answered" && voice) {
+        await voice.answered(request.from.address, request.message.payload);
         return;
       }
       if (type === "session.close") {

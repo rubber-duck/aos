@@ -92,8 +92,11 @@ pub fn start(host: &Arc<Host>, launches: Arc<Launches>) -> Result<Arc<Context>> 
             smol::spawn(async move {
                 let result: Result<Value> = async {
                     actor.validate(&message)?;
+                    // The browser shows who is looking. Only the host can say.
+                    let mut payload = message.message.payload.clone();
+                    payload["reader"] = json!(message.from.address);
                     launches
-                        .forward(&actor, &message, "/shell", "shell.result")
+                        .forward(&actor, &message, payload, "/shell", "shell.result")
                         .await
                 }
                 .await;

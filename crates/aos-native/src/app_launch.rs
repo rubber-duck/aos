@@ -17,6 +17,7 @@ struct Browser {
     alias: String,
     controller: String,
     login: String,
+    workspace: String,
 }
 
 struct Artifact {
@@ -31,6 +32,7 @@ struct State {
     delivered: BTreeMap<(String, String), String>,
     browsers: BTreeMap<String, Browser>,
     turns: BTreeMap<(String, String), Browser>,
+    calls: BTreeMap<String, Browser>,
     artifacts: BTreeMap<String, Artifact>,
 }
 
@@ -44,6 +46,19 @@ pub struct Turn {
     key: (String, String),
 }
 
+/// A live voice conversation. It has no prompt to follow, only one browser.
+pub struct Call {
+    launches: Arc<Launches>,
+    agent: String,
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let mut state = self.launches.state.lock().unwrap();
+        state.calls.remove(&self.agent);
+    }
+}
+
 impl Drop for Turn {
     fn drop(&mut self) {
         self.launches.state.lock().unwrap().turns.remove(&self.key);
@@ -51,13 +66,14 @@ impl Drop for Turn {
 }
 
 impl Launches {
-    pub fn connect(&self, controller: &str, alias: &str, login: &str) {
+    pub fn connect(&self, controller: &str, alias: &str, login: &str, workspace: &str) {
         self.state.lock().unwrap().browsers.insert(
             controller.into(),
             Browser {
                 alias: alias.into(),
                 controller: controller.into(),
                 login: login.into(),
+                workspace: workspace.into(),
             },
         );
     }
@@ -67,6 +83,7 @@ impl Launches {
         state.browsers.remove(controller);
         state.delivered.retain(|(c, _), _| c != controller);
         state.turns.retain(|_, b| b.controller != controller);
+        state.calls.retain(|_, b| b.controller != controller);
         state
             .artifacts
             .retain(|_, a| a.browser.controller != controller);
@@ -81,6 +98,34 @@ impl Launches {
             launches: self.clone(),
             key,
         })
+    }
+
+    /// Everything this agent sends goes to one browser until the call ends.
+    pub fn call(self: &Arc<Self>, agent: &str, controller: &str) -> Option<Call> {
+        let mut state = self.state.lock().unwrap();
+        let browser = state.browsers.get(controller)?.clone();
+        state.calls.insert(agent.to_owned(), browser);
+        Some(Call {
+            launches: self.clone(),
+            agent: agent.to_owned(),
+        })
+    }
+
+    pub fn login(&self, controller: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        Some(state.browsers.get(controller)?.login.clone())
+    }
+
+    pub fn workspace(&self, controller: &str) -> Result<String> {
+        let state = self.state.lock().unwrap();
+        let browser = state.browsers.get(controller);
+        Ok(browser.ok_or("Disconnected")?.workspace.clone())
+    }
+
+    /// The controller and workspace behind the prompt an agent is answering.
+    pub fn screen(&self, request: &Envelope) -> Result<(String, String)> {
+        let browser = self.destination(request)?;
+        Ok((browser.controller, browser.workspace))
     }
 
     pub fn claim(&self, ticket: &str, login: &str) -> Option<Vec<u8>> {
@@ -98,11 +143,11 @@ impl Launches {
     }
 
     fn destination(&self, request: &Envelope) -> Result<Browser> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        state
             .turns
             .get(&(request.from.id.clone(), request.correlation.clone()))
+            .or_else(|| state.calls.get(&request.from.id))
             .cloned()
             .ok_or_else(|| "No connected browser for this turn".into())
     }
@@ -122,18 +167,13 @@ impl Launches {
         &self,
         actor: &Context,
         request: &Envelope,
+        payload: Value,
         service: &str,
         answer: &str,
     ) -> Result<Value> {
         let address = format!("{}{service}", self.destination(request)?.alias);
-        let message = &request.message;
         let reply = actor
-            .call(
-                &address,
-                &message.kind,
-                message.payload.clone(),
-                Some(request),
-            )
+            .call(&address, &request.message.kind, payload, Some(request))
             .await?;
         if reply.from.address != address || reply.message.kind != answer {
             return Err("Unexpected answer from the browser".into());
@@ -222,8 +262,8 @@ mod tests {
     #[test]
     fn artifacts_are_login_bound_single_use_and_retired_with_the_link() {
         let launches = Arc::new(Launches::default());
-        launches.connect("first", "/browser", "owner");
-        launches.connect("second", "/browser-2", "owner");
+        launches.connect("first", "/browser", "owner", "home");
+        launches.connect("second", "/browser-2", "owner", "home");
         assert!(launches.turn("agent", "review", "unknown").is_none());
         let turn = launches.turn("agent", "review", "second").unwrap();
         {
@@ -246,7 +286,7 @@ mod tests {
         assert_eq!(launches.claim("live", "owner"), Some(vec![42]));
         assert_eq!(launches.claim("live", "owner"), None);
         launches.disconnect("second");
-        launches.connect("new", "/browser-2", "owner");
+        launches.connect("new", "/browser-2", "owner", "home");
         assert_eq!(launches.claim("stale", "owner"), None);
         assert!(launches.state.lock().unwrap().turns.is_empty());
         drop(turn);
@@ -259,5 +299,14 @@ mod tests {
         );
         drop(turn);
         assert!(launches.state.lock().unwrap().turns.is_empty());
+        assert!(launches.call("voice", "unknown").is_none());
+        let call = launches.call("voice", "first").unwrap();
+        assert_eq!(
+            launches.state.lock().unwrap().calls["voice"].alias,
+            "/browser"
+        );
+        launches.disconnect("first");
+        assert!(launches.state.lock().unwrap().calls.is_empty());
+        drop(call);
     }
 }

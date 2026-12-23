@@ -120,7 +120,8 @@ async function call(
   return JSON.parse(result.contentItems[0].text);
 }
 async function review(turnId, prompt, blocks) {
-  if (prompt.startsWith("chat-fixture:")) {
+  // An answer to a World arrives as an ordinary prompt, written by the host.
+  if (/^(chat-fixture:|Answer to ")/.test(prompt)) {
     if (owned) log({ type: "user_message", message: prompt });
     if (prompt === "chat-fixture: native") {
       if (
@@ -248,11 +249,9 @@ async function review(turnId, prompt, blocks) {
           reason: "The user pointed at something and asked about it.",
         }),
       );
-    if (prompt.startsWith("chat-fixture: shell ")) {
-      const [, type, payload] = /^chat-fixture: shell (\S+) (.*)$/s.exec(
-        prompt,
-      );
-      const to = "/local/shell";
+    if (/^chat-fixture: (shell|send) /.test(prompt)) {
+      const [, to = "/local/shell", type, payload] =
+        /^chat-fixture: (?:shell|send (\S+)) (\S+) (.*)$/s.exec(prompt);
       const { allowedActions } = await call(turnId, "aos_describe", {
         address: to,
       });

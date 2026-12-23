@@ -19,6 +19,8 @@ import {
 type Json = Record<string, unknown>;
 type Tone = "text" | "neutral" | "accent" | "amber" | "error";
 type Base = { id: string; label: string };
+/** Straight-alpha sRGB pixels, four bytes each, from the top left. */
+export type Pixels = { width: number; height: number; rgba: Uint8Array };
 /** `action` is what your actor receives in `app.press`. */
 export type Element =
   | (Base & { type: "group"; children: readonly Element[] })
@@ -38,16 +40,36 @@ export type Element =
   | (Base & {
       type: "choice";
       options: readonly { id: string; label: string }[];
-      selected?: string;
+      /** One option, or a list when several can be picked. */
+      selected?: string | readonly string[];
       /** Receives the option as `action:optionId`. */
       action: string;
       disabled?: boolean;
     })
-  | (Base & { type: "progress"; value: number; status?: string })
+  | (Base & {
+      type: "input";
+      /** What has been typed. Empty shows the placeholder. */
+      value?: string;
+      placeholder?: string;
+      /** Pressed to start typing. The Shell owns the keyboard. */
+      action: string;
+      disabled?: boolean;
+    })
+  | (Base & {
+      type: "image";
+      pixels: Pixels;
+      /** Tallest it may become. It keeps its shape and never grows. */
+      height?: number;
+    })
+  /** Without a value it is under way for an unknown time. */
+  | (Base & { type: "progress"; value?: number; status?: string })
   | (Base & {
       type: "table";
       columns: readonly string[];
       rows: readonly { id: string; cells: readonly string[] }[];
+      /** Makes rows pressable. Receives the row as `action:rowId`. */
+      action?: string;
+      selected?: string;
     });
 
 const drawn = [
@@ -57,6 +79,8 @@ const drawn = [
   "link",
   "button",
   "choice",
+  "input",
+  "image",
   "progress",
   "table",
   "graph",
@@ -70,6 +94,8 @@ export type Surface = {
   ink: Record<string, number[]>;
   /** Taller touch targets and larger text for a phone. */
   compact: boolean;
+  /** Size of text and targets. Follows `compact` when left out. */
+  scale?: number;
 };
 
 const advance = 0.54;
@@ -78,6 +104,26 @@ function fit(value: string, size: number, space: number) {
   const n = Math.max(1, Math.floor(space / (size * advance)));
   return chars.length > n ? `${chars.slice(0, n - 1).join("")}…` : value;
 }
+// Break between words, and inside a word only when it is wider than a line.
+function wrap(value: string, size: number, space: number, most = 12) {
+  const n = Math.max(1, Math.floor(space / (size * advance)));
+  const lines: string[] = [];
+  let line = "";
+  for (const word of value.split(/\s+/)) {
+    const joined = line ? `${line} ${word}` : word;
+    if (Array.from(joined).length <= n) {
+      line = joined;
+      continue;
+    }
+    if (line) lines.push(line);
+    const chars = Array.from(word);
+    while (chars.length > n) lines.push(chars.splice(0, n).join(""));
+    line = chars.join("");
+  }
+  if (line) lines.push(line);
+  if (lines.length > most) lines.splice(most - 1, Infinity, `${line}…`);
+  return lines;
+}
 
 /**
  * Draw elements from top to bottom in `area`. Put the returned `elements` in
@@ -85,11 +131,10 @@ function fit(value: string, size: number, space: number) {
  * are left out of both the window and the description, and counted in `left`.
  */
 export function drawElements(
-  { parts, controls, ink, compact }: Surface,
+  { parts, controls, ink, compact, scale = compact ? 1.45 : 1 }: Surface,
   area: Region,
   content: readonly Element[],
 ) {
-  const scale = compact ? 1.45 : 1;
   const size = 15 * scale;
   const small = 12 * scale;
   const row = 34 * scale;
@@ -156,13 +201,15 @@ export function drawElements(
       }
       case "text": {
         const font = value.large ? size * 1.7 : size;
-        const at = strip(font * 1.3, x);
+        const lines = wrap(label, font, area.x + area.width - x);
+        const at = strip(font * 1.3 * lines.length, x);
         if (!at) return;
-        text(x, at.y, label, at.width, {
-          font,
-          color: ink[value.tone ?? "text"],
-          bold: value.large,
-        });
+        for (const [i, line] of lines.entries())
+          text(x, at.y + i * font * 1.3, line, at.width, {
+            font,
+            color: ink[value.tone ?? "text"],
+            bold: value.large,
+          });
         return element("text", id, label, { at });
       }
       case "item": {
@@ -224,20 +271,36 @@ export function drawElements(
           : element("button", id, label, { at, state: { disabled } });
       }
       case "choice": {
-        const { options, selected, disabled } = value;
+        const { options, disabled } = value;
+        const picked = [value.selected ?? []].flat();
         const heading = small * 1.5;
-        const at = strip(heading + row, x);
+        // Share one row while every label fits, then use more rows.
+        const longest = Math.max(
+          ...options.map((o) => Array.from(o.label).length),
+        );
+        const columns = Math.max(
+          1,
+          Math.min(
+            options.length,
+            Math.floor(
+              (area.x + area.width - x) /
+                (longest * size * advance + 20 * scale + 4),
+            ),
+          ),
+        );
+        const lines = Math.ceil(options.length / columns);
+        const at = strip(heading + lines * row + (lines - 1) * 4, x);
         if (!at) return;
         text(x, at.y, label, at.width, { font: small, color: ink.neutral });
-        const width = at.width / options.length;
+        const width = at.width / columns;
         for (const [i, option] of options.entries()) {
           const cell = {
-            x: x + i * width,
-            y: at.y + heading,
+            x: x + (i % columns) * width,
+            y: at.y + heading + Math.floor(i / columns) * (row + 4),
             width: width - 4,
             height: row,
           };
-          const chosen = option.id === selected;
+          const chosen = picked.includes(option.id);
           box(
             cell,
             chosen ? ink.focus : ink.surface,
@@ -259,18 +322,65 @@ export function drawElements(
         return element("choice", id, label, {
           at,
           state: {
-            selected: options.find((o) => o.id === selected)?.label,
+            selected: options
+              .filter((o) => picked.includes(o.id))
+              .map((o) => o.label)
+              .join(", "),
             options: options.map((o) => o.label).join(", "),
             disabled,
           },
         });
       }
+      case "input": {
+        const { value: typed = "", placeholder = "", disabled } = value;
+        const heading = small * 1.5;
+        const at = strip(heading + row, x);
+        if (!at) return;
+        text(x, at.y, label, at.width, { font: small, color: ink.neutral });
+        const field = { ...at, y: at.y + heading, height: row };
+        box(field, ink.surface, 2, "row");
+        text(
+          x + 10 * scale,
+          middle(field, size),
+          typed || placeholder,
+          at.width - 20 * scale,
+          { color: typed && !disabled ? ink.text : ink.neutral },
+        );
+        if (!disabled) press(field, value.action, label);
+        // The description says whether something was typed, never what.
+        return element("input", id, label, {
+          at,
+          state: { empty: !typed, purpose: placeholder, disabled },
+        });
+      }
+      case "image": {
+        const { width, height, rgba } = value.pixels;
+        if (
+          !(width > 0 && height > 0) ||
+          rgba.length !== width * height * 4 ||
+          rgba.length > 16_777_216
+        )
+          throw Error(`${id} needs 4 bytes per pixel, up to 16 MB`);
+        const space = area.x + area.width - x;
+        const shrink = Math.min(
+          1,
+          space / width,
+          (value.height ?? 240 * scale) / height,
+        );
+        const at = strip(height * shrink, x);
+        if (!at) return;
+        const shown = { ...at, width: width * shrink };
+        parts.push({ ...shown, image: value.pixels, layer: 2 });
+        return element("image", id, label, { at: shown });
+      }
       case "progress": {
-        const amount = Math.max(0, Math.min(1, value.value));
+        const known = value.value !== undefined;
+        const amount = Math.max(0, Math.min(1, value.value ?? 0));
         const heading = small * 1.5;
         const at = strip(heading + 6 * scale, x);
         if (!at) return;
-        const status = value.status ?? `${Math.round(amount * 100)}%`;
+        const status =
+          value.status ?? (known ? `${Math.round(amount * 100)}%` : "Working");
         text(x, at.y, label, at.width * 0.7, { font: small });
         text(x + at.width, at.y, status, at.width * 0.3, {
           font: small,
@@ -283,14 +393,14 @@ export function drawElements(
         return element("progress", id, label, {
           at,
           state: {
-            value: Math.round(amount * 100) / 100,
-            status: value.status,
+            value: known ? Math.round(amount * 100) / 100 : undefined,
+            status: value.status ?? (known ? undefined : status),
           },
         });
       }
       case "table": {
-        const { columns, rows } = value;
-        const line = small * 1.7;
+        const { columns, rows, action, selected } = value;
+        const line = small * (action ? 2.4 : 1.7);
         const top = strip(small * 1.5, x);
         if (!top) return;
         text(x, top.y, label, top.width, { font: small, color: ink.neutral });
@@ -312,16 +422,17 @@ export function drawElements(
         };
         cells(columns, ink.accent);
         const children = rows.flatMap(({ id: name, cells: values }) => {
-          const at = cells(values, ink.text);
-          return at
-            ? [
-                element("item", `${id}/${name}`, values.join(" · "), {
-                  at,
-                  kind: "row",
-                  actions: [],
-                }),
-              ]
-            : [];
+          const at = cells(values, name === selected ? ink.accent : ink.text);
+          if (!at) return [];
+          if (name === selected) box(at, ink.focus, 1);
+          if (action) press(at, `${action}:${name}`);
+          const node = element(
+            "item",
+            `${id}/${name}`,
+            values.join(" · ") || name,
+            { at, kind: "row", state: { selected: name === selected } },
+          );
+          return [action ? node : { ...node, actions: [] }];
         });
         return element("table", id, label, {
           at: { ...top, height: y - gap - top.y },

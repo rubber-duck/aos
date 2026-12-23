@@ -20,7 +20,22 @@ import {
   ipp,
 } from "./compile.mjs";
 
-export async function bundle(platform, target, development = false) {
+// The native Shell is the browser Shell with other devices around it. Take the
+// files that were built for the web, and IPP's client for this machine.
+export async function shellClient(web, target, client) {
+  const shell = join(target, "shell");
+  await cp(web, shell, { recursive: true });
+  await rm(join(shell, "ipp"), { recursive: true });
+  await mkdir(join(shell, "ipp"));
+  for (const name of await readdir(client))
+    if (name.endsWith(".js"))
+      await copyFile(join(client, name), join(shell, "ipp", name));
+  await cp("apps/ipp/shell-native", join(shell, "native"), { recursive: true });
+  // Every build holds the renderer SDK as a separate package.
+  await copyFile(join(target, "screen.json"), join(shell, "sdk.json"));
+}
+
+export async function bundle(platform, target, development = false, web) {
   const start = performance.now();
   const compileApp = development ? compileDevelopmentUI : compileUI;
   const client = product(platform);
@@ -80,6 +95,10 @@ export async function bundle(platform, target, development = false) {
       outfile: join(target, "semantics.mjs"),
       format: "esm",
       bundle: true,
+      alias: {
+        "@aos/semantic-vocabulary": "./packages/semantic-vocabulary/index.ts",
+        "@ipp/graph": "./packages/ipp-graph/index.ts",
+      },
     });
     await cp("runtime/browser", join(target, "runtime/browser"), {
       recursive: true,
@@ -136,10 +155,14 @@ export async function bundle(platform, target, development = false) {
     }
   }
   if (platform === "native") {
-    await copyFile(join(client, "gles_host"), join(target, "gles_host"));
+    // IPP builds the window library on macOS only.
+    for (const name of await readdir(client))
+      if (["gles_host", "libipp-window.dylib"].includes(name))
+        await copyFile(join(client, name), join(target, name));
     for (const name of ["aos-native", "aos-window"])
       await copyFile(join("target/debug", name), join(target, name));
     await copyFile("apps/ipp/native.mjs", join(target, "native.mjs"));
+    if (web) await shellClient(web, target, client);
   }
   console.log(
     `Built ${platform} ${JSON.parse(build).id} in ${Math.round(performance.now() - start)} ms`,
@@ -149,7 +172,12 @@ if (import.meta.main) {
   const out = await mkdtemp(resolve("work/ipp-app-build-"));
   try {
     for (const platform of ["browser", "native"])
-      await bundle(platform, join(out, platform));
+      await bundle(
+        platform,
+        join(out, platform),
+        false,
+        platform === "native" ? join(out, "browser") : undefined,
+      );
     await rm("work/ipp-app", { recursive: true, force: true });
     await rename(out, "work/ipp-app");
   } finally {

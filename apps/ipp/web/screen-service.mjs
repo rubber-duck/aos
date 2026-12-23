@@ -1,12 +1,14 @@
 import { incoming } from "./shell.mjs";
 
 const integer = (minimum) => ({ type: "integer", minimum });
+// The host adds who asked. Only its own gateway is believed.
+const reader = { type: "string", maxLength: 512 };
 const messages = {
   "shell.read": {
     ...incoming("Read what is on screen as text, with a number per element"),
     schema: {
       type: "object",
-      properties: { element: integer(1), since: integer(1) },
+      properties: { element: integer(1), since: integer(1), reader },
       additionalProperties: false,
     },
   },
@@ -17,6 +19,7 @@ const messages = {
       properties: {
         elements: { type: "array", maxItems: 12, items: integer(1) },
         note: { type: "string", maxLength: 120 },
+        reader,
       },
       required: ["elements"],
       additionalProperties: false,
@@ -26,7 +29,7 @@ const messages = {
     ...incoming("Move the camera to one element"),
     schema: {
       type: "object",
-      properties: { element: integer(1) },
+      properties: { element: integer(1), reader },
       required: ["element"],
       additionalProperties: false,
     },
@@ -37,7 +40,12 @@ const messages = {
 // moving the camera are separate actions, so each can be granted alone.
 // It sits under the host's own name, like every service another host may
 // reach through its link. Worlds and applications do not.
-export async function startScreenService(host, view, repaint) {
+export async function startScreenService(
+  host,
+  view,
+  repaint,
+  { gateway, reading } = {},
+) {
   const address = `${host.namespace}/shell`;
   const feed = "_state-changes";
   let queued;
@@ -52,8 +60,11 @@ export async function startScreenService(host, view, repaint) {
     async (request) => {
       const { type, payload } = request.message;
       let result;
-      if (type === "shell.read") result = view.read(payload);
-      else if (type === "shell.focus") {
+      if (type === "shell.read") {
+        const { from } = request;
+        reading?.read((from.id === gateway && payload.reader) || from.address);
+        result = view.read(payload);
+      } else if (type === "shell.focus") {
         const { elements, note } = payload;
         const text = note?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
         if (elements.length) result = view.focus(elements, text || undefined);
@@ -90,6 +101,7 @@ export async function startScreenService(host, view, repaint) {
   // The same outbox as any other actor: subscribe, read the state once, then
   // apply changes. Movement is settled into at most four updates a second.
   const publish = () => host.view(service, view.read());
+  const watch = () => reading?.follow(observers.size > 0);
   const outbox = host.register(
     `${address}/${feed}`,
     {
@@ -106,6 +118,7 @@ export async function startScreenService(host, view, repaint) {
         observers.set(request.from.id, request.from);
         await publish();
       } else host.forgetObserver(service, feed, request.from);
+      watch();
       await host.reply(
         outbox,
         request,
@@ -120,6 +133,7 @@ export async function startScreenService(host, view, repaint) {
     actor: service.actor,
     address,
     changed() {
+      watch();
       if (queued || !observers.size) return;
       queued = setTimeout(() => {
         queued = undefined;

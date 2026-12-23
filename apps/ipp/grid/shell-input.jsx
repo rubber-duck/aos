@@ -52,7 +52,7 @@ export function ShellInput({ editor, font }) {
         skin={false}
         text={initial}
         placeholder={placeholder}
-        multiline={field.mode !== "search"}
+        multiline={!["search", "line"].includes(field.mode)}
         onTextCommit={(change) => {
           setValue(change.value);
           commit(change);
@@ -63,13 +63,22 @@ export function ShellInput({ editor, font }) {
   );
 }
 
-export function createShellInput(host, canvas, hit, submit, notice) {
+export function createShellInput(
+  host,
+  canvas,
+  hit,
+  submit,
+  notice,
+  draft,
+  attachInput = attachCanvasGuiInput,
+) {
   const drafts = new Map();
   let current,
     pending,
     selected,
     context,
     detach,
+    refocus = false,
     serial = 0;
   function open(bounds, instance, destination) {
     const field = {
@@ -77,15 +86,18 @@ export function createShellInput(host, canvas, hit, submit, notice) {
       instance,
       ref: createRef(),
       id: "shell-input-" + ++serial,
-      initial: drafts.get(destination) ?? "",
+      initial: bounds.editor.initial ?? drafts.get(destination) ?? "",
       commit({ value }) {
         if (field !== current) return;
+        // The worker keeps the fields of a World with the rest of its answer.
+        const { world, editor } = field.bounds;
+        if (world) return draft({ world, element: editor.key, value });
         if (value) drafts.set(destination, value);
         else drafts.delete(destination);
       },
       send({ value }) {
-        if (field !== current || pending || !value.trim()) return;
-        const { editor, revision } = field.bounds;
+        const { editor, revision, world } = field.bounds;
+        if (field !== current || pending || !(world || value.trim())) return;
         if (editor.disabled) return;
         if (value.length > editor.maxLength) {
           notice("Shorten the draft to " + editor.maxLength + " characters.");
@@ -98,6 +110,7 @@ export function createShellInput(host, canvas, hit, submit, notice) {
           key: editor.key,
           action: editor.submit,
           text: value,
+          ...(world && { world }),
         });
       },
       bounds,
@@ -119,7 +132,12 @@ export function createShellInput(host, canvas, hit, submit, notice) {
     const bounds = scene.overlay.controls.find((c) => c.editor);
     const instance = scene.overlay.active;
     const destination =
-      bounds && JSON.stringify([bounds.owner, instance, bounds.editor.key]);
+      bounds &&
+      JSON.stringify([
+        bounds.world ?? bounds.owner,
+        instance,
+        bounds.editor.key,
+      ]);
     if (current?.destination !== destination) {
       if (current?.ref.current) {
         await detach?.flushText();
@@ -127,6 +145,9 @@ export function createShellInput(host, canvas, hit, submit, notice) {
         current.commit({ value: text });
       }
       current = bounds && open(bounds, instance, destination);
+      // A pressed World field takes the keyboard, and the input line gets it
+      // back when it is pressed.
+      refocus = !!(bounds?.world || scene.overlay.refocus);
     }
     if (current) current.bounds = bounds;
     for (const key of drafts.keys()) {
@@ -149,7 +170,7 @@ export function createShellInput(host, canvas, hit, submit, notice) {
       context = undefined;
       if (!view) return;
       context = await host.input.open(view);
-      detach = attachCanvasGuiInput(canvas, context, {
+      detach = attachInput(canvas, context, {
         acceptCanvasEvent: (event) =>
           event.type !== "keydown" &&
           !!hit(event.offsetX, event.offsetY)?.editor,
@@ -158,12 +179,15 @@ export function createShellInput(host, canvas, hit, submit, notice) {
       });
       if (focused) await current.ref.current?.focus();
     }
-    if (action === "screen.key" && current?.bounds.editor.mode === "search")
-      await current.ref.current?.focus();
+    const search =
+      action === "screen.key" && current?.bounds.editor.mode === "search";
+    if (current && (search || refocus)) await current.ref.current?.focus();
+    refocus = false;
   }
   return {
     prepare,
     select,
+    flush: () => detach?.flushText(),
     async send() {
       const field = current;
       if (!field) return;

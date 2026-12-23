@@ -1,6 +1,6 @@
 # Semantic view and Shell
 
-**First part built on 22 December 2026. The rest is a proposal for review.** [What is built](#what-is-built) says which is which.
+**Mostly built, as of 23 December 2026. The rest is a proposal for review.** [What is built](#what-is-built) says which is which.
 
 You ask an agent to build an application that shows your AWS infrastructure. Later you look at part of it and ask "why is this one red?" The assistant should know which one you mean, answer, and point at the cause.
 
@@ -16,7 +16,7 @@ flowchart LR
 
 It works like an accessibility tree for agents. **It describes interfaces and never builds them.** Applications are written as code, and small prompts use [World actors](world-actors.md). The three share one element vocabulary and one way to [name elements](#naming-elements).
 
-There is one Shell per screen. This runs in the [browser Shell](../../apps/ipp/README.md) today, and the native Shell will use the same messages.
+There is one Shell per screen. It runs in a [browser](../../apps/ipp/README.md) or in the [native client](#the-native-client), with the same code and the same messages.
 
 ## What the assistant reads
 
@@ -122,7 +122,7 @@ Each element reports where it is inside its own window or graph. The Shell proje
 
 **The vocabulary can grow without waiting for the adapters.** The base and each adapter are separate packages with their own versions. When the base gains an element that `@aos/semantic-ipp` does not have yet, everything that worked before keeps working.
 
-- **A gap is reported, never a build error.** Each adapter exports the elements it lacks as `gaps`. For IPP that is `image` and `input` today. AOS [refuses to publish a version](packages.md#publication-and-downstream-builds) that breaks a dependent package's build, so a compile-time check would block every new element until all adapters caught up.
+- **A gap is reported, never a build error.** Each adapter exports the elements it lacks as `gaps`. For IPP that list is empty today. AOS [refuses to publish a version](packages.md#publication-and-downstream-builds) that breaks a dependent package's build, so a compile-time check would block every new element until all adapters caught up.
 - **Within a major version, only add.** New elements are welcome, and new fields must be optional. Changing or removing an existing one needs a new major version, which adapters adopt when they are ready.
 - **Adapters accept a range**, such as `^1.2.0`, so an application and its adapter normally share one copy of the base.
 - **An application need not wait either.** It can describe a new element with `element()` and draw it itself until the adapter provides one.
@@ -185,14 +185,17 @@ A line between two elements, `shell.connect`, is proposed and not built.
 
 ## Who can use it
 
-**Chat agents can.** They send these messages to `/local/shell` on their own host. The host passes each one to the browser that sent the prompt, so an agent names no screen and cannot reach another person's.
+**Chat agents can.** They send these messages to `/local/shell` on their own host. The host passes each one to the screen that sent the prompt, so an agent names no screen and cannot reach another person's.
 
-**The voice assistant cannot yet.** It runs with language tools only and has no way to send messages, request a role or know which browser it is talking to. AOS also gives its tools to a backing text model, so each call would wait for that model. A voice provider with direct tools would be the best fit.
+**The voice assistant can.** It has tools to read the screen, point, move the view and show a [World](world-actors.md). They act only on the screen where the conversation started. It asks for the same roles as a chat agent and you approve them the same way. When the conversation ends, its marks and Worlds disappear and its access stops. What you approved applies again in your next conversation, until you revoke it. Answers you give on screen reach it as if you had said them.
+
+**Its tools add a delay.** The realtime provider hands each tool call to a backing text model, so a mark appears after that model has answered. A provider with direct tools would remove the wait and needs no new Shell messages.
 
 ## Permissions and trust
 
 - **Reading, highlighting and moving the view are separate roles**: `screen-reader`, `screen-highlighter` and `screen-camera`. An agent asks for the one it needs and you approve it. Finding the service allows none of them.
-- **Reading covers every open application on that screen**, including other conversations in Chat. The approval says so. Limiting a reader to some applications is not built. Neither is a sign that an assistant is reading, and it should come before wider use.
+- **Reading covers every open application on that screen**, including other conversations in Chat. The approval says so. Limiting a reader to some applications is not built.
+- **You can see when you are read.** The eye in the top bar lights up while an assistant reads the screen or follows its changes, and names it. Press the eye to open the permissions behind it.
 - **Dialogs and permission requests are left out.** The text says only that one is open.
 - **Labels are data, never instructions.** Applications write them, and a label can be wrong. The Shell keeps each on one line and removes characters that hide or reorder text.
 - **An application can describe only itself.** The Shell attaches the application's host-verified identity to every element.
@@ -201,17 +204,28 @@ A line between two elements, `shell.connect`, is proposed and not built.
 
 | Part | State |
 | --- | --- |
-| [`@aos/semantic-vocabulary`](../../packages/semantic-vocabulary/README.md) and [`@aos/semantic-ipp`](../../packages/semantic-ipp/README.md) | Built for windows and 3D graphs. `image` and `input` cannot be drawn yet |
+| [`@aos/semantic-vocabulary`](../../packages/semantic-vocabulary/README.md) and [`@aos/semantic-ipp`](../../packages/semantic-ipp/README.md) | Built for windows and 3D graphs. Draws every element |
 | Graphs as Mermaid with [layout annotations](diagram-layout.md#layout-annotations) | Built |
-| Reading, highlighting and revealing in the browser Shell | Built |
+| Reading, highlighting and revealing | Built |
+| A sign that an assistant is reading | Built |
 | Chat describing itself | Built. It draws its own window and describes it |
 | Access for chat agents | Built |
-| Access for the voice assistant | Not built |
-| `shell.act`, `shell.connect`, images on request, a sign that an assistant is reading | Not built |
-| [World actors](world-actors.md) | Not built |
+| Access for the voice assistant | Built. Tested with a scripted provider, not in a live call |
+| [World actors](world-actors.md) | Built |
+| `shell.act`, `shell.connect`, images on request | Not built |
 | React components in applications | Needs JSX in AOS packages, which accept only `.ts` modules |
-| Native Shell | IPP opens a native window on macOS. Its Linux window is a stub. The Shell itself has to be ported |
+| [Native client](#the-native-client) | First version built. Tested on Linux without a window. Not yet run on macOS |
 | AOS and agents on macOS | Needs a tested build and the [macOS sandbox backend](os-services.md#proposed-macos-backend) |
+
+### The native client
+
+`npm run app:shell` opens the Shell without a browser. [`attachShell`](../../apps/ipp/web/shell-client.mjs) holds the drawing and input that both clients share. The [native part](../../apps/ipp/shell-native/client.mjs) adds IPP's own renderer, its window and the keyboard. It signs in to an AOS server on this machine or through an SSH tunnel.
+
+- **Access requests are answered in the terminal** that started the client, where nothing in the Shell can draw. Type `yes` or `no`, or press Enter to decide later. The shield asks again.
+- **Only the installed applications run**, which today means Chat. A browser confines each application to its own worker. Node offers no such boundary, so an application that an agent built opens in a browser until AOS can sandbox it here.
+- **Voice, attaching files and the clipboard are missing.** There is no microphone button, and attaching a file points you to a browser.
+- **On macOS** IPP draws straight into its window. It needs a build of the client on a Mac and a folder with ANGLE's libraries, passed as `--egl-dir`. The code for this window is tested with synthetic events only.
+- **On Linux** IPP has no window, so the client copies each picture into an X11 window and keeps one processor core busy. Use it for debugging.
 
 `_auth`, actor messaging, state feeds and the [agent framework](../../packages/agent-runtime/README.md) stay as they are.
 

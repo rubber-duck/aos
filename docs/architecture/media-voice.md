@@ -34,7 +34,7 @@ CPAL owns native devices, with preallocated lock-free sample queues between call
 
 ## Voice actor
 
-The four text agents can opt into the same Codex realtime and Opus WebRTC interface through a voice binding. On an individual agent the voice tools target only that agent, with independent thread, media and review state. No device or realtime session opens until explicit start. Stopping speech leaves the text task running.
+The four text agents can opt into the same Codex realtime and Opus WebRTC interface through a voice binding. On an individual agent the voice tools target only that agent, with independent thread, media and review state. In the Shell the conversation also gets [screen tools](semantic-view.md#who-can-use-it) for the screen where it started, each behind its own approval. No device or realtime session opens until explicit start. Stopping speech leaves the text task running.
 
 The optional native `@aos/voice` package is a TypeScript coordinator. It discovers Codex, Claude, Antigravity and Muse workers from host-owned descriptions, subscribes independently to their state and event outboxes, obtains a snapshot, applies revisioned work deltas and resynchronizes gaps. Cached views include freshness and worker instance identity. A status query reads those views without interrupting the working model; explicit refresh and historical work queries remain available. Public model summaries are reported as actor claims, not independently verified completion.
 

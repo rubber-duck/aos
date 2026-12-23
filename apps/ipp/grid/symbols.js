@@ -18,4 +18,5 @@ export const symbols = Object.freeze({
   appsIcon: "\uedba",
   viewsIcon: "\ueb8d",
   micIcon: "\ueaf0",
+  eyeIcon: "\uea9a",
 });

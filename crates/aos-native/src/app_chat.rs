@@ -270,6 +270,7 @@ pub struct Chat {
     slots: BTreeMap<String, Slot>,
     pub catalog: Vec<Value>,
     directory: Mutex<Directory>,
+    pub worlds: std::sync::OnceLock<Arc<crate::app_worlds::Worlds>>,
 }
 
 impl Chat {
@@ -361,6 +362,7 @@ impl Chat {
             // Finding the screen service allows nothing on it. Reading,
             // highlighting and moving the view are roles a user approves.
             service_role("shell", &["discover", "describe"])?,
+            service_role("worlds", &["discover", "describe"])?,
             service_role(
                 "_auth",
                 &[
@@ -382,6 +384,7 @@ impl Chat {
             slots,
             catalog,
             directory: Mutex::new(Directory::default()),
+            worlds: Default::default(),
         });
         for entry in entries {
             chat.factory(host, entry)?;
@@ -534,6 +537,8 @@ impl Drop for Helper {
 // provider on first use, so creating an empty conversation is inexpensive.
 struct Conversation {
     dirty: bool,
+    /// Answers to Worlds, each with the browser it came from.
+    answers: std::collections::VecDeque<(String, String)>,
     checkpoint: checkpoint::Checkpoint,
     summary: Value,
     messages: Vec<Value>,
@@ -627,39 +632,56 @@ impl Conversation {
                 {
                     return json!({"status":"conflict"});
                 }
-                let Ok(mut reply) = self.runtime.send(prompt, &request.from.id).await else {
-                    return json!({"status":"unknown"});
-                };
-                if reply["status"] == "accepted" {
-                    if self.messages.is_empty() {
-                        self.summary["title"] = json!(
-                            prompt
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .chars()
-                                .take(64)
-                                .collect::<String>()
-                        );
-                    }
-                    if self.messages.len() >= 127 {
-                        self.messages.drain(..2);
-                    }
-                    let accepted = now();
-                    reply["acceptedAt"] = json!(accepted);
-                    self.messages
-                        .push(json!({"prompt":prompt,"timestamp":accepted}));
-                    self.messages.push(reply.clone());
-                    self.summary["updated"] = json!(accepted);
-                    self.summary["count"] = json!(self.messages.len() / 2);
-                    self.summary["request"] = reply["request"].clone();
-                    self.dirty = true;
-                    self.summary["status"] = reply["status"].clone();
-                }
-                reply
+                self.say(prompt, &request.from.id).await
             }
             _ => json!({"status":"unavailable"}),
         }
+    }
+    async fn say(&mut self, prompt: &str, controller: &str) -> Value {
+        let Ok(mut reply) = self.runtime.send(prompt, controller).await else {
+            return json!({"status":"unknown"});
+        };
+        if reply["status"] == "accepted" {
+            if self.messages.is_empty() {
+                self.summary["title"] = json!(
+                    prompt
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(64)
+                        .collect::<String>()
+                );
+            }
+            if self.messages.len() >= 127 {
+                self.messages.drain(..2);
+            }
+            let accepted = now();
+            reply["acceptedAt"] = json!(accepted);
+            self.messages
+                .push(json!({"prompt":prompt,"timestamp":accepted}));
+            self.messages.push(reply.clone());
+            self.summary["updated"] = json!(accepted);
+            self.summary["count"] = json!(self.messages.len() / 2);
+            self.summary["request"] = reply["request"].clone();
+            self.dirty = true;
+            self.summary["status"] = reply["status"].clone();
+        }
+        reply
+    }
+    /// Take the oldest waiting answer as the next prompt. A conversation that
+    /// writes to a provider's original file only takes prompts you confirm.
+    async fn answer(&mut self) -> bool {
+        if self.pending() || matches!(self.summary["status"].as_str(), Some("conflict")) {
+            return false;
+        }
+        let Some((controller, prompt)) = self.answers.pop_front() else {
+            return false;
+        };
+        if self.summary["mode"] == "original" || self.save().is_err() {
+            return false;
+        }
+        self.say(&prompt, &controller).await["status"] == "accepted"
     }
     // Page by serialized bytes, even through a pair of very long messages.
     // Always leave room for the AOS envelope and authentication metadata.

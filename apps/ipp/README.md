@@ -25,6 +25,14 @@ For one-click development sign-in, append `#code=<URL-encoded access code>` to t
 
 For native output, run `npm run app:native` in a graphical session. Use **N** to open another independent window and **Esc** to close the focused window. The last window closes the host. Set `EGL_DIR` if the system EGL libraries are outside `/lib64`. The native launcher also exports `createApp()`. Its `open({display:false})` returns an offscreen output with `resize`, `press` and `close`. Call `app.close()` on shutdown. The Linux adapter copies completed IPP GLES captures into X11 windows through a bounded binary pipe. Readback cost grows with pixel count. This path suits an event-driven screen and is expensive for animation.
 
+The [native client](../../docs/architecture/semantic-view.md#the-native-client) shows the same Shell as the browser, without one. Start the server with `npm run app:chat`, then run this in a graphical session:
+
+```bash
+npm run app:shell
+```
+
+Enter the access code when asked, or set `AOS_APP_CODE`. For a server on another machine, open a tunnel with `ssh -L 8787:127.0.0.1:8787 HOST` first. Pass a different local address as the argument. On macOS add `--egl-dir` with the folder of ANGLE's libraries. Access requests appear in this terminal. The client has not run on macOS yet and is meant for debugging on Linux.
+
 The build emits `work/ipp-app`. Once built, both launchers use its local copies and require no running IPP service. Rebuild and restart after changing the screen. The native launcher needs Node and the system libraries used by the executables. The compiled actor is trusted application code.
 
 ## Persistent state
@@ -85,6 +93,9 @@ The Shell can describe the screen as text and highlight anything on it. The [sem
 - The [screen service](web/screen-service.mjs) at `/local/shell` in the browser answers `shell.read`, `shell.focus` and `shell.reveal`. Chat agents send the same messages to `/local/shell` on the server, which passes them to the browser that sent the prompt.
 - Each action needs its own role: `screen-reader`, `screen-highlighter` or `screen-camera`. Approve them in [Access control](ACCESS.md).
 - Press **Esc** to remove a highlight.
+- The eye in the top bar lights up and names the assistant while one reads your screen.
+- An assistant with the `world-presenter` role can put a question, form, progress or table on your screen as a [World](../../docs/architecture/world-actors.md).
+- The voice assistant can use all of this on the screen where you started talking, with the same approvals.
 
 Use [`@ipp/graph`](../../packages/ipp-graph/README.md) to put 3D graphs in an application, from data or from Mermaid text with layout annotations. The Shell [projects](web/projection.mjs) the volumes an application supplies and [intersects](web/navigation.mjs) the camera ray with the shapes to find the nearest node.
 

@@ -2,6 +2,7 @@ import { ShellInput } from "./shell-input.jsx";
 import { symbols } from "./symbols.js";
 import { cyberPaint } from "./cyber-paint.js";
 import {
+  Asset,
   Children,
   Entity,
   createRoot,
@@ -9,7 +10,15 @@ import {
   PaintShader,
   assetRef,
 } from "@ipp/react";
-import { SkinProvider, Skin, Style, Box, Text, Layout } from "@ipp/react/gui";
+import {
+  SkinProvider,
+  Skin,
+  Style,
+  Box,
+  Image,
+  Text,
+  Layout,
+} from "@ipp/react/gui";
 import { useGuiKit } from "@ipp/react/gui-kit";
 import { glassSkin, glassColor } from "@ipp/react/gui-glass";
 import { palette } from "../web/cyber-glass.mjs";
@@ -164,20 +173,58 @@ function StyledText({ id, font, part }) {
   );
 }
 
+// IPP's bitmap format: a short header, then rows of RGBA from the top left.
+function encodeImage({ width, height, rgba }) {
+  const bytes = new Uint8Array(16 + rgba.length);
+  bytes.set([73, 80, 80, 84]);
+  const header = new DataView(bytes.buffer);
+  [3, width, height].forEach((n, i) => {
+    header.setUint32(4 + i * 4, n, true);
+  });
+  bytes.set(rgba, 16);
+  return bytes;
+}
+function Picture({ id, image, width, height }) {
+  return (
+    <>
+      <Image source={assetRef(id + "-pixels")} width={width} height={height} />
+      <Children>
+        <Entity id={id + "-asset"}>
+          <Asset
+            id={id + "-pixels"}
+            kind={2}
+            data={image}
+            encode={encodeImage}
+          />
+        </Entity>
+      </Children>
+    </>
+  );
+}
+
 function Parts({ parts, font, icons }) {
   const kit = useGuiKit();
   return parts.map((part, i) => {
     const { x, y, label, size, layer, alpha, finish } = part;
     const [red, green, blue] =
-      typeof part.color === "string" ? glassColor(part.color) : part.color;
+      typeof part.color === "string"
+        ? glassColor(part.color)
+        : (part.color ?? [1, 1, 1]);
     const width = part.width ?? part.w,
       height = part.height ?? part.h;
     const id =
-      "part-" + (finish ?? (label === undefined ? "box" : "text")) + "-" + i;
+      "part-" +
+      (part.image
+        ? "image"
+        : (finish ?? (label === undefined ? "box" : "text"))) +
+      "-" +
+      i;
     return (
       <Entity key={id} id={id}>
         <Style {...{ x, y, red, green, blue, layer, alpha: alpha ?? 1 }} />
-        {Object.hasOwn(symbols, finish) ? (
+        {part.image ? (
+          <Picture id={id} image={part.image} width={width} height={height} />
+        ) : Object.hasOwn(symbols, finish) ? (
           <Text source={icons} text={symbols[finish]} font_size={width} />
         ) : finish ? (
           <>

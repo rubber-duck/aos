@@ -102,7 +102,9 @@ function widget(
     throw Error("Invalid progress");
   const parts = row(items);
   if (layout === "tray" || layout === "status") {
-    const system = ["/apps/status", "/apps/voice"].includes(owner.address);
+    const system = ["/apps/status", "/apps/voice", "/apps/reading"].includes(
+      owner.address,
+    );
     if (anchor !== "top-right" || (layout === "status" && !system))
       throw Error("Invalid tray contribution");
     for (const [i, { icon, badge }] of items.entries()) {
@@ -111,7 +113,7 @@ function widget(
         !parts[i].action ||
         !(
           trayIcons.has(icon) ||
-          (system && ["shield", "mic"].includes(icon))
+          (system && ["shield", "mic", "eye"].includes(icon))
         ) ||
         (badge !== undefined &&
           badge !== "dot" &&

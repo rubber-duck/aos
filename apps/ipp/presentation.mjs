@@ -69,7 +69,9 @@ export async function present(
         } catch (error) {
           if (!camera || error.reason !== "unavailable" || attempt === 3)
             throw error;
-          await new Promise((resolve) => requestAnimationFrame(resolve));
+          await new Promise((resolve) =>
+            (globalThis.requestAnimationFrame ?? setTimeout)(resolve),
+          );
         }
       }
     if (!drawn.drawCalls || drawn.failedDrawCalls || !drawn.sources.length)
@@ -114,6 +116,16 @@ export async function present(
         },
         viewport,
       );
+    },
+    /** Capture the current picture again. It asks no actor for a scene. */
+    async recapture() {
+      if (!view) return;
+      const frame = await client.presentation.capture(view, {
+        afterOutputs: [view.binding.output],
+        afterSequence: sequence,
+      });
+      sequence = frame.sequence;
+      return { pixels: frame.pixels, viewport: view.binding.viewport };
     },
     async refresh() {
       return draw("screen.snapshot", {});

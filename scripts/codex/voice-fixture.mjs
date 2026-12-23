@@ -7,6 +7,69 @@ let tools = [],
   next = 1000;
 const pending = new Map();
 let closeAfterConnect = false;
+let screenAfterConnect = false;
+const callTool = (tool, args) => {
+  if (!tools.some((t) => t.name === tool))
+    throw new Error("Undeclared voice tool");
+  const id = ++next;
+  send({
+    method: "item/tool/call",
+    id,
+    params: { threadId: "voice-fixture", tool, arguments: args },
+  });
+  return new Promise((resolve) => {
+    pending.set(id, ({ success, contentItems }) => {
+      const value = JSON.parse(contentItems[0].text);
+      // End the conversation instead of trying again for ever.
+      if (success) resolve(value);
+      else
+        send({
+          method: "thread/realtime/error",
+          params: { threadId: "voice-fixture", message: value.error },
+        });
+    });
+  });
+};
+// Act on the caller's screen, as a model would after "what is this?".
+async function useScreen() {
+  screenAfterConnect = false;
+  for (;;) {
+    const seen = await callTool("aos_read_screen", {});
+    if (seen.text) {
+      const [, element] = /(\d+) database "events-db"/.exec(seen.text);
+      await callTool("aos_point", {
+        elements: [Number(element)],
+        note: "Almost full",
+      });
+      await callTool("aos_show_question", {
+        title: "Free up space",
+        near: Number(element),
+        elements: [
+          {
+            type: "choice",
+            id: "how",
+            label: "Which first?",
+            options: ["Old events", "Archive"],
+          },
+        ],
+      });
+      return;
+    }
+    for (const role of [
+      "screen-reader",
+      "screen-highlighter",
+      "world-presenter",
+    ]) {
+      const { id } = await callTool("aos_request_access", {
+        role,
+        purpose: "Answer a question about the screen.",
+        reason: "The caller asked about something they see.",
+      });
+      while ((await callTool("aos_access_status", { id })).status === "pending")
+        await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+}
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line),
     { id, method, params = {} } = request;
@@ -46,6 +109,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     closeAfterConnect = params.transport.sdp.includes(
       "s=browser-fixture-close",
     );
+    screenAfterConnect = params.transport.sdp.includes(
+      "s=browser-fixture-screen",
+    );
     // Test the browser signaling exchange only. This is not a media peer.
     if (params.transport.sdp.includes("s=browser-fixture"))
       send({
@@ -67,8 +133,19 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
   } else if (
     method === "thread/realtime/appendText" &&
-    params.role === "user"
-  ) {
+    params.role === "developer" &&
+    screenAfterConnect
+  )
+    void useScreen();
+  else if (
+    method === "thread/realtime/appendText" &&
+    /^I (answered|closed)/.test(params.text)
+  )
+    void callTool("aos_point", {
+      elements: [1],
+      note: params.text.split("\n").at(-1),
+    });
+  else if (method === "thread/realtime/appendText" && params.role === "user") {
     const task = JSON.parse(params.text);
     if (!tools.some((t) => t.name === task.tool))
       throw new Error("Undeclared voice tool");

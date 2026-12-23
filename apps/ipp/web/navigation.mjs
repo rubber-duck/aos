@@ -89,6 +89,7 @@ export function pickControl(controls, x, y) {
 // past its bounds, even if a repaint replaces every projected control.
 export function navigation(
   canvas,
+  keys,
   { move, activate, controlAt, scroll, reposition },
 ) {
   const pointers = new Map();
@@ -268,7 +269,7 @@ export function navigation(
     },
     { passive: false },
   );
-  addEventListener("keydown", (event) => {
+  keys.addEventListener("keydown", (event) => {
     if (
       event.defaultPrevented ||
       event.target.dataset?.ippNativeText ||

@@ -151,7 +151,7 @@ function window(items = content, height = 400) {
 }
 
 test("the adapter describes exactly what it draws and says what it cannot", () => {
-  assert.deepEqual(gaps, ["image", "input"]);
+  assert.deepEqual(gaps, []);
   const { controls, elements, left, parts } = window();
   assert.equal(left, 0);
   assert.deepEqual(
@@ -177,6 +177,81 @@ test("the adapter describes exactly what it draws and says what it cannot", () =
   assert.ok(short.left > 0);
   assert.ok(!short.elements.some((e) => e.id === "clean"));
   assert.ok(short.controls.every((c) => c.y + c.height <= 150));
+});
+
+test("forms, pictures and long text are drawn within their width", () => {
+  const pixels = { width: 200, height: 100, rgba: new Uint8Array(80_000) };
+  const { controls, elements, parts } = window(
+    [
+      { type: "text", id: "about", label: "word ".repeat(40) },
+      {
+        type: "input",
+        id: "name",
+        label: "Name",
+        action: "edit",
+        value: "Ada",
+      },
+      {
+        type: "input",
+        id: "day",
+        label: "Day",
+        action: "day",
+        placeholder: "Any",
+      },
+      { type: "image", id: "map", label: "A map", pixels, height: 50 },
+      {
+        type: "choice",
+        id: "where",
+        label: "Where",
+        action: "where",
+        options: [
+          "The first long option here",
+          "The second long option",
+          "Third",
+        ].map((label, i) => ({ id: String(i), label })),
+        selected: ["0", "2"],
+      },
+      { type: "progress", id: "wait", label: "Waiting" },
+      {
+        type: "table",
+        id: "jobs",
+        label: "Jobs",
+        columns: ["Name"],
+        rows: [{ id: "a:1", cells: ["index"] }],
+        action: "job",
+        selected: "a:1",
+      },
+    ],
+    700,
+  );
+  const by = Object.fromEntries(elements.map((e) => [e.id, e]));
+  // What someone typed is on screen, and only its presence is described.
+  assert.ok(parts.some((p) => p.label === "Ada"));
+  assert.deepEqual(by.name.state, undefined);
+  assert.deepEqual(by.day.state, { empty: true, purpose: "Any" });
+  assert.doesNotMatch(JSON.stringify(elements), /Ada/);
+  const image = parts.find((p) => p.image);
+  assert.deepEqual([image.width, image.height], [100, 50]);
+  assert.equal(by.map.at.width, 100);
+  // Options too long for one row share as many rows as they need.
+  const rows = new Set(
+    controls.filter((c) => c.action.startsWith("where:")).map((c) => c.y),
+  );
+  assert.ok(rows.size > 1);
+  assert.equal(by.where.state.selected, "The first long option here, Third");
+  assert.deepEqual(by.wait.state, { status: "Working" });
+  assert.ok(controls.some((c) => c.action === "job:a:1"));
+  assert.equal(by.jobs.children[0].state.selected, true);
+  for (const p of parts)
+    if (p.label)
+      assert.ok(p.x + p.label.length * p.size * 0.54 <= 461, p.label);
+  assert.throws(
+    () =>
+      window([
+        { type: "image", id: "x", label: "x", pixels: { ...pixels, width: 9 } },
+      ]),
+    /4 bytes per pixel/,
+  );
 });
 
 const viewport = { width: 1200, height: 800 };

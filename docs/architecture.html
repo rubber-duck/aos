@@ -962,6 +962,8 @@
           ["Browser","/apps/notifications","Notifications","Posts messages in a persistent stack beneath the status area. A caller needs permission because these messages can appear over other applications.","notifications.post · shell.persist",web+"notifications.mjs"],
           ["Browser","/apps/chat","Agent Chat","Handles session creation and provider selection, prompts, Markdown, inline tool activity, comparison and open views. It uses the service adapter to reach authorized agents.","app.layout · app.press · app.input · app.scroll · app.refresh",app+"chat/index.ts"],
           ["Browser","/local/shell","Screen service","Gives an agent a numbered text view of one screen and lets it highlight elements or move the camera to them. Each of the three needs its own grant.","shell.read · shell.focus · shell.reveal · get-state","architecture/semantic-view.md"],
+          ["Browser","/apps/reading","Reading sign","Lights the eye in the top bar and names the assistant while one reads this screen.","reading.changed",web+"reading.mjs"],
+          ["Server","/local/worlds","World service","Lets an agent put a question, form, progress or table on the screens of the workspace that sent its prompt. Each World is an actor that only its agent can change, and it keeps the answer.","world.show · world.update · world.record · world.close · get-state","architecture/world-actors.md"],
           ["Browser","/apps/{name}","Installed actor","An authorized package launch can produce a bare worker. It starts with the self-service request interface and can ask the operator for any required presentation roles.","Application-defined protocol",web+"registry.mjs"]
         ]],
         ["Agents and conversational work",[

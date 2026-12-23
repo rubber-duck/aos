@@ -44,7 +44,7 @@ export function screenView(identify) {
   function compose() {
     const list = [];
     if (!input) return { list, byNumber: new Map() };
-    const { areas, surfaces, camera, viewport, active } = input;
+    const { areas, surfaces, camera, viewport, active, cards = [] } = input;
     const box = boxProjection(viewport.width, viewport.height, camera);
     function add(entry) {
       entry.number = numberOf(entry.key);
@@ -156,15 +156,44 @@ export function screenView(identify) {
           report(pane.elements, planeProjection(viewport, camera, area, pane));
       report(shown.elements);
     }
+    // Worlds are drawn by the Shell itself, already in screen coordinates.
+    for (const { address, title, agent, rect, elements } of cards) {
+      const card = add({
+        key: address,
+        role: "world",
+        label: title,
+        state: { from: agent },
+        rect: { ...rect, slope: 0 },
+        card: true,
+      });
+      const collect = (nodes, parent) => {
+        for (const node of nodes)
+          collect(
+            node.children ?? [],
+            add({
+              key: `${address}#${node.id}`,
+              role: node.role,
+              kind: node.kind,
+              label: node.label,
+              state: node.state,
+              parent,
+              card: true,
+              rect: node.at && { ...node.at, slope: 0 },
+            }),
+          );
+      };
+      collect(readNodes(elements).nodes, card);
+    }
     return { list, byNumber: new Map(list.map((e) => [e.number, e])) };
   }
 
   function pointedAt({ list }) {
     if (!pointer || input.modal) return;
     // A tray icon or menu on top of the scene is not part of any application.
-    if (pickControl(input.controls, pointer.x, pointer.y)?.overlay) return;
+    const hit = pickControl(input.controls, pointer.x, pointer.y);
+    if (hit?.overlay && !hit.world) return;
     const targets = list
-      .filter((e) => e.rect && e.parent)
+      .filter((e) => e.rect && (hit?.world ? e.card : e.parent && !e.card))
       .map((entry) => ({ ...entry.rect, entry }));
     // Prefer one node over the outline of the whole graph around it.
     const solids = targets.filter((t) => t.volume);
@@ -282,6 +311,7 @@ export function screenView(identify) {
       (e) => e.state?.attention === true,
       (e) => (root || app(e).focused) && e.visible,
       (e) => root || app(e).focused,
+      (e) => e.card,
       // Someone typing in Chat usually asks about what is open beside it.
       (e) => e.visible,
     ];
@@ -433,6 +463,11 @@ export function screenView(identify) {
     clear() {
       marked = [];
     },
+    /** Where one element is on this frame, while it is in view. */
+    place(number) {
+      const entry = compose().byNumber.get(number);
+      return entry?.visible ? entry.rect : undefined;
+    },
     /** Where the highlighted elements are in the frame being drawn. */
     marks() {
       if (!marked.length) return [];
@@ -476,9 +511,10 @@ export function screenView(identify) {
       look();
       const entry = current.byNumber.get(number);
       if (!entry) return {};
-      const { area, volume } = entry;
+      const { area, volume, card } = entry;
       return {
         area,
+        card,
         target: volume && {
           at: [
             area.x + volume.at[0],

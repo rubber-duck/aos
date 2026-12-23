@@ -5,12 +5,12 @@ const advance = size * 0.54;
 
 // Corner brackets and a note on the Shell's own layer. They sit above every
 // application and below menus and dialogs, and they cannot be pressed.
-export function drawMarks(overlay, marks, { width, height }) {
+export function drawMarks(overlay, marks, { width, height }, base = 0) {
   if (!marks.length) return;
   const color = palette.amber;
   const parts = [];
   const box = (x, y, w, h) =>
-    parts.push({ x, y, w, h, color, alpha: 1, layer: 0 });
+    parts.push({ x, y, w, h, color, alpha: 1, layer: base });
   for (const { rect, visible, note, label, others = [] } of marks) {
     const left = Math.max(4, rect.x - 6),
       right = Math.min(width - 4, rect.x + rect.width + 6);
@@ -77,10 +77,10 @@ export function drawMarks(overlay, marks, { width, height }) {
         h,
         color: palette.page,
         alpha: 1,
-        layer: 0,
+        layer: base,
         finish: "dialog",
       },
-      { x: x + 10, y: y + 7, label: text, size, color, layer: 1 },
+      { x: x + 10, y: y + 7, label: text, size, color, layer: base + 1 },
     );
   }
   overlay.parts.unshift(...parts);

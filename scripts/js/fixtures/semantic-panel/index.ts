@@ -45,6 +45,16 @@ let scene: Awaited<ReturnType<typeof createGraphScene>>;
 let font: string;
 let compact = false;
 
+// A picture made here, from teal to amber, so the test needs no file.
+const width = 120,
+  tall = 18;
+const rgba = new Uint8Array(width * tall * 4);
+for (let i = 0; i < width * tall; i++) {
+  const t = (i % width) / width;
+  rgba.set([116 + 139 * t, 241 - 31 * t, 251 - 115 * t, 255], i * 4);
+}
+const spectrum = { width, height: tall, rgba };
+
 type State = { focus: string | null; range: string; full: boolean };
 function content({ focus, range, full }: State): Element[] {
   return [
@@ -85,6 +95,12 @@ function content({ focus, range, full }: State): Element[] {
       ],
     },
     { type: "progress", id: "backfill", label: "Backfill", value: 0.4 },
+    {
+      type: "image",
+      id: "scale",
+      label: "Colors from quiet to busy",
+      pixels: spectrum,
+    },
     { type: "button", id: "clean", label: "Free up space", action: "clean" },
   ];
 }

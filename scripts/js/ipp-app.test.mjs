@@ -77,12 +77,20 @@ function shellEditor(desk) {
   };
 }
 
-const statusActor = "/apps/status";
-function statusOnly(frame) {
+const statusActor = "/apps/status",
+  readingActor = "/apps/reading";
+// `reading` is the eye, on servers with an agent that could read the screen.
+function statusOnly(frame, { reading = false } = {}) {
   const { scene } = frame;
   assert.equal(scene.overlay.active, null);
   assert.deepEqual(scene.overlay.parts.map((p) => p.finish).filter(Boolean), [
     "shieldIcon",
+    ...(reading ? ["eyeIcon"] : []),
+  ]);
+  const owners = new Set(scene.controls.map((c) => c.owner));
+  assert.deepEqual([...owners].sort(), [
+    ...(reading ? [readingActor] : []),
+    statusActor,
   ]);
   assert.ok(
     scene.controls.some(
@@ -92,11 +100,7 @@ function statusOnly(frame) {
   assert.deepEqual(scene.subgrids, []);
   assert.deepEqual(scene.traces, []);
   assert.ok(scene.controls.some((c) => c.action === "status:settings"));
-  assert.ok(
-    scene.controls.every(
-      (c) => c.overlay && c.owner === statusActor && c.anchor === "top-right",
-    ),
-  );
+  assert.ok(scene.controls.every((c) => c.overlay && c.anchor === "top-right"));
   assert.ok(
     scene.overlay.parts.some((p) => p.color === palette.online && p.radius > 0),
   );
@@ -197,6 +201,7 @@ async function room(t, route = "", options) {
     reducedMotion: "no-preference",
     hasTouch: options?.hasTouch,
   });
+  if (options?.init) await context.addInitScript(options.init);
   const page = await context.newPage();
   const failures = [];
   page.on("pageerror", (error) => failures.push(String(error)));
@@ -1129,6 +1134,7 @@ test("Shell swaps foreground contributions without moving the camera and keeps b
   assert.equal(items[0].source, probe.owner);
   assert.deepEqual((await state(shell)).persistent, [
     statusActor,
+    readingActor,
     notifications,
   ]);
   assert.deepEqual(scene().grid.pose, moved);
@@ -1199,10 +1205,10 @@ test("an optional actor opens and retires without leaving decorations", {
 }, async (t) => {
   const desk = await room(t, "#app/activity", { chatFixture: true });
   await desk.login();
-  statusOnly(desk.current);
+  statusOnly(desk.current, { reading: true });
   await desk.page.keyboard.press("z");
   await desk.key("Home");
-  statusOnly(desk.current);
+  statusOnly(desk.current, { reading: true });
   for (let i = 0; i < 2; i++) {
     await desk.key("c");
     assert.deepEqual(
@@ -1212,7 +1218,7 @@ test("an optional actor opens and retires without leaving decorations", {
     assert.deepEqual(desk.current.scene.traces, []);
     await desk.key("c");
     assert.deepEqual(desk.current.scene.subgrids, []);
-    statusOnly(desk.current);
+    statusOnly(desk.current, { reading: true });
   }
   assert.equal(await desk.page.locator("iframe").count(), 1);
   assert.deepEqual(desk.failures, []);
@@ -4518,7 +4524,7 @@ async function semanticDesk(t, options) {
   await writeFile(join(root, "apps.json"), JSON.stringify(apps));
   const server = await startAppServer(root, options);
   t.after(() => server.close());
-  const desk = await room(t, "#app/ops", { server });
+  const desk = await room(t, "#app/ops", { server, init: options?.init });
   await desk.page.emulateMedia({ reducedMotion: "reduce" });
   await desk.login();
   return desk;
@@ -4551,6 +4557,11 @@ test("the Shell reads as text, follows the pointer and highlights without taking
   assert.match(first, /database "events-db" · storage 92% \[needs attention\]/);
   assert.match(first, /flowchart LR/);
   assert.match(first, /%% @layer \S+ "Stores": \d+, \d+/);
+  assert.match(first, /image "Colors from quiet to busy"/);
+  if (process.env.AOS_TEST_SHOTS)
+    await page.screenshot({
+      path: join(process.env.AOS_TEST_SHOTS, "panel.png"),
+    });
   assert.doesNotMatch(first, /off screen/);
 
   // Resting the real pointer on a node makes it the thing being asked about.
@@ -4729,4 +4740,364 @@ test("a chat agent sees and marks only the screen that asked, after each role is
   assert.match(elsewhere.text, /database "events-db" · healthy/);
   assert.deepEqual(desk.failures, []);
   assert.deepEqual(other.failures, []);
+});
+
+test("an agent asks through a World, and each answer reaches it as the next prompt", {
+  timeout: 240000,
+}, async (t) => {
+  const historyHome = await mkdtemp(join(tmpdir(), "aos-worlds-"));
+  t.after(() => rm(historyHome, { recursive: true, force: true }));
+  const desk = await semanticDesk(t, { chatFixture: true, historyHome });
+  const { page } = desk;
+  const pages = process.env.AOS_TEST_SHOTS;
+  const shot = async (name) =>
+    pages && (await page.screenshot({ path: join(pages, `${name}.png`) }));
+  await desk.key("c");
+  const address = await startChat(desk);
+  const chat = (prompt) => fixtureTurn(desk, address, prompt);
+  const send = (to, type, payload = {}) =>
+    chat(`send ${to} ${type} ${JSON.stringify(payload)}`);
+  const service = "/local/worlds";
+  const card = (world, action) =>
+    page.waitForFunction(
+      ([world, action]) =>
+        window.frame.scene.controls.find(
+          (c) => c.world === world && c.action === action,
+        ),
+      [world, action],
+    );
+  const press = async (world, action) => {
+    // A question that just appeared ignores a press meant for something else.
+    await card(world, action);
+    await page.waitForTimeout(450);
+    const { x, y, width, height } = await (
+      await card(world, action)
+    ).jsonValue();
+    await page.mouse.click(x + width / 2, y + height / 2);
+  };
+  const gone = (world) =>
+    page.waitForFunction(
+      (world) => !window.frame.scene.controls.some((c) => c.world === world),
+      world,
+    );
+  const prompts = async () =>
+    (await desk.call(address, "chat.history")).messages
+      .map((m) => m.prompt)
+      .filter(Boolean);
+  const answered = async (pattern) => {
+    for (let n = 0; n < 100; n++) {
+      const found = (await prompts()).find((p) => pattern.test(p));
+      if (found) return found;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.fail(`${pattern} in ${JSON.stringify(await prompts())}`);
+  };
+
+  const question = {
+    title: "Deploy the parser",
+    elements: [
+      {
+        id: "where",
+        type: "choice",
+        label: "Where to?",
+        options: ["Staging", "Production"],
+      },
+    ],
+  };
+  assert.equal((await send(service, "world.show", question)).denied, true);
+  await operatorChange(desk, "/server", {
+    op: "approve",
+    id: (await chat("request role world-presenter")).id,
+  });
+  const started = Date.now();
+  const { world, ...rest } = await send(service, "world.show", question);
+  assert.ok(world, JSON.stringify(rest));
+  await card(world, "pick:where:0");
+  t.diagnostic(`shown within ${Date.now() - started} ms of the prompt`);
+  const text = async () => (await desk.call(shellView, "shell.read", {})).text;
+  const seen = await text();
+  assert.match(seen, /world "Deploy the parser" · from \S*codex/);
+  assert.match(seen, /choice "Where to\?" · options Staging, Production/);
+  await shot("world-choice");
+  // Reading a World does not allow changing one that belongs to another agent.
+  await press(world, "pick:where:0");
+  await gone(world);
+  const first = await answered(/^Answer to "Deploy the parser"/);
+  assert.equal(
+    first,
+    `Answer to "Deploy the parser" (${world})\nWhere to?: Staging`,
+  );
+  const saved = await send(world, "get-state");
+  assert.equal(saved.state.status, "answered", JSON.stringify(saved));
+  assert.deepEqual(saved.state.values, { where: "Staging" });
+
+  // A form keeps what was typed while the agent updates its progress.
+  const form = await send(service, "world.show", {
+    title: "Release notes",
+    elements: [
+      {
+        id: "about",
+        type: "text",
+        label:
+          "The build is still running. Fill this in while it finishes, and I will publish both together.",
+      },
+      { id: "build", type: "progress", label: "Build", value: 0.2 },
+      { id: "title", type: "input", label: "Title" },
+      { id: "count", type: "input", kind: "number", label: "Changes" },
+      {
+        id: "tell",
+        type: "choice",
+        label: "Tell",
+        options: ["Team", "Customers"],
+        multiple: true,
+      },
+    ],
+  });
+  const buffer = page.locator("textarea[data-ipp-native-text]");
+  const typing = (value) =>
+    page.waitForFunction(
+      (value) =>
+        document.activeElement?.dataset.ippNativeText !== undefined &&
+        document.activeElement.value === value,
+      value,
+    );
+  await press(form.world, "edit:title");
+  await typing("");
+  await page.keyboard.type("Faster parser");
+  await typing("Faster parser");
+  await send(form.world, "world.update", {
+    elements: [{ id: "build", type: "progress", label: "Build", value: 0.9 }],
+  });
+  assert.equal(await buffer.inputValue(), "Faster parser");
+  await page.keyboard.press("Enter");
+  await typing("");
+  await page.keyboard.type("many");
+  await typing("many");
+  await press(form.world, "pick:tell:0");
+  await shot("world-form");
+  // The composer waits while a World has the keyboard, and keeps its place.
+  assert.match(await text(), /input "Title" · purpose Type here/);
+  assert.doesNotMatch(await text(), /Faster parser/);
+  await press(form.world, "submit");
+  await page.waitForFunction(() =>
+    window.frame.scene.overlay.parts.some((p) =>
+      /Enter a number/.test(p.label),
+    ),
+  );
+  await shot("world-error");
+  await press(form.world, "edit:count");
+  await typing("many");
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.type("12");
+  await typing("12");
+  await press(form.world, "submit");
+  await gone(form.world);
+  assert.equal(
+    await answered(/^Answer to "Release notes"/),
+    `Answer to "Release notes" (${form.world})\nTitle: Faster parser\nChanges: 12\nTell: Team`,
+  );
+
+  // Dismissing starts no turn. The agent can still see that it happened.
+  const before = (await prompts()).length;
+  const other = await send(service, "world.show", question);
+  await press(other.world, "close");
+  await gone(other.world);
+  const dismissed = await send(other.world, "get-state");
+  assert.equal(dismissed.state.status, "dismissed");
+  assert.equal((await prompts()).length, before + 2);
+  assert.equal((await send(other.world, "world.close")).status, "closed");
+
+  // The World reads a table's rows, so a missing source shows here. The
+  // checks on the agent's access are in app_worlds.rs.
+  const instances = {
+    title: "Unhealthy instances",
+    elements: [
+      {
+        id: "hosts",
+        type: "table",
+        label: "Which one first?",
+        columns: ["name", "health"],
+        source: { actor: "/local/missing" },
+        select: true,
+      },
+    ],
+  };
+  const labelled = (label) =>
+    page.waitForFunction(
+      (label) =>
+        window.frame.scene.overlay.parts.some((p) => p.label?.includes(label)),
+      label,
+    );
+  const missing = await send(service, "world.show", instances);
+  await labelled("This data is not available");
+  await press(missing.world, "close");
+  await gone(missing.world);
+  // No actor on this server offers rows yet. Stand in for one.
+  await desk.worker().evaluate(() => {
+    const host = globalThis.testHost;
+    const call = host.call.bind(host);
+    host.call = async (to, type, payload, ...rest) => {
+      if (type !== "worlds.rows") return call(to, type, payload, ...rest);
+      const { offset } = payload;
+      const rows = Array.from({ length: Math.min(8, 10 - offset) }, (_, i) => ({
+        id: `i-${offset + i}`,
+        cells: [`web-${offset + i}`, "alarm"],
+      }));
+      return { rows, offset, total: 10 };
+    };
+  });
+  const table = await send(service, "world.show", instances);
+  await labelled("Rows 1 to 8 of 10");
+  await shot("world-table");
+  assert.match(await text(), /table "Which one first\?"/);
+  await press(table.world, "rows:hosts:next");
+  await labelled("Rows 9 to 10 of 10");
+  await press(table.world, "row:hosts:i-9");
+  await press(table.world, "submit");
+  await gone(table.world);
+  assert.equal(
+    await answered(/^Answer to "Unhealthy instances"/),
+    `Answer to "Unhealthy instances" (${table.world})\nWhich one first?: i-9`,
+  );
+
+  // On a phone several questions share the screen. Targets stay large enough
+  // for a finger, and those that do not fit fold to their title.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const worlds = [];
+  for (const title of ["First", "Second", "Third", "Fourth"])
+    worlds.push(
+      (await send(service, "world.show", { ...question, title })).world,
+    );
+  await card(worlds[3], "close");
+  await page.waitForFunction(() => window.frame.viewport.width === 390);
+  const boxes = await page.evaluate(
+    (worlds) =>
+      window.frame.scene.controls
+        .filter((c) => worlds.includes(c.world))
+        .map(({ x, y, width, height, action, world }) => ({
+          x,
+          y,
+          width,
+          height,
+          action,
+          card: worlds.indexOf(world),
+        })),
+    worlds,
+  );
+  t.diagnostic(JSON.stringify(boxes));
+  await shot("world-phone");
+  assert.deepEqual([...new Set(boxes.map((b) => b.card))].sort(), [0, 1, 2, 3]);
+  for (const box of boxes) {
+    assert.ok(box.x >= 0 && box.x + box.width <= 390, JSON.stringify(box));
+    assert.ok(box.y >= 0 && box.y + box.height <= 844, JSON.stringify(box));
+    if (box.action.startsWith("pick:"))
+      assert.ok(box.height >= 40, JSON.stringify(box));
+  }
+  const cards = Map.groupBy(boxes, (b) => b.card);
+  const spans = [...cards.values()]
+    .map((c) => [
+      Math.min(...c.map((b) => b.y)),
+      Math.max(...c.map((b) => b.y + b.height)),
+    ])
+    .sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < spans.length; i++)
+    assert.ok(spans[i - 1][1] <= spans[i][0], JSON.stringify(spans));
+  assert.deepEqual(desk.failures, []);
+});
+
+test("a voice conversation sees, marks and asks on its caller's screen, and forgets it afterwards", {
+  timeout: 240000,
+}, async (t) => {
+  const historyHome = await mkdtemp(join(tmpdir(), "aos-voice-screen-"));
+  t.after(() => rm(historyHome, { recursive: true, force: true }));
+  // Only the media peer is simulated. The provider, its tools, the approval
+  // and the screen are the real ones.
+  const desk = await semanticDesk(t, {
+    voice: true,
+    chatFixture: true,
+    historyHome,
+    init: () => {
+      navigator.mediaDevices.getUserMedia = async () =>
+        new AudioContext().createMediaStreamDestination().stream;
+      window.RTCPeerConnection = class {
+        addTrack() {}
+        createOffer() {
+          return {
+            sdp: "v=0\r\ns=browser-fixture-screen\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n",
+          };
+        }
+        setLocalDescription(offer) {
+          this.localDescription = offer;
+        }
+        setRemoteDescription() {
+          this.connectionState = "connected";
+          this.onconnectionstatechange();
+        }
+        close() {}
+      };
+    },
+  });
+  const { page } = desk;
+  const requests = () =>
+    desk.worker().evaluate(async () => {
+      const runtime = globalThis.testHost;
+      const service = runtime.entries.get("/local/access");
+      const { pending } = await runtime.rpc(
+        service,
+        "/local/_auth",
+        "auth.access.read",
+        { host: "/server", args: {} },
+      );
+      return pending;
+    });
+  const approve = async (count) => {
+    for (let approved = 0, n = 0; approved < count && n < 200; n++) {
+      const open = await requests();
+      for (const { id } of open) {
+        await operatorChange(desk, "/server", { op: "approve", id });
+        approved++;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  };
+  const noted = (label) =>
+    page.waitForFunction(
+      (label) =>
+        window.frame.scene.overlay.marks?.some((p) => p.label === label),
+      label,
+    );
+  await page.keyboard.press("v");
+  await page.waitForSelector('canvas[data-voice="live"]');
+  await approve(3);
+  await noted("Almost full");
+  const option = await (
+    await page.waitForFunction(() =>
+      window.frame.scene.controls.find((c) => c.action === "pick:how:1"),
+    )
+  ).jsonValue();
+  // The card stands beside the element it asks about.
+  await page.waitForFunction(() =>
+    window.frame.scene.controls.some(
+      (c) => c.tip === "Voice is reading your screen",
+    ),
+  );
+  const pages = process.env.AOS_TEST_SHOTS;
+  if (pages) await page.screenshot({ path: join(pages, "voice-world.png") });
+  await page.waitForTimeout(450);
+  await page.mouse.click(
+    option.x + option.width / 2,
+    option.y + option.height / 2,
+  );
+  await noted("Which first?: Archive");
+  // Pressing something else keeps the conversation. Escape ends it, and the
+  // agent leaves this login with it.
+  assert.equal(await page.getAttribute("canvas", "data-voice"), "live");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector('canvas[data-voice="idle"]');
+  // Approvals belong to the operator, so the next call needs none.
+  await page.keyboard.press("v");
+  await page.waitForSelector('canvas[data-voice="live"]');
+  await noted("Almost full");
+  assert.equal((await requests()).length, 0);
+  assert.deepEqual(desk.failures, []);
 });

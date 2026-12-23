@@ -3,7 +3,7 @@ import { Entity, FlatSurface, WorldAttachment } from "./ipp/generated.js";
 
 // Compose the spatial output and widgets in IPP. An empty screen needs
 // neither the canvas world nor an extra pass over the camera.
-export function overlayCanvas(host, createOverlay, input) {
+export function overlayCanvas(host, createOverlay, input, reducedMotion) {
   let world, reference, surface, key;
   async function render(
     camera,
@@ -22,7 +22,12 @@ export function overlayCanvas(host, createOverlay, input) {
       overlay.revision,
       width,
       height,
-      JSON.stringify([overlay.hint, overlay.live, overlay.marks]),
+      JSON.stringify([
+        overlay.hint,
+        overlay.live,
+        overlay.marks,
+        overlay.cards,
+      ]),
     ].join("/");
     if (!world) {
       ({ reference } = await host.createWorld({
@@ -44,12 +49,7 @@ export function overlayCanvas(host, createOverlay, input) {
         temporary: true,
       }));
       world = await host.openWorld(reference);
-      surface = createOverlay(
-        host,
-        world,
-        contract,
-        matchMedia("(prefers-reduced-motion: reduce)").matches,
-      );
+      surface = createOverlay(host, world, contract, reducedMotion());
     }
     const output = { kind: "canvas", world: reference };
     if (key === nextKey) return output;

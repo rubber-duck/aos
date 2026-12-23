@@ -56,6 +56,7 @@ export function applications(
   services,
   access,
   view,
+  worlds,
 ) {
   const root = "/apps";
   const { session, dirty } = services;
@@ -209,8 +210,7 @@ export function applications(
     const overlay = overlayLayout(state, viewport);
     if (voice) voiceMeter(overlay, voice.address, phase, level);
     if (overlay.modal) controls.length = 0;
-    controls.push(...overlay.controls);
-    view.update({
+    const seen = {
       areas: next.subgrids,
       surfaces,
       camera: next.view,
@@ -218,11 +218,57 @@ export function applications(
       modal: !!overlay.modal,
       viewport,
       controls,
-    });
-    if (!overlay.modal) drawMarks(overlay, view.marks(), viewport);
+    };
+    view.update(seen);
+    const cards = overlay.modal ? undefined : addWorlds(overlay);
+    controls.push(...overlay.controls);
+    if (cards) {
+      view.update({ ...seen, cards: cards.list });
+      drawMarks(overlay, view.marks(), viewport, cards.parts.length ? 8 : 0);
+      overlay.parts.unshift(...cards.parts);
+    }
     scene = { ...next, controls, voice: phase, overlay };
     shell.session.record(next, state.active);
     return scene;
+  }
+  // Worlds lie over the applications and under every menu and notice.
+  function addWorlds(overlay) {
+    const cards = worlds?.cards(viewport, overlay, view.place) ?? {
+      parts: [],
+      controls: [],
+      list: [],
+    };
+    if (!cards.parts.length) return cards;
+    for (const part of overlay.parts) part.layer += 12;
+    const composer = overlay.controls.find((c) => c.editor);
+    if (composer) composer.editorLayer += 12;
+    if (worlds.editing && composer) {
+      // There is one keyboard. While a World has it, the input line waits.
+      const label = Array.from(composer.editor.placeholder);
+      const size = composer.height >= 54 ? 18 : 16;
+      const room = Math.floor((composer.width - 20) / (size * 0.54));
+      overlay.parts.push({
+        x: composer.x + 10,
+        y: composer.y + (composer.height - size) / 2 - 1,
+        label:
+          label.length > room
+            ? `${label.slice(0, room - 1).join("")}…`
+            : label.join(""),
+        size,
+        color: palette.neutral,
+        layer: composer.editorLayer,
+      });
+      delete composer.editor;
+      for (const c of overlay.controls)
+        if (c.inputAction) {
+          delete c.inputAction;
+          c.action = "compose";
+        }
+    }
+    overlay.editing = !!worlds.editing;
+    overlay.cards = [cards.parts, worlds.editing];
+    overlay.controls.unshift(...cards.controls);
+    return cards;
   }
   function jump(area, hint) {
     if (!area) return { view: "world" };
@@ -285,7 +331,9 @@ export function applications(
     try {
       if (performance.now() - moved < 1500)
         throw Error("The user is moving the view. Ask before trying again.");
-      const { area, target } = view.locate(element);
+      const { area, target, card } = view.locate(element);
+      // A World is part of the Shell, so it never leaves the screen.
+      if (card) return done();
       if (!area) throw Error("That element is no longer on screen");
       focused = target ? undefined : { address: area.address };
       const [, , , yaw, pitch, height] = scene.view;
@@ -368,6 +416,10 @@ export function applications(
       overlay.hint = { text, left, top };
       return { ...scene, overlay };
     }
+    if (name === "screen.draft") {
+      worlds?.draft(payload);
+      return {};
+    }
     if (name === "screen.point") {
       view.point(payload);
       return {};
@@ -375,8 +427,13 @@ export function applications(
     if (name === "screen.snapshot") {
       const reveal = view.takeReveal();
       if (reveal) await show(reveal);
-      const batch = [...dirty];
-      dirty.clear();
+      // The message that asks something also changes the agent's own window,
+      // which takes far longer to draw. Show the question first and let the
+      // applications follow in the next picture.
+      const ahead = worlds?.takeAsked() && dirty.size > 0;
+      if (ahead) worlds.repaint();
+      const batch = ahead ? [] : [...dirty];
+      if (!ahead) dirty.clear();
       for (const [owner, id] of batch) {
         const entry = host.entries.get(owner);
         if (entry?.actor.id !== id) continue;
@@ -438,6 +495,11 @@ export function applications(
         );
         surfaces.set(target.application, surface);
       }
+      return decorate(await snapshot());
+    }
+    if (name === "screen.input" && payload.world) {
+      worlds.draft({ ...payload, element: payload.key, value: payload.text });
+      worlds.next(payload);
       return decorate(await snapshot());
     }
     if (name === "screen.input" || name === "screen.key") {
@@ -548,9 +610,24 @@ export function applications(
           target?.action !== payload.hit.action ||
           (payload.hit.tray
             ? target?.tray !== payload.hit.tray
-            : target?.overlay || target?.address !== payload.hit.address))
+            : payload.hit.world
+              ? target?.world !== payload.hit.world ||
+                target.version !== payload.hit.version
+              : target?.overlay || target?.address !== payload.hit.address))
       )
         return decorate(await snapshot());
+      if (target?.world) {
+        worlds.press(target);
+        return decorate(await snapshot());
+      }
+      if (worlds?.editing) {
+        worlds.stopEditing();
+        if (target?.action === "compose") {
+          const next = await decorate(await snapshot());
+          next.overlay.refocus = true;
+          return next;
+        }
+      }
       if (target?.overlay) {
         const result = await shell.dispatch(target);
         if (result?.hint && target.owner === shell.address) {
