@@ -4,7 +4,7 @@
 use crate::{
     app, app_chat,
     app_launch::Launches,
-    app_voice, app_worlds,
+    app_stages, app_voice,
     authorization::access,
     registry,
     runtime::{self, Host, Result},
@@ -36,7 +36,7 @@ struct Login {
 
 struct Server {
     launches: Arc<Launches>,
-    worlds: Option<Arc<app_worlds::Worlds>>,
+    stages: Option<Arc<app_stages::Stages>>,
     host: Arc<Host>,
     voice: Option<Arc<app_voice::Voice>>,
     chat: Option<Arc<app_chat::Chat>>,
@@ -84,7 +84,8 @@ pub async fn serve(
     bundles.extend(chat_bundle.as_deref());
     bundles.extend(voice_bundle.as_deref());
     let durable = crate::app_state::State::open(path, "server", &bundles)?;
-    let host = Host::with_registration_limit("/local", 512);
+    // There can be any number of Stages, and each has an address.
+    let host = Host::with_registration_limit("/local", usize::MAX);
     let read = |file| std::fs::read(directory.join(file)).map_err(|e| e.to_string());
     let build: crate::packages::Build =
         serde_json::from_slice(&read("screen.json")?).map_err(|e| e.to_string())?;
@@ -170,11 +171,15 @@ pub async fn serve(
     let policy = crate::app_state::Documents::open(&durable.dir, "auth").await?;
     // An agent in Chat or in a voice conversation can use the screen.
     let agents = chat_bundle.is_some() || voice.is_some();
-    let (screen, worlds) = if agents {
-        let documents = crate::app_state::Documents::open(&durable.dir, "worlds").await?;
+    let (screen, stages) = if agents {
+        let documents = crate::app_state::Documents::open(&durable.dir, "stages").await?;
         (
-            Some(crate::app_screen::start(&host, launches.clone())?),
-            Some(app_worlds::Worlds::start(
+            Some(crate::app_screen::start(
+                &host,
+                launches.clone(),
+                services.as_ref().unwrap().service.streams.clone(),
+            )?),
+            Some(app_stages::Stages::start(
                 &host,
                 launches.clone(),
                 documents,
@@ -187,9 +192,11 @@ pub async fn serve(
         crate::app_screen::ROLES[0],
         crate::app_screen::ROLES[1],
         crate::app_screen::ROLES[2],
-        app_worlds::ROLE,
+        crate::app_screen::ROLES[3],
+        app_stages::ROLE,
     ];
     if chat_bundle.is_some() {
+        crate::app_editor::start(services.as_ref().unwrap().service.clone())?;
         let registry = access::Target::new(
             &host,
             "_packages",
@@ -216,8 +223,9 @@ pub async fn serve(
             policy,
             vec![
                 registry,
+                crate::app_editor::target(&host)?,
                 crate::app_screen::target(&host)?,
-                app_worlds::target(&host)?,
+                app_stages::target(&host)?,
             ],
             &[
                 &[
@@ -235,6 +243,7 @@ pub async fn serve(
                 ),
                 ][..],
                 &screen_roles,
+                &crate::app_editor::ROLES,
             ]
             .concat(),
         )?;
@@ -244,7 +253,7 @@ pub async fn serve(
             policy,
             vec![
                 crate::app_screen::target(&host)?,
-                app_worlds::target(&host)?,
+                app_stages::target(&host)?,
             ],
             &screen_roles,
         )?;
@@ -277,8 +286,8 @@ pub async fn serve(
     if chat.is_some() {
         app_chat::describe(&mut description);
     }
-    if worlds.is_some() {
-        app_worlds::describe(&mut description);
+    if stages.is_some() {
+        app_stages::describe(&mut description);
     }
     // The authenticated host chooses each build's launch options and the
     // exact remote operations its browser instance may delegate.
@@ -289,7 +298,8 @@ pub async fn serve(
         for provider in &chat.catalog {
             routes.push(json!({
                 "path": provider["id"], "actions":["chat.options","chat.create","chat.library","chat.resume"],
-                "childActions":["chat.history","chat.send","chat.delete"],
+                "childActions":["chat.history","chat.send","chat.stop","chat.delete",
+                    "chat.queue.open","chat.queue.change","chat.queue.remove","chat.queue.now","chat.queue.resume"],
                 "childSubscriptions":["chat.subscribe","chat.unsubscribe"]
             }));
         }
@@ -321,19 +331,19 @@ pub async fn serve(
     if let Some(screen) = &screen {
         session.state.lock().unwrap()["screenSource"] = json!(screen.actor.id);
     }
-    if let Some(worlds) = &worlds {
-        session.state.lock().unwrap()["worldSource"] = json!(session.actor.id);
-        worlds
+    if let Some(stages) = &stages {
+        session.state.lock().unwrap()["stageSource"] = json!(session.actor.id);
+        stages
             .session
             .set(session.clone())
             .map_err(|_| "Duplicate session")?;
         if let Some(voice) = &voice {
-            voice.show(worlds.clone()).await;
+            voice.show(stages.clone()).await;
         }
         if let Some(chat) = &chat {
-            let linked = worlds.chat.set(chat.clone()).is_ok();
-            if !linked || chat.worlds.set(worlds.clone()).is_err() {
-                return Err("Duplicate World service".into());
+            let linked = stages.chat.set(chat.clone()).is_ok();
+            if !linked || chat.stages.set(stages.clone()).is_err() {
+                return Err("Duplicate Stage service".into());
             }
         }
     }
@@ -358,7 +368,7 @@ pub async fn serve(
                 .chain(crate::app_shell::ACTIONS)
                 .chain(app_voice::ACTIONS.into_iter().filter(|_| voice.is_some()))
                 .chain(app_chat::ACTIONS.into_iter().filter(|_| chat.is_some()))
-                .chain(app_worlds::ACTIONS.into_iter().filter(|_| worlds.is_some()))
+                .chain(app_stages::ACTIONS.into_iter().filter(|_| stages.is_some()))
                 .map(|name| Permission {
                     action: name.into(),
                     resource_type: resource.resource_type.clone(),
@@ -383,7 +393,7 @@ pub async fn serve(
         inbox,
         voice.clone(),
         chat.clone(),
-        worlds.clone(),
+        stages.clone(),
     );
     let (code, generated) = match std::env::var("AOS_APP_CODE") {
         Ok(code) if (12..=256).contains(&code.len()) => (code, false),
@@ -415,7 +425,7 @@ pub async fn serve(
         cookie_prefix,
         history_code,
         launches,
-        worlds,
+        stages,
         host,
         voice,
         chat,
@@ -478,6 +488,7 @@ fn content_type(path: &Path) -> Option<&'static str> {
         "json" => Some("application/json"),
         "ippf" => Some("application/octet-stream"),
         "txt" => Some("text/plain"),
+        "svg" => Some("image/svg+xml"),
         _ => None,
     }
 }
@@ -622,14 +633,14 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
                 chat.allow_history(&login);
             }
             let host = server.host.clone();
-            let worlds = server.worlds.clone();
+            let stages = server.stages.clone();
             smol::spawn(async move {
                 smol::Timer::at(expiry).await;
                 // Drop agent memberships and their grants before removing
                 // the workspace that records them.
                 chat.expire(&login);
-                if let Some(worlds) = worlds {
-                    worlds.expire(&workspace);
+                if let Some(stages) = stages {
+                    stages.expire(&workspace);
                 }
                 if let Some(manager) = host.authorization.access.get() {
                     manager.expire(&host, &login);
@@ -646,14 +657,40 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
         }
         return respond(tcp, "204 No Content", "text/plain", &cookie, b"").await;
     }
-    if request.method != Some("GET") {
-        return deny(tcp).await;
-    }
     let expiry = header("Cookie")
         .split(';')
         .find_map(|s| s.trim().strip_prefix(&session_key))
         .and_then(|s| server.sessions.lock().unwrap().get(s).cloned())
         .filter(|s| s.expiry > Instant::now());
+    if request.method == Some("POST") && path == "/screen-image" {
+        let Some(Login { login, .. }) = expiry else {
+            return deny(tcp).await;
+        };
+        let ticket = header("X-AOS-Screen");
+        let length = header("Content-Length").parse::<usize>().unwrap_or(0);
+        if !same_origin
+            || header("Content-Type") != "image/png"
+            || !header("Transfer-Encoding").is_empty()
+            || !(45..=786432).contains(&length)
+            || used > header_end + length
+            || !server.launches.can_upload(ticket, &login)
+        {
+            return deny(tcp).await;
+        }
+        let mut bytes = buffer[header_end..used].to_vec();
+        let received = bytes.len();
+        bytes.resize(length, 0);
+        tcp.read_exact(&mut bytes[received..])
+            .await
+            .map_err(|e| e.to_string())?;
+        if !server.launches.upload(ticket, &login, bytes) {
+            return deny(tcp).await;
+        }
+        return respond(tcp, "204 No Content", "text/plain", "", &[]).await;
+    }
+    if request.method != Some("GET") {
+        return deny(tcp).await;
+    }
     if path == "/package-artifact" {
         let Some(Login { login, .. }) = expiry else {
             return deny(tcp).await;
@@ -756,8 +793,8 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             smol::future::race(closed, expired).await;
             server.shell.clients.lock().unwrap().remove(&subject);
             server.launches.disconnect(&subject);
-            if let Some(worlds) = &server.worlds {
-                worlds.disconnect(&subject);
+            if let Some(stages) = &server.stages {
+                stages.disconnect(&subject);
             }
             drop(operator);
             for id in grants {
@@ -777,7 +814,7 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
     let file = match path {
         "/" if expiry.is_none() => "login.html",
         "/" => "app.html",
-        "/login.css" | "/login.mjs" => &path[1..],
+        "/login.css" | "/login.mjs" | "/logo.svg" | "/logo-name.svg" => &path[1..],
         _ if expiry.is_none() => return deny(tcp).await,
         _ => path.trim_start_matches('/'),
     };
@@ -811,7 +848,7 @@ fn serve_session(
     inbox: crate::delivery::Inbox,
     voice: Option<Arc<app_voice::Voice>>,
     chat: Option<Arc<app_chat::Chat>>,
-    worlds: Option<Arc<app_worlds::Worlds>>,
+    stages: Option<Arc<app_stages::Stages>>,
 ) {
     smol::spawn(async move {
         while let Ok(request) = inbox.recv().await {
@@ -843,18 +880,18 @@ fn serve_session(
                     }
                     Err(e) => actor.error(&request, "session", e),
                 }
-            } else if let Some(worlds) = &worlds
-                && app_worlds::ACTIONS.contains(&kind)
+            } else if let Some(stages) = &stages
+                && app_stages::ACTIONS.contains(&kind)
             {
                 // The source of a table can take its time. Do not hold up
                 // the rest of this session for it.
-                let (worlds, actor) = (worlds.clone(), actor.clone());
+                let (stages, actor) = (stages.clone(), actor.clone());
                 smol::spawn(async move {
-                    match worlds.handle(&request).await {
+                    match stages.handle(&request).await {
                         Ok(payload) => {
-                            let _ = actor.reply(&request, "worlds.result", payload);
+                            let _ = actor.reply(&request, "stages.result", payload);
                         }
-                        Err(e) => actor.error(&request, "world", e),
+                        Err(e) => actor.error(&request, "stage", e),
                     }
                 })
                 .detach();

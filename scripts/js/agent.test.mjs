@@ -13,6 +13,7 @@ const profiles = [
   "claude",
   "claude-stream",
   "agy",
+  "agy-models",
   "muse",
 ];
 const live = process.env.AOS_AGENT_LIVE === "1";

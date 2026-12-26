@@ -7,7 +7,7 @@ import { chromium } from "@playwright/test";
 import { createNativeEditor } from "../../runtime/typescript-editor/native.mjs";
 
 import { browserServer } from "./browser-server.mjs";
-import { host, connect } from "./semantic-transport.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 const modules = {
   "options.ts":

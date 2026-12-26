@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { runInNewContext } from "node:vm";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+
 test("plain-engine UTF-8 primitives match Unicode replacement and fatal decoding", async () => {
   const context = {};
   runInNewContext(await readFile("runtime/js/actor.js", "utf8"), context);

@@ -20,7 +20,12 @@ export function sessions(ctx: Context, agents: Provider[]) {
   }
   const providers = new Map(agents.map((a) => [a.id, alias + "/" + a.id]));
   const known = new Set();
-  type View = { chat: Chat; messages: ObjectValue[]; cursor: string };
+  type View = {
+    chat: Chat;
+    messages: ObjectValue[];
+    queue: ObjectValue[];
+    cursor: string;
+  };
   const views = new Map<string, View>();
   const changed = new Set<string>();
   const updates: ObjectValue[] = [];
@@ -58,6 +63,7 @@ export function sessions(ctx: Context, agents: Provider[]) {
     if (cached && page.status === "resumed") return cached;
     const chat = attach(page.chat as Chat);
     const cursor = String(page.cursor);
+    const queue = (page.queue as ObjectValue[]) ?? [];
     const messages: ObjectValue[] = [];
     for (;;) {
       const rows = page.messages as ObjectValue[];
@@ -103,7 +109,7 @@ export function sessions(ctx: Context, agents: Provider[]) {
       page = await call(address, "chat.history", { before });
       if (Number(page.before) >= before) throw Error("Invalid history cursor");
     }
-    const view = { chat, messages, cursor };
+    const view = { chat, messages, queue, cursor };
     views.set(address, view);
     changed.delete(address);
     return view;
@@ -117,8 +123,11 @@ export function sessions(ctx: Context, agents: Provider[]) {
       await subscribe(address, true);
     } else {
       const { messages } = view;
-      const reply = data.reply as ObjectValue;
-      if (data.user) messages.push(data.user as ObjectValue, reply);
+      const reply = data.reply as ObjectValue | undefined;
+      if (Array.isArray(data.queue)) view.queue = data.queue as ObjectValue[];
+      if (!reply) {
+        // Only the queue or the state of the turn has changed.
+      } else if (data.user) messages.push(data.user as ObjectValue, reply);
       else {
         const last = messages.length - 1;
         if (data.append)
@@ -136,16 +145,45 @@ export function sessions(ctx: Context, agents: Provider[]) {
       repaint();
     }
   }
-  async function send(address: string, prompt: string, writeTo?: string) {
-    const ack = await call(address, "chat.send", {
+  // The server remembers the key of a message for a while. So asking again
+  // after a lost answer cannot send it twice.
+  async function send(command: ObjectValue): Promise<ObjectValue> {
+    const { address, prompt, writeTo, now } = command;
+    const request = {
       prompt,
+      key: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
       ...(writeTo ? { writeTo } : {}),
-    }).catch(() => ({ status: "unknown" }));
-    // The accepted prompt is part of the feed, including for other viewers.
-    if (!stopped && ack.status !== "accepted") {
-      updates.push({ ...ack, address });
-      repaint();
-    }
+    };
+    const once = () => call(String(address), "chat.send", request);
+    const ack = await once()
+      .catch(once)
+      .catch((): ObjectValue => ({ status: "unknown" }));
+    // It may already have gone out by itself. Then there is nothing to do.
+    if (now && ack.status === "queued")
+      void steer({
+        type: "chat.queue.now",
+        address,
+        id: ack.id,
+        ...(writeTo ? { writeTo } : {}),
+      });
+    return ack;
+  }
+  /** Stop, or change what waits. The feed shows what came of it. */
+  async function steer(command: ObjectValue) {
+    const { type, action, address, back, ...data } = command;
+    const at = String(address);
+    if (back) await call(at, "chat.queue.change", { id: back }).catch(() => {});
+    const { status, ...result } = await call(at, String(type), data).catch(
+      (): ObjectValue => ({ status: "unknown" }),
+    );
+    return {
+      ...data,
+      ...result,
+      address,
+      type,
+      status: "steered",
+      outcome: status,
+    } as ObjectValue;
   }
   async function execute(
     command: ObjectValue,
@@ -224,6 +262,7 @@ export function sessions(ctx: Context, agents: Provider[]) {
           beside: command.beside === true,
           chat: { ...view.chat },
           messages: view.messages.slice(),
+          queue: view.queue,
         });
       }
     } catch {
@@ -237,17 +276,33 @@ export function sessions(ctx: Context, agents: Provider[]) {
     list,
     execute,
     event,
-    run({ address, prompt, writeTo }: ObjectValue) {
-      if (
-        typeof address === "string" &&
-        typeof prompt === "string" &&
-        views.has(address)
-      )
-        void send(
-          address,
-          prompt,
-          typeof writeTo === "string" ? writeTo : undefined,
-        );
+    /** Send in the background. The feed shows the accepted prompt. */
+    run(command: ObjectValue) {
+      const { address } = command;
+      if (!views.has(String(address))) return;
+      void send(command).then((ack) => {
+        if (stopped || ack.status === "accepted" || ack.status === "queued")
+          return;
+        updates.push({ ...ack, address });
+        repaint();
+      });
+    },
+    /** Wait for the answer, so that a refused message stays in the line. */
+    async queue(command: ObjectValue): Promise<ObjectValue> {
+      const { address } = command;
+      if (!views.has(String(address))) return { status: "unknown" };
+      const { status } = await send(command);
+      return { type: "chat.send", address, status: "steered", outcome: status };
+    },
+    steer,
+    /** The same, without waiting. A stop can take a moment. */
+    act(command: ObjectValue) {
+      if (!views.has(String(command.address))) return;
+      void steer(command).then((result) => {
+        if (stopped) return;
+        updates.push(result);
+        repaint();
+      });
     },
     take() {
       for (const address of changed) {
@@ -258,6 +313,7 @@ export function sessions(ctx: Context, agents: Provider[]) {
             status: view.chat.status,
             chat: { ...view.chat },
             entries: view.messages.slice(),
+            queue: view.queue,
           });
       }
       changed.clear();

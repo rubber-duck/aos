@@ -1,13 +1,14 @@
 mod actors;
 mod app;
 mod app_chat;
+mod app_editor;
 mod app_launch;
 mod app_screen;
 mod app_server;
 mod app_shell;
+mod app_stages;
 mod app_state;
 mod app_voice;
-mod app_worlds;
 mod audio;
 mod authorization;
 mod authorization_scenario;
@@ -39,6 +40,7 @@ mod routing_scenario;
 mod runtime;
 mod rust_lsp;
 mod scenario;
+mod stage;
 mod transport;
 #[cfg(all(feature = "turso", not(target_family = "wasm")))]
 mod turso_actor;

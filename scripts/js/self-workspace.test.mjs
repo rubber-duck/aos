@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { authority } from "../self-dev/authority.mjs";
 import { discover } from "../self-dev/config.mjs";

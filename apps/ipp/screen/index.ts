@@ -178,7 +178,7 @@ export default defineWorldActor<Model, IppClient>({
       generation,
       panel: "screen",
       grid: null,
-      subgrids: [],
+      areas: [],
       camera: null,
       voice: "off",
     });

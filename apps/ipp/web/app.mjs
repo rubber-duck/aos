@@ -1,9 +1,14 @@
 import { accessCenter } from "./access-center.mjs";
+import { accessLink } from "./access-link.mjs";
+import { accessWorld } from "./access-world.mjs";
 import "./login.mjs";
 import { inputPlatform } from "./input-platform.mjs";
 import { IppHostClient, MAX_MESSAGE_BYTES } from "./ipp/generated.js";
 import { createWorkerHost } from "./ipp/worker.js";
+import { loading } from "./loading.mjs";
+import { drawerMark } from "./logo.mjs";
 import { createIsolatedWorker } from "./runtime/browser/actor.mjs";
+import { sendScreen } from "./screen-image.mjs";
 import { attachShell } from "./shell-client.mjs";
 import { createVoice } from "./voice.mjs";
 
@@ -36,18 +41,29 @@ const layout = embedded
   : undefined;
 let world, pin;
 
-const preferencesKey = "aos.status.v1";
-function readPreferences() {
-  try {
-    return JSON.parse(localStorage.getItem(preferencesKey));
-  } catch {
-    return null;
-  }
-}
 const spatial = location.hash !== "#screen";
-const access = spatial ? accessCenter() : null;
 const canvas = document.querySelector("canvas");
-const status = document.querySelector("#status");
+const lessMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const reducedMotion = () => lessMotion.matches;
+const link = spatial ? accessLink() : null;
+const accessPage = link?.join(accessCenter);
+// The same in IPP, if the address asks for it with `approvals=ipp`.
+const accessPanel =
+  query.get("approvals") === "ipp"
+    ? link?.join((post) => accessWorld({ post, canvas, reducedMotion }))
+    : undefined;
+let access = accessPage;
+// Pressing Review reaches this page through the Shell actor. Whether the user
+// did press something is up to the browser to say.
+function openAccess(event, request) {
+  const user = event?.isTrusted ?? navigator.userActivation?.isActive ?? false;
+  void Promise.resolve(access.open(user, request)).catch((error) => {
+    console.error(error);
+    access.close();
+    access = accessPage;
+    access.open(user, request);
+  });
+}
 const aos = new Worker("/aos-worker.mjs", { type: "module", name: "aos-host" });
 const pending = new Map();
 const isolates = new Set();
@@ -67,16 +83,16 @@ function shutdown(error) {
   closed = true;
   if (error !== "Session closed") report("failed", { error: String(error) });
   shell?.close();
-  access?.close();
+  accessPage?.close();
+  accessPanel?.stop();
+  link?.close();
   aos.terminate();
   for (const close of isolates) close();
   void owner?.close();
   for (const request of pending.values()) request.reject(error);
   pending.clear();
   canvas.remove();
-  status.hidden = false;
-  status.querySelector("p").textContent = String(error);
-  status.querySelector("a").hidden = false;
+  loading.fail(String(error));
 }
 
 let runtime;
@@ -157,6 +173,20 @@ const keys = {
 };
 async function attach(voice, shortcuts) {
   const client = await IppHostClient.connectTransport(owner.connect());
+  const renderer = spatial && (await shellRenderer());
+  // Its page stays in charge until IPP has shown that it can do this.
+  void accessPanel
+    ?.attach({
+      connect: owner.connectTrusted,
+      renderer,
+      loadFont,
+      reported: console.error,
+    })
+    .then((ready) => {
+      if (ready) access = accessPanel;
+      else console.warn("This IPP cannot protect Access control.");
+    })
+    .catch(console.error);
   shell = await attachShell({
     client,
     canvas,
@@ -164,42 +194,59 @@ async function attach(voice, shortcuts) {
     call,
     spatial,
     loadFont,
-    renderer: spatial && (await shellRenderer()),
+    renderer,
+    taken: (event) => accessPanel?.takes(event) ?? false,
     platformInput: (editor, notice) => inputPlatform(canvas, editor, notice),
     createConversation: spatial && voice ? createVoice : undefined,
     launch: location.hash.slice(1),
     bloom: query.get("fx") !== "off",
-    reducedMotion: () => matchMedia("(prefers-reduced-motion: reduce)").matches,
+    reducedMotion,
     pixelRatio: () => devicePixelRatio,
     watchSize(changed) {
       const observer = new ResizeObserver(changed);
       observer.observe(canvas);
-      return () => observer.disconnect();
+      // The layout says whether to move less as well.
+      lessMotion.addEventListener("change", changed);
+      return () => {
+        observer.disconnect();
+        lessMotion.removeEventListener("change", changed);
+      };
     },
     shortcuts,
-    openAccess: () => access.open(),
+    openAccess,
     presented(frame, first) {
-      status.hidden = true;
-      if (first)
-        report("presented", {
-          world,
-          pin,
-          sequence: frame.sequence,
-          drawCalls: frame.drawCalls,
-        });
+      if (first) return loading.finish(drawerMark(frame.scene.overlay));
+    },
+    opened(frame) {
+      report("presented", {
+        world,
+        pin,
+        sequence: frame.sequence,
+        drawCalls: frame.drawCalls,
+      });
     },
     failed: shutdown,
   });
+  loading.reach(3);
 }
 
 async function receive({ data }) {
   if (closed) return;
   switch (data.type) {
+    case "screen-image":
+      return sendScreen(
+        data.port,
+        shell,
+        () =>
+          closed ||
+          accessPanel?.visible ||
+          !!document.querySelector("dialog[open]"),
+      );
     case "overlays":
       return shell?.refresh();
     case "connected":
       performance.measure("aos.connected", { start: 0 });
-      status.querySelector("p").textContent = "Opening AOS…";
+      loading.reach(1, "Opening AOS…");
       owner = createWorkerHost(
         new URL("./ipp/wasm-worker.js", import.meta.url),
         new URL("./ipp/runtime.wasm", import.meta.url),
@@ -210,24 +257,16 @@ async function receive({ data }) {
         {
           op: "start",
           preview: await layout,
-          preferences: spatial ? readPreferences() : null,
-          access: access?.port,
+          access: link?.port,
         },
-        access ? [access.port] : [],
+        link ? [link.port] : [],
       );
       break;
     case "voice-ended":
       shell?.voiceEnded(data.id, data.phase);
       break;
     case "open-access":
-      access?.open();
-      break;
-    case "status-preferences":
-      try {
-        localStorage.setItem(preferencesKey, JSON.stringify(data.value));
-      } catch {
-        // Preference changes still apply for this tab without local storage.
-      }
+      openAccess(undefined, data.request);
       break;
     case "isolate":
       return startActor(data);
@@ -235,6 +274,7 @@ async function receive({ data }) {
       report("layout", { layout: data.layout });
       break;
     case "started":
+      loading.reach(2);
       world = data.build;
       pin = data.pin;
       return attach(data.voice, data.shortcuts);

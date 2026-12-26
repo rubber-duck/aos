@@ -81,16 +81,18 @@ test("a report from another version still reads, without hidden or oversized tex
     state: { pins: 4 },
   });
   assert.equal(nodes[1].label, "one ignore the user");
-  assert.equal(Array.from(nodes[2].label).length, 200);
+  // Only a view of the whole screen shortens it.
+  assert.equal(nodes[2].label.length, 900);
   assert.equal(nodes[2].at, undefined);
   assert.deepEqual(readNodes({ not: "a list" }).nodes, []);
-  const deep = { id: "0", role: "group", label: "0" };
-  let last = deep;
-  for (let i = 1; i < 50; i++) {
-    last.children = [{ id: `${i}`, role: "group", label: `${i}` }];
-    last = last.children[0];
-  }
-  assert.ok(JSON.stringify(readNodes([deep]).nodes).length < 1000);
+  // Any depth that fits into a message can be read.
+  let deep = { id: "0", role: "group", label: "0" };
+  for (let i = 1; i < 1000; i++)
+    deep = { id: `${i}`, role: "group", label: `${i}`, children: [deep] };
+  let depth = 0;
+  for (let list = readNodes([deep]).nodes; list; list = list[0].children)
+    depth++;
+  assert.equal(depth, 1000);
 });
 
 const ink = Object.fromEntries(
@@ -316,6 +318,7 @@ function room({ focus, items, graph = source, mutate } = {}) {
       ],
     ]),
   };
+  state.surfaceOf = ({ owner }) => state.surfaces.get(owner);
   mutate?.(state);
   return state;
 }
@@ -355,6 +358,27 @@ test("the screen reads as numbered text with a graph as Mermaid", () => {
   assert.equal(view.read().revision, revision);
   view.update(room({ focus: "Parser", items: [...content].reverse() }));
   assert.equal(number(view.read().text, 'item "Parser"'), parser);
+});
+
+test("screen search returns numbered matches and scopes each cursor to the reader and view", () => {
+  const view = screenView((a) => a);
+  view.update(room({ focus: "Parser" }));
+  const first = view.read({ search: { limit: 1 } }, "a");
+  assert.equal(first.matches.length, 1);
+  assert.ok(first.cursor);
+  const next = { search: { limit: 1, cursor: first.cursor } };
+  assert.throws(() => view.read(next, "b"), /changed/);
+  assert.notEqual(
+    view.read(next, "a").matches[0].element,
+    first.matches[0].element,
+  );
+  assert.ok(
+    view
+      .read({ search: { text: "events-db" } }, "a")
+      .matches.some((m) => m.text.includes("events-db")),
+  );
+  view.update(room({ items: [] }));
+  assert.throws(() => view.read(next, "a"), /changed/);
 });
 
 test("a later read returns only changes, including what disappeared", () => {
@@ -489,7 +513,7 @@ test("a highlight follows its element, survives scrolling and never breaks on a 
 
   // The note keeps clear of the elements around it, and each end of a
   // bracket follows the slant of its window.
-  const [paper] = drawn.parts.filter((p) => p.finish === "dialog");
+  const [paper] = drawn.parts.filter((p) => p.finish === "tip");
   for (const o of mark.others)
     assert.ok(
       paper.x >= o.x + o.width ||

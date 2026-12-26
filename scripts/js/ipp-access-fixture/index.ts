@@ -1,4 +1,4 @@
-import { defineActor, message, type ActorRef, type ObjectValue } from "@aos";
+import { type ActorRef, defineActor, message, type ObjectValue } from "@aos";
 
 // Never bundled with the application. Exercise the ordinary worker bridge
 // under this actor's own identity, including negative tests.

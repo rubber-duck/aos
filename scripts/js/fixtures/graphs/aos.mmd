@@ -16,7 +16,7 @@ subgraph windows[IPP world]
   mermaid[Mermaid]
 end
 subgraph ui[Spatial UI]
-  subgrid[Subgrid]
+  area[Area]
   window[Window]
   ippsdk[IPP SDK]
 end
@@ -259,9 +259,9 @@ worker -->|runs| chat
 worker -->|runs| assistant
 world -->|uses| ippsdk
 ippsdk -->|drives| render
-diagrams -->|uses| subgrid
+diagrams -->|uses| area
 diagrams -->|uses| ippsdk
-subgrid -->|calls| world
+area -->|calls| world
 chat -->|uses| window
 chat -->|notifies| alerts
 window -->|uses| ippsdk

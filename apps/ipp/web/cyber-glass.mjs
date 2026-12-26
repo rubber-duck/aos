@@ -19,3 +19,22 @@ export const palette = Object.freeze({
   deck: "#091823",
   veil: "#010811",
 });
+// The light of a floor that shows the state of its application. Stronger than
+// the colors for text, because it shines through dark glass.
+export const signals = Object.freeze({
+  busy: "#f1f8f6",
+  attention: "#ffc52e",
+  error: "#ff4436",
+  done: "#2ee89a",
+});
+// The face and the rim of each kind of tile, for pages that CSS draws. They
+// match what the skin of the Shell and of windows paints with light.
+export const plates = Object.freeze({
+  panel: ["#08161f", "#3f767d"],
+  plate: ["#1a333d", "#46666b"],
+  hover: ["#24464f", "#5d9da3"],
+  chosen: ["#2b6068", "#66c6d0"],
+  lit: ["#2b5860", "#5d9da3"],
+  field: ["#07161c", "#36494d"],
+  danger: ["#3c3039", "#8a5f62"],
+});

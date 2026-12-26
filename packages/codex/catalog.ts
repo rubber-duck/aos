@@ -1,5 +1,5 @@
-// Short-lived metadata actor. No thread, user prompt or model tools.
-import { defineActor, message, type Context, type ObjectValue } from "@aos";
+import type { Context, ObjectValue } from "@aos";
+import { catalogActor } from "@aos/agent-runtime/catalog";
 import { FramedProcess, JsonRpc } from "@aos/process";
 import { initialize, launchArgs, readModels } from "./provider";
 
@@ -43,26 +43,8 @@ async function discover(ctx: Context): Promise<ObjectValue> {
   }
 }
 
-export default defineActor({
-  initialState: {},
-  description: {
-    actorType: "codex-catalog",
-    description: "Available Codex text models and public account summary",
-    messages: {
-      "provider.options": message(["incoming"], "Read provider metadata", {
-        type: "object",
-        additionalProperties: false,
-      }),
-      "provider.options.result": message(["outgoing"], "Provider metadata"),
-    },
-  },
-  async receive(request, ctx) {
-    if (request.message.type !== "provider.options")
-      throw Error("Unknown catalog request");
-    // Provider errors can contain private paths or account information.
-    const options = await discover(ctx).catch(() => ({
-      status: "unavailable",
-    }));
-    await ctx.reply(request, "provider.options.result", options);
-  },
-});
+export default catalogActor(
+  "codex",
+  "Available Codex text models and public account summary",
+  discover,
+);

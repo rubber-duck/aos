@@ -1,6 +1,7 @@
+import { useMemo, useRef } from "react";
 import { ShellInput } from "./shell-input.jsx";
-import { symbols } from "./symbols.js";
 import { cyberPaint } from "./cyber-paint.js";
+import { cyberTheme, finishNames } from "./cyber-theme.js";
 import {
   Asset,
   Children,
@@ -22,18 +23,29 @@ import {
 import { useGuiKit } from "@ipp/react/gui-kit";
 import { glassSkin, glassColor } from "@ipp/react/gui-glass";
 import { palette } from "../web/cyber-glass.mjs";
+import { glassLight, icons as drawn } from "../web/icons.mjs";
+import { FadeIn } from "./fade.jsx";
+import {
+  createTouch,
+  Fill,
+  Glint,
+  Groups,
+  MotionAssets,
+  Touches,
+} from "./motion.jsx";
+import { entityOf, Unfold, useUnfold } from "./unfold.jsx";
 
 export { palette };
 export const ink = Object.fromEntries(
   Object.entries(palette).map(([k, v]) => [k, glassColor(v)]),
 );
 
-// Reuse the kit's liquid material and resource lifecycle in every world.
-// Projected panels use the application's regions. Shell text controls use
-// native IPP focus, editing, glyph layout, selection and pointer capture.
+// Controls, windows and the Shell share one skin in every world. Projected
+// panels use the application's regions. Shell text controls use native IPP
+// focus, editing, glyph layout, selection and pointer capture.
 export function cyberGlassSkin(contract) {
-  const skin = glassSkin(contract, {
-    appearance: "liquid",
+  const skin = cyberTheme(contract);
+  const charts = glassSkin(contract, {
     palette: {
       background: palette.page,
       surface: palette.surface,
@@ -45,72 +57,15 @@ export function cyberGlassSkin(contract) {
       warning: palette.amber,
       error: palette.error,
     },
-    panelOpacity: 0.98,
     reflectionStrength: 0.58,
     material: { ior: 1.47, roughness: 0.24, thickness: 0.84, edge: 0.8 },
   });
-  const panel = skin.themes.panel;
-  const surface = {
-    ...panel,
-    rows: panel.rows.map((row) => ({ ...row, outset: [0, 0] })),
-  };
-  const finish = (tint, light, profile) => ({
-    ...surface,
-    paint: (scope) => ({
-      source: assetRef(scope + "/cyber"),
-      tint,
-      light,
-      profile,
-    }),
-  });
-  // The surrounding plate already paints the background and border.
-  const hidden = new Set([
-    contract.guiPaintPartIndex({ part: "focusRing" }),
-    ...["idle", "hovered", "pressed", "disabled"].map((state) =>
-      contract.guiPaintPartIndex({ part: "background", state }),
-    ),
-  ]);
-  const roles = {
-    composerInput: {
-      ...skin.themes.textInput,
-      rows: skin.themes.textInput.rows.map((row) =>
-        hidden.has(row.part)
-          ? {
-              ...row,
-              paint: false,
-              opacity: 0,
-              border_width: 0,
-              glow_intensity: 0,
-            }
-          : row,
-      ),
-    },
-    rail: finish(ink.surface, ink.accent, [0, 0, 1, -3]),
-    composer: finish(ink.surface, ink.accent, [8, 0.62, 1, -4]),
-    sendFacet: finish(ink.focus, ink.accent, [8, 0.58, 1, -5]),
-    floating: { ...surface, paint: skin.themes.button.paint },
-    key: finish(ink.surface, ink.accent, [4, 0.49, 1, 0]),
-    row: finish(ink.surface, ink.neutral, [4, 0.19, 1, 0]),
-    current: finish(ink.focus, ink.accent, [4, 1.15, 1, 0]),
-    dialog: finish(ink.page, ink.accent, [6, 0.58, 1, -1]),
-    sheet: finish(ink.page, ink.accent, [6, 0.4, 0.95, -1]),
-    warmSheet: finish(ink.brass, ink.amber, [6, 0.38, 0.94, -1]),
-    page: finish(ink.page, ink.accent, [3, 0.21, 1, -2]),
-    field: surface,
-    selected: finish(ink.accent, ink.text, [5, 0.95, 1, 1]),
-    primary: finish(ink.text, ink.accent, [5, 0.98, 1, 1]),
-    track: finish(ink.line, ink.neutral, [6, 0.15, 1, 0]),
-    meter: finish(ink.accent, ink.amber, [6, 0.5, 1, 2]),
-    emptyColumn: finish(ink.line, ink.neutral, [0, 0, 1, 3]),
-    column: finish(ink.accent, ink.text, [1, 0.92, 1, 3]),
-    highlight: finish(ink.amber, ink.text, [1, 0.92, 1, 3]),
-  };
   return {
     ...skin,
-    assetIds: [...skin.assetIds, "cyber"],
+    assetIds: [...charts.assetIds, "cyber"],
     assets: (scope) => (
       <>
-        {skin.assets(scope)}
+        {charts.assets(scope)}
         <Entity id={scope + "/cyber-material"}>
           <ShaderAsset
             id={scope + "/cyber"}
@@ -122,10 +77,23 @@ export function cyberGlassSkin(contract) {
         </Entity>
       </>
     ),
-    themes: { ...skin.themes, ...roles },
+    plots: (scope) => {
+      const { frame2d, ...plots } = charts.plots(scope);
+      const [red, green, blue] = ink.amber;
+      return {
+        ...plots,
+        ...skin.plots(scope),
+        frame2d: {
+          ...frame2d,
+          highlight_red: red,
+          highlight_green: green,
+          highlight_blue: blue,
+        },
+      };
+    },
     kit: {
       ...skin.kit,
-      ...Object.fromEntries(Object.keys(roles).map((name) => [name, name])),
+      ...Object.fromEntries(finishNames.map((name) => [name, name])),
     },
   };
 }
@@ -202,30 +170,95 @@ function Picture({ id, image, width, height }) {
   );
 }
 
-function Parts({ parts, font, icons }) {
+// Name the entity of each part. Counting every kind by itself keeps the name
+// of a progress bar while the text around it changes. Parts that make way for
+// something that opens count by themselves too.
+function named(parts) {
+  const counts = {};
+  return parts.map((part) => {
+    const kind = part.image
+      ? "image"
+      : (part.finish ?? (part.label === undefined ? "box" : "text"));
+    const name = `${part.group ?? ""}${part.flow ? "flow" : "part"}-${kind}`;
+    counts[name] = (counts[name] ?? -1) + 1;
+    return { ...part, id: `${name}-${counts[name]}` };
+  });
+}
+
+// The lines of an icon, and the dim glass inside its closed shapes.
+export function Icon({ id, icons, name, size }) {
+  const [lines, glass] = drawn[name];
+  return (
+    <>
+      <Text source={icons} text={lines} font_size={size} />
+      {glass && (
+        <Children>
+          <Entity id={`${id}/glass`}>
+            <Style alpha={glassLight} />
+            <Text source={icons} text={glass} font_size={size} />
+          </Entity>
+        </Children>
+      )}
+    </>
+  );
+}
+
+// While anything on a canvas moves, IPP removes entities in a step of its own,
+// after the change to the others. In between, old text would show on top of the
+// new one. So a part that is no longer needed turns transparent with that change
+// and waits to be used again. Scrolling makes and removes less this way.
+const most = 400;
+const reusable = ({ image, finish }) =>
+  !image && finish !== "run" && finish !== "glint";
+function usePool(parts) {
+  const pool = useRef(parts);
+  return useMemo(() => {
+    const used = new Set(parts.map((part) => part.id));
+    const spare = pool.current
+      .filter((part) => !used.has(part.id) && reusable(part))
+      .slice(0, most)
+      .map((part) => (part.alpha === 0 ? part : { ...part, alpha: 0 }));
+    pool.current = [...parts, ...spare];
+    return pool.current;
+  }, [parts]);
+}
+
+function Parts({ font, icons, contract, reduced, ...props }) {
   const kit = useGuiKit();
-  return parts.map((part, i) => {
-    const { x, y, label, size, layer, alpha, finish } = part;
+  const parts = usePool(props.parts);
+  return parts.map((part) => {
+    const { id, x, y, label, size, layer, alpha, finish } = part;
+    const symbol = Object.hasOwn(drawn, finish);
+    // A finish has its own colors, and the part's would tint them.
     const [red, green, blue] =
-      typeof part.color === "string"
-        ? glassColor(part.color)
-        : (part.color ?? [1, 1, 1]);
+      finish === "run"
+        ? ink.accent
+        : part.color === undefined || (finish && !symbol)
+          ? [1, 1, 1]
+          : typeof part.color === "string"
+            ? glassColor(part.color)
+            : part.color;
     const width = part.width ?? part.w,
       height = part.height ?? part.h;
-    const id =
-      "part-" +
-      (part.image
-        ? "image"
-        : (finish ?? (label === undefined ? "box" : "text"))) +
-      "-" +
-      i;
+    const moving = { id, width, height, contract, reduced };
     return (
       <Entity key={id} id={id}>
-        <Style {...{ x, y, red, green, blue, layer, alpha: alpha ?? 1 }} />
+        <Style
+          {...{ x, y, red, green, blue, layer, alpha: alpha ?? 1 }}
+          {...(finish === "glint" && {
+            clipped: true,
+            clip_max_x: width,
+            clip_max_y: height,
+          })}
+        />
         {part.image ? (
           <Picture id={id} image={part.image} width={width} height={height} />
-        ) : Object.hasOwn(symbols, finish) ? (
-          <Text source={icons} text={symbols[finish]} font_size={width} />
+        ) : symbol ? (
+          <Icon {...{ id, icons, name: finish, size: width }} />
+        ) : finish === "run" ? (
+          <Fill {...moving} />
+        ) : finish === "glint" ? (
+          <Glint {...moving} theme={kit.theme(finish)} />
         ) : finish ? (
           <>
             <Layout kind={0} width={width} height={height} />
@@ -247,6 +280,9 @@ function Parts({ parts, font, icons }) {
     );
   });
 }
+// With the `world` of an application, the content fades in on its floor.
+// `touch` says which controls are being touched, and `extra` which entities
+// besides the parts belong to one. `flow` lists what can open on this page.
 export function Surface({
   skin,
   contract,
@@ -256,7 +292,42 @@ export function Surface({
   parts,
   fontSize = 17,
   children,
+  world,
+  touch,
+  extra,
+  flow,
 }) {
+  const placed = useMemo(() => named(parts), [parts]);
+  const moved = useMemo(() => placed.filter((part) => part.flow), [placed]);
+  const unfold = useUnfold(moved, flow, moved[0]?.group, reduced);
+  const draw = (parts, key) => (
+    <Parts key={key} parts={parts} {...{ font, icons, contract, reduced }} />
+  );
+  const content = (
+    <>
+      <MotionAssets contract={contract} />
+      <Groups parts={placed} contract={contract} reduced={reduced}>
+        {(group) => (
+          <>
+            {draw(group.filter((part) => !part.flow))}
+            {group.some((part) => part.flow) && (
+              <Unfold {...{ unfold, draw }} />
+            )}
+          </>
+        )}
+      </Groups>
+      {children}
+      {touch && (
+        <Touches
+          {...{ touch, extra, reduced, flow }}
+          parts={placed}
+          entity={(part) =>
+            part.flow ? entityOf(unfold.layers.at(-1), part) : part.id
+          }
+        />
+      )}
+    </>
+  );
   return (
     <SkinProvider
       contract={contract}
@@ -265,21 +336,29 @@ export function Surface({
       reducedMotion={reduced}
       fontSize={fontSize}
     >
-      <Parts parts={parts} font={font} icons={icons} />
-      {children}
+      {world ? (
+        <FadeIn {...{ contract, world, reduced }}>{content}</FadeIn>
+      ) : (
+        content
+      )}
     </SkinProvider>
   );
 }
 export function createOverlay(host, world, contract, reduced) {
   const skin = cyberGlassSkin(contract);
   const root = createRoot(world, { host, contract });
+  const touch = createTouch();
   return {
+    touch: touch.set,
     render: (parts, font, icons, editor) =>
       root.render(
-        <Surface {...{ skin, contract, font, icons, reduced, parts }}>
+        <Surface {...{ skin, contract, font, icons, reduced, parts, touch }}>
           {editor && <ShellInput key={editor.id} editor={editor} font={font} />}
         </Surface>,
       ),
-    close: () => root.unmount(),
+    close() {
+      touch.close();
+      return root.unmount();
+    },
   };
 }

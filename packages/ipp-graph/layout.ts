@@ -1,22 +1,54 @@
-import { chosenOrder, spatialPlatforms, type Bundle } from "./platforms";
-import { rank, depthPlan, type DepthOptions } from "./depth";
-import { normalize, type Graph, type Edge, type Node } from "./model";
+import {
+  byId,
+  connections,
+  type Pair,
+  type Platform,
+  type Relations,
+} from "./bands";
+import { type DepthOptions, depthPlan, rank } from "./depth";
+import {
+  type Edge,
+  type Graph,
+  type Links,
+  type Node,
+  normalize,
+  type Topology,
+} from "./model";
+import {
+  type Block,
+  type Plan,
+  placeNodes,
+  placePlatforms,
+  type Room,
+  type Slab,
+} from "./platforms";
+import { Streets } from "./routes";
+
+// X is right, Y is up and +Z points to the viewer. All of them count cells of
+// the World's floor.
 export type Point = [number, number, number];
-export type Placed = Node & {
+/** Takes `size` around `at`, which is a whole number of steps each way. */
+export type Placed = Omit<Node, "size"> & {
+  /** Requested size, before fitting the graph. */
+  nodeSize?: Node["size"];
   at: Point;
   size: Point;
   row: number;
   hub?: boolean;
-  plaque?: boolean;
 };
-export type Route = Edge & { path: Point[]; labelAt: Point };
+export type Route = Edge & { path: Point[] };
+/** All links between two platforms, in both directions. */
+export type Bundle = Pair & { path: Point[] };
+/** A raised area of tiles. The name of a tray is on its front. */
 export type Enclosure = {
+  id: string;
   label: string;
+  kind: Slab["kind"];
   at: Point;
   size: Point;
-  kind: "deck" | "volume" | "column" | "tray";
-  titleAt?: Point;
 };
+/** The space a graph may use, in cells of the floor. */
+export type Frame = { origin?: Point; size?: Point; links?: Links };
 export { spatialView } from "./platforms";
 
 function required<T>(value: T | undefined): T {
@@ -24,70 +56,145 @@ function required<T>(value: T | undefined): T {
   return value;
 }
 
-// X is right, Y is up and +Z points toward the front of the shelf.
-// Node dimensions are shared by the router, geometry and hit targets.
-function dimensions(node: Node): Point {
-  if (node.kind === "cylinder") return [2.65, 2.1, 2.65];
-  if (node.kind === "circle") return [2.4, 2.35, 1.35];
-  if (node.kind === "diamond") return [3.7, 2.05, 1.28];
+const roomy: Room = {
+  gap: 2,
+  lane: 2,
+  back: 1,
+  rise: 1,
+  street: 2,
+  avenue: 3,
+  margin: 1,
+  open: false,
+  captions: true,
+  upright: true,
+  flat: false,
+};
+const tight = { gap: 1, lane: 1, avenue: 2, street: 1 };
+// From roomy to tight. The first one that fits is used.
+const detailed: Room[] = [
+  roomy,
+  { ...roomy, gap: 1, avenue: 2, street: 1 },
+  { ...roomy, ...tight },
+  { ...roomy, ...tight, back: 0, captions: false },
+  { ...roomy, ...tight, upright: false },
+  { ...roomy, ...tight, back: 0, captions: false, upright: false },
+  {
+    ...roomy,
+    ...tight,
+    back: 0,
+    avenue: 1,
+    rise: 0.5,
+    captions: false,
+    upright: false,
+    margin: 0,
+  },
+];
+// Links between whole platforms need no space between the nodes.
+const aggregate = {
+  ...roomy,
+  ...tight,
+  rise: 0.25,
+  open: true,
+  captions: false,
+};
+const grouped: Room[] = [
+  { ...aggregate, street: 3, avenue: 3 },
+  { ...aggregate, back: 0, street: 2, avenue: 2 },
+  { ...aggregate, back: 0, street: 2, avenue: 2, upright: false },
+  { ...aggregate, back: 0, avenue: 1, upright: false },
+];
+const flat: Room[] = [
+  { ...roomy, flat: true, margin: 0 },
+  { ...roomy, ...tight, flat: true, margin: 0, captions: false },
+  {
+    ...roomy,
+    ...tight,
+    flat: true,
+    margin: 0,
+    captions: false,
+    upright: false,
+  },
+];
+
+// Nodes that stand out get a block of their own size, one per platform.
+function findHubs(
+  platforms: Platform[],
+  { degree, boundary }: Relations,
+  chosen: readonly string[] | undefined,
+) {
+  const hubs = new Set<string>();
+  const impact = (n: Placed) => degree.get(n.id) ?? 0;
+  for (const { members } of platforms) {
+    const mean = members.reduce((s, n) => s + impact(n), 0) / members.length;
+    const groups = new Set(members.map((n) => n.group)).size;
+    const [hub] = members
+      .filter((n) =>
+        chosen
+          ? chosen.includes(n.id)
+          : n.kind === "box" &&
+            boundary.has(n.id) &&
+            impact(n) > 1.55 * mean &&
+            groups > 1,
+      )
+      .sort((a, b) => impact(b) - impact(a) || byId(a, b));
+    if (hub) hubs.add(hub.id);
+  }
+  return hubs;
+}
+
+function bounds({ origin = [0, 0, 0], size = [32, 32, 32] }: Frame) {
+  if (
+    size.length !== 3 ||
+    size.some((v) => !Number.isFinite(v) || v <= 0) ||
+    origin.length !== 3 ||
+    !origin.every(Number.isFinite)
+  )
+    throw Error("Invalid graph bounds");
+  // The lattice of the floor, whatever the origin is.
+  return (step: number) =>
+    origin.map((n, k) => {
+      const low = Math.ceil(n / step - 1e-6);
+      return [low, Math.max(low, Math.floor((n + size[k]) / step + 1e-6))];
+    });
+}
+
+/** Where a plan goes: in the middle of its space as the opening view shows it. */
+function center(
+  { width, depth, height }: Plan,
+  space: number[][],
+  step: number,
+) {
+  const [[left, right], [bottom], [back, front]] = space;
+  const cell = Math.round(1 / step);
+  // Start on a whole cell if there is one.
+  const onCell = (n: number, low: number, high: number) => {
+    const down = Math.floor(n / cell) * cell;
+    return down >= low ? down : down + cell <= high ? down + cell : n;
+  };
+  const x = Math.floor((left + right - width) / 2);
+  // What stands up reaches further up on the screen, so it moves forward.
+  const z = Math.floor((back + front - depth) / 2 + 1.1 * height);
+  const last = Math.max(back, front - depth);
   return [
-    Math.min(4.5, Math.max(3, 1.62 + Array.from(node.label).length * 0.265)),
-    1.42,
-    1.28,
+    onCell(x, left, right - width),
+    bottom,
+    onCell(Math.min(z, Math.max(back, last - 1)), back, last),
   ];
 }
 
-function centers(sizes: number[], gap: number) {
-  let start =
-    -(sizes.reduce((a, b) => a + b, 0) + gap * (sizes.length - 1)) / 2;
-  return sizes.map((size) => {
-    const mid = start + size / 2;
-    start += size + gap;
-    return mid;
-  });
+type Body = Pick<Block, "x" | "y" | "z" | "w" | "h">;
+function distance(a: Body, b: Body) {
+  return Math.abs(a.x + a.w / 2 - b.x - b.w / 2) + 2 * Math.abs(a.z - b.z);
 }
 
-// Planar layouts use the same ranks on XY (upright) or XZ (flat).
-function planar(
-  nodes: Placed[],
-  horizontal: boolean,
-  reverse: boolean,
-  spatial: boolean,
-  order: Map<string, number>,
-) {
-  const vertical = spatial ? 1 : 2;
-  const along = horizontal ? 0 : vertical,
-    across = horizontal ? vertical : 0;
-  const bands: Placed[][] = [];
-  for (const n of nodes) {
-    bands[n.row] ??= [];
-    bands[n.row].push(n);
-  }
-  const mid = centers(
-    bands.map((b) => Math.max(...b.map((n) => n.size[along]))),
-    horizontal ? 2.45 : 1.75,
-  );
-  for (const [row, band] of bands.entries()) {
-    band.sort((a, b) => chosenOrder(order, a, b) || byId(a, b));
-    const side = centers(
-      band.map((n) => n.size[across]),
-      horizontal ? 1.55 : 1.75,
-    );
-    for (const [i, n] of band.entries()) {
-      n.at[along] = mid[row] * (reverse ? -1 : 1) * (along === 1 ? -1 : 1);
-      n.at[across] = side[i] * (across === 1 ? -1 : 1);
-    }
-  }
-}
+type Network = { routes: Point[][]; overlaps: number };
 
-function byId(a: Placed, b: Placed) {
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
-export function arrange(
+/** Lays a graph out. The routes follow when they are needed. */
+export function settle(
   input: Graph,
-  spatial = true,
-  depth: DepthOptions = {},
+  spatial: boolean,
+  depth: DepthOptions,
+  frame: Frame,
 ) {
   const graph = normalize(input);
   const { layers, shown, spacing } = depthPlan(graph, depth);
@@ -95,9 +202,9 @@ export function arrange(
   const edges = graph.edges.filter(
     (e) => visible.has(e.source) && visible.has(e.target),
   );
-  // A slice removes other decks without shuffling the remaining trays.
-  const platforms = spatial && (shown.length > 1 || !!shown[0]?.label);
-  const { rows } = platforms
+  // A slice keeps the order of its trays.
+  const layered = spatial && (shown.length > 1 || !!shown[0]?.label);
+  const { rows } = layered
     ? rank(
         graph.nodes.map((n) => n.id),
         graph.edges,
@@ -107,239 +214,254 @@ export function arrange(
     .filter((n) => visible.has(n.id))
     .map((n) => ({
       ...n,
+      ...(n.size && { nodeSize: n.size }),
       row: required(rows.get(n.id)),
       at: [0, 0, 0],
-      size: spatial
-        ? dimensions(n)
-        : [dimensions(n)[0], 0.46, n.kind === "cylinder" ? 2.65 : 2.05],
+      size: [0, 0, 0],
     }));
-  const horizontal = graph.direction === "LR" || graph.direction === "RL";
-  const reverse = graph.direction === "BT" || graph.direction === "RL";
-  let boxes: Enclosure[] = [],
-    trays: Enclosure[] = [],
-    bundles: Bundle[] = [];
-  if (platforms) {
-    ({ boxes, trays, bundles } = spatialPlatforms(
-      nodes,
-      layers,
-      shown,
-      graph,
-      spacing,
-    ));
-  } else
-    planar(
-      nodes,
-      horizontal,
-      reverse,
-      spatial,
-      new Map(graph.layout?.order?.map((id, i) => [id, i])),
-    );
-  const paths = routeAll(edges, nodes, horizontal, spatial);
-  return { nodes, boxes, paths, layers, trays, bundles };
-}
+  const lookup = new Map(nodes.map((n) => [n.id, n]));
+  const relations = connections(layers, graph.edges);
+  const platforms: Platform[] = layered
+    ? shown.map(({ id, label, nodeIds }) => ({
+        id,
+        label,
+        members: nodeIds.map((id) => required(lookup.get(id))),
+      }))
+    : [];
+  const hubs = layered
+    ? findHubs(platforms, relations, graph.layout?.hubs)
+    : new Set<string>();
+  for (const n of nodes) if (hubs.has(n.id)) n.hub = true;
+  // The same for what is visible, in terms of the visible edges.
+  const visibly = connections(shown, edges);
+  const pairs = layered ? visibly.pairs : [];
+  const parts = platforms.reduce(
+    (sum, p) => sum + new Set(p.members.map((n) => n.group)).size,
+    0,
+  );
+  const links = frame.links ?? graph.layout?.links;
+  const bundled =
+    layered &&
+    links !== "all" &&
+    (links === "bundled" ||
+      (parts > shown.length && layers.length > 1) ||
+      (edges.length > 1.5 * nodes.length &&
+        pairs.some((b) => b.links.length > 1)));
 
-function shift(at: Point, axis: number, distance: number) {
-  const next: Point = [...at];
-  next[axis] += distance;
-  return next;
-}
-
-// Test orthogonal segments against expanded solid bounds, leaving room
-// for the cable thickness. Group skins are permeable.
-function crossings(path: Point[], obstacles: Placed[]) {
-  let count = 0;
-  for (let i = 1; i < path.length; i++) {
-    const a = path[i - 1],
-      b = path[i];
-    for (const node of obstacles)
-      if (
-        node.at.every(
-          (c, k) =>
-            Math.min(a[k], b[k]) < c + node.size[k] / 2 + 0.15 &&
-            Math.max(a[k], b[k]) > c - node.size[k] / 2 - 0.15,
+  const local: Topology = { ...graph, edges };
+  const spaceAt = bounds(frame);
+  const place = (room: Room, size: number[]) => {
+    const spread = (n: number) => Math.round(n * spacing);
+    return layered
+      ? placePlatforms(
+          platforms,
+          { ...visibly, degree: relations.degree },
+          local,
+          hubs,
+          { ...room, street: spread(room.street), avenue: spread(room.avenue) },
+          size,
         )
-      )
-        count++;
+      : placeNodes(nodes, local, room, size);
+  };
+  function streets(plan: Plan, corner: number[], space: number[][]) {
+    const [[left, right], , [back, front]] = space;
+    const free = (n: number) => Math.min(3, Math.max(0, n));
+    return new Streets(plan, {
+      left: free(corner[0] - left),
+      right: free(right - corner[0] - plan.width),
+      back: free(corner[2] - back),
+      front: free(front - corner[2] - plan.depth),
+    });
   }
-  return count;
+  /** Runs the links with these numbers from node to node. */
+  function network(
+    { plan, corner, space }: Seated,
+    chosen: readonly number[],
+  ): Network {
+    const field = streets(plan, corner, space);
+    const at = new Map(plan.blocks.map((b, i) => [b.node.id, i]));
+    const routes: Point[][] = [];
+    let missing = 0;
+    // Short links first. Ties go by name, never by the order of the source.
+    const items = chosen
+      .map((index) => {
+        const { source, target, label } = edges[index];
+        const a = required(at.get(source)),
+          b = required(at.get(target));
+        const key = JSON.stringify([source, target, label]);
+        const far = distance(plan.blocks[a], plan.blocks[b]);
+        return { index, a, b, key, far };
+      })
+      .sort(
+        (a, b) =>
+          a.far - b.far ||
+          (a.key < b.key ? -1 : a.key > b.key ? 1 : a.index - b.index),
+      );
+    for (const { index, a, b } of items) {
+      const { source, target } = edges[index];
+      const target_ports = field.nodePorts(b);
+      const path = field.route({
+        source:
+          a === b
+            ? field.nodePorts(a).filter((p) => p.way === 0)
+            : field.nodePorts(a),
+        target:
+          a === b ? target_ports.filter((p) => p.way === 2) : target_ports,
+        keys: [`from ${source}`, `to ${target}`],
+      });
+      if (!path.length) missing++;
+      routes[index] = path.length ? path : leap(plan.blocks[a], plan.blocks[b]);
+    }
+    return { routes, overlaps: field.overlaps + 10 * missing };
+  }
+  type Seated = {
+    plan: Plan;
+    step: number;
+    corner: number[];
+    space: number[][];
+  };
+  const all = edges.map((_, i) => i);
+  const fits = !spatial ? flat : bundled ? grouped : detailed;
+  // One line with small gaps reads better than two.
+  const rooms = layered
+    ? fits
+    : [
+        ...fits.filter((room) => room.upright),
+        ...fits.map((room) => ({ ...room, wrap: true })),
+      ];
+  let best: (Seated & { network?: Network }) | undefined;
+  for (let step = 1; !best || step >= best.step / 2; step /= 2) {
+    const space = spaceAt(step);
+    const size = space.map(([low, high]) => high - low);
+    for (const room of rooms) {
+      const plan = place(room, size);
+      if (!plan) continue;
+      const seat = { plan, step, corner: center(plan, space, step), space };
+      if (bundled || edges.length > 120) {
+        best = seat;
+        break;
+      }
+      // Links that would lie on each other need more space.
+      const found = { ...seat, network: network(seat, all) };
+      if (!best?.network || found.network.overlaps < best.network.overlaps)
+        best = found;
+      if (!found.network.overlaps) break;
+    }
+    if (best && !best.network?.overlaps) break;
+  }
+  const seat = best as Seated & { network?: Network };
+  const { plan, step, corner } = seat;
+  const world = ([x, y, z]: number[]): Point => [
+    (corner[0] + x) * step,
+    (corner[1] + y) * step,
+    (corner[2] + z) * step,
+  ];
+  for (const { node, x, y, z, w, h } of plan.blocks) {
+    node.at = world([x + w / 2, y + h / 2, z + 0.5]);
+    node.size = [w * step, h * step, step];
+  }
+  return {
+    graph,
+    nodes,
+    edges,
+    layers,
+    bundled,
+    step,
+    /** Counts in units from its lower left corner at the back. */
+    plan,
+    /** Where a point of the plan is in the World. */
+    world,
+    /** The ways of the links with these numbers, in units. */
+    routes(chosen: readonly number[] = all) {
+      return (
+        chosen === all && seat.network ? seat.network : network(seat, chosen)
+      ).routes;
+    },
+    /** The ways between platforms, in units. */
+    bundles(): Bundle[] {
+      const field = streets(plan, corner, seat.space);
+      const at = new Map(shown.map((l, i) => [l.id, i]));
+      const area = (id: string) => {
+        const { low, high, ...slab } = plan.platforms[required(at.get(id))];
+        return { ...slab, y: low, h: high - low };
+      };
+      const far = ({ source, target }: Pair) =>
+        distance(area(source), area(target));
+      const paths = new Map<Pair, Point[]>();
+      for (const pair of [...pairs].sort((a, b) => far(a) - far(b))) {
+        const { source, target } = pair;
+        const path = field.route({
+          source: field.platformPorts(required(at.get(source))),
+          target: field.platformPorts(required(at.get(target))),
+          keys: [source, target],
+          around: true,
+        });
+        paths.set(pair, path.length ? path : leap(area(source), area(target)));
+      }
+      return pairs.map((pair) => ({ ...pair, path: paths.get(pair) ?? [] }));
+    },
+  };
 }
 
-function routeAll(
-  edges: Edge[],
-  nodes: Placed[],
-  horizontal: boolean,
-  spatial: boolean,
-): Route[] {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const ports = new Map<Placed, Map<number, Point[]>>();
-  const destinations = new Map<Point, Point>();
-  function port(node: Placed, peer: Placed, axis: number, sign: number) {
-    const faces = ports.get(node) ?? new Map<number, Point[]>();
-    ports.set(node, faces);
-    const key = (axis + 1) * sign;
-    const points = faces.get(key) ?? [];
-    faces.set(key, points);
-    const p = shift(node.at, axis, (sign * node.size[axis]) / 2);
-    destinations.set(p, peer.at);
-    points.push(p);
-    return p;
-  }
-  const ends = edges.map((edge) => {
-    const a = required(byId.get(edge.source)),
-      b = required(byId.get(edge.target));
-    const gap = (k: number) =>
-      Math.abs(a.at[k] - b.at[k]) - (a.size[k] + b.size[k]) / 2;
-    // Take a long climb beside the nodes when there's room, so a TD
-    // link doesn't double back across the label on its own front face.
-    const sideClimb = spatial && gap(1) > 0.55 && gap(0) > 0.72;
-    const main = horizontal || sideClimb ? 0 : 2;
-    const axis =
-      a === b
-        ? 0
-        : gap(main) > 0.72
-          ? main
-          : gap(1) > 0.55
-            ? 1
-            : gap(0) > gap(2)
-              ? 0
-              : 2;
-    const sign = Math.sign(b.at[axis] - a.at[axis]) || 1;
+// The way out if a graph leaves no floor to walk on: over the blocks.
+function leap(a: Body, b: Body): Point[] {
+  const top = Math.max(a.y + a.h, b.y + b.h) + 0.5;
+  const [x, z] = [a.x + a.w / 2, a.z + 0.5];
+  const [u, v] = [b.x + b.w / 2, b.z + 0.5];
+  const path: Point[] = [
+    [x, a.y + a.h, z],
+    [x, top, z],
+    [u, top, z],
+    [u, top, v],
+    [u, b.y + b.h, v],
+  ];
+  return path.filter((p, i) => !i || p.some((n, k) => n !== path[i - 1][k]));
+}
+
+/**
+ * Places nodes, platforms and links on the cells of the floor. `spatial` builds
+ * steps, and without it everything stands on the floor. The frame is the space
+ * to stay in, by default the largest floor of the World.
+ */
+export function arrange(
+  input: Graph,
+  spatial = true,
+  depth: DepthOptions = {},
+  frame: Frame = {},
+) {
+  const { nodes, edges, layers, step, plan, world, ...links } = settle(
+    input,
+    spatial,
+    depth,
+    frame,
+  );
+  const area = ({ id, label, kind, ...slab }: Slab): Enclosure => {
+    const { x, z, w, d, low, high } = slab;
     return {
-      edge,
-      a,
-      b,
-      axis,
-      sign,
-      p: port(a, b, axis, sign),
-      q: port(b, a, axis, -sign),
+      id,
+      label,
+      kind,
+      at: world([x + w / 2, (low + high) / 2, z + d / 2]),
+      size: [w * step, (high - low) * step, d * step],
     };
-  });
-  // Allocate separate sockets to links sharing the same face.
-  for (const [node, faces] of ports)
-    for (const [key, points] of faces) {
-      const axis = Math.abs(key) - 1;
-      const across = axis === 0 ? (spatial ? 1 : 2) : 0;
-      // Preserve endpoint order through a fan-out, including depth in
-      // the initial oblique projection of vertical faces.
-      const order = (p: Point) => {
-        const at = required(destinations.get(p));
-        return at[across] - (across === 1 ? 0.36 : 0.4) * at[2];
-      };
-      points.sort((a, b) => order(a) - order(b));
-      for (const [i, p] of points.entries()) {
-        const f = (i + 0.5) / points.length - 0.5;
-        p[across] += f * node.size[across] * 0.79;
-        // Keep front-facing sockets below the label.
-        if (spatial && axis === 2)
-          p[1] -= node.size[1] * (node.kind === "diamond" ? 0.09 : 0.4);
-        if (
-          axis !== (spatial ? 2 : 1) &&
-          (node.kind === "diamond" || node.kind === "circle")
-        ) {
-          const t = Math.abs(f * 1.58);
-          const fraction =
-            node.kind === "diamond" ? 1 - t : Math.sqrt(1 - t * t);
-          p[axis] =
-            node.at[axis] + (Math.sign(key) * node.size[axis] * fraction) / 2;
-        }
-        if (
-          node.kind === "cylinder" &&
-          !node.plaque &&
-          (axis === 2 || (!spatial && axis === 0))
-        ) {
-          p[axis] =
-            node.at[axis] +
-            ((Math.sign(key) * node.size[axis]) / 2) *
-              Math.sqrt(1 - (f * 1.58) ** 2);
-        }
-      }
-    }
-  return ends.map(({ edge, a, b, axis, sign, p, q }, index) => {
-    const across = axis === 0 ? 1 : 0;
-    const other = 3 - axis - across;
-    const distance = Math.abs(q[axis] - p[axis]);
-    const lead = Math.min(distance * 0.32, 0.83);
-    const start = shift(p, axis, sign * lead),
-      end = shift(q, axis, -sign * lead);
-    const obstacles = nodes.filter((n) => n !== a && n !== b);
-    const candidates: Point[][] = [];
-    if (a !== b) {
-      // Route the vertical segment behind the nearer endpoint, away
-      // from the face of the rear node, even with no gap on X.
-      const moveAcrossFirst = axis === 2 && sign > 0;
-      for (const k of moveAcrossFirst ? [across, other] : [other, across]) {
-        const mid = edge.dotted
-          ? start[axis]
-          : (p[axis] + q[axis]) / 2 +
-            ((index % 3) - 1) * Math.min(0.26, distance * 0.11);
-        const u: Point = [...p],
-          v: Point = [...q];
-        u[axis] = v[axis] = mid;
-        const bend: Point = [...u];
-        bend[k] = v[k];
-        candidates.push([p, u, bend, v, q]);
-      }
-    }
-    // A skip, a feedback link or a self-loop can travel along an outside lane.
-    // A flat detour must go around the footprint, never over the label.
-    const lanes = spatial ? [across, other] : [axis === 0 ? 2 : 0];
-    const between = obstacles.filter(
-      (n) =>
-        n.at[axis] >= Math.min(p[axis], q[axis]) &&
-        n.at[axis] <= Math.max(p[axis], q[axis]),
-    );
-    for (const k of lanes)
-      for (const direction of [1, -1]) {
-        const extent = Math.max(
-          direction * a.at[k] + a.size[k] / 2,
-          direction * b.at[k] + b.size[k] / 2,
-          ...between.map((n) => direction * n.at[k] + n.size[k] / 2),
-        );
-        const u: Point = [...start],
-          v: Point = [...end];
-        u[k] = v[k] = direction * (extent + 0.66 + 0.28 * (index % 3));
-        const bend: Point = [...u];
-        bend[axis] = v[axis];
-        candidates.push([p, start, u, bend, v, end, q]);
-      }
-    let path: Point[] = [],
-      score = Infinity;
-    for (const candidate of candidates) {
-      const cost = crossings(candidate, obstacles);
-      if (cost < score) {
-        path = candidate;
-        score = cost;
-      }
-      if (!cost) break;
-    }
-    path = path.filter(
-      (pt, i) => !i || pt.some((n, k) => n !== path[i - 1][k]),
-    );
-    for (let i = 1; i < path.length - 1; ) {
-      const start = path[i - 1],
-        mid = path[i],
-        end = path[i + 1];
-      if (start.filter((c, k) => c !== end[k] || c !== mid[k]).length === 1)
-        path.splice(i, 1);
-      else i++;
-    }
-    let longest = 0,
-      labelAt: Point = [...p];
-    for (let i = 1; i < path.length; i++) {
-      const left = path[i - 1],
-        right = path[i];
-      const length = Math.hypot(...left.map((n, k) => n - right[k]));
-      if (length <= longest) continue;
-      longest = length;
-      labelAt = [
-        (left[0] + right[0]) / 2,
-        (left[1] + right[1]) / 2,
-        (left[2] + right[2]) / 2,
-      ];
-      if (left[0] === right[0])
-        labelAt[0] += 0.38 + Math.min(1.2, edge.label.length * 0.105);
-      else labelAt[1] += 0.43;
-    }
-    return { ...edge, path, labelAt };
-  });
+  };
+  const routes = links.routes();
+  return {
+    /** The size of a unit in cells: 1, 1/2, 1/4 and so on. */
+    step,
+    nodes,
+    layers,
+    /** The area of each platform. */
+    boxes: plan.platforms.map(area),
+    /** The groups on them. */
+    trays: plan.slabs.filter((s) => s.kind === "tray").map(area),
+    /** Everything that is raised, from the bottom up. */
+    steps: plan.slabs.map(area),
+    paths: edges.map(
+      (edge, i): Route => ({ ...edge, path: routes[i].map(world) }),
+    ),
+    bundles: links
+      .bundles()
+      .map((b): Bundle => ({ ...b, path: b.path.map(world) })),
+  };
 }

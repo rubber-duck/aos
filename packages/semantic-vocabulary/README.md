@@ -23,4 +23,4 @@ Return `elements` with the window layout, next to its `parts` and `controls`. Fo
 - **`attention`** marks what a user should not miss. The Shell keeps it in view when it has to shorten a long list.
 - **`kind`** is your own word for an item, such as "database". Most applications need no new roles.
 
-`vocabulary` lists every element. `readNodes` reads a report from another version: an unknown role becomes an item, unknown fields are ignored, and unusable entries are counted. Within a major version, only add elements and optional fields.
+`vocabulary` lists every element. `readNodes` reads a report from another version: an unknown role becomes an item, unknown fields are ignored, and entries without an ID or a label are counted. It sets no limit on their number or length. Within a major version, only add elements and optional fields.

@@ -3,8 +3,8 @@
 }
 body {
   margin: 0;
-  color: #eaf5ff;
-  background: #080e1f;
+  color: #f1f8f6;
+  background: #020c12;
   font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
 }
 .login {
@@ -19,15 +19,9 @@ body {
   padding: 120px 28px;
 }
 header {
-  display: flex;
-  gap: 9px;
-  align-items: center;
   position: absolute;
   top: 36px;
   left: 8%;
-  font-weight: 700;
-  font-size: 25px;
-  letter-spacing: -1px;
 }
 form {
   width: min(360px, 100%);
@@ -41,7 +35,7 @@ h1 {
 p {
   line-height: 1.55;
   margin: 12px 0 36px;
-  color: #a8bad4;
+  color: #bed1d3;
 }
 label {
   font-weight: 600;
@@ -49,17 +43,19 @@ label {
 }
 .field {
   display: flex;
-  background: #101e34;
-  border: 1px solid #405272;
+  background: #07161c;
+  border: 1px solid #36494d;
+  border-bottom-color: #53676a;
+  box-shadow: inset 0 3px 0 #03090c;
   margin-top: 10px;
-  border-radius: 10px;
 }
 .field:focus-within {
-  outline: 2px solid #24dadc;
-  outline-offset: 2px;
+  outline: 2px solid #74f1fb;
+  outline-offset: -1px;
 }
 input {
   font: inherit;
+  color: inherit;
   border: none;
   outline: none;
   background: none;
@@ -80,60 +76,61 @@ a {
   padding: 0 16px;
   font-size: 13px;
 }
+/* A block with a front, like the buttons of the Shell. */
 button[type="submit"] {
-  background: #43eff8;
-  color: #080e1f;
+  background: #2b5860;
+  border: 1px solid #5d9da3;
+  box-shadow:
+    0 5px 0 #17363d,
+    0 6px 0 #437177;
   width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 18px;
   height: 54px;
-  border-radius: 10px;
 }
 button[type="submit"]:hover {
-  background: #80faff;
+  background: #2f6d76;
+  border-color: #74f1fb;
+}
+button[type="submit"]:active {
+  transform: translateY(3px);
+  box-shadow:
+    0 2px 0 #17363d,
+    0 3px 0 #437177;
+}
+button:focus-visible {
+  outline: 2px solid #f1f8f6;
+  outline-offset: 2px;
 }
 button:disabled {
   opacity: 0.6;
 }
-span {
-  color: inherit;
-  font-size: 24px;
+button svg {
+  width: 24px;
+  height: 24px;
+  fill: currentColor;
 }
 #error {
   margin: 0;
   height: 36px;
   padding-top: 6px;
   font-size: 13px;
-  color: #ff96b5;
+  color: #ff8e86;
 }
+/* The ground of the World: tiles with thin rims and dark gaps between them. */
 aside {
-  margin: 16px;
-  border-radius: 20px;
+  --gap: #020c12 0 4px, transparent 4px;
+  --rim: transparent 0 4px, #1b3740 4px 5px, transparent 5px 63px, #1b3740 63px;
   background:
-    radial-gradient(ellipse at 88% 55%, #3b166a, transparent 64%),
-    radial-gradient(ellipse at 12% 72%, #063459, transparent 56%), #10152d;
-  position: relative;
-  overflow: hidden;
-}
-aside::after {
-  content: "";
-  position: absolute;
-  inset: -60% -85% -40% -60%;
-  background: repeating-radial-gradient(
-    ellipse 42% 25% at center,
-    transparent 0 1.8%,
-    #43eff8 1.87% 2.03%,
-    transparent 2.1% 3.8%
-  );
-  transform: rotate(-52deg);
-  mask-image: radial-gradient(
-    ellipse 42% 25%,
-    transparent 16%,
-    black 46%,
-    transparent 99%
-  );
+    url("/logo.svg") center / 46% no-repeat,
+    radial-gradient(ellipse at center, transparent 20%, #020c12 78%),
+    linear-gradient(var(--gap)) center / 64px 64px,
+    linear-gradient(90deg, var(--gap)) center / 64px 64px,
+    linear-gradient(var(--rim)) center / 64px 64px,
+    linear-gradient(90deg, var(--rim)) center / 64px 64px,
+    #091823;
 }
 .output {
   overflow: hidden;
@@ -148,11 +145,76 @@ canvas {
 #status:not([hidden]) {
   position: fixed;
   inset: 0;
-  background: #080e1f;
+  background: #020c12;
   display: grid;
-  place-content: center;
+  align-content: end;
+  justify-items: center;
   text-align: center;
-  padding: 2rem;
+  padding: 2rem 2rem max(2rem, 13dvh);
+}
+/* The mark on its canvas outlasts the rest when it flies into the Shell. */
+#status[data-done] {
+  background: transparent;
+  pointer-events: none;
+}
+#status[data-done] > p,
+#status[data-done="fade"] > canvas {
+  opacity: 0;
+  transition: opacity 0.4s;
+}
+#status :is(p, a) {
+  position: relative;
+  max-width: 60ch;
+  margin: 0 0 16px;
+  overflow-wrap: anywhere;
+}
+#status a {
+  color: #74f1fb;
+}
+#loading {
+  position: absolute;
+  inset: 0;
+}
+/* The page answers the hand like the Shell: up a little, down on a press. */
+@media (prefers-reduced-motion: no-preference) {
+  button,
+  .field {
+    transition:
+      transform 0.18s cubic-bezier(0.3, 1.8, 0.5, 1),
+      box-shadow 0.18s ease-out,
+      background 0.18s,
+      border-color 0.18s,
+      color 0.18s;
+  }
+  button[type="submit"]:hover:enabled:not(:active) {
+    transform: translateY(-2px);
+    box-shadow:
+      0 7px 0 #17363d,
+      0 8px 0 #437177;
+  }
+  button:active {
+    transition-duration: 0.05s;
+  }
+  .field button:hover {
+    color: #74f1fb;
+  }
+  form {
+    animation: arrive 0.45s ease-out;
+  }
+  aside {
+    animation: appear 0.9s ease-out;
+  }
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      transform: translateY(14px);
+    }
+  }
+  @keyframes appear {
+    from {
+      opacity: 0;
+    }
+  }
 }
 @media (max-width: 800px) {
   .login {

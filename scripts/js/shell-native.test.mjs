@@ -8,7 +8,7 @@ import { startAppServer } from "./ipp-app-server.mjs";
 
 const bundle = "../../work/ipp-app/native/shell/native";
 const { actorThreads } = await import(`${bundle}/actors.mjs`);
-const { describeRequest } = await import(`${bundle}/approvals.mjs`);
+const { answers, describeRequest } = await import(`${bundle}/approvals.mjs`);
 const { openShell, signIn, startRenderer } = await import(
   `${bundle}/client.mjs`
 );
@@ -70,14 +70,36 @@ test("events of IPP's own window become the Shell's events", () => {
 test("an access request cannot dress itself up in the terminal", () => {
   const text = describeRequest({
     subject: { address: "/local/chat/x" },
-    target: "/local/worlds",
-    role: { name: "world-presenter" },
-    permissions: [{ title: "Show", action: "world.show", effect: "Draws." }],
+    target: "/local/stages",
+    role: { name: "stage-presenter" },
+    permissions: [{ title: "Show", action: "stage.open", effect: "Draws." }],
     purpose: "Ask\u001b[2J\r\nApprove? yes",
     reason: "\u202eevil\u2028",
   });
   assert.equal(text.split("\n").at(-1), "  It says: Ask [2J Approve? yes evil");
   assert.equal(text.split("\n").length, 4);
+});
+
+test("the terminal offers sharing only when the agent asked for it", () => {
+  const request = {
+    subject: { address: "/local/chat/x" },
+    target: "/local/stages",
+    role: { name: "stage-presenter" },
+    permissions: [{ title: "Show", action: "stage.open", effect: "Draws." }],
+    purpose: "Ask",
+    reason: "Now",
+  };
+  assert.doesNotMatch(describeRequest(request), /pass this access on/);
+  assert.deepEqual(answers(request), { yes: "approve", no: "deny" });
+  const sharing = "A helper\r\nApprove? yes";
+  const text = describeRequest({ ...request, sharing });
+  assert.match(text, /pass this access on to other actors/);
+  assert.equal(
+    text.split("\n").at(-1),
+    "  With whom, it says: A helper Approve? yes",
+  );
+  assert.equal(answers({ ...request, sharing }).only, "approve-unshared");
+  assert.ok(!("only" in answers({ ...request, sharing, held: true })));
 });
 
 test("the native client runs only the apps it was installed with", async (t) => {
@@ -144,7 +166,7 @@ const png = ({ pixels, viewport: { width, height } }) => {
   ]);
 };
 
-test("the Shell runs without a browser: chat, a World an agent asks through, and sign-out", {
+test("the Shell runs without a browser: chat, Stages of an agent, and sign-out", {
   timeout: 240000,
 }, async (t) => {
   const historyHome = await mkdtemp(join(tmpdir(), "aos-native-shell-"));
@@ -164,12 +186,17 @@ test("the Shell runs without a browser: chat, a World an agent asks through, and
   const events = [];
   const asked = [];
   let decision;
+  const loading = [];
+  let shellPicture;
   let wake = () => {},
     picture,
     frame;
   const display = {
     capture: true,
     show(next) {
+      // Pictures of the Shell say which action they answer.
+      if (!frame && !next.action) loading.push(next);
+      else shellPicture ??= next;
       picture = next;
     },
     close() {},
@@ -213,11 +240,11 @@ test("the Shell runs without a browser: chat, a World an agent asks through, and
     const actions = frame?.scene.controls.map((c) => c.action);
     assert.fail(`${what} among ${actions}`);
   };
-  const control = (action, world) =>
+  const control = (action, stage) =>
     until(
       ({ controls }) =>
         controls.find(
-          (c) => c.action === action && (!world || c.world === world),
+          (c) => c.action === action && (!stage || c.stage === stage),
         ),
       action,
     );
@@ -226,7 +253,7 @@ test("the Shell runs without a browser: chat, a World an agent asks through, and
     input({ type: "move", ...at }, { type: "down", ...at });
     input({ type: "up", ...at });
   };
-  const press = async (action, world) => click(await control(action, world));
+  const press = async (action, stage) => click(await control(action, stage));
   const shot = async (name) => {
     const pages = process.env.AOS_TEST_SHOTS;
     if (!pages) return;
@@ -243,6 +270,39 @@ test("the Shell runs without a browser: chat, a World an agent asks through, and
   );
   assert.ok(picture.pixels.byteLength === 960 * 680 * 4);
 
+  // The window showed the mark until then: more of it lit at the end than at
+  // the start, and never the red that IPP draws without a shader.
+  assert.ok(loading.length > 5, `${loading.length} pictures`);
+  const bright = (next) => {
+    const pixels = new Uint8Array(next.pixels);
+    let count = 0,
+      standIn = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const [red, green, blue] = [pixels[i], pixels[i + 1], pixels[i + 2]];
+      if (red > 200 && green < 40) standIn++;
+      if (green > 150 && blue > 150) count++;
+    }
+    assert.equal(standIn, 0);
+    return count;
+  };
+  const [first, last] = [loading[0], loading.at(-1)].map(bright);
+  assert.ok(Math.max(...loading.map(bright)) > first + 1000);
+  // It ends as the small mark of the app drawer, and nothing else.
+  assert.ok(last > 100 && last < 400, `${last} bright pixels at the end`);
+  const corner = (next) => {
+    const pixels = new Uint8Array(next.pixels);
+    const rows = [];
+    for (let y = 20; y < 48; y++)
+      for (let x = 20; x < 52; x++) {
+        const at = (y * 960 + x) * 4;
+        rows.push(pixels[at + 1] > 128);
+      }
+    return rows;
+  };
+  const drawer = corner(shellPicture);
+  const moved = corner(loading.at(-1)).filter((on, i) => on !== drawer[i]);
+  assert.ok(moved.length < 40, `${moved.length} pixels differ`);
+
   // Letters are shortcuts until the input line has the keyboard. Typing
   // right after the press must not wait for anything.
   click(editor);
@@ -251,9 +311,9 @@ test("the Shell runs without a browser: chat, a World an agent asks through, and
   };
   input({ type: "text", text: "tset" });
   for (let n = 0; n < 4; n++) input({ type: "key", key: "Backspace" });
-  await say("chat-fixture: request role world-presenter");
+  await say("chat-fixture: request role stage-presenter");
   const address = await until(
-    ({ subgrids }) => subgrids.length && true,
+    ({ areas }) => areas.length && true,
     "conversation",
   );
   assert.ok(address);
@@ -268,15 +328,15 @@ test("the Shell runs without a browser: chat, a World an agent asks through, and
   await wait(1);
   assert.match(
     describeRequest(asked[0]),
-    /^\/server\/codex\/\S+ asks for access to \/server\/worlds$/m,
+    /^\/server\/codex\/\S+ asks for access to \/server\/stages$/m,
   );
-  assert.match(describeRequest(asked[0]), /\(world\.show\)/);
+  assert.match(describeRequest(asked[0]), /\(stage\.open\)/);
   decision = "approve";
-  const shield = await until(
-    ({ controls }) => controls.find((c) => c.action === "status:access"),
-    "shield",
+  const review = await until(
+    ({ controls }) => controls.find((c) => c.action === "press:review"),
+    "the request under Waiting",
   );
-  click(shield);
+  click(review);
   await wait(2);
   assert.equal(asked[1].id, asked[0].id);
   await until(
@@ -286,8 +346,9 @@ test("the Shell runs without a browser: chat, a World an agent asks through, and
   click(editor);
 
   await say(
-    `chat-fixture: send /local/worlds world.show ${JSON.stringify({
+    `chat-fixture: send /local/stages stage.open ${JSON.stringify({
       title: "Deploy the parser",
+      place: "shell",
       elements: [
         {
           id: "where",
@@ -298,14 +359,60 @@ test("the Shell runs without a browser: chat, a World an agent asks through, and
       ],
     })}`,
   );
-  const { world } = await control("pick:where:1");
-  await shot("native-world");
+  const { stage } = await control("pick:where:1");
+  await shot("native-card");
   await new Promise((resolve) => setTimeout(resolve, 450));
-  await press("pick:where:1", world);
+  await press("pick:where:1", stage);
   await until(
-    ({ controls }) => !controls.some((c) => c.world === world),
-    "a World the server closed after the answer",
+    ({ controls }) => !controls.some((c) => c.stage === stage),
+    "a card that went away with the answer",
   );
+
+  // The viewer of the Stages on the grid runs here as well.
+  const began = Date.now();
+  click(editor);
+  await say(
+    `chat-fixture: send /local/stages stage.open ${JSON.stringify({
+      title: "Backfill",
+      elements: [
+        {
+          id: "map",
+          type: "graph",
+          label: "Order",
+          graph: "flowchart LR\n a --> b",
+        },
+        { id: "go", type: "button", label: "Start" },
+      ],
+    })}`,
+  );
+  await until(
+    ({ controls }) =>
+      controls.some(
+        (c) => c.application === "/apps/stages" && c.action === "press:go",
+      ),
+    "the button of a Stage on the grid",
+  );
+  console.log(`[stage] on the grid within ${Date.now() - began} ms`);
+  await shot("native-stage");
+
+  // The same keys as in a browser send at once and stop a turn.
+  const shown = (action, there = true) =>
+    until(
+      ({ controls }) =>
+        controls.some((c) => c.action.startsWith(action)) === there,
+      `${there ? "" : "no "}${action}`,
+    );
+  await shown("stop:", false);
+  click(editor);
+  await say("stop-fixture: talk");
+  await shown("stop:");
+  await say("stop-fixture: talk again");
+  await shown("now:");
+  input({ type: "key", key: "Enter", ctrl: true });
+  await shown("now:", false);
+  await shown("stop:");
+  input({ type: "key", key: ".", ctrl: true });
+  await shown("stop:", false);
 
   // The wheel zooms over the open grid, beside the window.
   const distance = frame.scene.grid.pose[5];

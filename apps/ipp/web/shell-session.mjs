@@ -9,6 +9,7 @@ export async function shellSession(host, alias, session, preview) {
   let previous,
     pending,
     saving,
+    opened = false,
     readonly = false;
 
   function pause(reason, error) {
@@ -37,43 +38,46 @@ export async function shellSession(host, alias, session, preview) {
 
   return {
     saved: data,
-    async restore(toggle) {
-      for (const app of data.apps) {
-        try {
-          if (app.build) {
-            const receipt = await call("restore", {
-              build: app.build,
-              version,
-            });
-            await host.entries.get(receipt.browserAddress)?.startup;
-          } else if (Object.hasOwn(session.apps, app.name))
-            await toggle("app/" + app.name);
-          // A release can retire a bundled application. Nothing is left to
-          // bring back, so an old layout must not stop later ones saving.
-          else console.info("No longer bundled", app.name);
-        } catch (error) {
-          // Don't replace a good session with an incomplete startup snapshot.
-          if (preview) throw error;
-          pause("Could not restore " + app.name, error);
-        }
+    /** Bring back one application of the saved layout. */
+    async restore(app, open) {
+      try {
+        if (app.build) {
+          const receipt = await call("restore", { build: app.build, version });
+          await host.entries.get(receipt.browserAddress)?.startup;
+        } else if (Object.hasOwn(session.apps, app.name)) await open(app.name);
+        // A release can retire a bundled application. Nothing is left to
+        // bring back, so an old layout must not stop later ones saving.
+        else console.info("No longer bundled", app.name);
+      } catch (error) {
+        // Don't replace a good session with an incomplete startup snapshot.
+        if (preview) throw error;
+        pause("Could not restore " + app.name, error);
       }
     },
-    record({ subgrids, grid }, active) {
-      if (readonly) return;
+    /** Every application is back. The Shell starts empty, so save from now on. */
+    opened() {
+      opened = true;
+    },
+    record({ areas, grid }, active) {
+      if (readonly || !opened) return;
       const apps = [];
       let selection = null;
       for (const [address, entry] of host.entries) {
         if (!address.startsWith("/apps/") || !entry.build) continue;
         const name = address.slice(6);
+        // The server keeps where each Stage stands.
+        if (name === "stages") continue;
         if (!entry.installedBuild && session.apps[name] !== entry.build.id)
           continue;
-        const shelves = subgrids.filter((a) => a.owner === address);
-        const index = shelves.findIndex((a) => a.address === active);
+        const own = areas.filter((a) => a.owner === address);
+        const index = own.findIndex((a) => a.address === active);
         if (index !== -1) selection = [name, index];
         apps.push({
           name,
           build: entry.installedBuild,
-          shelves: shelves.map((a) => [a.x, a.z]),
+          agent: entry.opener,
+          // The name in layouts that are saved already.
+          shelves: own.map((a) => [a.x, a.z]),
         });
       }
       const current = {
@@ -83,7 +87,6 @@ export async function shellSession(host, alias, session, preview) {
         view: grid.view,
         pose: grid.pose,
         bloom: grid.bloom,
-        status: host.entries.get("/apps/status")?.state.settings,
       };
       const next = JSON.stringify(current);
       if (next === previous) return;

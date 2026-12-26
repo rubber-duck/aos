@@ -1,25 +1,43 @@
 import { boxProjection } from "../web/projection.mjs";
+
 export { createShellInput } from "./shell-input.jsx";
+
 import { cameraEffects } from "../web/cyber-glass.mjs";
 import { ramp } from "./scene.jsx";
-export { glassProgram, createScene, createSpatialScene } from "./scene.jsx";
-export { ink, palette, createOverlay, cyberGlassSkin } from "./cyber-glass.jsx";
-export { createWindow } from "./windows.jsx";
+
+export { createAccessPanel, panelSize } from "./access-panel.jsx";
+export { buildSeconds, floors } from "./arrival.js";
+export { createOverlay, cyberGlassSkin, ink, palette } from "./cyber-glass.jsx";
 export { rgb } from "./glass.js";
-import { idleSeconds } from "./glass.js";
-import { bounds, Subgrid } from "./subgrid.jsx";
+export { createDiagramScene } from "./diagram.jsx";
+export { createScene, createSpatialScene, glassProgram } from "./scene.jsx";
+export { createWindow } from "./windows.jsx";
+
 import { cameraAt, cameraMotion, pose } from "./camera.js";
+import { CarryAsset } from "./carry.jsx";
+import { idleSeconds } from "./glass.js";
+import { bounds } from "./links.js";
+import { StateAssets } from "./states.jsx";
+import { Area } from "./area.jsx";
+import { pulseSeconds } from "./signal.js";
+import { Signals } from "./signals.jsx";
+
 export { navigate } from "./camera.js";
-import { createRef, useMemo } from "react";
+
 import {
-  createRoot,
-  CameraRig,
   Animation,
   AnimationAsset,
   assetRef,
+  CameraRig,
+  createRoot,
 } from "@ipp/react";
+import * as gui from "@ipp/react/gui";
 import { initSync } from "grid-wasm";
+import { createRef, useMemo } from "react";
 import { Part } from "./controls.jsx";
+
+// Only an IPP that can protect a World from other connections has this.
+export const { attachTrustedInput } = gui;
 
 export function initialize(module) {
   // IPP React assigns UUIDs to immutable assets. Opaque-origin workers
@@ -44,7 +62,7 @@ function GridLights({ services, sources, areas }) {
   const clips = useMemo(() => {
     return {
       idle: ramp(contract, "idle", idleSeconds),
-      pulse: ramp(contract, "pulse", 1.32),
+      pulse: ramp(contract, "pulse", pulseSeconds),
     };
   }, [contract]);
   const links = areas
@@ -89,14 +107,19 @@ function Grid({ services, areas, sources, camera, active }) {
       {!reduced && (
         <GridLights services={services} areas={areas} sources={sources} />
       )}
+      {!reduced && <CarryAsset contract={services.contract} />}
+      {!reduced && <StateAssets contract={services.contract} />}
       <Part id="ground" shape={floor} form={0} shader={shader} />
+      {!reduced && (
+        <Signals handle={services.signals} services={services} areas={areas} />
+      )}
       {areas.map((area) => (
-        <Subgrid
+        <Area
           key={area.id}
           area={area}
           active={area.address === active}
-          shader={shader}
-          sourceShelf={sources.get(area.id)}
+          services={services}
+          source={sources.get(area.id)}
         />
       ))}
     </>
@@ -116,19 +139,27 @@ function frame(width, height, view) {
       ...rect,
       action: `world:${id}`,
       address,
-      shelf: { ...volume, x, z },
+      area: { ...volume, x, z },
     };
   };
 }
 
 export function create(host, world, shader, contract, reduced) {
-  const services = { contract, reduced, shader, pulse: createRef() };
+  const services = {
+    contract,
+    reduced,
+    shader,
+    pulse: createRef(),
+    signals: createRef(),
+  };
   const root = createRoot(world, {
     host,
     contract,
     onError: (err) => console.error(err.stack),
   });
   let initial, current, motion;
+  // Where a light can start and end. A floor that is not drawn yet has no edge.
+  let placed = [];
   return {
     async render(width, height, settings, areas, change) {
       const view = pose(width, height, settings);
@@ -139,12 +170,9 @@ export function create(host, world, shader, contract, reduced) {
         const source = byAddress.get(area.connectTo);
         if (source && area.connector) sources.set(area.id, source);
       }
-      if (
-        !initial ||
-        change === "edit" ||
-        change === "effects" ||
-        change === "reposition"
-      ) {
+      // These leave the camera and the traffic on the grid alone.
+      const still = ["effects", "reposition", "state"].includes(change);
+      if (!initial || change === "edit" || still) {
         initial ??= cameraAt(view);
         await root.render(
           <Grid
@@ -159,13 +187,28 @@ export function create(host, world, shader, contract, reduced) {
           />,
         );
       }
-      if (motion && change !== "effects" && change !== "reposition")
-        await motion.move(current, view, change === "fly");
+      placed = areas;
+      if (motion && !still) await motion.move(current, view, change === "fly");
       if (change === "fly" || change === "edit")
         await services.pulse.current?.restart();
       current = view;
       const hits = areas.map(hit);
       return { hits, view, traces: Array.from(sources.keys()) };
+    },
+    /**
+     * Shows messages as light on the grid. `from` and `to` are addresses of
+     * Areas or of the applications they belong to. Anything else has no place
+     * in the World. Returns the seconds until all of it is dark again.
+     */
+    signal(messages) {
+      const find = (address) =>
+        placed.find((a) => a.address === address || a.owner === address);
+      const shown = messages.flatMap(({ from, to, reply, failed }) => {
+        const ends = { from: find(from), to: find(to), reply, failed };
+        if ((!ends.from && !ends.to) || ends.from === ends.to) return [];
+        return { ...ends, name: ends.from ? to : from };
+      });
+      return services.signals.current?.send(shown, placed) ?? 0;
     },
     async bind() {
       const output = await root.bindOutput("grid-camera", "camera");

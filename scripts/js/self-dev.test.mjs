@@ -13,12 +13,11 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { checkConfig } from "../self-dev/config.mjs";
 import inputs from "../../crates/aos-native/src/dev_inputs.json" with {
   type: "json",
 };
-import { host, connect } from "./semantic-transport.mjs";
 import { authority } from "../self-dev/authority.mjs";
+import { checkConfig } from "../self-dev/config.mjs";
 import { launcher } from "../self-dev/launcher.mjs";
 import {
   build,
@@ -27,6 +26,7 @@ import {
   reproduce,
   verify,
 } from "../self-dev/release.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 async function copy(source, dest) {
   await cp(source, dest, {

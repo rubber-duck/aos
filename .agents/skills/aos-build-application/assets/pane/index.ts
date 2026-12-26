@@ -8,7 +8,7 @@ import {
 import { drawElements, type Element } from "@aos/semantic-ipp";
 import * as contract from "@ipp/sdk";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
-import { openSubgrid } from "@ipp/subgrid";
+import { openArea } from "@ipp/area";
 import { windowHeader } from "@ipp/window";
 
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
@@ -25,12 +25,13 @@ declare const ippGrid: {
     render(
       layout: ReturnType<typeof layoutFor>,
     ): Promise<{ planes: ObjectValue[] }>;
+    touch(at: ObjectValue): void;
     close(): Promise<void>;
   }>;
 };
 
 let host: IppHostClient;
-let area: Awaited<ReturnType<typeof openSubgrid<IppClient>>>;
+let area: Awaited<ReturnType<typeof openArea<IppClient>>>;
 let pane: Awaited<ReturnType<typeof ippGrid.createWindow>> | undefined;
 let compact = false;
 
@@ -104,7 +105,7 @@ async function mount(ctx: Context) {
   host = await IppHostClient.connectTransport(
     new PortTransport(ippEndpoint.port, ippEndpoint.connection),
   );
-  area = await openSubgrid(ctx, host, String(ctx.options.manager), {
+  area = await openArea(ctx, host, String(ctx.options.manager), {
     title: "Tally",
     width: 10,
     depth: 3,
@@ -124,6 +125,10 @@ export default defineActor<{ count: number }>({
       "access.checked": message(["outgoing"], "Permissions checked"),
       "app.layout": message(["incoming"], "Layout for this viewport"),
       "app.press": message(["incoming"], "Activate a local control"),
+      "app.touch": message(
+        ["incoming"],
+        "Light up the control under the pointer",
+      ),
       "app.drawn": message(["outgoing"], "Updated surface and hit regions"),
     },
   },
@@ -132,7 +137,7 @@ export default defineActor<{ count: number }>({
     if (ctx.options.managerResource) {
       await ctx.call(String(ctx.options.access), "access.request", {
         role: "allocate-world",
-        purpose: "Show the Tally window on a new shelf.",
+        purpose: "Show the Tally window in a new Area.",
         reason: "Give you a counter you can operate in this world.",
       });
       return;
@@ -144,6 +149,11 @@ export default defineActor<{ count: number }>({
     if (type === "access.changed") {
       await mount(ctx);
       await ctx.reply(request, "access.checked", {});
+      return;
+    }
+    if (type === "app.touch") {
+      pane?.touch(payload);
+      await ctx.reply(request, "app.drawn", {});
       return;
     }
     if (type === "app.layout") {
@@ -171,6 +181,7 @@ export default defineActor<{ count: number }>({
         z: 2,
         width: 8,
         height: layout.height,
+        touch: true,
         planes,
       },
     });

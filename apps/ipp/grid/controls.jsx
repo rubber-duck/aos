@@ -14,6 +14,8 @@ export const ice = colors.accent.slice(0, 3),
   gold = colors.amber.slice(0, 3),
   coral = colors.error.slice(0, 3);
 const identity = (bytes) => bytes;
+const still = [0, 0, 0];
+const none = [0, 0, 0, 0];
 
 // The Rust result includes the snapped transform. Never apply the unsnapped
 // author coordinates to an IPP entity, even transiently during a React update.
@@ -29,17 +31,14 @@ function compile(spec) {
     part.free();
   }
 }
-export function BlockAsset({ id }) {
-  const data = useMemo(
-    () =>
-      compile(
-        JSON.stringify({
-          shape: "block",
-          bounds: { at: [0, 0, 0], size: [1, 1, 1] },
-        }),
-      ).data,
-    [],
-  );
+const unitBlock = {
+  shape: "block",
+  bounds: { at: [0, 0, 0], size: [1, 1, 1] },
+};
+/** A `shape` of one unit that many parts can share. Each scales it. */
+export function BlockAsset({ id, shape = unitBlock }) {
+  const source = JSON.stringify(shape);
+  const { data } = useMemo(() => compile(source), [source]);
   return <Asset id={id} data={data} encode={identity} kind={1} />;
 }
 
@@ -50,6 +49,10 @@ export function Part({
   tint = ice,
   form,
   delay = 0,
+  appear = 1,
+  states = none,
+  carry = still,
+  waves = none,
   blockAsset,
 }) {
   const source = JSON.stringify(shape);
@@ -59,7 +62,9 @@ export function Part({
     size,
   } = useMemo(() => compile(source), [source]);
   const name = blockAsset ?? `mesh-${id}`;
-  const scale = blockAsset ? { sx: size[0], sy: size[1], sz: size[2] } : {};
+  // A flat shape keeps its scale across.
+  const [sx, sy, sz] = Array.from(size, (n) => n || 1);
+  const scale = blockAsset ? { sx, sy, sz } : {};
   return (
     <>
       {!blockAsset && (
@@ -77,6 +82,10 @@ export function Part({
           delay={delay}
           idle={0}
           pulse={0}
+          appear={appear}
+          carry={carry}
+          states={states}
+          waves={waves}
         />
       </Entity>
     </>
@@ -85,13 +94,14 @@ export function Part({
 
 // Only the receiving surface is shaded. The opaque slab and every
 // transparent piece retain their existing depth and picking geometry.
-function Footprint({ at, width, depth, form, id, shader, tint }) {
+function Footprint({ at, width, depth, form, id, shader, tint, appear }) {
   return (
     <Part
       id={id + "-light"}
       shader={shader}
       tint={tint}
       form={form}
+      appear={appear}
       shape={{ shape: "plane", at, width, depth }}
     />
   );
@@ -102,18 +112,18 @@ export function GridArea({ at, size, below = 0, active, ...props }) {
     <>
       <Part
         {...props}
-        shape={{ shape: "block", bounds: { at, size } }}
+        shape={{ shape: "tiles", bounds: { at, size } }}
         form={active ? 1.25 : 1}
       />
-      {at[1] > below && (
-        <Footprint
-          {...props}
-          at={[at[0] - 1, below, at[2] - 1]}
-          width={size[0] + 2}
-          depth={size[2] + 2}
-          form={2.625}
-        />
-      )}
+      {/* The floor is drawn here before it rises. A raised one also has a
+          shadow. */}
+      <Footprint
+        {...props}
+        at={[at[0] - 1, below, at[2] - 1]}
+        width={size[0] + 2}
+        depth={size[2] + 2}
+        form={at[1] > below ? 2.625 : 2.5625}
+      />
       {at[1] > below && (
         <Part
           {...props}
@@ -164,20 +174,11 @@ export function GlassCube({
 }
 export function WindowPane({ at, width, height, ...props }) {
   return (
-    <>
-      <Footprint
-        {...props}
-        at={[at[0] - 1, at[1], at[2] - 1]}
-        width={width + 2}
-        depth={2}
-        form={2.875}
-      />
-      <Part
-        {...props}
-        shape={{ shape: "pane", bounds: { at, size: [width, height, 0] } }}
-        form={4}
-      />
-    </>
+    <Part
+      {...props}
+      shape={{ shape: "pane", bounds: { at, size: [width, height, 0] } }}
+      form={4}
+    />
   );
 }
 export function Port({ on, edge, offset, receiver = false, ...props }) {

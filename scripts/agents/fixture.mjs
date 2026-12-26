@@ -6,8 +6,30 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { ModelInbox, skillFixture } from "./model-inbox-fixture.mjs";
+import { StopFixture } from "./stop-fixture.mjs";
 
 const agy = process.argv[2] === "agy";
+if (agy && process.argv.at(-1) === "models") {
+  // One line per model, and every effort is a model of its own.
+  const response = [
+    "gemini-fixture-high\tGemini Fixture (High)",
+    "gemini-fixture-low\tGemini Fixture (Low)",
+    "gemini-fixture-medium\tGemini Fixture (Medium)",
+    "orchestrator-fixture\tOrchestrator (Fixture)",
+    "--not-a-model\tAn option",
+  ].join("\n");
+  console.log(
+    JSON.stringify({
+      event: "result",
+      result: { status: "SUCCESS", response },
+    }),
+  );
+  process.exit();
+}
+// What the session was asked to use, for tests that choose a model.
+let model = agy ? process.argv[process.argv.indexOf("--model") + 1] : undefined;
+if (agy && !process.argv.includes("--model")) model = undefined;
+let effort;
 const root = agy
   ? "/home/actor/.gemini/antigravity-cli"
   : "/home/actor/.local/share/muse";
@@ -18,6 +40,8 @@ let sessionId = resumed
 
 function journal(prompt, blocks) {
   const title = agy ? "Antigravity" : "Muse";
+  if (prompt === "chat-fixture: settings")
+    prompt = [model ?? "its own model", effort].filter(Boolean).join(" / ");
   const answer =
     title +
     " received " +
@@ -125,9 +149,16 @@ async function request(method, params = {}) {
   assert.ok(reply.result, JSON.stringify(reply.error));
   return reply.result;
 }
-await request("initialize", { protocolVersion: "2025-03-26" });
-const menu = await request("tools/list");
-assert.ok(menu.tools.some((t) => t.name === "aos_send"));
+// Listing models opens no session, and then nobody answers for the tools.
+let connected = false;
+async function connect() {
+  if (connected) return;
+  connected = true;
+  await request("initialize", { protocolVersion: "2025-03-26" });
+  const menu = await request("tools/list");
+  assert.ok(menu.tools.some((t) => t.name === "aos_send"));
+}
+if (agy) await connect();
 const call = async (name, args) => {
   const result = await request("tools/call", { name, arguments: args });
   assert.ok(!result.isError, JSON.stringify(result.content));
@@ -163,6 +194,27 @@ function finish(text, terminal = "completed") {
   turnId = undefined;
 }
 const inbox = new ModelInbox(finish);
+const stop = new StopFixture({
+  // Antigravity reports a reply only once the turn has ended.
+  say(text) {
+    if (!agy)
+      emit({
+        method: "item/completed",
+        params: {
+          sessionId,
+          item: {
+            turnId,
+            kind: "agentMessage",
+            messagePhase: "commentary",
+            text,
+          },
+        },
+      });
+  },
+  finish,
+  call: (args) => call("aos_send", args),
+  resumed: () => resumed,
+});
 if (agy) {
   emit({ event: "init", conversation_id: sessionId, init: { agent: "aos" } });
 }
@@ -221,6 +273,22 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     if (method === "initialized") continue;
+    if (method === "model/list") {
+      const tiers = ["minimal", "low", "medium", "high", "xhigh", "max"];
+      const models = [
+        { modelId: "muse-fixture-2", variants: tiers },
+        { modelId: "muse-fixture-1", variants: tiers.slice(1, 4) },
+        { modelId: "muse-unknown", variants: "unknown" },
+        { modelId: "--not-a-model", variants: tiers },
+      ].map((entry) => ({
+        ...entry,
+        defaultReasoningEffort: Array.isArray(entry.variants)
+          ? entry.variants.at(-1)
+          : undefined,
+      }));
+      emit({ id, result: { models, source: "fakeCatalog" } });
+      continue;
+    }
     if (id === "unknown" || id === "read") {
       assert.equal(error, undefined);
       continue;
@@ -229,6 +297,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(error.code, -32601);
       continue;
     }
+    await connect();
     assert.match(
       params.commandId,
       /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
@@ -239,11 +308,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(params.excludeItems, true);
       resumed = true;
       sessionId = params.sessionId;
+      model = params.modelId;
       emit({ id, result: { session: { sessionId }, pendingRequests: [] } });
       continue;
     }
     if (method === "session/start") {
       assert.equal(params.approvalMode, "onRequest");
+      model = params.modelId;
       emit({ id, result: { session: { sessionId } } });
       continue;
     }
@@ -267,16 +338,21 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (method === "turn/interrupt") {
       assert.equal(params.turnId, turnId);
       emit({ id, result: { status: "accepted" } });
-      finish("", "cancelled");
+      if (!stop.interrupt()) finish("", "cancelled");
       continue;
     }
     assert.equal(method, "turn/start");
     turnId = params.commandId;
     emit({ id, result: { turnId, status: "accepted" } });
     blocks = params.input;
+    effort = params.reasoningEffort;
   }
   if (inbox.deliver(blocks)) continue;
   let prompt = blocks[0].text;
+  if (prompt.startsWith("stop-fixture: ")) {
+    void stop.start(prompt, blocks);
+    continue;
+  }
   const send = (args) => call("aos_send", args);
   if (prompt.startsWith("chat-fixture:")) {
     if (prompt === "chat-fixture: skills $aos-build-actor")

@@ -19,6 +19,8 @@ const { planes } = await pane.render({ ...surface, elements, height });
 
 `surface` holds the `parts` and `controls` arrays you already pass to the window, plus `ippGrid.ink`. Elements go from top to bottom in `area`. A press arrives as `app.press` with your `action`, and a choice adds the option, as in `range:day`. Elements that do not fit are neither drawn nor described, and `left` counts them.
 
+Any element can have `emphasis` (`high` or `low`), `size`, `attention` and `disabled`. A group can `arrange` its elements as a `row` or a `grid`, and starts new rows where the space is narrow.
+
 ## As a 3D graph
 
 ```ts
@@ -36,7 +38,7 @@ await scene.render(font, [graph.view]);
 // Return graph.node in surface.elements and scene.volumes in surface.volumes.
 ```
 
-`graph` is Mermaid or [`@ipp/graph`](../ipp-graph/README.md) data. [Layout annotations](../ipp-graph/README.md#layout-annotations) choose platforms, rows and order. `graph.pressed(scene.pick(action))` gives the ID of the pressed node.
+`graph` is Mermaid or [`@ipp/graph`](../ipp-graph/README.md) data. [Layout annotations](../ipp-graph/README.md#layout-annotations) choose platforms, rows and order. `graph.pressed(scene.pick(action))` gives the ID of the pressed node. `scene.touch(payload)` lights up the node under the pointer.
 
 ## Text entry and pictures
 

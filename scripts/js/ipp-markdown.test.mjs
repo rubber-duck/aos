@@ -77,7 +77,7 @@ test("large conversations paint only the visible rows and reflow at phone widths
   const phone = transcript(messages, true);
   assert.ok(phone.total > wide.total);
   const parts = [];
-  const hits = wide.paint(parts, {}, 66, 0, 19);
+  const { hits } = wide.paint(parts, {}, 66, 0, 19);
   assert.deepEqual(hits, [
     { index: 0, y: 66, height: wide.step },
     { index: 1, y: 66 + wide.step * 2, height: wide.step * 17 },
@@ -98,7 +98,7 @@ test("the speaker gutter moves above the text on phones and skips pending turns"
   for (const phone of [false, true]) {
     const { paint, step } = transcript(messages, phone, "Claude");
     const parts = [];
-    const hits = paint(parts, {}, 84, 0, 20);
+    const { hits } = paint(parts, {}, 84, 0, 20);
     const part = (label) => parts.find((p) => p.label === label);
     assert.deepEqual(
       hits.map((h) => h.index),
@@ -109,8 +109,8 @@ test("the speaker gutter moves above the text on phones and skips pending turns"
       [1, "Claude", "Answer"],
     ]) {
       assert.equal(part(name).y, hits[i].y);
-      assert.equal(part(name).x, phone ? 26 : 66);
-      assert.equal(part(body).x, phone ? 26 : 134);
+      assert.equal(part(name).x, phone ? 26 : 50);
+      assert.equal(part(body).x, phone ? 26 : 98);
       assert.equal(part(body).y, part(name).y + (phone ? step : 0));
       assert.equal(hits[i].height, step * (phone ? 2 : 1));
     }
@@ -125,10 +125,10 @@ test("clipped messages return their visible height and tables only draw horizont
   ];
   const { paint, step } = transcript(messages, false);
   const parts = [];
-  const hits = paint(parts, { focus: [1, 0, 0] }, 60, 2, 5);
+  const { hits } = paint(parts, { focus: [1, 0, 0] }, 60, 2, 5);
   assert.deepEqual(hits, [{ index: 0, y: 60, height: 5 * step }]);
   assert.ok(parts.some((p) => p.label === "Codex" && p.y === 60));
-  const table = parts.filter((p) => p.x >= 134 && p.width);
+  const table = parts.filter((p) => p.x >= 98 && p.width);
   assert.ok(table.every((p) => p.width > p.height && p.x + p.width <= 460));
   assert.equal(table.filter((p) => p.height <= 1).length, 3);
   assert.deepEqual(table[0].color, [1, 0, 0]);
@@ -149,8 +149,8 @@ test("timestamp reveal keeps a clipped message in place and ignores stale reques
     const parts = [],
       hovered = [],
       stale = [];
-    const [normal] = paint(parts, {}, 90, 6, 8);
-    const [active] = paint(hovered, {}, 90, 6, 8, metadata);
+    const [normal] = paint(parts, {}, 90, 6, 8).hits;
+    const [active] = paint(hovered, {}, 90, 6, 8, metadata).hits;
     paint(stale, {}, 90, 6, 8, { ...metadata, time: 122 });
     assert.deepEqual(stale, parts);
     assert.deepEqual(active, { ...normal, inline: true });
@@ -166,42 +166,136 @@ test("timestamp reveal keeps a clipped message in place and ignores stale reques
   }
 });
 
-test("tool disclosures show public timing, errors and partial activity on visible rows", () => {
+test("steps fold into the one that matters, and open to the rest with their reasons", () => {
   const tools = [
-    { name: "read", status: "completed", elapsedMs: 1620, resultBytes: 2048 },
-    { name: "search", status: "failed", elapsedMs: 0 },
+    {
+      name: "aos_read_skill",
+      kind: "read",
+      text: "Read the skill aos-build-actor",
+      status: "completed",
+      elapsedMs: 1620,
+    },
+    {
+      name: "aos_send",
+      kind: "ask",
+      text: "Asked Packages to publish a package",
+      status: "failed",
+      reason: "No access",
+      elapsedMs: 4,
+    },
     { name: "list", status: "running" },
   ];
-  const messages = [{ status: "streaming", text: "Working", tools }];
+  const messages = [{ status: "completed", text: "Done", tools }];
   const closed = transcript(messages, false);
-  const expanded = transcript(messages, false, "Codex", 0);
-  assert.equal(expanded.total - closed.total, 6);
+  const expanded = transcript(messages, false, "Codex", new Set([0]));
+  assert.equal(expanded.total - closed.total, 3);
   const compact = [],
     parts = [],
     scrolled = [];
-  assert.ok(closed.paint(compact, {}, 80, 0, 10)[0].tools);
-  assert.ok(compact.some((p) => p.label === "3 tool calls"));
-  assert.ok(!compact.some((p) => p.label === "search"));
-  expanded.paint(parts, {}, 80, 0, 10);
-  const labels = parts.map((p) => p.label).filter(Boolean);
-  for (const name of [
-    "read",
-    "search",
-    "Failed",
-    "0 ms",
-    "list",
-    "Awaiting result",
-    "Working",
-  ])
-    assert.ok(labels.includes(name), name);
-  assert.ok(
-    labels.some(
-      (label) => label.includes("1.6 s") && label.includes("2.0 KiB"),
-    ),
+  const labels = (parts) => parts.map((p) => p.label).filter(Boolean);
+  const before = closed.paint(compact, {}, 80, 0, 10);
+  assert.ok(before.hits[0].tools);
+  assert.deepEqual(labels(compact), [
+    "Codex",
+    "1 failed",
+    "3 steps",
+    "Asked Packages to publish a package",
+    "Done",
+  ]);
+  const after = expanded.paint(parts, {}, 80, 0, 10);
+  // The list opens in its own gap. What follows it moves by the same height.
+  const [shut] = before.folds,
+    [open] = after.folds;
+  assert.deepEqual(open, { ...shut, open: true, height: 3 * expanded.step });
+  const at = (parts, label) => parts.find((p) => p.label === label).y;
+  assert.equal(at(parts, "Done") - at(compact, "Done"), open.height);
+  const steps = [
+    "Read the skill aos-build-actor",
+    "Asked Packages to publish a package",
+    // An older agent sends no words, only the name of the tool.
+    "Used list",
+  ];
+  for (const step of steps)
+    assert.ok(
+      at(parts, step) >= open.y && at(parts, step) < open.y + open.height,
+      step,
+    );
+  assert.equal(parts.find((p) => p.turns).turns, open.id);
+  // Time shows where it was long enough to notice, and a reason beside a step
+  // that failed.
+  assert.ok(labels(parts).includes("1.6 s"));
+  assert.equal(at(parts, "No access"), at(parts, steps[1]));
+  assert.ok(!labels(parts).some((label) => /\bms\b|[KM]iB|bytes/.test(label)));
+  assert.equal(expanded.paint(scrolled, {}, 80, 2, 1).hits[0].tools, undefined);
+  assert.ok(labels(scrolled).includes(steps[1]));
+  assert.ok(!labels(scrolled).some((l) => l === steps[0] || l === steps[2]));
+  // A page that is about to move also has the rows that come into view.
+  const spare = [];
+  const { hits } = expanded.paint(spare, {}, 80, 2, 1, undefined, {
+    above: 2,
+    below: 4,
+  });
+  assert.equal(hits[0].tools, undefined);
+  for (const label of [...steps, "Done"])
+    assert.ok(labels(spare).includes(label), label);
+});
+
+test("a turn names its current step at its end, and equal or similar steps share a line", () => {
+  const read = (path) => ({
+    kind: "read",
+    text: "Read " + path,
+    status: "completed",
+  });
+  const ask = {
+    kind: "ask",
+    text: "Asked Importer to check",
+    name: "aos_send",
+  };
+  const running = { ...ask, text: "Asked Importer to run", status: "running" };
+  const tools = [
+    read("a.rs"),
+    read("b.rs"),
+    read("c.rs"),
+    { ...ask, status: "completed" },
+    { ...ask, status: "completed" },
+    running,
+  ];
+  const labels = (message, live, expanded = new Set([0])) => {
+    const parts = [];
+    const { paint, total } = transcript(
+      [message],
+      false,
+      "Codex",
+      expanded,
+      live,
+    );
+    const { now } = paint(parts, {}, 0, 0, 30);
+    return { now, total, all: parts.map((p) => p.label).filter(Boolean) };
+  };
+  const live = labels({ status: "streaming", tools }, "Asked Importer to run");
+  // The step that runs has its own line and is not in the list as well.
+  assert.deepEqual(live.all, [
+    "Codex",
+    "5 steps",
+    "Read a.rs, b.rs, c.rs",
+    "×2",
+    "Asked Importer to check",
+    "Asked Importer to run",
+  ]);
+  assert.ok(live.now > 0);
+  // The only step needs nothing to open.
+  const one = labels({ status: "completed", text: "Hi", tools: [ask] }, "");
+  assert.equal(one.now, undefined);
+  assert.deepEqual(one.all, ["Codex", "Asked Importer to check", "Hi"]);
+  // A stop is no failure, and says what stays only if something was done.
+  const stopped = (tools) =>
+    labels({ status: "stopped", text: "Half", tools }, "").all.at(-1);
+  assert.equal(stopped([]), "Stopped by you.");
+  assert.equal(stopped([read("a.rs")]), "Stopped by you.");
+  assert.equal(
+    stopped([{ ...ask, status: "stopped" }]),
+    "Stopped by you. What it already did stays done.",
   );
-  assert.equal(expanded.paint(scrolled, {}, 80, 4, 2)[0].tools, undefined);
-  assert.ok(scrolled.some((p) => p.label === "search"));
-  assert.ok(!scrolled.some((p) => p.label === "list" || p.label === "read"));
 });
 
 test("a twelve-session stack keeps its own order, dismissal, reading position and attention", () => {
@@ -327,4 +421,47 @@ test("provider history drops stale searches and keeps reuse, destination and pro
     state.prompt({ address: linked.address, prompt: "Confirmed" }).writeTo,
     "shared",
   );
+});
+
+test("a waiting message that is gone keeps what was typed and can go out again", () => {
+  const address = "/server/codex/a";
+  const chat = {
+    id: "a",
+    provider: "codex",
+    address,
+    title: "A",
+    status: "streaming",
+    request: "local-1:2:3",
+    stop: true,
+    count: 1,
+  };
+  const state = new ChatModel([{ id: "codex", label: "Codex" }], [chat]);
+  const item = { id: "0123456789abcdef", text: "First" };
+  state.result({ status: "history", chat, messages: [], queue: [item] });
+  // The command for a stop names the turn, so it cannot end the next one.
+  assert.ok(state.stoppable);
+  const steered = (type, outcome, more = {}) =>
+    state.result({ status: "steered", type, address, outcome, ...more });
+  assert.equal(state.press("edit:" + item.id).type, "chat.queue.open");
+  steered("chat.queue.open", "editing", { id: item.id, prompt: "First" });
+  assert.deepEqual(state.editing, { id: item.id, prompt: "First" });
+  const save = state.save("First, better");
+  assert.equal(save.type, "chat.queue.change");
+  steered("chat.queue.change", "gone", { id: item.id, prompt: save.prompt });
+  assert.equal(state.editing.gone, true);
+  state.result({ status: "streaming", address, chat, queue: [] });
+  assert.deepEqual(
+    state.waiting.map(({ id }) => id),
+    [item.id],
+  );
+  // While a turn runs it waits as a new message. Refused, it stays.
+  assert.equal(
+    state.prompt({ address, prompt: "First, better" }).action,
+    "queue",
+  );
+  steered("chat.send", "busy");
+  assert.ok(state.editing && state.notice);
+  steered("chat.send", "queued");
+  assert.equal(state.editing, undefined);
+  assert.deepEqual(state.waiting, []);
 });

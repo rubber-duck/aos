@@ -4,7 +4,7 @@ Accepted and implemented initial direction: October 29, 2026. Native hosts embed
 
 ## Package ownership
 
-A system actor at `/<host>/_packages` owns the AOS package registry, dependency resolution and package builds. Actors can publish packages and refer to them by package names and exports. Package imports and generated child actor code use this service rather than exposing host filesystem paths as the portable loading interface. The host remains responsible for actor execution and lifecycle; the [actor registry](routing-discovery.md) continues to describe running actor instances.
+A system actor at `/<host>/_packages` owns the AOS package registry, dependency resolution and package builds. Actors refer to packages by name and export. Publication is moving to the [TypeScript editor](#authoring-through-the-typescript-editor). Package imports and generated child actor code use this service rather than exposing host filesystem paths as the portable loading interface. The host remains responsible for actor execution and lifecycle; the [actor registry](routing-discovery.md) continues to describe running actor instances.
 
 The registry can expose a scoped `packages.launch` operation independently of publication and administrative spawning. In [AOS Web](ipp-worlds.md) the caller supplies an exact package name and version. The registry selects the checked browser root export for the current graph and delivers it to the requesting browser’s registry. The receiving host chooses the address, starts the actor and grants self-service role requests. Presentation and application permissions belong to the new actor and require their own grants. A launch receipt identifies the running actor and pinned build. It makes no claim about application readiness beyond worker startup.
 
@@ -21,6 +21,8 @@ Accepted November 15, 2026: publication remains local to the publishing host's r
 Each host chooses its own persistence and retention lifetimes. A remote reference does not implicitly pin data at its source or promise availability after the source retires data, disconnects or restarts. Once a host has obtained the complete code needed by a pinned build, its local retention decisions do not require distributed reference counting. Unavailable pinned inputs fail explicitly; the existing prohibition on silently substituting newer code remains. The current browser adapter's explicit fetch from a configured native registry is an initial example, not a complete general federation implementation.
 
 The reference format, repository identity and collision/provenance rules remain open. Routing aliases are local names, and current runtime IDs/signing identities are regenerated when a host starts. They do not yet provide repository identity that survives restart. [Durable hosts](routing-discovery.md#host-identity-and-durability) are a required option; temporary hosts remain possible. Any persistent identity design must distinguish a repository's identity, the host's current runtime instance and the local routing alias; persistence is a host choice rather than a requirement imposed on every browser or temporary host. This boundary does not select identity persistence, key rotation or external peer enrollment mechanisms.
+
+**Accepted December 26, 2026, not built yet:** the registry can keep a package's source in a local git repository, which a separate actor can push to GitHub. Each package name has one store for new versions, and the registry's checks still decide what is a version. Hosts still do not push packages to each other. See [Git as a package store](package-sharing.md).
 
 ## Framework state and observation
 
@@ -49,6 +51,31 @@ Run compilation in a dedicated compiler actor or worker so compilation does not 
 Transition to the official TypeScript 7.x compiler when its WebAssembly support is ready for the AOS use case. Keep the AOS package/build interface independent of TypeScript's internal API so this replaces the compiler adapter rather than actor-facing package contracts. Readiness requires a supported WASM integration and validation of package imports, diagnostics, JavaScript/declaration emission and matching native/browser behavior. A TypeScript 7 release number alone does not establish browser readiness. TypeScript 7's compiler API differs from TypeScript 6's; this is an explicit migration, not a drop-in compiler-library update.
 
 The [module editor prototype](../../runtime/typescript-editor/README.md) exercises the experimental 7.1 WASI distribution in the isolated browser worker. It checks package drafts against declarations and per-package exports from an immutable registry build. The native registry continues to publish with TypeScript 6. The browser scenario compares identical inputs against the native 7.1 compiler and compares fixture output with the native registry artifact.
+
+## Authoring through the TypeScript editor
+
+**Accepted December 23, 2026, partially implemented.** The target is that all package authoring goes through the [TypeScript editor actor](rust-lsp.md#typescript-module-editing), and only that actor may publish. An agent works on a draft in the editor and never sends source to `_packages`.
+
+- **The registry accepts `packages.publish` from the host's editor actor only.** It checks the authenticated sender itself. A role is not enough, because administrators pass every permission check. `packages.publish` is not requestable, and `ctx.publish` and inline source from other actors are refused.
+- **The editor publishes a draft revision.** The source that was checked is the source that is published.
+- **A typecheck follows each structural edit.** The edit is accepted at once and the check runs in the background. A newer edit replaces a check that is still running. Every result names its draft revision.
+- **A draft can be test compiled without publishing.** This saves no version.
+
+Packages bundled with the host are outside this rule. The host loads them at startup without sending a message, and the editor itself starts that way.
+
+Two additions were accepted on December 26, 2026 and are not built yet. A tagged version you accept from a [git repository](package-sharing.md#installing-someone-elses-application) enters without the editor, because the registry reads that source itself. The editor will refuse new versions of bundled packages, which change only in the AOS repository.
+
+**Chat can revise a published package today.** The [server editor](../../runtime/typescript-editor/README.md#server-revisions-in-chat) opens a private copy of one exact source version and accepts edits to its existing modules. Only the authenticated owner can use that draft. Each edit starts a TypeScript 6 check against the registry's source snapshot, including affected downstream packages. Publication installs the checked source and builds under a fresh, higher version. A concurrent change to the set of published sources requires a new check. The original source and running actors keep their existing versions.
+
+The server checks separate editing and publication permissions on the editor. Both grants cover all editable package names. Only the host supplies `@aos`. The current editor supports exact text replacements. The [browser prototype](../../runtime/typescript-editor/README.md#browser-module-editor) separately provides structural edits using TypeScript 7.1.
+
+The exclusive publication rule above is still pending. Actors with `packages.publish`, including Chat agents with `registry-publisher`, retain the inline publication path. New packages, starter drafts and changes to exports and dependencies still need an editor workflow.
+
+Open points for review:
+
+1. **What does the operator approve?** A permission on the editor limited to a package name could replace `registry-publisher` and narrow revision grants.
+2. **Which compiler decides?** The server editor already uses the registry's own checks. How should the TypeScript 7.1 structural editor present differences from the registry's TypeScript 6 compiler?
+3. **Are drafts kept?** Server drafts are in memory today and end when their owning actor exits.
 
 ## Publication and downstream builds
 

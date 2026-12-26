@@ -1,5 +1,6 @@
 import { nativeAgent } from "@aos/agent-runtime";
 import type { ObjectValue } from "@aos";
+import { initialize } from "./protocol";
 
 // MSP requires UUIDv7 command IDs for idempotency within this private host.
 function commandId() {
@@ -23,25 +24,22 @@ function commandId() {
 }
 export default nativeAgent("muse", async (session) => {
   const rpc = await session.connect("muse", [], true);
-  await rpc.request("initialize", {
-    clientInfo: { name: "aos", version: "1.0" },
-  });
-  await rpc.process.write({
-    jsonrpc: "2.0",
-    method: "initialized",
-    params: {},
-  });
+  await initialize(rpc);
+  const { model, effort } = session.review.config;
+  const chosen: ObjectValue = model ? { modelId: model } : {};
   const resume = session.resumeId;
   const result = resume
     ? await rpc.request("session/resume", {
         commandId: commandId(),
         sessionId: resume,
         excludeItems: true,
+        ...chosen,
       })
     : await rpc.request("session/start", {
         commandId: commandId(),
         workspaceRoot: "/work",
         approvalMode: "onRequest",
+        ...chosen,
       });
   if (
     resume &&
@@ -131,6 +129,7 @@ export default nativeAgent("muse", async (session) => {
         sessionId,
         commandId: turnId,
         input,
+        ...(effort ? { reasoningEffort: effort } : {}),
       });
       starting = current;
       const result = await current;

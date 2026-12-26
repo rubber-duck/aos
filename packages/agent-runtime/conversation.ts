@@ -1,0 +1,368 @@
+import type { ActorRef, Context, Message, ObjectValue } from "@aos";
+import { imageData } from "@aos/agent-tools";
+import type { Input } from "./session";
+
+declare function setTimeout(callback: () => void, delay: number): number;
+declare function clearTimeout(timer: number): void;
+
+export function duration(value: unknown) {
+  const match =
+    typeof value === "string" && /^([1-9]\d{0,7})(ms|s|m)$/.exec(value);
+  if (!match) throw Error("Expected a duration such as 30s");
+  const ms =
+    Number(match[1]) * (match[2] === "m" ? 60000 : match[2] === "s" ? 1000 : 1);
+  if (ms > 3600000) throw Error("Maximum duration is one hour");
+  return ms;
+}
+type Job = {
+  origin: string;
+  scope?: string;
+  target: ActorRef;
+  urgent: boolean;
+  type: string;
+  timer?: number;
+};
+type Entry = { job: Job; envelope: Message; capture?: boolean };
+type Watch = {
+  job: Job;
+  source: ActorRef;
+  event: string;
+  once: boolean;
+  timer: number;
+};
+export function same(a: ActorRef, b: ActorRef) {
+  return a.id === b.id && a.address === b.address;
+}
+
+/** Per-isolate conversation state. A review owns a generation, never a reply
+ * lease. Only exact direct replies or explicitly registered events get in. */
+export class Conversation {
+  private jobs = new Map<string, Job>();
+  private early = new Map<string, Message>();
+  private sending = 0;
+  private queue: Entry[] = [];
+  private watches = new Map<string, Watch>();
+  private posted = new Set<string>();
+  private changed?: () => void;
+  private active?: string;
+  private scope?: string;
+  private serial = 0;
+  private dropped = 0;
+  private closed = false;
+  private refs = new Map<string, ActorRef>();
+  private stage?: ObjectValue;
+  dispatched = false;
+  constructor(
+    private root: Context,
+    private self: ActorRef,
+    private wake: (origin: string, kind: string) => void,
+  ) {}
+  begin(id: string, resume?: string, scope?: string) {
+    this.scope = scope;
+    this.active = resume ?? id;
+    this.posted.delete(this.active);
+    this.dispatched = false;
+  }
+  end(cancelled = false) {
+    if (cancelled)
+      for (const watch of this.watches.values())
+        if (watch.job.origin === this.active) this.stopWatch(watch);
+    this.active = undefined;
+    this.scope = undefined;
+    this.changed = undefined;
+    for (const entry of this.queue) this.signal(entry);
+  }
+  close() {
+    this.closed = true;
+    for (const job of this.jobs.values())
+      if (job.timer !== undefined) clearTimeout(job.timer);
+    for (const watch of this.watches.values()) this.stopWatch(watch);
+    this.jobs.clear();
+    this.queue = [];
+    this.early.clear();
+  }
+  onChange(fn: () => void) {
+    this.changed = fn;
+  }
+  // A later turn from the same controller can accept an old reply. A turn
+  // attached to another tab must never acquire the original tab's context.
+  private eligible(job: Job) {
+    return (
+      this.active === job.origin ||
+      (!!this.scope && this.scope === job.scope && !this.posted.has(job.origin))
+    );
+  }
+  get hasUrgent() {
+    return this.queue.some(({ job }) => this.eligible(job) && job.urgent);
+  }
+  private signal({ job, envelope }: Entry) {
+    if (this.closed) return;
+    if (this.eligible(job)) {
+      this.changed?.();
+      return;
+    }
+    if (this.posted.has(job.origin)) return;
+    this.posted.add(job.origin);
+    this.wake(job.origin, envelope.message.type.slice(0, 160));
+  }
+  private put(entry: Entry) {
+    if (this.closed) return;
+    if (this.queue.length >= 128) {
+      this.dropped++;
+      // Keep at least one entry for each outstanding wake whenever possible.
+      const index = this.queue.findIndex(
+        (e, i) =>
+          !e.job.urgent &&
+          this.queue.some(
+            (other, j) => i !== j && other.job.origin === e.job.origin,
+          ),
+      );
+      if (index < 0) return;
+      this.queue.splice(index, 1);
+    }
+    this.queue.push(entry);
+    this.signal(entry);
+  }
+  remember(ref: ActorRef) {
+    if (!ref?.id || !ref.address) return;
+    this.refs.delete(ref.address);
+    this.refs.set(ref.address, ref);
+    if (this.refs.size > 64)
+      this.refs.delete(this.refs.keys().next().value as string);
+  }
+  ref(address: string) {
+    return this.refs.get(address);
+  }
+  context() {
+    return {
+      self: this.self,
+      host: "/" + this.self.address.split("/")[1],
+      stage: this.stage ?? null,
+    };
+  }
+  event(m: Message) {
+    if (m.message.type === "stage.event") {
+      const p = m.message.payload;
+      this.remember(m.from);
+      this.stage = {
+        actor: m.from,
+        element: p.id,
+        revision: p.revision,
+        event: p.event,
+      };
+    }
+    const { from, message, ...metadata } = m;
+    return { sender: from, message, ...metadata, priority: "normal" };
+  }
+  receive(m: Message) {
+    const watch = Array.from(this.watches.values()).find(
+      (w) => same(w.source, m.from) && w.event === m.message.type,
+    );
+    if (!watch) return false;
+    this.put({ job: watch.job, envelope: m });
+    if (watch.once) this.stopWatch(watch);
+    return true;
+  }
+  private stopWatch(watch: Watch) {
+    this.watches.delete(watch.job.target.id);
+    clearTimeout(watch.timer);
+    void this.root.call(watch.job.target, "unsubscribe").catch(() => {});
+  }
+  /** This entry point is only called by the host's authenticated reply path.
+   * Reply types are data, even if they happen to be agent commands. */
+  reply(m: Message) {
+    const id = m.reply_to;
+    if (!id || this.closed) return;
+    const job = this.jobs.get(id);
+    if (!job) {
+      if (this.sending && this.early.size < 256) this.early.set(id, m);
+      return;
+    }
+    const hostError =
+      m.message.type === "error" &&
+      m.message.payload.origin === "host" &&
+      m.from.address === "/" + job.target.address.split("/")[1] + "/_registry";
+    if (!hostError && !same(job.target, m.from)) return;
+    this.jobs.delete(id);
+    if (job.timer !== undefined) clearTimeout(job.timer);
+    const watch = this.watches.get(job.target.id);
+    if (
+      watch &&
+      ((job.type === "subscribe" && m.message.type === "error") ||
+        job.type === "unsubscribe")
+    ) {
+      clearTimeout(watch.timer);
+      this.watches.delete(job.target.id);
+    }
+    this.put({
+      job,
+      envelope: m,
+      capture: job.type === "shell.screen" && m.message.type === "shell.result",
+    });
+  }
+  async dispatch(
+    ctx: Context,
+    target: ActorRef,
+    args: ObjectValue,
+    source?: ActorRef,
+  ) {
+    const deadline =
+      args.replyDeadline === undefined
+        ? undefined
+        : duration(args.replyDeadline);
+    if (!this.active || this.closed) throw Error("No live conversation");
+    const job: Job = {
+      origin: this.active,
+      scope: this.scope,
+      target,
+      urgent: args.priority === "urgent",
+      type: args.type as string,
+    };
+    const watch = args.watch as ObjectValue | undefined;
+    let subscription: Watch | undefined;
+    if (source && watch) {
+      if (this.watches.has(target.id) || this.watches.size >= 16)
+        throw Error("Watch already active or watch limit reached");
+      const timer = setTimeout(() => {
+        if (subscription) this.stopWatch(subscription);
+      }, duration(watch.duration));
+      subscription = {
+        job,
+        source,
+        event: watch.event as string,
+        once: watch.once === true,
+        timer,
+      };
+      this.watches.set(target.id, subscription);
+    }
+    this.sending++;
+    try {
+      const messageId = await ctx.dispatch(
+        target,
+        job.type,
+        args.payload as ObjectValue,
+      );
+      if (!this.closed) {
+        this.dispatched = true;
+        this.jobs.set(messageId, job);
+        if (deadline !== undefined) {
+          const dueAt = Date.now() + deadline;
+          job.timer = setTimeout(() => {
+            if (!this.jobs.has(messageId)) return;
+            job.timer = undefined;
+            this.put({
+              job,
+              envelope: {
+                id: this.self.id + ":timeout:" + ++this.serial,
+                from: this.self,
+                to: this.self.address,
+                correlation: job.origin,
+                causation: messageId,
+                message: {
+                  type: "reply.timeout",
+                  payload: {
+                    messageId,
+                    target,
+                    replyDeadline: args.replyDeadline,
+                    dueAt,
+                  },
+                },
+              },
+            });
+          }, deadline);
+        }
+        const early = this.early.get(messageId);
+        if (early) this.reply(early);
+      }
+      return { enqueued: true, messageId };
+    } catch (error) {
+      if (subscription) {
+        clearTimeout(subscription.timer);
+        this.watches.delete(target.id);
+      }
+      throw error;
+    } finally {
+      if (!--this.sending) this.early.clear();
+    }
+  }
+  async take(ctx: Context): Promise<Input[]> {
+    const selected = this.queue
+      .filter((e) => this.eligible(e.job))
+      .sort((a, b) => Number(b.job.urgent) - Number(a.job.urgent))
+      .slice(0, 8);
+    this.queue = this.queue.filter((e) => !selected.includes(e));
+    const input: Input[] = [];
+    for (const { job, envelope, capture } of selected) {
+      const { from, message, ...metadata } = envelope;
+      const payload = message.payload;
+      if (
+        job.type === "stage.open" &&
+        message.type === "stage.opened" &&
+        from.address === this.context().host + "/stages"
+      ) {
+        const actor = payload.actor as ActorRef;
+        if (actor && actor.address === payload.stage) {
+          this.remember(actor);
+          this.stage = { actor, revision: payload.base };
+        }
+      } else if (
+        job.type.startsWith("stage.") &&
+        this.stage &&
+        (this.stage.actor as ActorRef).id === from.id
+      ) {
+        const revision = payload.base ?? payload.revision;
+        if (typeof revision === "number") this.stage.revision = revision;
+        if (job.type === "stage.close" && message.type !== "error")
+          this.stage = undefined;
+      }
+      let image: string | undefined;
+      let body = message;
+      if (capture) {
+        try {
+          const stream = (payload.stream as ObjectValue)?.name;
+          if (
+            from.address !== this.context().host + "/shell" ||
+            payload.mediaType !== "image/png" ||
+            typeof stream !== "string" ||
+            !stream.startsWith(this.context().host + "/_streams/private-")
+          )
+            throw Error("Unexpected screen image source");
+          const { bytes } = await ctx.readBinary(stream, {
+            maxBytes: 768 * 1024,
+          });
+          const data = imageData(bytes as number[]);
+          if (data.mediaType !== "image/png")
+            throw Error("Expected a screen PNG");
+          image = data.imageUrl;
+          body = {
+            type: message.type,
+            payload: {
+              width: payload.width,
+              height: payload.height,
+              mediaType: data.mediaType,
+              bytes: (bytes as number[]).length,
+            },
+          };
+        } catch (error) {
+          body = {
+            type: "screen.unavailable",
+            payload: { reason: String(error).slice(0, 256) },
+          };
+        }
+      }
+      input.push({
+        type: "text",
+        text: JSON.stringify({
+          sender: from,
+          message: body,
+          ...metadata,
+          priority: job.urgent ? "urgent" : "normal",
+          ...(this.dropped ? { inboxDropped: this.dropped } : {}),
+        }),
+      });
+      this.dropped = 0;
+      if (image) input.push({ type: "image", text: "", image });
+    }
+    return input;
+  }
+}

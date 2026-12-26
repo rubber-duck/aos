@@ -1,8 +1,10 @@
 // Opt-in subscription check. The virtual device never captures microphone input.
-import { host, connect } from "./semantic-transport.mjs";
+
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { connect, host } from "./semantic-transport.mjs";
+
 const d = await mkdtemp(join(tmpdir(), "aos-voice-webrtc-live-"));
 let h, c;
 try {

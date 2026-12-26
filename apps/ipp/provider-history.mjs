@@ -315,10 +315,11 @@ let truncated = false;
 function push(user, value, time) {
   if (typeof value !== "string" || !value.trim()) return;
   if (privateSession && user) {
-    // Some CLI indexes flatten multi-block input into one string.
+    // Some CLI indexes flatten multi-block input into one string, and Muse
+    // puts nothing between the blocks.
     value = value
       .split(
-        /\n(?:You are the AOS agent at \/[^\n]+ on the native server\.|Reference only\. These are recent public messages copied from a previous conversation\.|AOS skill \$[a-z0-9-]+\n)/,
+        /You are the AOS agent at \/\S+ on the native server\.|Reference only\. (?:These are recent public messages copied from a previous conversation\.|The user stopped these earlier turns before they finished)|\nAOS skill \$[a-z0-9-]+\n/,
         1,
       )[0]
       .trim();

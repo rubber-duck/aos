@@ -1,18 +1,29 @@
-import { shellSession } from "./shell-session.mjs";
 import { startAccess } from "./access.mjs";
+import { startAgents } from "./agents.mjs";
 import { applications } from "./apps.mjs";
-import { role, startWorldManager } from "./instances.mjs";
+import { role, startWorldManager } from "./areas.mjs";
 import { startNotifications } from "./notifications.mjs";
 import { startReading } from "./reading.mjs";
 import { connectRegistry } from "./registry.mjs";
 import { BrowserHost } from "./runtime/browser/host.mjs";
+import { uploadScreen } from "./screen-image.mjs";
 import { startScreenService } from "./screen-service.mjs";
 import { screenView } from "./screen-view.mjs";
 import { startServices } from "./services.mjs";
 import { incoming, startShell } from "./shell.mjs";
-import { startStatus } from "./status.mjs";
+import { shellSession } from "./shell-session.mjs";
+import { startStages } from "./stages.mjs";
+import { watchTraffic } from "./traffic.mjs";
 import { startVoice } from "./voice-control.mjs";
-import { startWorlds } from "./worlds.mjs";
+
+// Applications may load while the loading mark is on screen. A request for a
+// place in the World waits here until the mark is gone.
+let enter;
+const entered = new Promise((resolve) => {
+  enter = resolve;
+});
+const entering = ({ value }) =>
+  value?.op === "call" && value.args?.type === "world.allocate";
 
 // Only the page can create the opaque-origin sandbox. Give the AOS host
 // a private channel for the ordinary startActor protocol.
@@ -23,7 +34,10 @@ function createWorker(source, deferred = false) {
     enableRendering: () => port1.postMessage({ kind: "render" }),
     send: (value) => port1.postMessage(value),
     onMessage(callback) {
-      port1.onmessage = (event) => callback(event.data);
+      port1.onmessage = async ({ data }) => {
+        if (entering(data)) await entered;
+        callback(data);
+      };
     },
     close() {
       port1.postMessage({ kind: "terminate" });
@@ -71,18 +85,22 @@ async function run({ standalone = false, server, speech = true }) {
   if ((standalone ? session.build : session.world) !== build.id)
     throw Error("Server did not authorize this build");
   let apps;
-  async function loadApps() {
-    if (!apps) {
-      const loaded = await (await load("/apps.json")).json();
-      if (
-        Object.keys(session.apps).length !== Object.keys(loaded).length ||
-        Object.entries(loaded).some(
-          ([name, app]) => session.apps[name] !== app.id,
-        )
+  async function fetchApps() {
+    const loaded = await (await load("/apps.json")).json();
+    if (
+      Object.keys(session.apps).length !== Object.keys(loaded).length ||
+      Object.entries(loaded).some(
+        ([name, app]) => session.apps[name] !== app.id,
       )
-        throw Error("Server did not authorize this build");
-      apps = loaded;
-    }
+    )
+      throw Error("Server did not authorize this build");
+    return loaded;
+  }
+  function loadApps() {
+    apps ??= fetchApps().catch((error) => {
+      apps = undefined;
+      throw error;
+    });
     return apps;
   }
   const peer = host.peers.get(alias);
@@ -162,29 +180,20 @@ async function run({ standalone = false, server, speech = true }) {
             session,
             data.preview,
           );
-          const { toggleStatus, setPending } = await startStatus(
-            host,
-            shell,
-            link,
-            shell.session.saved?.status ?? data.preferences,
-            (value) => postMessage({ type: "status-preferences", value }),
-            () => postMessage({ type: "open-access" }),
-          );
+          const openAccess = (request) =>
+            postMessage({ type: "open-access", request });
+          const repaint = () => postMessage({ type: "overlays" });
           const reading =
             session.screenSource &&
-            (await startReading(host, shell, () =>
-              postMessage({ type: "open-access" }),
-            ));
+            (await startReading(host, shell, () => openAccess()));
           const talk = voice ? await startVoice(host, shell) : undefined;
           await startNotifications(host, shell);
-          const services = await startServices(host, alias, session, () =>
-            postMessage({ type: "overlays" }),
-          );
+          const services = await startServices(host, alias, session, repaint);
           const access = await startAccess(
             host,
             data.access,
             services.accessChanged,
-            setPending,
+            repaint,
             alias,
           );
           await connectRegistry(
@@ -198,18 +207,66 @@ async function run({ standalone = false, server, speech = true }) {
           const view = screenView(
             (address) => host.entries.get(address)?.actor.id ?? address,
           );
-          const repaint = () => postMessage({ type: "overlays" });
           screenService = await startScreenService(host, view, repaint, {
             gateway: session.screenSource,
+            uploadScreen,
             reading,
           });
-          const worlds =
-            session.worldSource &&
-            (await startWorlds(host, alias, session, repaint));
+          let agents, stages;
+          // A Stage is an actor on the server. Its place is its floor here.
+          const placeOf = (path) => stages?.floorOf(`/local/${path}`) ?? path;
+          const traffic = watchTraffic(host, alias, {
+            isAgent: (path) => !!agents?.find(path),
+            inFront() {
+              const { about } = shell.snapshot();
+              return about?.by === "/apps/chat" ? about.agent : undefined;
+            },
+            show(messages) {
+              if (services.reducedMotion) return;
+              const signals = messages.map((m) => ({
+                ...m,
+                from: placeOf(m.from),
+                to: placeOf(m.to),
+              }));
+              host
+                .call(manager, "screen.signals", { signals })
+                .then(({ seconds }) => {
+                  if (seconds)
+                    postMessage({ type: "lights", seconds, signals });
+                })
+                .catch((error) => console.warn("Could not show", error));
+            },
+          });
+          agents = await startAgents(
+            host,
+            alias,
+            session,
+            repaint,
+            traffic.reported,
+          );
+          stages = await startStages(host, alias, session, repaint, {
+            requests: access.waiting,
+            review: openAccess,
+            // A window picks its own title, so a card never relies on it. Say
+            // which agent opened it instead.
+            nameOf(address) {
+              if (address.startsWith("/apps/")) {
+                const opener = host.entries.get(address)?.opener;
+                return opener
+                  ? `A window of ${agents.nameOf(opener) ?? opener}`
+                  : address;
+              }
+              const path = address
+                .replace(`${alias}/`, "/local/")
+                .replace(/^\/local\//, "");
+              return agents.nameOf(path) ?? path;
+            },
+          });
           if (session.screenSource) {
             const { address } = screenService;
             const record = host.core({ op: "description", address });
             const grant = await role(host, "screen-view", record, [
+              "shell.screen",
               "shell.read",
               "shell.focus",
               "shell.reveal",
@@ -226,11 +283,13 @@ async function run({ standalone = false, server, speech = true }) {
             loadApps,
             talk,
             shell,
-            toggleStatus,
             services,
             access,
             view,
-            worlds,
+            stages,
+            agents,
+            openAccess,
+            enter,
           );
           host.policyChanged = () => {
             host.auth.access.prune();

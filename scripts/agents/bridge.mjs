@@ -30,7 +30,9 @@ await once(server, "listening");
 const child = spawn(process.argv[2], process.argv.slice(3), {
   stdio: ["pipe", "pipe", "inherit"],
 });
-child.on("exit", (code) => process.exit(code ?? 1));
+// Pass on what it wrote last. Something it started may keep its pipes open.
+child.on("close", (code) => process.exit(code ?? 1));
+child.on("exit", (code) => setTimeout(() => process.exit(code ?? 1), 1000));
 child.on("error", () => process.exit(1));
 createInterface({ input: child.stdout }).on("line", (line) => {
   if (line.length > 2097152) process.exit(1);

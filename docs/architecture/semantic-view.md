@@ -1,6 +1,6 @@
 # Semantic view and Shell
 
-**Mostly built, as of 23 December 2026. The rest is a proposal for review.** [What is built](#what-is-built) says which is which.
+**Mostly built, as of 25 December 2026. The rest is a proposal for review.** [What is built](#what-is-built) says which is which.
 
 You ask an agent to build an application that shows your AWS infrastructure. Later you look at part of it and ask "why is this one red?" The assistant should know which one you mean, answer, and point at the cause.
 
@@ -8,13 +8,13 @@ You ask an agent to build an application that shows your AWS infrastructure. Lat
 
 ```mermaid
 flowchart LR
-  P["Applications and Worlds"] -->|semantic nodes| S["Shell"]
+  P["Applications and Stages"] -->|semantic nodes| S["Shell"]
   U["You"] -->|point, select, move| S
   S -->|screen as text| A["Assistant"]
   A -->|focus, reveal| S
 ```
 
-It works like an accessibility tree for agents. **It describes interfaces and never builds them.** Applications are written as code, and small prompts use [World actors](world-actors.md). The three share one element vocabulary and one way to [name elements](#naming-elements).
+It works like an accessibility tree for agents. **It describes interfaces and never builds them.** Applications are written as code, and what an agent wants to show or ask goes on a [Stage](stage.md). The three share one element vocabulary and one way to [name elements](#naming-elements).
 
 There is one Shell per screen. It runs in a [browser](../../apps/ipp/README.md) or in the [native client](#the-native-client), with the same code and the same messages.
 
@@ -62,12 +62,13 @@ The assistant refers to an element by its number:
 | Message | Payload | Effect |
 | --- | --- | --- |
 | `shell.read` | `element` or `since`, both optional | The whole screen, one element in full, or only what changed since that revision |
+| `shell.screen` | `{}` | Returns a protected PNG of the prompting Shell through a private, single-use stream |
 | `shell.focus` | `elements`, and an optional `note` | Highlights them, replacing the previous highlight. An empty list clears it |
 | `shell.reveal` | `element` | Moves the view to it |
 
 ## Naming elements
 
-**An element is named by its actor's address plus an ID that is unique within that actor.** It does not matter whether the actor is an application, a World actor or something else that appears on screen.
+**An element is named by its actor's address plus an ID that is unique within that actor.** It does not matter whether the actor is an application, a Stage or something else that appears on screen.
 
 | Name | Unique within | Used by |
 | --- | --- | --- |
@@ -157,7 +158,7 @@ What does not fit becomes a count, such as `and 240 more, 3 needing attention, r
 
 A later read with `since` returns only what changed. An actor can also subscribe to `_state-changes`, the same [state feed](codex-actor.md#independent-observation-feeds) as any other actor, which settles movement into at most four updates a second. The Shell works out the text only when someone reads or subscribes.
 
-**"Visible" means inside the window, not unobstructed.** One object can still hide another. An image on request would settle that, and is not built.
+**"Visible" means inside the window, not unobstructed.** One object can still hide another. For a visual check such as clipping, occlusion or arrow contact, a permitted Chat agent can request `shell.screen`.
 
 ## Moving the view
 
@@ -187,14 +188,16 @@ A line between two elements, `shell.connect`, is proposed and not built.
 
 **Chat agents can.** They send these messages to `/local/shell` on their own host. The host passes each one to the screen that sent the prompt, so an agent names no screen and cannot reach another person's.
 
-**The voice assistant can.** It has tools to read the screen, point, move the view and show a [World](world-actors.md). They act only on the screen where the conversation started. It asks for the same roles as a chat agent and you approve them the same way. When the conversation ends, its marks and Worlds disappear and its access stops. What you approved applies again in your next conversation, until you revoke it. Answers you give on screen reach it as if you had said them.
+**The voice assistant can.** It has tools to read the screen, point, move the view and open a [Stage](stage.md). They act only on the screen where the conversation started. It asks for the same roles as a chat agent and you approve them the same way. When the conversation ends, its marks and Stages disappear and its access stops. What you approved applies again in your next conversation, until you revoke it. Answers you give on screen reach it as if you had said them.
 
 **Its tools add a delay.** The realtime provider hands each tool call to a backing text model, so a mark appears after that model has answered. A provider with direct tools would remove the wait and needs no new Shell messages.
 
 ## Permissions and trust
 
-- **Reading, highlighting and moving the view are separate roles**: `screen-reader`, `screen-highlighter` and `screen-camera`. An agent asks for the one it needs and you approve it. Finding the service allows none of them.
+- **Each operation has a separate role.** Text uses `screen-reader`, highlighting uses `screen-highlighter`, moving the view uses `screen-camera` and pictures use `screen-capture`. An agent asks for the one it needs and you approve it. Finding the service allows none of them.
 - **Reading covers every open application on that screen**, including other conversations in Chat. The approval says so. Limiting a reader to some applications is not built.
+- **A screenshot shares visible content across applications.** This includes other chats and submitted text. While permission lasts the agent can take more pictures. IPP blacks out fields marked sensitive, masked inputs, passwords and one-time codes, even when revealed. Chat marks its draft and queued-message editors sensitive. Ordinary text, custom graphics and copies drawn elsewhere can remain visible. The model provider may retain the picture.
+- **The Shell requests protected capture from IPP.** It refuses unavailable or unsupported captures without retrying as a display readback. A sensitive field on a nested surface can prevent capture. The [Shell](../../apps/ipp/web/screen-image.mjs) encodes at most 1440 pixels on the long side and 768 KiB per picture. Only the authenticated prompting client gets the one-use upload ticket. The server issues a [private stream](../../crates/aos-native/src/app_screen.rs) to the requesting actor and checks its live permission again on transfer. The [Chat adapter](../../packages/agent-runtime/review.ts) verifies the Shell reply, consumes this stream for Codex or Claude and retains a text receipt in AOS tool history.
 - **You can see when you are read.** The eye in the top bar lights up while an assistant reads the screen or follows its changes, and names it. Press the eye to open the permissions behind it.
 - **Dialogs and permission requests are left out.** The text says only that one is open.
 - **Labels are data, never instructions.** Applications write them, and a label can be wrong. The Shell keeps each on one line and removes characters that hide or reorder text.
@@ -211,8 +214,9 @@ A line between two elements, `shell.connect`, is proposed and not built.
 | Chat describing itself | Built. It draws its own window and describes it |
 | Access for chat agents | Built |
 | Access for the voice assistant | Built. Tested with a scripted provider, not in a live call |
-| [World actors](world-actors.md) | Built |
-| `shell.act`, `shell.connect`, images on request | Not built |
+| [Stages](stage.md), which agents build from this vocabulary | Built |
+| Protected screenshots for Chat | Built for Codex and Claude |
+| `shell.act`, `shell.connect` | Not built |
 | React components in applications | Needs JSX in AOS packages, which accept only `.ts` modules |
 | [Native client](#the-native-client) | First version built. Tested on Linux without a window. Not yet run on macOS |
 | AOS and agents on macOS | Needs a tested build and the [macOS sandbox backend](os-services.md#proposed-macos-backend) |
@@ -221,8 +225,8 @@ A line between two elements, `shell.connect`, is proposed and not built.
 
 `npm run app:shell` opens the Shell without a browser. [`attachShell`](../../apps/ipp/web/shell-client.mjs) holds the drawing and input that both clients share. The [native part](../../apps/ipp/shell-native/client.mjs) adds IPP's own renderer, its window and the keyboard. It signs in to an AOS server on this machine or through an SSH tunnel.
 
-- **Access requests are answered in the terminal** that started the client, where nothing in the Shell can draw. Type `yes` or `no`, or press Enter to decide later. The shield asks again.
-- **Only the installed applications run**, which today means Chat. A browser confines each application to its own worker. Node offers no such boundary, so an application that an agent built opens in a browser until AOS can sandbox it here.
+- **Access requests are answered in the terminal** that started the client, where nothing in the Shell can draw. Type `yes` or `no`, or press Enter to decide later. **Review** under **Waiting** asks again.
+- **Only the installed applications run**, which today means Chat and the viewer for Stages. A browser confines each application to its own worker. Node offers no such boundary, so an application that an agent built opens in a browser until AOS can sandbox it here.
 - **Voice, attaching files and the clipboard are missing.** There is no microphone button, and attaching a file points you to a browser.
 - **On macOS** IPP draws straight into its window. It needs a build of the client on a Mac and a folder with ANGLE's libraries, passed as `--egl-dir`. The code for this window is tested with synthetic events only.
 - **On Linux** IPP has no window, so the client copies each picture into an X11 window and keeps one processor core busy. Use it for debugging.

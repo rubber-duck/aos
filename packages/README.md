@@ -17,6 +17,7 @@ AOS loads TypeScript packages, checks and emits them with official TypeScript 6,
 | `@typescript` | TypeScript/JavaScript and TSX/JSX project actors, semantic edits and raw sessions |
 | [`@aos/semantic-vocabulary`](semantic-vocabulary/README.md) | What an interface means: roles, state and actions an assistant can read. Draws nothing |
 | [`@aos/semantic-ipp`](semantic-ipp/README.md) | Draws that vocabulary with IPP, in windows and as 3D graphs |
+| [`@aos/stage`](stage/README.md) | What agents present and hear on a [Stage](../docs/architecture/stage.md): message types, a reader’s copy of its tree and the drawing |
 | `@aos/counter` | Small persisted, observable actor and generated-package scenario fixture |
 | [`@ipp`](ipp/README.md) | Optional retained IPP world actors, registry-pinned UI code and explicit reload |
 | [`@ipp/graph`](ipp-graph/README.md) | Graph data, Mermaid in and out with layout annotations, automatic layout, routing and embeddable spatial graph views |

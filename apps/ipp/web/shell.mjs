@@ -1,4 +1,4 @@
-import { role } from "./instances.mjs";
+import { role } from "./areas.mjs";
 
 const anchors = new Set([
   "top-left",
@@ -36,6 +36,15 @@ function row(items) {
 function token(value) {
   return typeof value === "string" && /^[a-z0-9._:-]{1,64}$/i.test(value);
 }
+/** The keys an application may use. The browser and the Shell have the rest. */
+const appKeys = [
+  "mod+k",
+  "mod+.",
+  "mod+enter",
+  "arrowdown",
+  "arrowup",
+  "enter",
+];
 const trayIcons = new Set([
   "bell",
   "history",
@@ -61,6 +70,11 @@ function widget(
       mode = "done",
       disabled = false,
       attach = false,
+      sensitive = false,
+      initial,
+      form = false,
+      now,
+      stop,
     } = input;
     if (
       !token(key) ||
@@ -74,14 +88,25 @@ function widget(
       maxLength > 8192 ||
       !["send", "search", "done"].includes(mode) ||
       typeof disabled !== "boolean" ||
-      typeof attach !== "boolean"
+      typeof attach !== "boolean" ||
+      typeof sensitive !== "boolean" ||
+      typeof form !== "boolean" ||
+      (initial !== undefined &&
+        (typeof initial !== "string" || initial.length > maxLength)) ||
+      (now !== undefined && !token(now)) ||
+      (stop !== undefined &&
+        (!token(stop?.action) || typeof (stop.busy ?? false) !== "boolean"))
     )
       throw Error("Invalid input field");
     return {
       owner,
       anchor,
       layout,
-      items: [],
+      // Presses arrive through the items of a widget.
+      items:
+        stop && !stop.busy
+          ? row([{ text: stop.label, action: stop.action }])
+          : [],
       input: {
         key,
         submit,
@@ -91,6 +116,11 @@ function widget(
         disabled,
         attach,
         label: label(input.label),
+        ...(sensitive && { sensitive }),
+        ...(initial !== undefined && { initial }),
+        ...(form && { form }),
+        ...(now && { now }),
+        ...(stop && { stop: { ...stop, label: label(stop.label) } }),
       },
     };
   }
@@ -101,20 +131,13 @@ function widget(
   )
     throw Error("Invalid progress");
   const parts = row(items);
-  if (layout === "tray" || layout === "status") {
-    const system = ["/apps/status", "/apps/voice", "/apps/reading"].includes(
-      owner.address,
-    );
-    if (anchor !== "top-right" || (layout === "status" && !system))
-      throw Error("Invalid tray contribution");
+  if (layout === "tray") {
+    const system = ["/apps/voice", "/apps/reading"].includes(owner.address);
+    if (anchor !== "top-right") throw Error("Invalid tray contribution");
     for (const [i, { icon, badge }] of items.entries()) {
-      if (layout === "status" && icon === undefined) continue;
       if (
         !parts[i].action ||
-        !(
-          trayIcons.has(icon) ||
-          (system && ["shield", "mic", "eye"].includes(icon))
-        ) ||
+        !(trayIcons.has(icon) || (system && ["mic", "eye"].includes(icon))) ||
         (badge !== undefined &&
           badge !== "dot" &&
           !(Number.isSafeInteger(badge) && badge >= 0))
@@ -142,7 +165,7 @@ function widget(
 function contribution(
   owner,
   allocation,
-  { widgets = [], viewpoints = [], shortcuts = {} },
+  { widgets = [], viewpoints = [], shortcuts = {}, agent },
 ) {
   if (
     !Array.isArray(widgets) ||
@@ -179,7 +202,7 @@ function contribution(
         height < 3 ||
         height > 55
       )
-        throw Error("Invalid shelf viewpoint");
+        throw Error("Invalid Area viewpoint");
       return { id, label: name, target, yaw, pitch, width, height };
     },
   );
@@ -188,14 +211,19 @@ function contribution(
     Array.isArray(shortcuts) ||
     typeof shortcuts !== "object" ||
     Object.entries(shortcuts).some(
-      ([key, value]) =>
-        !["mod+k", "arrowdown", "arrowup", "enter"].includes(key) ||
-        !token(value),
+      ([key, value]) => !appKeys.includes(key) || !token(value),
     )
   )
     throw Error("Unsupported application shortcut");
+  if (
+    agent !== undefined &&
+    (typeof agent !== "string" ||
+      !/^[a-z0-9_-]{1,48}\/[0-9a-f]{16}$/i.test(agent))
+  )
+    throw Error("Expected the path of an agent");
   return {
     owner,
+    agent,
     widgets: widgets.map((w) => widget(owner, w, true)),
     views,
     shortcuts,
@@ -301,7 +329,6 @@ export async function startShell(host, manager, changed) {
       )
     ) {
       catalog = live;
-      page = pageFor(active);
       if (!catalog.some((e) => e.address === active)) active = null;
       dirty = true;
     }
@@ -335,24 +362,16 @@ export async function startShell(host, manager, changed) {
       dialog = undefined;
       dirty = true;
     }
-    if (dirty) {
-      menu = null;
-      publish();
-    }
+    if (dirty) publish();
     return dirty;
-  }
-  function sorted() {
-    return [...catalog].sort((a, b) => a.title.localeCompare(b.title));
-  }
-  function pageFor(instance) {
-    return Math.max(
-      0,
-      Math.floor(sorted().findIndex((e) => e.address === instance) / 3),
-    );
   }
   function current(rendered) {
     prune();
     return rendered >= controlsRevision && rendered <= revision;
+  }
+  function known(rendered) {
+    prune();
+    return rendered <= revision;
   }
   function select(instance) {
     if (dialog || instance === active) return;
@@ -360,7 +379,6 @@ export async function startShell(host, manager, changed) {
       throw Error("Unknown application");
     menu = null;
     active = instance;
-    page = pageFor(instance);
     publish();
   }
   const service = host.register(
@@ -416,10 +434,17 @@ export async function startShell(host, manager, changed) {
             else signals.delete(instance);
             controlsChanged = false;
           } else if (type === "shell.contribute") {
-            applications.set(
-              instance,
-              contribution(owner, host.entries.get(instance).state, payload),
+            const next = contribution(
+              owner,
+              host.entries.get(instance).state,
+              payload,
             );
+            // An application says the same again for each new picture. That
+            // must not refuse a key that is pressed meanwhile.
+            controlsChanged =
+              JSON.stringify(applications.get(instance)) !==
+              JSON.stringify(next);
+            applications.set(instance, next);
           } else if (type === "dialog.set") {
             if (instance !== active || !applications.has(instance))
               throw Error("Dialog requires the active application");
@@ -458,9 +483,8 @@ export async function startShell(host, manager, changed) {
   const edges = await role(host, "shell-application", record, [
     "shell.contribute",
   ]);
-  const attention = await role(host, "shell-attention", record, [
-    "shell.attention",
-  ]);
+  // For an agent to ask for. No application has it from the start.
+  await role(host, "shell-attention", record, ["shell.attention"]);
   const dialogs = await role(host, "shell-dialog", record, ["dialog.set"]);
   const background = await role(host, "shell-background", record, [
     "shell.persist",
@@ -469,48 +493,6 @@ export async function startShell(host, manager, changed) {
     prune();
     const app = applications.get(active);
     const widgets = [];
-    if (catalog.length) {
-      const ordered = sorted();
-      const items = ordered
-        .slice(page * 3, page * 3 + 3)
-        .map(({ address, title }) => ({
-          text: title,
-          attention: signals.has(address),
-          action: `activate:${address}`,
-          tone: active === address ? "selected" : "normal",
-        }));
-      if (ordered.length > 3)
-        items.push({ text: "More apps", action: "next-page" });
-      widgets.push({
-        anchor: "top-left",
-        owner: service.actor,
-        layout: "menu",
-        items: [
-          {
-            text: catalog.find((a) => a.address === active)?.title ?? "Apps",
-            action: "menu:apps",
-            attention: signals.size > 0,
-          },
-          ...(menu === "apps" ? items : []),
-        ],
-      });
-    }
-    if (app?.views.length) {
-      widgets.push({
-        anchor: "top-center",
-        owner: service.actor,
-        layout: "menu",
-        items: [
-          { text: "Views", action: "menu:views" },
-          ...(menu === "views"
-            ? app.views.map((view) => ({
-                text: view.label,
-                action: "viewpoint:" + view.id,
-              }))
-            : []),
-        ],
-      });
-    }
     widgets.push(...backgroundRows());
     if (app) widgets.push(...app.widgets);
     return {
@@ -519,7 +501,17 @@ export async function startShell(host, manager, changed) {
       widgets,
       dialog,
       menu,
-      shortcuts: Object.keys(app?.shortcuts ?? {}),
+      page,
+      owner: service.actor,
+      windows: catalog.map((w) => ({
+        ...w,
+        active: w.address === active,
+        attention: signals.has(w.address),
+      })),
+      views: app?.views ?? [],
+      // The conversation an application says it shows, and which one says so.
+      about: app?.agent && { agent: app.agent, by: app.owner.address },
+      shortcuts: { ...app?.shortcuts },
     };
   }
   function dismissMenu() {
@@ -532,10 +524,13 @@ export async function startShell(host, manager, changed) {
     address,
     edges,
     resource: record.authorization.resource,
-    attention,
     async input(payload, shortcut) {
+      // Text names the field that it was written for, and a command names its
+      // action. So both stay valid while the controls around them change. Enter
+      // and the arrows mean what is shown, so they need the newest picture.
+      const named = !shortcut || payload.key?.startsWith("mod+");
       if (
-        !current(payload.revision) ||
+        !(named ? known : current)(payload.revision) ||
         payload.instance !== active ||
         dialog ||
         menu
@@ -545,12 +540,15 @@ export async function startShell(host, manager, changed) {
       if (!app || !owns(app.owner, active)) return;
       const owner = app.owner.address;
       if (shortcut) {
-        if (!Object.hasOwn(app.shortcuts, payload.key)) return;
+        const action = Object.hasOwn(app.shortcuts, payload.key)
+          ? app.shortcuts[payload.key]
+          : undefined;
+        if (!action || (named && action !== payload.action)) return;
         return {
           owner,
           result: await host.call(app.owner, "app.press", {
             instance: active,
-            action: app.shortcuts[payload.key],
+            action,
           }),
         };
       }
@@ -560,9 +558,9 @@ export async function startShell(host, manager, changed) {
         !input ||
         input.disabled ||
         key !== input.key ||
-        action !== input.submit ||
+        (action !== input.submit && action !== input.now) ||
         typeof text !== "string" ||
-        !text.trim() ||
+        !(text.trim() || input.form) ||
         text.length > input.maxLength
       )
         return;
@@ -586,9 +584,23 @@ export async function startShell(host, manager, changed) {
         ? applications.get(instance)?.views.find((view) => view.id === id)
         : undefined,
     dismissMenu,
+    /** Open one of the Shell's own lists, or close it. */
+    toggleMenu(name) {
+      if (dialog) return;
+      menu = menu === name ? null : name;
+      page = 0;
+      publish();
+    },
+    nextPage() {
+      page++;
+      publish();
+    },
     activate: (instance) => host.call(address, "shell.activate", { instance }),
     async dispatch(target) {
-      if (!target.action || !current(target.revision)) return;
+      // The control is found again by its action, so it may have moved. In a
+      // dialog it has to be the one that was shown.
+      if (!target.action || !(dialog ? current : known)(target.revision))
+        return;
       const state = snapshot();
       const { anchor, owner, action } = target;
       const entry =
@@ -600,32 +612,6 @@ export async function startShell(host, manager, changed) {
             w.items.some((i) => i.action === action),
         );
       if (!entry || entry.owner.address !== owner) return;
-      if (entry.owner.id === service.actor.id) {
-        if (action.startsWith("menu:")) {
-          const key = action.slice(5);
-          menu = key === menu ? null : key;
-          page = pageFor(active);
-          publish();
-          return;
-        }
-        if (action === "next-page") {
-          page = (page + 1) % Math.ceil(catalog.length / 3);
-          publish();
-        } else {
-          dismissMenu();
-          if (action.startsWith("activate:"))
-            await host.call(address, "shell.activate", {
-              instance: action.slice(9),
-            });
-          if (action.startsWith("viewpoint:")) {
-            const hint = applications
-              .get(active)
-              ?.views.find((v) => v.id === action.slice(10));
-            if (hint) return { instance: active, hint };
-          }
-        }
-        return;
-      }
       dismissMenu();
       if (dialog && action === "dismiss") {
         dialog = undefined;

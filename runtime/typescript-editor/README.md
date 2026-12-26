@@ -1,5 +1,28 @@
 # TypeScript package draft editor
 
+## Server revisions in Chat
+
+Chat agents discover [the native editor](../../crates/aos-native/src/app_editor.rs) at `/local/typescript`. Use `aos_describe` for schemas and permissions and `aos_send` for commands. Select an exact version from `packages.list` on `/local/_packages`. The `typescript-editor` role permits reading and checking private copies of published packages except the host's `@aos`.
+
+Send `typescript.draft` with these payloads. Substitute the returned draft ID and current revision.
+
+```json
+[
+  { "op": "open", "name": "@demo/parser", "version": "1.0.0", "nextVersion": "1.0.1" },
+  { "op": "read", "draft": "D", "module": "./index.ts" },
+  { "op": "edit", "draft": "D", "revision": 0, "changes": [{ "module": "./index.ts", "find": "strict = false", "replace": "strict = true" }] },
+  { "op": "check", "draft": "D", "revision": 1 }
+]
+```
+
+- Opening the same version pair resumes the caller's draft and lists its modules. One actor can keep one draft of up to 2 MiB. Read replies hold up to 4096 UTF-8 bytes. Pass a non-null `nextOffset` as `offset` to continue.
+- Each `find` must match exactly once in its module. Up to 32 changes apply in order as one revision. The name, exports, dependency ranges and module set stay fixed.
+- An edit immediately starts a background check. An explicit `check` waits up to six seconds to fit the ten-second request deadline. Repeat it only while the result is `checking`. A `failed` result includes a diagnostic. A newer edit supersedes any earlier check.
+- After `checked`, the owner needs both `typescript-editor` and `typescript-publisher` to send `typescript.publish` with `{"draft":"D","revision":1}`. The [registry](../../docs/architecture/packages.md#publication-and-downstream-builds) installs exactly the checked source and builds. If another source version was published in the meantime, check again. If the destination was taken, open a fresh draft with a different version.
+- Publication closes the draft. To discard one, send `typescript.draft` with `{"op":"close","draft":"D","revision":1}`. Drafts disappear when the owning actor exits.
+
+## Browser module editor
+
 The version 2 editor runs TypeScript 7.1 in the [AOS isolated browser worker](../browser/actor.mjs). Agents address modules, declarations, or expressions in a shared writable package draft. The browser host enforces actor permissions on each operation. Its trusted mount code provides the package build, root module sources and compiler assets.
 
 Run `npm ci` at the repository root and `npm run build:tsgo-editor`. This prepares the worker bundle, TypeScript libraries and WASI binary in `work/browser/tsgo/`. Serve those assets alongside the browser runtime. The workspace pins the native API and WASI artifact to `7.1.0-dev.20261126.1`. The host supplies the bytes to the isolated worker at startup.

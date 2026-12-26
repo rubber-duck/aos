@@ -1,9 +1,10 @@
 import type { ObjectValue } from "@aos";
 import { markdown, type Line } from "./markdown";
 import { pending } from "./model";
-import { toolLog } from "./tool-log";
+import { scaleOf } from "./scale";
+import { hadEffects, toolLog } from "./tool-log";
 
-type Row = { line: Line; start: number; height: number };
+type Row = { line: Line; start: number; height: number; note?: boolean };
 type Flow = { columns: number; portrait: boolean; rows: Row[]; height: number };
 
 // ChatModel replaces the last reply object when new output arrives. Earlier
@@ -18,14 +19,16 @@ function layout(
   const saved = cache.get(message);
   if (saved?.columns === columns && saved.portrait === portrait) return saved;
   let lines: Line[] = [];
+  // A comfortable line for reading, however wide the window is.
+  const measure = portrait ? columns : Math.min(columns, 72);
   if (typeof message.prompt === "string")
-    lines = markdown(message.prompt, columns, true);
+    lines = markdown(message.prompt, measure, true);
   else if (typeof message.text === "string") {
     lines = markdown(
       message.text || (pending(String(message.status)) ? "" : "(Empty reply)"),
       columns,
       false,
-      portrait ? columns : Math.round(columns * 0.84),
+      measure,
     );
     if (message.truncated)
       lines.push(...markdown("[Reply truncated]", columns, true));
@@ -33,14 +36,24 @@ function layout(
     const detail =
       message.status === "interrupted"
         ? "AOS restarted before the result was confirmed. The prompt was not resent. Check for changes before retrying."
-        : message.status === "busy"
-          ? "This chat already has a turn in progress."
-          : message.status === "unavailable"
-            ? "Cannot start this provider. Check the server sign-in."
-            : message.status === "failed"
-              ? "The provider could not complete this turn."
+        : message.status === "unavailable"
+          ? "Cannot start this provider. Check the server sign-in."
+          : message.status === "failed"
+            ? "The provider could not complete this turn."
+            : message.status === "stopped"
+              ? ""
               : "Could not confirm the response. Reopen this chat to check.";
-    lines = markdown(detail, columns, true);
+    if (detail) lines = markdown(detail, columns, true);
+  }
+  let notes = 0;
+  if (message.status === "stopped") {
+    if (!message.text) lines = [];
+    const note =
+      "Stopped by you." +
+      (hadEffects(message) ? " What it already did stays done." : "");
+    const added = markdown(note, columns, true);
+    notes = added.length;
+    lines.push(...added);
   }
   if (message.status === "conflict")
     lines = markdown(
@@ -56,7 +69,12 @@ function layout(
     if (!table) height = Math.ceil(height);
     else if (i && !lines[i - 1].tableWidth && lines[i - 1].runs.length)
       height += 0.5;
-    const row = { line, start: height, height: table ? 1.5 : 1 };
+    const row = {
+      line,
+      start: height,
+      height: table ? 1.5 : 1,
+      note: i >= lines.length - notes,
+    };
     height += row.height;
     return row;
   });
@@ -77,24 +95,40 @@ function firstRow(rows: Row[], offset: number) {
   return lo;
 }
 
+/**
+ * Something that opens inside a page, by the action that opens it. Its content
+ * takes `height` from `y` on. `next` is a point of what follows that shows how
+ * far that moves, and otherwise it starts right after the content.
+ */
+export type Fold = {
+  id: string;
+  open: boolean;
+  y: number;
+  height: number;
+  next?: number;
+};
+
 export function transcript(
   messages: ObjectValue[],
   portrait: boolean,
   agentLabel = "Codex",
-  expandedTools?: number,
+  expandedTools: ReadonlySet<number> = new Set(),
+  /** What the agent does now, for the end of a turn that still runs. */
+  live = "",
 ) {
-  const step = portrait ? 23 : 15;
-  const font = portrait ? 18 : 12;
+  const scale = scaleOf(portrait);
+  const { step, font } = scale;
   const advance = font * 0.54;
   const name = Array.from(agentLabel);
   const agent =
     name.length > 14 ? name.slice(0, 13).join("") + "…" : agentLabel;
-  const labelSize = portrait ? font : 11.5;
+  const labelSize = font;
+  const speaker = portrait ? 26 : 50;
   const left = portrait
     ? 26
     : Math.max(
-        134,
-        Math.ceil(86 + Math.min(14, name.length) * labelSize * 0.54),
+        98,
+        Math.ceil(speaker + 18 + Math.min(14, name.length) * advance),
       );
   const width = 460 - left;
   const columns = Math.floor(width / advance);
@@ -108,20 +142,42 @@ export function transcript(
     error: boolean;
     prompt: boolean;
     tools: ReturnType<typeof toolLog>;
+    live: boolean;
   }[] = [];
   for (const [index, message] of messages.entries()) {
     const { rows, height } = layout(message, columns, portrait);
-    const tools = toolLog(message, expandedTools === index);
-    if (!rows.length && !tools) continue;
+    const expanded = expandedTools.has(index);
+    const runs =
+      !!live &&
+      index === messages.length - 1 &&
+      pending(String(message.status));
+    const tools = toolLog(message, expanded, "tools:" + index, scale, runs);
+    if (!rows.length && !tools && !runs) continue;
     const start = total ? total + 1 : 0;
     const body = start + (portrait ? 1 : 0);
-    total = body + (tools?.height ?? 0) + height;
+    // The line of air after the steps is for what follows them.
+    total =
+      body +
+      (tools ? tools.height + (height || runs ? tools.air : 0) : 0) +
+      height +
+      (runs ? (height ? 2 : 1) : 0);
     const prompt = typeof message.prompt === "string";
     const error =
       !prompt &&
       typeof message.text !== "string" &&
+      message.status !== "stopped" &&
       !pending(String(message.status));
-    blocks.push({ index, start, body, end: total, rows, error, prompt, tools });
+    blocks.push({
+      index,
+      start,
+      body,
+      end: total,
+      rows,
+      error,
+      prompt,
+      tools,
+      live: runs,
+    });
   }
 
   function paint(
@@ -131,6 +187,8 @@ export function transcript(
     first: number,
     count: number,
     metadata?: ObjectValue,
+    // Rows to paint beyond the edges, for a page that is about to move.
+    spare = { above: 0, below: 0 },
   ) {
     const hits: {
       index: number;
@@ -140,6 +198,11 @@ export function transcript(
       inline?: boolean;
     }[] = [];
     const last = first + count;
+    const from = Math.max(0, first - spare.above),
+      to = last + spare.below;
+    const folds: Fold[] = [];
+    // Where the line about the current step is, while it shows.
+    let now: number | undefined;
     const continued =
       portrait &&
       blocks.some((block) => block.start < first && first < block.end);
@@ -154,12 +217,13 @@ export function transcript(
       alpha = 1,
     ) => parts.push({ x, y, width, height, color, alpha, layer: 2 });
     for (const block of blocks) {
-      if (block.start >= last) break;
-      if (block.end <= first) continue;
-      const y = block.start < first ? top : yAt(block.start);
+      if (block.start >= to) break;
+      if (block.end <= from) continue;
+      const seen = block.start < last && block.end > first;
+      const y = seen && block.start < first ? top : yAt(block.start);
       const height = yAt(Math.min(last, block.end)) - y;
       const hit: (typeof hits)[number] = { index: block.index, y, height };
-      hits.push(hit);
+      if (seen) hits.push(hit);
       const tone = block.prompt
         ? ink.amber
         : block.error
@@ -167,17 +231,39 @@ export function transcript(
           : ink.accent;
       // Desktop keeps the speaker visible even halfway down a long reply.
       // Phones put it above the content so the body keeps its full width.
-      if (!portrait) rect(left - 14, y + 1, 0.8, height - 2, ink.line);
+      const { tools } = block;
+      const opens = tools && block.body + tools.fold.from;
+      if (!portrait) {
+        const start = yAt(Math.max(from, block.start)) + 1,
+          end = yAt(Math.min(to, block.end)) - 1;
+        // In pieces, so that it grows together with the list of calls.
+        const cuts = opens
+          ? [yAt(opens), yAt(opens + tools.fold.rows)].map((cut) =>
+              Math.max(start, Math.min(end, cut)),
+            )
+          : [];
+        [start, ...cuts, end].reduce((a, b) => {
+          if (b > a) rect(left - 9, a, 0.8, b - a, ink.line);
+          return b;
+        });
+      }
+      if (opens)
+        folds.push({
+          id: "tools:" + block.index,
+          open: tools.fold.rows > 0,
+          y: yAt(opens),
+          height: tools.fold.rows * step,
+        });
       const label = block.prompt ? "You" : block.error ? "AOS" : agent;
       rect(
-        portrait ? 16 : 58,
-        y + step * 0.2,
-        portrait ? 3 : 2.2,
+        speaker - (portrait ? 10 : 6),
+        y + step * 0.14,
+        portrait ? 3 : 1.8,
         step * 0.62,
         tone,
       );
       parts.push({
-        x: portrait ? left : 66,
+        x: speaker,
         y,
         label,
         color: tone,
@@ -193,12 +279,12 @@ export function transcript(
       ) {
         const clock = String(metadata.clock);
         const date = String(metadata.date);
-        const size = portrait ? 15 : 10.5;
+        const size = portrait ? 15 : 8.4;
         const text = portrait ? date + "  " + clock : clock;
         // Both gutters are reserved, so hover never shifts the body.
         parts.push({
-          x: portrait ? 456 - text.length * size * 0.54 : 66,
-          y: portrait ? y + 2 : y + step - 1,
+          x: portrait ? 456 - text.length * size * 0.54 : speaker,
+          y: portrait ? y + 2 : y + step,
           label: text,
           size,
           color: ink.neutral,
@@ -206,40 +292,66 @@ export function transcript(
         });
         hit.inline = true;
       }
-      const body = block.body + (block.tools?.height ?? 0);
-      if (block.tools) {
-        block.tools.paint(
+      const body = block.body + (tools ? tools.height + tools.air : 0);
+      if (tools) {
+        tools.paint(
           parts,
           ink,
           left,
           width,
           yAt(block.body),
           step,
-          Math.max(0, first - block.body),
-          last - block.body,
+          Math.max(0, from - block.body),
+          to - block.body,
         );
-        if (block.body >= first && block.body < last) {
+        if (!tools.single && block.body >= first && block.body < last) {
+          // A finger needs more than one line.
+          const above = portrait ? 0.3 : 0.35;
           hit.tools = {
             x: left,
-            y: yAt(block.body),
+            y: yAt(block.body - above),
             width,
-            height: Math.min(2, last - block.body) * step,
+            height: (scale.lead + (portrait ? 0.4 : 0.5)) * step,
           };
         }
       }
+      if (block.live) {
+        const row = block.end - 1;
+        if (row >= from && row < to) {
+          const size = font * 0.5;
+          if (row >= first && row < last) now = yAt(row);
+          rect(
+            left + size * 0.4,
+            yAt(row) + (step - size) / 2 - font * 0.08,
+            size,
+            size,
+            ink.text,
+          );
+          parts.push({
+            x: left + font * 1.5,
+            y: yAt(row),
+            label: Array.from(live)
+              .slice(0, columns - 4)
+              .join(""),
+            color: ink.neutral,
+            size: font,
+            layer: 4,
+          });
+        }
+      }
       const rows = block.rows;
-      for (let i = firstRow(rows, first - body); i < rows.length; i++) {
+      for (let i = firstRow(rows, from - body); i < rows.length; i++) {
         const row = rows[i];
-        const from = body + row.start;
-        if (from >= last) break;
+        const start = body + row.start;
+        if (start >= to) break;
         const { runs, kind, tableWidth, end: rule } = row.line;
-        const to = from + row.height;
-        const textRow = from + (row.height - 1) / 2;
+        const end = start + row.height;
+        const textRow = start + (row.height - 1) / 2;
         const lineY = yAt(textRow);
         if (tableWidth) {
           const w = tableWidth * advance;
-          const a = yAt(Math.max(first, from)),
-            b = yAt(Math.min(last, to));
+          const a = yAt(Math.max(from, start)),
+            b = yAt(Math.min(to, end));
           rect(
             left,
             a,
@@ -248,7 +360,7 @@ export function transcript(
             kind === "header" ? ink.focus : ink.surface,
             kind === "header" ? 0.78 : 0.32,
           );
-          if (rule && to <= last)
+          if (rule && end <= to)
             rect(
               left,
               b - 0.8,
@@ -258,7 +370,7 @@ export function transcript(
               kind === "header" ? 0.56 : 0.9,
             );
         }
-        if (textRow < first || textRow + 1 > last) continue;
+        if (textRow < from || textRow + 1 > to) continue;
         if (kind === "code") rect(left, lineY, width, step, ink.surface);
         else if (kind === "quote") rect(left, lineY, 2, step, ink.accent);
         else if (kind === "rule")
@@ -268,13 +380,15 @@ export function transcript(
           const w = advance * run.width;
           const color = block.error
             ? ink.error
-            : run.code || kind === "code"
-              ? ink.amber
-              : run.link || kind === "heading" || kind === "header"
-                ? ink.accent
-                : kind === "quote" || run.strike
-                  ? ink.neutral
-                  : ink.text;
+            : row.note
+              ? ink.neutral
+              : run.code || kind === "code"
+                ? ink.amber
+                : run.link || kind === "heading" || kind === "header"
+                  ? ink.accent
+                  : kind === "quote" || run.strike
+                    ? ink.neutral
+                    : ink.text;
           if (run.code && !tableWidth)
             rect(x - 1, lineY, w + 2, step, ink.surface);
           if (run.link) rect(x, lineY + step - 2, w, 1, color);
@@ -292,7 +406,7 @@ export function transcript(
         }
       }
     }
-    return hits;
+    return { hits, folds, origin: yAt(0), now };
   }
   return { total, step, paint };
 }

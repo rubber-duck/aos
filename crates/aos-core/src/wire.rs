@@ -129,6 +129,14 @@ pub fn encode(mut envelope: Envelope, peer: &Peer, local: &str) -> Result<Envelo
                 address(field(actor, "address")?, peer, local)?;
             }
         }
+        "registry.matches" if sender == "/_registry" => {
+            for row in field(&mut envelope.message.payload, "matches")?
+                .as_array_mut()
+                .ok_or("invalid registry matches")?
+            {
+                address(field(field(row, "actor")?, "address")?, peer, local)?;
+            }
+        }
         "registry.description" if sender == "/_registry" => address(
             field(field(&mut envelope.message.payload, "actor")?, "address")?,
             peer,

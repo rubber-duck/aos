@@ -5,11 +5,21 @@ import { formatMermaid, parseMermaid, readNodes } from "./semantics.mjs";
 const budget = 100;
 const history = 200;
 const quote = (label) => JSON.stringify(label);
+// An overview has a short label for each element. Reading one element shows
+// all of it.
+const longest = 200;
+const short = (label) => {
+  const chars = Array.from(label);
+  return chars.length > longest
+    ? `${chars.slice(0, longest - 1).join("")}…`
+    : label;
+};
 
 // What the user sees, as text for an assistant. Applications describe their
 // own elements. This adds where each one is on screen, what the user points
 // at, and a short number that stands for it as long as this screen exists.
 export function screenView(identify) {
+  const pages = new Map();
   const numbers = new Map();
   const known = new Map();
   const graphs = new Map();
@@ -44,7 +54,8 @@ export function screenView(identify) {
   function compose() {
     const list = [];
     if (!input) return { list, byNumber: new Map() };
-    const { areas, surfaces, camera, viewport, active, cards = [] } = input;
+    const { areas, surfaceOf, camera, viewport, active } = input;
+    const { stageOf = () => undefined, cards = [] } = input;
     const box = boxProjection(viewport.width, viewport.height, camera);
     function add(entry) {
       entry.number = numberOf(entry.key);
@@ -60,27 +71,10 @@ export function screenView(identify) {
       entry.parent?.children.push(entry);
       return entry;
     }
-    for (const area of areas) {
-      const owner = identify(area.owner);
-      const surface = surfaces.get(area.owner);
-      const shown = surface?.address === area.address ? surface : undefined;
-      const solid = box(
-        [
-          area.x + area.width / 2,
-          area.elevation + (shown?.height ?? 2) / 2,
-          area.z + area.depth / 2,
-        ],
-        [area.width, shown?.height ?? 2, area.depth],
-      );
-      const app = add({
-        key: `${identify(area.address)}`,
-        role: "application",
-        label: area.title || area.owner,
-        area,
-        rect: { ...solid, volume: undefined },
-        focused: area.address === active,
-        silent: true,
-      });
+    // Adds what an actor describes, below `entry`. Graphs stand in the World
+    // as volumes, or lie on a card like everything else.
+    function describer(owner, more, volumes = []) {
+      const { area } = more;
       function collect(nodes, parent, plane) {
         for (const node of nodes) {
           const entry = add({
@@ -90,16 +84,24 @@ export function screenView(identify) {
             label: node.label,
             state: node.state,
             parent,
-            area,
             rect: node.at && plane ? plane.rect(node.at) : undefined,
           });
-          if (node.source) graph(entry, node, shown.volumes ?? []);
-          collect(node.children ?? [], entry, plane);
+          if (node.source) graph(entry, node, plane);
+          else collect(node.children ?? [], entry, plane);
         }
       }
-      function graph(entry, { id, source, view, state }, volumes) {
+      function graph(entry, node, plane) {
+        const { id, source, view, state, children = [] } = node;
         entry.graph = graphOf(source);
-        if (!entry.graph) return;
+        if (!entry.graph) return collect(children, entry, plane);
+        // What is known about the nodes besides their place in the graph.
+        const about = new Map();
+        (function visit(nodes) {
+          for (const n of nodes) {
+            about.set(`${owner}#${n.id}`, n);
+            visit(n.children ?? []);
+          }
+        })(children);
         entry.members = new Map();
         const places = new Map(volumes.map((v) => [v.action, v]));
         for (const node of entry.graph.nodes) {
@@ -115,17 +117,24 @@ export function screenView(identify) {
               volume.size,
             );
           if (rect) rect.volume.shape = volume.shape;
+          const key = `${owner}#${id}/${node.id}`;
+          const own = about.get(key) ?? about.get(`${owner}#${node.id}`);
+          const selected = state?.focus === node.id;
           entry.members.set(
             node.id,
             add({
-              key: `${owner}#${id}/${node.id}`,
+              key,
               role: "item",
+              kind: own?.kind,
               label: node.label,
               parent: entry,
-              area,
-              rect,
+              ...more,
+              rect: rect ?? (own?.at && plane ? plane.rect(own.at) : undefined),
               volume,
-              state: state?.focus === node.id ? { selected: true } : undefined,
+              state:
+                own?.state || selected
+                  ? { ...own?.state, ...(selected && { selected }) }
+                  : undefined,
             }),
           );
         }
@@ -140,6 +149,40 @@ export function screenView(identify) {
           height: Math.max(...rects.map((r) => r.y + r.height)) - y,
         };
         entry.visible = entry.children.some((c) => c.visible);
+      }
+      return collect;
+    }
+    for (const area of areas) {
+      const shown = surfaceOf(area);
+      // What the Shell itself knows of a Stage. Its elements belong to the
+      // Stage and not to the application that draws them.
+      const stage = stageOf(area);
+      const owner = stage?.address ?? identify(area.owner);
+      const solid = box(
+        [
+          area.x + area.width / 2,
+          area.elevation + (shown?.height ?? 2) / 2,
+          area.z + area.depth / 2,
+        ],
+        [area.width, shown?.height ?? 2, area.depth],
+      );
+      const app = add({
+        key: stage?.address ?? `${identify(area.address)}`,
+        role: stage ? "stage" : "application",
+        label: stage?.title || area.title || area.owner,
+        ...(stage && { state: { from: stage.agent } }),
+        area,
+        rect: { ...solid, volume: undefined },
+        focused: area.address === active,
+        silent: true,
+      });
+      const collect = describer(owner, { area }, shown?.volumes);
+      if (stage) {
+        const [pane] = shown?.planes ?? [];
+        const plane = pane && planeProjection(viewport, camera, area, pane);
+        app.silent = false;
+        collect(readNodes(stage.nodes).nodes, app, plane);
+        continue;
       }
       if (!shown) continue;
       // An application can describe only itself. Its address comes from the
@@ -156,33 +199,19 @@ export function screenView(identify) {
           report(pane.elements, planeProjection(viewport, camera, area, pane));
       report(shown.elements);
     }
-    // Worlds are drawn by the Shell itself, already in screen coordinates.
+    // Cards are drawn by the Shell itself, already in screen coordinates.
     for (const { address, title, agent, rect, elements } of cards) {
       const card = add({
         key: address,
-        role: "world",
+        role: "stage",
         label: title,
         state: { from: agent },
         rect: { ...rect, slope: 0 },
         card: true,
       });
-      const collect = (nodes, parent) => {
-        for (const node of nodes)
-          collect(
-            node.children ?? [],
-            add({
-              key: `${address}#${node.id}`,
-              role: node.role,
-              kind: node.kind,
-              label: node.label,
-              state: node.state,
-              parent,
-              card: true,
-              rect: node.at && { ...node.at, slope: 0 },
-            }),
-          );
-      };
-      collect(readNodes(elements).nodes, card);
+      const flat = { rect: (at) => ({ ...at, slope: 0 }) };
+      const collect = describer(address, { card: true });
+      collect(readNodes(elements).nodes, card, flat);
     }
     return { list, byNumber: new Map(list.map((e) => [e.number, e])) };
   }
@@ -191,9 +220,9 @@ export function screenView(identify) {
     if (!pointer || input.modal) return;
     // A tray icon or menu on top of the scene is not part of any application.
     const hit = pickControl(input.controls, pointer.x, pointer.y);
-    if (hit?.overlay && !hit.world) return;
+    if (hit?.overlay && !hit.stage) return;
     const targets = list
-      .filter((e) => e.rect && (hit?.world ? e.card : e.parent && !e.card))
+      .filter((e) => e.rect && (hit?.stage ? e.card : e.parent && !e.card))
       .map((entry) => ({ ...entry.rect, entry }));
     // Prefer one node over the outline of the whole graph around it.
     const solids = targets.filter((t) => t.volume);
@@ -207,8 +236,9 @@ export function screenView(identify) {
     )?.entry;
   }
 
-  function line(entry) {
-    const { role, kind, label, state = {} } = entry;
+  function line(entry, whole = false) {
+    const { role, kind, state = {} } = entry;
+    const label = whole ? entry.label : short(entry.label);
     const facts = [];
     const flags = [];
     for (const [key, value] of Object.entries(state)) {
@@ -323,7 +353,7 @@ export function screenView(identify) {
     return chosen;
   }
 
-  function print(chosen, roots) {
+  function print(chosen, roots, root) {
     const out = [];
     function rest(entry, shown, pad) {
       const count = entry.children.length - shown.length;
@@ -338,7 +368,8 @@ export function screenView(identify) {
     }
     function write(entry, depth) {
       const pad = "  ".repeat(depth);
-      out.push(`${pad}${entry.number} ${entry.text}`);
+      const text = entry === root ? line(entry, true) : entry.text;
+      out.push(`${pad}${entry.number} ${text}`);
       const shown = entry.children.filter((c) => chosen.has(c));
       if (entry.graph && shown.length) {
         const ids = new Set(
@@ -395,8 +426,44 @@ export function screenView(identify) {
         Number.isFinite(at?.x) && Number.isFinite(at?.y) ? at : undefined;
     },
     /** Everything, one element in full, or only what changed since a read. */
-    read({ element, since } = {}) {
+    read({ element, since, search } = {}, owner) {
       const { list } = look();
+      if (search) {
+        const { text = "", limit = 5, cursor } = search;
+        const previous = pages.get(cursor);
+        if (
+          cursor !== undefined &&
+          (!previous ||
+            previous.owner !== owner ||
+            previous.text !== text ||
+            previous.revision !== revision ||
+            previous.limit !== limit)
+        )
+          throw Error("Screen or search changed. Start a new search.");
+        const words = text.trim().toLowerCase().split(/\s+/);
+        const results = list
+          .filter((e) => words.every((w) => e.text.toLowerCase().includes(w)))
+          .sort((a, b) => a.number - b.number);
+        const offset = previous?.offset ?? 0;
+        const matches = results.slice(offset, offset + limit).map((e) => ({
+          element: e.number,
+          text: short(e.text),
+          visible: e.visible,
+        }));
+        let next = null;
+        if (offset + limit < results.length) {
+          next = crypto.randomUUID();
+          if (pages.size >= 128) pages.delete(pages.keys().next().value);
+          pages.set(next, {
+            owner,
+            text,
+            limit,
+            revision,
+            offset: offset + limit,
+          });
+        }
+        return { revision, summary: short(summary), matches, cursor: next };
+      }
       const title = `screen ${revision}`;
       const marks = marked
         .map((m) => numbers.get(m.key))
@@ -440,7 +507,7 @@ export function screenView(identify) {
         text: [
           title,
           ...header,
-          ...print(chosen, roots),
+          ...print(chosen, roots, root),
           !list.length && "No applications are open.",
         ]
           .filter(Boolean)

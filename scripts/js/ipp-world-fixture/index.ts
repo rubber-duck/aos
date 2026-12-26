@@ -1,8 +1,8 @@
-import { defineActor, message, type Context, type ObjectValue } from "@aos";
-import { contribute, notify } from "@ipp/shell";
-import { openSubgrid } from "@ipp/subgrid";
-import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
+import { type Context, defineActor, message, type ObjectValue } from "@aos";
 import * as contract from "@ipp/sdk";
+import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
+import { contribute, notify } from "@ipp/shell";
+import { openArea } from "@ipp/area";
 
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
 declare const ippGrid: {
@@ -19,12 +19,12 @@ declare const ippGrid: {
 };
 
 let host: IppHostClient;
-let area: Awaited<ReturnType<typeof openSubgrid<IppClient>>> | undefined;
+let area: Awaited<ReturnType<typeof openArea<IppClient>>> | undefined;
 let scene: Awaited<ReturnType<typeof ippGrid.createScene>> | undefined;
 let selected = false;
 
 async function open(ctx: Context) {
-  area = await openSubgrid(ctx, host, String(ctx.options.manager), {
+  area = await openArea(ctx, host, String(ctx.options.manager), {
     title: "Probe",
     x: 1,
     z: -2,
@@ -96,7 +96,7 @@ async function draw(ctx: Context) {
 export default defineActor<ObjectValue>({
   description: {
     actorType: "probe",
-    description: "Test subgrid owner",
+    description: "Test Area owner",
     messages: {
       "probe.configure": message(["incoming"], "Update placement"),
       "probe.notify": message(["incoming"], "Post a test notification"),

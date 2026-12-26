@@ -1,4 +1,5 @@
 import type { ObjectValue } from "@aos";
+import type { Model } from "@aos/agent-runtime/catalog";
 import type { JsonRpc } from "@aos/process";
 import { configArgs } from "./policy";
 
@@ -28,13 +29,6 @@ export async function initialize(rpc: JsonRpc) {
   if (supported) await rpc.process.write({ method: "initialized" });
   return { version, supported };
 }
-
-export type Model = {
-  id: string;
-  efforts: string[];
-  defaultEffort: string;
-  isDefault: boolean;
-};
 
 // Only carry fields used to configure text sessions over the AOS link.
 // Query all pages, with explicit bounds on provider input and response size.

@@ -141,18 +141,12 @@ export function element<R extends Role>(
   };
 }
 
-const limits = { nodes: 2000, depth: 8, label: 200, source: 48_000 };
 // Labels become part of a prompt. Keep each on one line, without characters
 // that hide or reorder text.
 const hidden = /[\p{Cc}\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]+/gu;
-function line(value: unknown, max: number) {
+function line(value: unknown) {
   if (typeof value !== "string") return "";
-  const chars = Array.from(
-    value.replace(hidden, " ").replace(/\s+/g, " ").trim(),
-  );
-  return chars.length > max
-    ? `${chars.slice(0, max - 1).join("")}…`
-    : chars.join("");
+  return value.replace(hidden, " ").replace(/\s+/g, " ").trim();
 }
 function region(value: unknown): Region | undefined {
   const { x, y, width, height } = (value ?? {}) as Region;
@@ -164,7 +158,8 @@ function region(value: unknown): Region | undefined {
 /**
  * Read a report from an application that may be wrong, or newer than this
  * vocabulary. An unknown role becomes an item and unknown fields are ignored,
- * so versions can differ. Whatever cannot be used is counted, not thrown.
+ * so versions can differ. Whatever cannot be used is counted, not thrown. How
+ * much there can be is up to the message that brought it.
  */
 export function readNodes(input: unknown): {
   nodes: SemanticNode[];
@@ -172,20 +167,13 @@ export function readNodes(input: unknown): {
 } {
   const ids = new Set<string>();
   let skipped = 0;
-  function read(values: unknown, depth: number): SemanticNode[] {
+  function read(values: unknown): SemanticNode[] {
     if (!Array.isArray(values)) return [];
     const nodes: SemanticNode[] = [];
     for (const value of values as Partial<SemanticNode>[]) {
       const id = typeof value?.id === "string" ? value.id : "";
-      const label = line(value?.label, limits.label);
-      if (
-        !id ||
-        id.length > 512 ||
-        !label ||
-        ids.has(id) ||
-        ids.size >= limits.nodes ||
-        depth > limits.depth
-      ) {
+      const label = line(value?.label);
+      if (!id || !label || ids.has(id)) {
         skipped++;
         continue;
       }
@@ -193,19 +181,16 @@ export function readNodes(input: unknown): {
       const known = Object.hasOwn(vocabulary, String(value.role));
       const state: State = {};
       if (value.state && typeof value.state === "object")
-        for (const [key, raw] of Object.entries(value.state).slice(0, 12)) {
-          const name = line(key, 40);
-          if (typeof raw === "string") state[name] = line(raw, limits.label);
+        for (const [key, raw] of Object.entries(value.state)) {
+          const name = line(key);
+          if (typeof raw === "string") state[name] = line(raw);
           else if (typeof raw === "boolean" || Number.isFinite(raw))
             state[name] = raw;
         }
       const at = region(value.at);
-      const kind = line(value.kind ?? (known ? "" : value.role), 40);
-      const graph =
-        value.role === "graph" &&
-        typeof value.source === "string" &&
-        value.source.length <= limits.source;
-      const children = read(value.children, depth + 1);
+      const kind = line(value.kind ?? (known ? "" : value.role));
+      const graph = value.role === "graph" && typeof value.source === "string";
+      const children = read(value.children);
       nodes.push({
         id,
         role: known ? (value.role as string) : "item",
@@ -213,10 +198,7 @@ export function readNodes(input: unknown): {
         ...(kind && { kind }),
         ...(Object.keys(state).length && { state }),
         ...(Array.isArray(value.actions) && {
-          actions: value.actions
-            .slice(0, 12)
-            .map((action) => line(action, 40))
-            .filter(Boolean),
+          actions: value.actions.map(line).filter(Boolean),
         }),
         ...(at && { at }),
         ...(graph && { source: value.source }),
@@ -226,5 +208,5 @@ export function readNodes(input: unknown): {
     }
     return nodes;
   }
-  return { nodes: read(input, 0), skipped };
+  return { nodes: read(input), skipped };
 }

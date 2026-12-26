@@ -1,3 +1,4 @@
+import { iconFont } from "./icons.mjs";
 import { navigation, pickControl } from "./navigation.mjs";
 import { overlayCanvas } from "./overlay-canvas.mjs";
 import { present } from "./presentation.mjs";
@@ -6,6 +7,12 @@ import { present } from "./presentation.mjs";
  * Draw the Shell and take its input. The browser page and the native client
  * both use this. They differ in the canvas, the keyboard and the devices
  * they pass in, never in what the Shell does.
+ *
+ * The Shell arrives empty. Its applications open once what `presented`
+ * returns for the first picture has settled, which is when the loading mark
+ * is out of the way. `opened` gets the picture that has all of them. `moved`
+ * says that something on the screen moves although no new picture was asked for.
+ * `taken` says which events belong to something above the Shell.
  */
 export async function attachShell({
   client,
@@ -17,6 +24,7 @@ export async function attachShell({
   renderer,
   platformInput,
   attachInput,
+  taken = () => false,
   createConversation,
   launch,
   bloom = true,
@@ -26,7 +34,10 @@ export async function attachShell({
   capture = false,
   shortcuts,
   openAccess,
+  arriving,
   presented,
+  opened = () => {},
+  moved = () => {},
   failed,
 }) {
   let overlay,
@@ -34,10 +45,7 @@ export async function attachShell({
     input,
     closed = false;
 
-  const [font, iconBytes] = await Promise.all([
-    loadFont(spatial ? "/shure-tech-mono.ippf" : "/font.ippf"),
-    spatial ? loadFont("/tabler.ippf") : undefined,
-  ]);
+  const font = await loadFont(spatial ? "/shure-tech-mono.ippf" : "/font.ippf");
   const effects = { bloom };
   const notice = (label) =>
     draw(() =>
@@ -59,12 +67,14 @@ export async function attachShell({
     );
     input = platformInput(editor, notice);
   }
+  const compositor = spatial
+    ? overlayCanvas(client, renderer.createOverlay, input, reducedMotion)
+    : undefined;
   const screen = await present(client, call, font, {
-    iconBytes,
+    iconBytes: spatial && iconFont(),
     capture,
-    compositor: spatial
-      ? overlayCanvas(client, renderer.createOverlay, input, reducedMotion)
-      : undefined,
+    arriving,
+    compositor,
     layout: () =>
       spatial
         ? {
@@ -79,7 +89,8 @@ export async function attachShell({
   let modal = false,
     menu;
   let drawing = Promise.resolve(),
-    first = true;
+    first = true,
+    latest;
   function draw(operation) {
     const queued = performance.now();
     drawing = drawing
@@ -95,23 +106,32 @@ export async function attachShell({
             presentationMs: frame.presentationMs,
           },
         });
-        areas = frame.scene.subgrids;
+        areas = frame.scene.areas;
         const initial = first;
         first = false;
         modal = !!frame.scene.overlay?.modal;
         overlay = frame.scene.overlay;
         menu = overlay?.menu;
         controls = frame.scene.controls;
-        if (frame.action !== "screen.hint") {
-          visibleHint = undefined;
-        }
+        // Any other picture drops a label. What an application reveals stays,
+        // and a hint that is still in line comes after this.
+        if (frame.action !== "screen.hint" && !hints) visibleHint = revealed();
         canvas.dataset.voice = frame.scene.voice;
         canvas.dataset.sequence = frame.sequence;
         canvas.dispatchEvent(new CustomEvent("presented", { detail: frame }));
-        presented(frame, initial);
+        latest = frame;
+        // Something else can be under the pointer now.
+        if (hand) touch(hand);
+        const settled = presented(frame, initial);
+        if (initial) void openApplications(settled).catch(failed);
       })
       .catch(failed);
     return drawing;
+  }
+  async function openApplications(settled) {
+    await settled;
+    while (!closed && latest.scene.opening) await draw(() => screen.open());
+    if (!closed) opened(latest);
   }
   if (createConversation)
     conversation = createConversation(
@@ -124,7 +144,70 @@ export async function attachShell({
   function controlAt(x, y) {
     return pickControl(controls, x, y);
   }
-  let hoverTimer, visibleHint;
+  // What the pointer is on answers at once. The Shell's own controls move
+  // here. An application gets one message and moves its own. If it is slow, it
+  // only gets the latest.
+  let hand, touched, telling, untold;
+  const touchable = (c) =>
+    c?.action &&
+    !c.editor &&
+    !c.area &&
+    !c.hover &&
+    (!c.scroll || c.scroll.click) &&
+    !/^(activate:|front(:|$))/.test(c.action);
+  function touch(next) {
+    hand = next;
+    const under = next && controlAt(next.x, next.y);
+    const target = touchable(under) ? under : undefined;
+    const pressed = !!target && next.pressed === true;
+    const { action, address, stage, owner, overlay: own } = target ?? {};
+    // Two controls can do the same.
+    const nth = target
+      ? controls
+          .filter((c) => c.action === action && c.address === address)
+          .indexOf(target)
+      : 0;
+    const name = JSON.stringify([action, nth, address, stage, owner]);
+    const key = target && name + pressed;
+    // Its place can change while it stays the same control.
+    if (own || touched?.own)
+      compositor.touch(own && { ...target, action: name }, pressed);
+    if (key === touched?.key) return;
+    if ((target && !own) || (touched && !touched.own))
+      tell(target && !own ? { address, action, nth, pressed } : {});
+    touched = target && { key, own };
+    moved();
+  }
+  async function tell(value) {
+    untold = value;
+    if (telling) return;
+    telling = true;
+    while (untold && !closed) {
+      const next = untold;
+      untold = undefined;
+      await call("screen.touch", next).catch(() => {});
+    }
+    telling = false;
+  }
+  let hoverTimer,
+    visibleHint,
+    hints = 0;
+  const rowKey = ({ address, action }, row) =>
+    JSON.stringify([address, action, row.id]);
+  function revealed() {
+    for (const c of controls) {
+      const row = c.hover?.find((r) => r.inline);
+      if (row) return rowKey(c, row);
+    }
+  }
+  function showHint(hint) {
+    visibleHint = hint?.key;
+    hints++;
+    draw(() => {
+      hints--;
+      return screen.hint(hint?.shows ?? {});
+    });
+  }
   function hintAt(target, x, y) {
     if (!target || modal || menu) return;
     if (target.hover) {
@@ -136,36 +219,24 @@ export async function attachShell({
       if (!row) return;
       const { address, action } = target;
       return {
-        key: JSON.stringify([address, action, row.id]),
-        hover: { address, action, id: row.id },
+        key: rowKey(target, row),
+        shows: { hover: { address, action, id: row.id } },
       };
     }
     const label = target.tip;
-    if (label) return { key: label, label };
+    if (label) return { key: label, shows: { label, x, y } };
   }
   function hover(x, y, immediate = false) {
     const hint = hintAt(controlAt(x, y), x, y);
     clearTimeout(hoverTimer);
     if (hint?.key === visibleHint) {
-      if (immediate && hint) {
-        visibleHint = undefined;
-        draw(() => screen.hint({}));
-      }
+      if (immediate && hint) showHint();
       return;
     }
     const show = () => {
       if (closed || controls.length === 0) return;
       if (hint && hint.key !== hintAt(controlAt(x, y), x, y)?.key) return;
-      visibleHint = hint?.key;
-      draw(() =>
-        screen.hint(
-          hint?.hover
-            ? { hover: hint.hover }
-            : hint
-              ? { label: hint.label, x, y }
-              : {},
-        ),
-      );
+      showHint(hint);
     };
     if (immediate || !hint) show();
     else hoverTimer = setTimeout(show, 200);
@@ -179,22 +250,63 @@ export async function attachShell({
       if (!closed && !first) void call("screen.point", at).catch(() => {});
     }, 150);
   }
+  const own = (target) => ({
+    addEventListener: (type, listener, options) =>
+      target.addEventListener(
+        type,
+        (event) => {
+          if (!taken(event)) listener(event);
+        },
+        options,
+      ),
+  });
+  const events = own(canvas);
+  const shortcutKeys = own(keys);
   if (spatial) {
+    // What was under the pointer is now under something above the Shell.
     canvas.addEventListener("pointermove", (e) => {
+      if (!hand || !taken(e)) return;
+      touch(undefined);
+      hover(-1, -1);
+      canvas.style.cursor = "";
+    });
+    let grabbed;
+    const release = (e) => {
+      grabbed = undefined;
+      const stays = e.type === "pointerup" && e.pointerType !== "touch";
+      touch(stays ? { x: e.offsetX, y: e.offsetY } : undefined);
+    };
+    events.addEventListener("pointerdown", (e) => {
+      if (grabbed || e.button) return;
+      grabbed = { x: e.offsetX, y: e.offsetY };
+      touch({ ...grabbed, pressed: true });
+    });
+    events.addEventListener("pointerup", release);
+    events.addEventListener("pointercancel", release);
+    events.addEventListener("pointermove", (e) => {
+      const at = { x: e.offsetX, y: e.offsetY };
+      if (!grabbed) {
+        if (e.pointerType !== "touch" && !e.buttons) touch(at);
+        // A drag is not a click, so it lets go.
+      } else if (Math.hypot(at.x - grabbed.x, at.y - grabbed.y) >= 5)
+        touch(undefined);
+    });
+    events.addEventListener("pointermove", (e) => {
       if (e.pointerType !== "touch") {
         if (!e.buttons) hover(e.offsetX, e.offsetY);
         point({ x: e.offsetX, y: e.offsetY });
       }
     });
-    canvas.addEventListener("pointerleave", (e) => {
+    events.addEventListener("pointerleave", (e) => {
       if (e.pointerType === "touch") return;
+      if (!grabbed) touch(undefined);
       hover(-1, -1);
       point({});
     });
-    canvas.addEventListener("pointerdown", (e) =>
+    events.addEventListener("pointerdown", (e) =>
       point({ x: e.offsetX, y: e.offsetY }),
     );
-    canvas.addEventListener("pointerdown", () => clearTimeout(hoverTimer));
+    events.addEventListener("pointerdown", () => clearTimeout(hoverTimer));
   }
   function activate(x, y) {
     const target = controlAt(x, y);
@@ -209,19 +321,29 @@ export async function attachShell({
     if (target?.editor) return;
     if (target?.inputAction === "submit") return input.send();
     if (target?.inputAction === "attach") return input.attach();
-    const { action, tray, world, version, address } = target ?? {};
+    const { action, tray, stage, version, seen, address, owner } = target ?? {};
     const hit = tray
       ? { tray, action }
-      : world
-        ? { world, action, version }
-        : target && !target.overlay
-          ? { address, action }
-          : undefined;
-    draw(async () => {
-      // What was typed belongs to the answer this press may send.
-      if (overlay?.editing) await input.flush();
-      return screen.press({ x, y, revision: target?.revision, hit });
-    });
+      : stage
+        ? { stage, action, version, seen }
+        : target?.overlay
+          ? { owner, action }
+          : target && { address, action, seen };
+    const press = () =>
+      draw(async () => {
+        // What was typed belongs to the answer this press may send.
+        if (overlay?.editing) await input.flush();
+        return screen.press({ x, y, revision: target?.revision, hit });
+      });
+    if (!target?.overlay && address && controls.some((c) => c.editor?.form)) {
+      // Enter can still be handing the keyboard and subsequent keystrokes to
+      // the next field. Finish that draw before reading the form. Completing
+      // it can queue screen.input, so queue the press only afterwards.
+      void drawing
+        .then(() => !closed && input?.complete(address))
+        .then(press)
+        .catch(failed);
+    } else press();
   }
   const unwatch = watchSize(() =>
     draw(() =>
@@ -235,7 +357,7 @@ export async function attachShell({
   // Resolve registered shortcuts before the IPP text relay consumes a key.
   // Leave navigation inside a nonempty editor and IME candidate selection alone.
   if (spatial) {
-    keys.addEventListener(
+    shortcutKeys.addEventListener(
       "keydown",
       (event) => {
         if (
@@ -265,19 +387,31 @@ export async function attachShell({
         const shortcut =
           (event.ctrlKey || event.metaKey ? "mod+" : "") +
           event.key.toLowerCase();
-        if (!overlay?.shortcuts?.includes(shortcut)) return;
+        const field = controls.find((c) => c.editor)?.editor;
+        const written = editing && !!event.target.value?.trim();
+        // Text in the line goes out now. Without any, the key is free for the
+        // application.
+        const now = shortcut === "mod+enter" && written && field?.now;
+        const action =
+          overlay?.shortcuts && Object.hasOwn(overlay.shortcuts, shortcut)
+            ? overlay.shortcuts[shortcut]
+            : undefined;
+        if (!now && !action) return;
         event.preventDefault();
         event.stopPropagation();
+        if (now) return void input.send(true);
+        if (shortcut === "mod+enter" && written) return void input.send();
         const value = {
           instance: overlay.active,
           revision: overlay.revision,
           key: shortcut,
+          action,
         };
         draw(() => screen.key(value));
       },
       true,
     );
-    keys.addEventListener("keydown", (event) => {
+    shortcutKeys.addEventListener("keydown", (event) => {
       if (
         event.isComposing ||
         event.defaultPrevented ||
@@ -310,9 +444,11 @@ export async function attachShell({
       } else if (Object.hasOwn(shortcuts, key)) {
         draw(() => screen.toggle(shortcuts[key]));
       } else if (key === "a") {
-        openAccess();
-      } else if (key === "s") {
-        draw(() => screen.toggle("status"));
+        openAccess(event);
+      } else if (key === "n") {
+        draw(() => screen.act("agents:new"));
+      } else if (key === "w") {
+        draw(() => screen.act("menu:waiting"));
       } else if (key === "enter" || key === "v") {
         conversation?.toggle();
       } else if (/^[1-9]$/.test(key)) {
@@ -324,19 +460,19 @@ export async function attachShell({
   if (spatial) {
     // At most one command waiting behind a presented frame, even when
     // high-frequency trackpad events arrive faster than the GPU.
-    let pendingMotion, pendingScroll, pendingShelf;
-    navigation(canvas, keys, {
+    let pendingMotion, pendingScroll, pendingArea;
+    navigation(canvas, events, shortcutKeys, {
       activate,
       controlAt,
       reposition(update) {
-        if (modal || menu) return;
-        if (pendingShelf?.address === update.address) {
-          Object.assign(pendingShelf, update);
+        if ((modal || menu) && update.held) return;
+        if (pendingArea?.address === update.address) {
+          Object.assign(pendingArea, update);
           return;
         }
-        pendingShelf = update;
+        pendingArea = update;
         draw(() => {
-          if (pendingShelf === update) pendingShelf = undefined;
+          if (pendingArea === update) pendingArea = undefined;
           return screen.reposition(update);
         });
       },
@@ -396,13 +532,24 @@ export async function attachShell({
       });
       return waiting;
     },
-    /** The picture as it is now, for a display that shows captured frames. */
-    recapture() {
-      const next = drawing.then(() =>
-        closed || first ? undefined : screen.recapture(),
+    protectedFrame(blocked) {
+      const capture = drawing.then(async () => {
+        if (closed || first || modal || blocked())
+          throw Error("Screen unavailable");
+        const frame = await screen.protectedFrame();
+        if (closed || blocked()) throw Error("Screen unavailable");
+        return frame;
+      });
+      // A refused capture must never stop the user's presentation queue.
+      drawing = capture.then(
+        () => {},
+        () => {},
       );
-      drawing = next.catch(() => {});
-      return next;
+      return capture;
+    },
+    /** The picture as it is now, for a display that shows captured frames. */
+    async recapture() {
+      return closed || first ? undefined : screen.recapture();
     },
     notice,
     voiceEnded: (id, phase) => conversation?.ended(id, phase),

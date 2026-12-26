@@ -16,9 +16,12 @@ import {
   selectTools,
   utf8Length,
 } from "@aos/agent-tools";
-import { chatTools, chatInstructions, chatTool } from "./chat";
+import type { Conversation } from "./conversation";
+import { chatTools, chatInstructions, chatTool, receiver } from "./chat";
+import { isEffort, isModel } from "./catalog";
 import { Skills } from "./skills";
 import { ReplyInbox, inboxTools } from "./inbox";
+import { reasonOf, sent, type Step, stepOf } from "./steps";
 
 export type Provider = "agy" | "muse" | "codex" | "claude";
 const metrics = () => ({
@@ -33,6 +36,7 @@ const metrics = () => ({
 
 export class Review {
   skills = new Skills([]);
+  conversation?: Conversation;
   readonly inbox = new ReplyInbox();
   readonly hasDeveloperTools: boolean;
   menu: ObjectValue[] = [];
@@ -48,6 +52,7 @@ export class Review {
   private bytes = 0;
   private dropped = 0;
   private metrics = metrics();
+  private turns = 0;
   constructor(readonly provider: Provider) {
     this.hasDeveloperTools = provider === "codex" || provider === "claude";
   }
@@ -64,9 +69,26 @@ export class Review {
     this.skills = new Skills(
       ctx.options.toolProfile === "language-only" ? [] : ctx.options.skills,
     );
+    // Antigravity and Muse choose for themselves unless a model is given.
+    const preset: Record<string, string> = {
+      codex: "gpt-6.1-sol",
+      claude: "claude-opus-5-5",
+    };
+    const model = ctx.options.model ?? preset[this.provider] ?? null;
+    if (model !== null && !isModel(model)) throw Error("Unsupported model");
+    const effort =
+      ctx.options.effort ?? (preset[this.provider] ? "high" : null);
+    if (
+      effort !== null &&
+      (!isEffort(effort) ||
+        (this.provider === "claude" &&
+          !["low", "medium", "high", "xhigh", "max"].includes(effort)))
+    )
+      throw Error("Unsupported reasoning effort");
     if (!this.hasDeveloperTools) {
       if (chat) this.menu = chatTools(ctx);
       this.menu.push(...this.skills.tools);
+      this.config = { model, effort };
       this.config.instructions = [
         chat ? chatInstructions(ctx) : "",
         this.skills.instructions,
@@ -101,20 +123,9 @@ export class Review {
       ...this.skills.tools,
       workProgressTool,
     ];
-    const model =
-      ctx.options.model ??
-      (this.provider === "codex" ? "gpt-6.1-sol" : "claude-opus-5-5");
     const instructions = chat
       ? chatInstructions(ctx) + " " + workInstructions
       : `You are a software engineering agent running in AOS. Use the available AOS tools and actors to complete the user's task. File tool paths are relative to the project root. Read and follow the project's contributor instructions. ${this.readOnly ? "Do not modify the project's source files." : "You may edit the project's files to carry out the task."} Verify your work and report results accurately. Stop processes you start once they are no longer needed. ${workInstructions} Actor replies arrive in the conversation as sender/message envelopes. You may stop generating while waiting for dispatched work.`;
-    const effort = ctx.options.effort ?? "high";
-    if (
-      typeof effort !== "string" ||
-      (this.provider === "codex"
-        ? !/^[a-z0-9_-]{1,24}$/.test(effort)
-        : !["low", "medium", "high", "xhigh", "max"].includes(effort))
-    )
-      throw Error("Unsupported reasoning effort");
     this.config = {
       model,
       effort,
@@ -129,6 +140,7 @@ export class Review {
     };
   }
   begin(ctx: Context, prompt: string) {
+    this.turns++;
     this.inbox.begin(ctx);
     this.trace = [];
     this.bytes = 0;
@@ -163,14 +175,46 @@ export class Review {
       toolMetrics: this.metrics,
     };
   }
+  /** The call in words. A receiver's own description says most about it. */
+  private async describe(
+    ctx: Context,
+    name: string,
+    args: ObjectValue,
+  ): Promise<{ step: Step; known?: ObjectValue }> {
+    if (name !== "aos_send" || ctx.options.toolProfile !== "chat")
+      return { step: stepOf(name, args) };
+    if (
+      typeof args.to === "string" &&
+      this.conversation?.ref(args.to) &&
+      args.to.startsWith("/" + ctx.address.split("/")[1] + "/stages/")
+    )
+      return { step: stepOf(name, args) };
+    try {
+      const known = await receiver(ctx, args.to, args.type);
+      const messages = (known.description as ObjectValue)
+        .messages as ObjectValue;
+      const type = String(args.type);
+      const { description } = (
+        Object.hasOwn(messages, type) ? messages[type] : {}
+      ) as ObjectValue;
+      return { step: sent(args.to, args.type, description), known };
+    } catch {
+      // The call itself fails in the same way and reports it.
+      return { step: stepOf(name, args) };
+    }
+  }
   async call(
     ctx: Context,
     workId: string,
     name: string,
     args: ObjectValue,
     callId: Json,
+    stopped: () => boolean = () => false,
   ): Promise<ObjectValue> {
     const started = Date.now();
+    // A stopped turn answers its open calls at once. What they still find out
+    // must not count towards the turn that follows.
+    const turn = this.turns;
     this.record({ kind: "tool_request", tool: name, callId, arguments: args });
     let result: Json,
       image: ObjectValue | undefined,
@@ -178,10 +222,13 @@ export class Review {
     const track = this.hasDeveloperTools && name !== "aos_update_work";
     try {
       if (track) await ctx.work.operation(workId, name, callId, "running");
+      const { step, known } = await this.describe(ctx, name, args);
       await ctx.emit(this.provider + ".tool-request", "Requested " + name, {
         tool: name,
         callId,
+        step,
       });
+      if (stopped()) throw Error("The turn was stopped before this call");
       const lang = this.languages.find((l) => l.operations.has(name));
       if (name === "aos_update_work") {
         await ctx.work.progress(workId, args);
@@ -189,7 +236,15 @@ export class Review {
       } else if (name === "aos_list_skills" || name === "aos_read_skill") {
         result = this.skills.call(name, args);
       } else if (ctx.options.toolProfile === "chat") {
-        result = await chatTool(ctx, name, args);
+        const local = "/" + ctx.address.split("/")[1];
+        const capture =
+          name === "aos_send" &&
+          args.to === local + "/shell" &&
+          args.type === "shell.screen";
+        if (capture && !this.hasDeveloperTools)
+          throw Error("Screen images require Codex or Claude");
+        if (!this.conversation) throw Error("Conversation unavailable");
+        result = await chatTool(ctx, name, args, this.conversation, known);
       } else if (name === "aos_view_image") {
         const { bytes } = await ctx.readBinary(args.name as string);
         const data = imageData(bytes as number[]);
@@ -237,7 +292,9 @@ export class Review {
     const text = JSON.stringify(result),
       resultBytes =
         utf8Length(text) + (image ? utf8Length(image.data as string) : 0),
-      elapsedMs = Date.now() - started;
+      elapsedMs = Date.now() - started,
+      reason = stopped() ? "stopped" : reasonOf(result);
+    if (turn !== this.turns) return { isError: true, content: [] };
     this.metrics.toolCalls++;
     this.metrics.toolErrors += success ? 0 : 1;
     this.metrics.operationErrors += bad ? 1 : 0;
@@ -274,6 +331,7 @@ export class Review {
         operationFailed: bad,
         elapsedMs,
         resultBytes,
+        ...(reason && (bad || reason === "exit") ? { reason } : {}),
       },
     );
     return {

@@ -69,6 +69,7 @@ export interface Actor<S extends ObjectValue = ObjectValue> {
   migrate?(state: ObjectValue, fromVersion: number): S;
   start?(ctx: Context<S>): Promise<void>;
   receive(message: Message, ctx: Context<S>): Promise<void>;
+  receiveReply?(message: Message): void;
   stop?(ctx: Context<S>): Promise<void>;
 }
 declare const __aosHost: {
@@ -757,6 +758,17 @@ export class Context<S extends ObjectValue = ObjectValue> {
     payload: ObjectValue = {},
   ): Promise<ActorReply> {
     return (await this.op("request", { to, type, payload })) as ActorReply;
+  }
+  /** Native local dispatch. One authenticated direct reply goes to receiveReply,
+   * independent of the command mailbox and the lifetime of this delivery. */
+  async dispatch(
+    to: ActorRef,
+    type: string,
+    payload: ObjectValue = {},
+  ): Promise<string> {
+    if (!this.definition.receiveReply)
+      throw Error("Dispatch requires a receiveReply handler");
+    return (await this.op("dispatch", { to, type, payload })) as string;
   }
   /** Sending to an ActorRef confirms mailbox acceptance. ActorGone means the
    * original registration has retired, even if its address is in use again. */

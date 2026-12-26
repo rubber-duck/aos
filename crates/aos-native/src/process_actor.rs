@@ -78,7 +78,7 @@ fn protocol_description(factory: bool) -> Value {
         extra.insert(
             name.into(),
             schema::definition(&["incoming"], if name == "process.open" {
-                schema::object(json!({"profile":{"type":"string"},"args":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":4096}},"directory":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000}}), &["profile"])
+                schema::object(json!({"profile":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"directory":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000}}), &["profile"])
             } else if name == "process.wait" {
                 schema::object(json!({"timeoutMs":{"type":"integer","minimum":0,"maximum":86400000}}),&[])
             } else {schema::object(json!({}),&[])}, text),
@@ -250,17 +250,11 @@ impl Processes {
         }
         let mut arguments = profile.arguments.clone();
         if let Some(args) = request.message.payload.get("args") {
-            let args = args
-                .as_array()
-                .filter(|a| a.len() <= 128)
-                .ok_or("args must be an array with at most 128 entries")?;
+            // They came in one message, which is less than any system refuses.
+            let args = args.as_array().ok_or("args must be an array")?;
             for arg in args {
-                arguments.push(
-                    arg.as_str()
-                        .filter(|s| s.len() <= 4096)
-                        .ok_or("process argument too long or invalid")?
-                        .to_owned(),
-                );
+                let arg = arg.as_str().ok_or("args must be strings")?;
+                arguments.push(arg.to_owned());
             }
         }
         let mut policy = profile.sandbox.clone();

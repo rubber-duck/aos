@@ -1,8 +1,8 @@
 import { defineActor, message, type ObjectValue } from "@aos";
-import { createGraphScene, graphView, type Graph } from "@ipp/graph";
+import { createGraphScene, type Graph, graphView } from "@ipp/graph";
 import * as contract from "@ipp/sdk";
-import { IppHostClient, PortTransport, type IppClient } from "@ipp/sdk";
-import { openSubgrid } from "@ipp/subgrid";
+import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
+import { openArea } from "@ipp/area";
 
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
 declare const ippGrid: {
@@ -21,7 +21,7 @@ declare const ippGrid: {
 };
 
 let host: IppHostClient;
-let area: Awaited<ReturnType<typeof openSubgrid<IppClient>>>;
+let area: Awaited<ReturnType<typeof openArea<IppClient>>>;
 let pane: Awaited<ReturnType<typeof ippGrid.createWindow>>;
 let scene: Awaited<ReturnType<typeof createGraphScene>>;
 let font: string;
@@ -62,18 +62,18 @@ export default defineActor<State>({
     host = await IppHostClient.connectTransport(
       new PortTransport(ippEndpoint.port, ippEndpoint.connection),
     );
-    area = await openSubgrid<IppClient>(
-      ctx,
+    area = await openArea<IppClient>(ctx, host, String(ctx.options.manager), {
+      width: 28,
+      depth: 8,
+      elevation: 0.25,
+      title: "Jobs",
+    });
+    scene = await createGraphScene(
+      area.world,
+      contract,
       host,
-      String(ctx.options.manager),
-      {
-        width: 28,
-        depth: 8,
-        elevation: 0.25,
-        title: "Jobs",
-      },
+      ctx.options.reducedMotion === true,
     );
-    scene = await createGraphScene(area.world, contract, host);
   },
   async receive(request, ctx) {
     const { type, payload } = request.message;

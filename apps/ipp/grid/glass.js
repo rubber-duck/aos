@@ -1,18 +1,26 @@
+import { buildClock } from "./arrival.js";
+import { message } from "./signal.js";
+import { lift, tileMotion, waveSeconds } from "./tiles.js";
+import { glassColor } from "@ipp/react/gui-glass";
 import { ink } from "./cyber-glass.jsx";
+import { signals } from "../web/cyber-glass.mjs";
+import { ground, idleSeconds, tileSize } from "../web/ground.mjs";
 
 // IPP supplies a normalized clock. All shader timings use real seconds.
-export const idleSeconds = 128;
+export { idleSeconds };
 
-export function rgb(role) {
-  return `vec3(${ink[role]
+const light = (color) =>
+  `vec3(${color
     .slice(0, 3)
     .map((n) => n.toFixed(8))
     .join(",")})`;
-}
+export const rgb = (role) => light(ink[role]);
 // IPP blends in linear color. All lines are filtered in screen pixels so the
 // same geometry reads as glass from the overview down to a single port.
 // Only decals need a depth bias. Keep the world positions on the grid.
-export const vertex = `void materialVertex() {
+export const vertex = `${buildClock}
+${tileMotion}
+void materialVertex() {
   vec3 vertex=a_position;
   // Extend only the light falloff outside the snapped window bounds.
   if(p_form==4.) vertex.xy+=.32*sign(vertex.xy);
@@ -24,13 +32,50 @@ export const vertex = `void materialVertex() {
     vec2 right=normalize(vec2(u_mvp[0].x,u_mvp[2].x));
     vertex.xz+=(.5-a_color.y)*(right-vec2(1.,-1.));
   }
+  // A floor is one tile per cell. The third color lane packs its cell and face.
+  bool tile=p_form>.5 && p_form<1.5;
+  float bits=floor(a_color.z*16384.+.5);
+  bool hidden=false;
+  float age=0.;
+  Tile state;
+  if(tile) {
+    float cell=floor(bits/8.);
+    vec2 middle=vec2(mod(cell,64.),floor(cell/64.))+.5-.5*p_dimensions.xz;
+    float under=(u_model*vec4(0.,-.5*p_dimensions.y,0.,1.)).y;
+    state=tileState(middle,p_dimensions.xz,max(0.,under));
+    vec2 corner=vertex.xz-middle;
+    float lift=state.lift;
+    float size=state.size;
+    age=state.heat;
+    if(!built()) {
+      age=buildAge(middle,p_dimensions.xz);
+      hidden=age<=0.;
+      // It leaves the ground, passes its place a little and locks in.
+      float k=clamp(age/buildRise,0.,1.);
+      float top=(u_model*vec4(0.,.5*p_dimensions.y,0.,1.)).y+.02;
+      float home=smoothstep(.55,1.,k);
+      lift=lift*home+.24*sin(3.14159265*smoothstep(.3,1.,k))-top*pow(1.-k,3.);
+      size=mix(.8,size,home);
+    }
+    vertex.y+=lift+dot(corner,state.lean);
+    vertex.xz=middle+corner*size+state.behind;
+  }
+  // The light under a floor that is held up reaches up to it.
+  if(p_form==3. && a_color.z>.4375 && a_color.y>.5) vertex.y+=${lift.toFixed(3)}*p_carry.z;
   gl_Position = u_mvp*vec4(vertex,1.);
+  if(hidden) gl_Position=vec4(2.,2.,2.,1.);
   v_position = (u_model*vec4(a_position,1.)).xyz;
   v_color = a_color;
+  if(tile) {
+    v_color.z=mod(bits,8.)/8.;
+    v_position.y=state.level;
+  }
   // Orthographic depth gradient = the local direction into the scene.
   v_normal=normalize(vec3(u_mvp[0].z,u_mvp[1].z,u_mvp[2].z));
+  // Only its direction matters to a tile. Its length holds the light of a state.
+  if(tile) v_normal*=1.+state.glow;
   v_uv=a_position.xz;
-  v_weight=a_position.y;
+  v_weight=tile?age:a_position.y;
   // Instanced unit blocks use scaled transforms. Restore local metres
   // and the unscaled camera direction for the hologram ray.
   if(p_form==3.5) {
@@ -49,10 +94,8 @@ export const vertex = `void materialVertex() {
   if (p_form>2.5 && p_form<3.) gl_Position.z-=.00004*gl_Position.w;
   if (p_form>=4.) gl_Position.z -= (p_form<5.5?.000025:.00012)*gl_Position.w;
 }`;
-export const glass = `
-const float idleSeconds=${idleSeconds.toFixed(1)};
-const float signalSeconds=4.;
-float spot(float distance, float radius) {
+/** What every material of the World measures its lines and its light with. */
+export const helpers = `float spot(float distance, float radius) {
   float d=distance/radius;
   return exp(-d*d);
 }
@@ -74,7 +117,11 @@ vec2 tileLines(vec2 p) {
 float hash(vec2 p) {
   return fract(52.982 * fract(dot(p,vec2(.06711056,.00583715))));
 }
-// Each wire has its own phase and integer number of launches per loop.
+`;
+export const glass = `
+const float idleSeconds=${idleSeconds.toFixed(1)};
+const float signalSeconds=4.;
+${helpers}// Each wire has its own phase and integer number of launches per loop.
 // Vary the wait every time, leaving room for the entire signal to clear.
 // Return normalized age and a stable trip index, even across clock wrap.
 vec2 signalTiming(float phase, float count) {
@@ -116,7 +163,7 @@ const float glowRadius=.22;
 // A single moving light flattens into a smaller, dimmer pool on contact.
 // Evaluate the point against the actual ray, including through the cap.
 vec2 wireDot(vec2 offset, float dy, vec2 dir, float vy, float exitT,
-             float contact, float width, bool support) {
+             float contact, float width) {
   float stretch=mix(1.,3.5,contact);
   vec3 center=vec3(offset,dy*stretch);
   vec3 ray=vec3(dir,vy*stretch);
@@ -127,18 +174,14 @@ vec2 wireDot(vec2 offset, float dy, vec2 dir, float vy, float exitT,
   vec2 bead=vec2(.85,.94)*spot(r,core)*(.024/core)+vec2(.24,.18)*spot(r,.065);
   vec2 pool=vec2(.28,.11)*(spot(r,.064)+.38*spot(r,.134));
   vec2 light=mix(bead,pool,contact);
-  float gain=support?mix(.62,.44,contact):1.;
-  return gain*light*(1.-smoothstep(.15,glowRadius,r));
+  return light*(1.-smoothstep(.15,glowRadius,r));
 }
 // Walk the fixed wires along the dominant horizontal ray axis.
 // Only the light moves.
-vec2 hologram(float energy, float pixel, bool support) {
+vec2 hologram(float energy, float pixel) {
   vec3 size=p_dimensions;
   vec3 p=vec3(v_uv.x,v_weight,v_uv.y);
-  // Shelf meshes start at the foot. The side UV covers only the gap,
-  // whereas the mesh bounds include the solid deck above it.
-  if(support) size.y=max(.25,p.y/max(v_color.y,.00001));
-  else p+=size*.5;
+  p+=size*.5;
   // The view always looks down, including on backends with reversed depth.
   vec3 ray=v_normal.y>0.?-v_normal:v_normal;
   vec3 toWall=mix(p,size-p,step(vec3(0.),ray))/max(abs(ray),vec3(.00001));
@@ -152,8 +195,8 @@ vec2 hologram(float energy, float pixel, bool support) {
   float invLength=1./max(dot(dir,dir),.000001);
   // Cover the finite ray plus the entire halo and each wire's jitter.
   // Fade the distant tail before reaching the 16-row traversal bound.
-  float stepSize=support?.5:.25;
-  float jitter=support?.09:.055;
+  const float stepSize=.25;
+  const float jitter=.055;
   float padding=glowRadius+jitter;
   const int rowLimit=16;
   float farDepth=float(rowLimit)*stepSize-2.*padding;
@@ -163,7 +206,7 @@ vec2 hologram(float energy, float pixel, bool support) {
 
   // At each row, project the halo radius and the jitter of both axes
   // onto X. The dominant axis choice keeps |slope| <= 1, so at most
-  // two shelf wires or four column wires can contribute per row.
+  // four wires can contribute per row.
   float slope=abs(dir.y)>.00001?dir.x/dir.y:0.;
   float reachX=glowRadius*length(vec2(1.,slope))+jitter*(1.+abs(slope));
   float maxLength=min(size.y*.34,1.8);
@@ -192,7 +235,7 @@ vec2 hologram(float energy, float pixel, bool support) {
       float y=clamp(p.y+ray.y*t,0.,size.y);
       float delay=fract(31.37*n*m+3.19*n+5.73*m);
       float rate=fract(17.31*n+43.17*m+8.23*n*m);
-      float count=support?5.+floor(6.*rate):16.+floor(8.*rate);
+      float count=16.+floor(8.*rate);
       vec2 timing=signalTiming(delay,count);
       if(timing.x<=0. || timing.x>=1.) continue;
       float lengthSeed=hash(vec2(rate*37.+timing.y,delay*(timing.y+19.)));
@@ -208,10 +251,10 @@ vec2 hologram(float energy, float pixel, bool support) {
       float fill=clamp(min(head,size.y-tail)/spanY,0.,1.);
       float brightness=.54+.48*hash(vec2(delay*47.,timing.y+rate*11.));
       // Interaction energizes the existing signal without changing its speed.
-      brightness*=1.+.48*energy*spot(signalTravel(p_pulse)-.2-.6*delay,.20);
+      brightness*=1.+.48*energy*spot(signalTravel(fract(p_pulse))-.2-.6*delay,.20);
       float core=spot(d,width)*min(1.,.017/width);
       float halo=.12*spot(d,.041)+.027*spot(d,.105);
-      float gain=(support?1.22:1.75)*(.42+.58*m)*exp(-t*(support?1.05:.39));
+      float gain=1.75*(.42+.58*m)*exp(-t*.39);
       gain*=1.-smoothstep(farDepth-stepSize,farDepth,t*abs(dir.y));
       // Keep the halo continuous behind the segmented core.
       float distance=min(min(head,size.y)-y,y-max(tail,0.));
@@ -221,13 +264,51 @@ vec2 hologram(float energy, float pixel, bool support) {
       float mask=packetMask((head-y)/pitch,pixel/pitch);
       vec2 emission=vec2(1.,.04)*(core*mask+halo)*line*smoothstep(0.,.12,fill);
       float glint=1.+.16*spot(along-(.25+.5*rate),.09);
-      emission+=fill*glint*wireDot(offset,dotY-p.y,dir,ray.y,exitT,contact,width,support);
+      emission+=fill*glint*wireDot(offset,dotY-p.y,dir,ray.y,exitT,contact,width);
       emission*=1.-smoothstep(.18,glowRadius,d);
       sum+=gain*brightness*emission;
     }
   }
   return sum;
 }
+${ground(rgb)}
+// Under a raised floor a line stands on every corner of the tiles below, as
+// wide as the gaps between them. A packet that passes climbs it, so this is the
+// light of the ground itself. Trips that stay dark there light up here.
+// Returns the light of the packets and of their heads.
+vec2 risers(vec3 p, vec3 size, float pixel) {
+  // The view always looks down, including on backends with reversed depth.
+  vec3 ray=v_normal.y>0.?-v_normal:v_normal;
+  vec3 local=vec3(v_uv.x,p.y,v_uv.y)+vec3(.5*size.x,0.,.5*size.z);
+  vec3 toWall=mix(local,size-local,step(vec3(0.),ray))/max(abs(ray),vec3(.00001));
+  float exitT=max(0.,min(toWall.x,min(toWall.y,toWall.z)));
+  bool across=abs(ray.x)>abs(ray.z);
+  vec2 origin=across?p.zx:p.xz;
+  vec2 dir=across?ray.zx:ray.xz;
+  float wayOn=dir.y<0.?-1.:1.;
+  float run=max(abs(dir.y),.00001);
+  float row=wayOn>0.?ceil(origin.y-.02):floor(origin.y+.02);
+  vec2 sum=vec2(0.);
+  // A steep view leaves through the ground after a cell or two.
+  for(int i=0;i<12;++i) {
+    float t=(row-origin.y)*wayOn/run;
+    if(t>exitT+.02) break;
+    float column=origin.x+dir.x*t;
+    float line=floor(column+.5);
+    float d=abs(column-line)*run/max(length(dir),.00001);
+    float lit=clamp(1.-(d-.03)/pixel,0.,1.);
+    if(lit>0.) {
+      vec2 at=across?vec2(row,line):vec2(line,row);
+      float up=clamp(p.y+ray.y*t,0.,size.y);
+      vec2 light=packet(at.x,at.y,up,.0)+packet(at.y,at.x,up,.0);
+      sum+=lit*exp(-.12*t)*light;
+    }
+    row+=wayOn;
+  }
+  return sum;
+}
+${buildClock}
+${message(rgb)}
 vec4 materialFragment() {
   vec2 uv=v_color.xy;
   vec2 q=uv-.5;
@@ -239,22 +320,20 @@ vec4 materialFragment() {
   float face=floor(v_color.z*8.+.5);
   vec3 tint=p_tint;
   vec3 pos=v_position;
+  // A floor takes on some of the color of its state, also between two waves.
+  float stated=dot(p_states,vec4(1.));
+  vec3 mood=(${Object.keys(waveSeconds)
+    .map((name, i) => `p_states[${i}]*${light(glassColor(signals[name]))}`)
+    .join("+")})/max(stated,.0001);
+  tint=mix(tint,mood,.7*min(1.,stated));
   vec3 white=mix(tint,${rgb("text")},.57);
   if(k<.5) {
-    vec2 g=pos.xz;
-    vec2 cell=floor(g+.5);
-    float distance=length(g*vec2(.78,1.));
-    float pool=spot(distance,21.);
-    vec3 floorColor=${rgb("ground")}*.66+${rgb("deck")}*.31*pool;
-    vec2 major=1.-step(vec2(.5),mod(cell,4.));
-    vec2 lit=tileLines(g)*(.4+major*.63);
-    float sweep=.5+.5*cos(6.2831853*p_idle*15.-.31*g.x-.23*g.y);
-    vec3 grid=${rgb("line")}*.46*max(lit.x,lit.y);
-    floorColor+=grid*(.12+.66*pool)*(.68+.32*sweep);
-    return vec4(floorColor,1.);
+    return vec4(ground(pos.xz,0.),1.);
   }
-  float phase=p_idle*idleSeconds/6.4*6.2831853;
-  float pulse=clamp((p_pulse-.24*p_delay)/.76,0.,1.);
+  if(k>2.8 && k<3.) return k<2.9?messageGround(pos.xz):messageEdge(uv);
+  // Every clip that has ended leaves a whole turn behind.
+  float beat=fract(p_pulse);
+  float pulse=clamp((beat-.24*p_delay)/.76,0.,1.);
   float energy=smoothstep(0.,.07,pulse)*(1.-smoothstep(.88,1.,pulse));
   if(k>2.5 && k<3.) {
     // All light receivers have a one-cell margin around their source.
@@ -262,16 +341,31 @@ vec4 materialFragment() {
     vec2 inset=abs(p)-(p_dimensions.xz*.5-1.);
     float outside=length(max(inset,vec2(0.)));
     float fade=1.-smoothstep(.72,1.,outside);
-    if(k==2.625) {
+    if(k<2.7) {
       // Occlusion beneath the elevated deck, fading into the lower grid.
-      return vec4(${rgb("veil")}*.2,fade*.75*spot(outside,.52));
-    }
-    if(k==2.875) {
-      // A soft contact wash anchors the window to its shelf.
-      return vec4(tint,fade*.065*spot(outside,.27));
+      float shade=k==2.625?fade*.75*spot(outside,.52):0.;
+      vec3 veil=${rgb("veil")}*.2;
+      if(built()) return vec4(veil,shade);
+      // The wave draws every cell on the ground before its tile rises.
+      vec2 size=p_dimensions.xz-2.;
+      vec2 cell=buildCell(p,size);
+      float age=buildAge(cell,size);
+      vec2 from=abs(p-cell);
+      vec2 span=pixelSpan(p);
+      float open=clamp(1.+age/buildLead,0.,1.);
+      float side=${(tileSize / 2).toFixed(3)}*(1.-pow(1.-open,3.));
+      vec2 line=(abs(from-side)-.012)/span;
+      vec2 within=step(from,vec2(side)+span);
+      float glow=max(clamp(1.5-line.x,0.,1.)*within.y,clamp(1.5-line.y,0.,1.)*within.x);
+      glow+=.16*step(max(from.x,from.y),side);
+      glow*=step(outside,.0001)*step(.0001,open)*(1.-smoothstep(.5*buildRise,buildRise+.8*buildSettle,age));
+      shade*=smoothstep(.2*buildRise,buildRise+.5*buildSettle,buildAge(clamp(p,-.5*size,.5*size),size));
+      vec3 light=mix(tint,white,.35)*glow;
+      ippSetEmission(light*.6);
+      return vec4(mix(veil,light,clamp(glow,0.,1.)),max(shade,min(1.,glow)));
     }
     float contact=.19*spot(outside,.14)+.46*spot(outside,.048);
-    return vec4(tint,fade*contact);
+    return vec4(tint,p_appear*fade*contact);
   }
   if(k>5.5) {
     float end=max(0.,.5-.5*gap.x/max(v_color.z,.000001));
@@ -285,20 +379,20 @@ vec4 materialFragment() {
     beam=mix(beam,vec3(1.),head*.84);
     // A very fine unlit conductor keeps the topology legible between signals.
     float alpha=.36*core+.075*bloom+lit*(core+bloom)+head*.75;
-    ippSetEmission(beam*(1.55*head+.58*lit*core));
-    return vec4(beam,min(1.,alpha));
+    // The wire is drawn from one floor to the other.
+    float drawn=1.2*p_appear-.1;
+    float tip=built()?0.:spot(pos.x-drawn,.03)*(core+bloom);
+    float shown=built()?1.:step(pos.x,drawn);
+    ippSetEmission(shown*beam*(1.55*head+.58*lit*core)+tint*tip);
+    return vec4(mix(beam,white,min(1.,tip)),min(1.,alpha*shown+tip));
   }
   if(k==4.) {
     vec2 halfSize=p_dimensions.xy*.5;
     vec2 edge=abs(q)*(p_dimensions.xy+.64)-halfSize;
     float d=length(max(edge,0.))+min(0.,max(edge.x,edge.y));
-    // Keep the bottom stroke one pixel above its intersection with the
-    // opaque shelf. Otherwise the depth test cuts it into dashes.
-    vec2 pixels=edge/(fp*(p_dimensions.xy+.64));
-    if(q.y<0.) pixels.y+=1.;
-    float stroke=clamp(1.1-abs(max(pixels.x,pixels.y)),0.,1.);
+    // Only the glow around the page, which draws its own border.
     float halo=.064*spot(d,.032)+.013*spot(d,.095);
-    return vec4(mix(ice,white,.28),.64*stroke+halo);
+    return vec4(mix(ice,white,.28),p_appear*step(0.,d)*halo);
   }
   if(k>4.5){
     vec2 signal=traceSignal(k>5.1?1.:0.,energy);
@@ -308,15 +402,31 @@ vec4 materialFragment() {
     float core=band(d,.086,max(fwidth(d),.001));
     float halo=spot(d,.22)*(.17+.54*lit);
     vec3 color=mix(tint,white,core*(.14+.86*signal.y));
-    ippSetEmission(color*(.35+lit)*core);
-    return vec4(color,mix(halo,.76+.24*lit,core));
+    float shown=k>5.1?smoothstep(.85,1.,p_appear):smoothstep(0.,.15,p_appear);
+    ippSetEmission(shown*color*(.35+lit)*core);
+    return vec4(color,shown*mix(halo,.76+.24*lit,core));
   }
   if(face==4. || face==5.) {
-    float pixel=min(fwidth(v_weight),fwidth(face==4.?pos.x:pos.z));
-    vec2 light=hologram(energy,pixel,true);
-    float fade=.21+.79*spot(length(pos.xz),20.);
-    float alpha=.18*light.x+.12*light.y;
-    return vec4(mix(tint,white,.42*light.y),fade*min(.21,alpha));
+    // Shelf meshes start at the foot. The side UV covers only the gap,
+    // whereas the mesh bounds include the solid deck above it.
+    float height=max(.25,v_weight/max(uv.y,.00001));
+    // The size of a pixel, also on a side that is seen edge-on.
+    float pixel=fwidth(v_weight)/max(.1,length(v_normal.xz));
+    vec2 light=risers(vec3(pos.x,v_weight,pos.z),vec3(p_dimensions.x,height,p_dimensions.z),pixel);
+    float fade=.03+.97*spot(length(pos.xz*vec2(.78,1.)),21.);
+    fade*=smoothstep(0.,.006,min(p_idle,1.-p_idle));
+    if(!built()) {
+      // Light pours down from every tile that has locked in.
+      vec2 size=p_dimensions.xz;
+      float age=buildAge(buildCell(v_uv-.5*size,size),size)-.8*buildRise;
+      float down=1.-1.3*clamp(age/(.2*buildRise+buildSettle),0.,1.);
+      fade*=smoothstep(down,down+.3,uv.y);
+    }
+    // The colors of the ground, but stronger: a line here is much shorter.
+    vec3 run=tint*.62*light.x+${rgb("text")}*.6*light.y;
+    float alpha=min(1.,max(light.x,light.y));
+    ippSetEmission(fade*tint*light.y);
+    return vec4(run/max(alpha,.001),fade*alpha);
   }
   vec2 dim=face>2.5?p_dimensions.xz:(face>1.5?p_dimensions.zy:p_dimensions.xy);
   // At a shared crease the two faces each draw half a line. On the outer
@@ -339,15 +449,15 @@ vec4 materialFragment() {
   vec3 c=${rgb("deck")};
   float opacity=1.;
   if(k<1.5){
-    float sweep=.5+.5*cos(phase-.42*pos.x-.27*pos.z);
-    sweep*=sweep;
+    // A tile is brighter the higher it stands.
+    float sweep=pos.y*pos.y;
     float radius=dot(abs(q)*dim,vec2(1.));
     float ripple=energy*spot(radius-signalTravel(pulse)*dot(dim,vec2(.66)),1.12);
-    // Carry the world lattice across the bevel. Front/back faces
-    // vary along X, left/right faces along Z. Ignore the constant axis.
-    vec2 lines=tileLines(pos.xz);
+    // The rim of every tile, around its bevel. Front/back faces vary along
+    // X, left/right faces along Z. Ignore the constant axis.
+    vec2 lines=tileLines(v_uv-.5*p_dimensions.xz);
     float seam=face>2.5?max(lines.x,lines.y):(face>1.5?lines.y:lines.x);
-    c+=(${rgb("neutral")}*.046+tint*.018*(sweep+2.6*ripple))*seam*(1.-edge);
+    c+=(${rgb("neutral")}*.05+tint*(.03+.05*sweep+.047*ripple))*seam*(1.-edge);
     if(face>2.5) {
       c+=${rgb("line")}*(.024+.072*sheen);
       c+=tint*(.003+.013*sheen)*exp(-d*.7);
@@ -361,7 +471,32 @@ vec4 materialFragment() {
     if(k>1.1) c+=tint*(.009+(.14+.05*sweep)*edge+.032*exp(-px*.28));
     // Ease the cut face into shadow beneath the bevel.
     if(face<2.5) c*=.14+.86*smoothstep(-.25,.84,uv.y/fp.y);
+    if(!built()) {
+      // A tile glows while it moves and flashes as it locks in.
+      float age=v_weight-buildRise;
+      float hot=1.-smoothstep(0.,buildSettle,age);
+      float flash=hot*smoothstep(-.35*buildRise,0.,age);
+      vec2 lip=max(vec2(0.),1.35-.5*min(uv.y,1.-uv.y)/fp.yy);
+      float outline=clamp(max(1.6*seam,face>2.5?0.:lip.x),0.,1.);
+      vec3 light=mix(tint,white,.25+.5*flash*outline)*(outline*(.75+.6*flash)+.05+.11*flash)*hot;
+      c+=light;
+      ippSetEmission(light*(.35+.9*flash)*outline);
+    } else {
+      // Tiles that are carried or left behind glow along their rims. The wave
+      // of a state lights whole tiles.
+      float glow=length(v_normal)-1.;
+      if(max(v_weight,glow)>.001) {
+        vec2 lip=max(vec2(0.),1.35-.5*min(uv.y,1.-uv.y)/fp.yy);
+        float outline=clamp(max(1.4*seam,face>2.5?0.:lip.x),0.,1.);
+        vec3 light=mix(tint,white,.3)*v_weight*(.62*outline+.05)
+          +mood*glow*(.75*outline+(face>2.5?.26:.12+.1*uv.y));
+        c+=light;
+        ippSetEmission(light*(.12*glow+.5*outline));
+      }
+    }
   }else if(k<2.5){
+    // An opaque block has no alpha. It condenses out of a fine raster.
+    if(hash(floor(gl_FragCoord.xy))>=p_appear) discard;
     float side=face>1.5?.7:1.;
     c=${rgb("deck")}+side*${rgb("line")}*.18*(.54+sheen);
     if(face>2.5){
@@ -381,12 +516,12 @@ vec4 materialFragment() {
     c+=white*(.09*bevel+.05*pool*sheen);
     opacity=.58+.13*top;
     float pixel=min(fp.x*dim.x,fp.y*dim.y);
-    vec2 light=hologram(energy,pixel,false);
+    vec2 light=hologram(energy,pixel);
     c+=tint*light.x+white*light.y;
-    ippSetEmission(fade*(tint*light.x*.54+white*(light.y*.84+.42*edge)));
+    ippSetEmission(p_appear*fade*(tint*light.x*.54+white*(light.y*.84+.42*edge)));
     opacity+=.32*light.x;
     c+=tint*rim*.72+white*edge*.69;
-    opacity+=edge*.67+rim*.45;
+    opacity=p_appear*min(1.,opacity+edge*.67+rim*.45);
   }
   return vec4(c*fade,clamp(opacity,0.,1.));
 }`;

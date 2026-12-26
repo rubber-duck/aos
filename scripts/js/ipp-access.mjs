@@ -1,32 +1,58 @@
 import assert from "node:assert/strict";
 import { compileUI } from "../../apps/ipp/compile.mjs";
 
+/**
+ * Wait until this many requests wait for the user. Returns where to press for
+ * the newest of them, if there is one.
+ */
 export async function accessShield(page, count) {
-  const title = count ? `Access control (${count})` : "Access control";
-  await page.waitForFunction(
-    (tip) =>
-      window.frame.scene.controls.some(
-        (c) => c.action === "status:access" && c.tip === tip,
-      ),
-    title,
-  );
-  const { x, y, width, height } = await page.evaluate(() =>
-    window.frame.scene.controls.find((c) => c.action === "status:access"),
-  );
-  assert.equal(width, 44);
-  assert.equal(height, 44);
+  const found = await page.waitForFunction((count) => {
+    const { controls, overlay } = window.frame.scene;
+    const button = controls.find((c) => c.action === "menu:waiting");
+    if (!button || !count) return !button && !count;
+    const label = overlay.parts.find(
+      (p) => p.x > button.x && /^\d+( waiting)?$/.test(p.label),
+    );
+    const review = controls.find((c) => c.action === "press:review");
+    return Number.parseInt(label?.label, 10) === count && review;
+  }, count);
+  if (!count) return;
+  const { x, y, width, height } = await found.jsonValue();
+  assert.ok(height >= 30, "a target large enough to press");
   return { x: x + width / 2, y: y + height / 2 };
 }
 
-export async function verifyAccess({ page, call, worker, failures }) {
-  const chat = "/apps/chat";
-  const probe = "/apps/reporter";
-  const notifications = "/apps/notifications";
+export async function operatorChange(desk, scope, command) {
+  // Exercise the real enrolled operator, including the selected approval
+  // grant. A controller calling _auth directly is a different sender.
+  return desk.worker().evaluate(
+    async ([host, command]) => {
+      const runtime = globalThis.testHost;
+      const service = runtime.entries.get("/local/access");
+      const operate = (op, args = {}) =>
+        runtime.rpc(service, "/local/_auth", "auth.access." + op, {
+          host,
+          args,
+        });
+      const { policyVersion, approvalGrant } = await operate("read");
+      return operate("change", {
+        policyVersion,
+        authority: approvalGrant,
+        ...command,
+      });
+    },
+    [scope, command],
+  );
+}
+
+const probeAddress = "/apps/reporter";
+/** Starts actors that can only ask for access, as an application can. */
+export async function accessProbes(worker) {
   const build = JSON.parse(
     await compileUI("browser", "scripts/js/ipp-access-fixture"),
   );
   // Reuse the launcher's self-service and delegation message permissions.
-  const spawn = (address = probe) =>
+  return (address = probeAddress) =>
     worker().evaluate(
       async ([chat, probe, build]) => {
         const host = globalThis.testHost;
@@ -55,8 +81,15 @@ export async function verifyAccess({ page, call, worker, failures }) {
         const actor = await host.spawn(probe, build, { access }, { grants });
         return actor.actor;
       },
-      [chat, address, build],
+      ["/apps/chat", address, build],
     );
+}
+
+export async function verifyAccess({ page, call, worker, failures }) {
+  const chat = "/apps/chat";
+  const probe = probeAddress;
+  const notifications = "/apps/notifications";
+  const spawn = await accessProbes(worker);
   const actor = await spawn();
   const sibling = await spawn("/apps/second-reporter");
   const attempt = (type, data = {}, destination) =>
@@ -72,8 +105,14 @@ export async function verifyAccess({ page, call, worker, failures }) {
     reason:
       "You can leave the <strong>report</strong> window while I process your files.",
   };
-  const request = () => attempt("access.request", details);
+  const request = (more) => attempt("access.request", { ...details, ...more });
+  const sharing = {
+    delegable: true,
+    sharing: "The second reporter, so it can report its own file.",
+  };
   const status = async (id) => (await attempt("access.status", { id })).status;
+  const read = () =>
+    call("/local/_auth", "auth.access.read", { host: "/local" });
   const dialog = page.getByRole("dialog", { name: "Access control" });
   const press = (name) =>
     dialog.getByRole("button", { name, exact: true }).click();
@@ -83,6 +122,20 @@ export async function verifyAccess({ page, call, worker, failures }) {
   };
   const choose = (field, label) =>
     dialog.getByLabel(field, { exact: true }).selectOption({ label });
+  const pick = (address) =>
+    dialog
+      .getByRole("complementary", { name: "Actors" })
+      .getByRole("button")
+      .filter({ has: page.getByText(address, { exact: true }) })
+      .click();
+  /** Open the row that shows all of `texts`. */
+  const expand = (...texts) =>
+    texts
+      .reduce(
+        (rows, hasText) => rows.filter({ hasText }),
+        dialog.getByRole("button", { expanded: false }),
+      )
+      .click();
   const wait = (text) =>
     dialog.getByText(text, { exact: true }).filter({ visible: true }).waitFor();
   const queue = dialog.getByRole("complementary", { name: "Access requests" });
@@ -95,6 +148,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
   await page.keyboard.press("a");
   await wait("No pending requests");
   await press("Roles");
+  await press("New role");
   await dialog.getByLabel("Role name").fill(name);
   await dialog
     .getByLabel("Description (optional)")
@@ -102,7 +156,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
   await choose("Target actor", notifications);
   await dialog.getByText("notifications.post").click();
   await press("Create role");
-  await wait("Role created. Choose Assignments to grant it.");
+  await wait("Role created. Assign it to grant access.");
   await page.keyboard.press("Escape");
   const { roles } = await attempt("access.roles");
   assert.deepEqual(
@@ -129,14 +183,22 @@ export async function verifyAccess({ page, call, worker, failures }) {
       .error,
     /unavailable/,
   );
+  // Asking to share takes both halves, never one of them.
+  for (const half of [{ delegable: true }, { sharing: "Someone" }])
+    assert.match((await request(half)).error, /To share this access/);
+  assert.match(
+    (await request({ ...sharing, sharing: "two\nlines" })).error,
+    /single line/,
+  );
   assert.ok((await attempt("access.approve")).error);
   assert.ok((await attempt("auth.roles.assign", {}, "/local/_auth")).error);
 
-  const emptyShield = await accessShield(page, 0);
+  await accessShield(page, 0);
   const first = await request();
-  assert.deepEqual(await accessShield(page, 1), emptyShield);
+  await accessShield(page, 1);
   assert.equal(first.status, "pending");
   assert.match((await request()).error, /already pending/);
+  assert.match((await request(sharing)).error, /pending without sharing/);
   await assert.rejects(
     worker().evaluate(
       ([chat, id]) => {
@@ -160,6 +222,10 @@ export async function verifyAccess({ page, call, worker, failures }) {
   await page.keyboard.press("Control+a");
   await page.keyboard.press("Shift+d");
   assert.equal(await status(first.id), "pending");
+  // What it asks for is there at once. Exact identities are one step away.
+  for (const text of [details.purpose, "notifications.post"]) await wait(text);
+  assert.ok(!(await dialog.getByText(actor.id).isVisible()));
+  await expand("Details");
   for (const text of [
     actor.id,
     details.purpose,
@@ -171,6 +237,19 @@ export async function verifyAccess({ page, call, worker, failures }) {
   for (const value of [probe, notifications, name]) {
     assert.ok((await reviewPane.textContent()).includes(value));
   }
+  // Nobody asked to share it, so nothing here offers that.
+  assert.equal(await dialog.getByRole("checkbox").count(), 0);
+  assert.doesNotMatch(await reviewPane.textContent(), /share|delegat/i);
+  assert.equal(await dialog.locator("footer button").count(), 2);
+  await assert.rejects(
+    operatorChange({ worker }, "/local", {
+      op: "approve",
+      id: first.id,
+      delegable: true,
+    }),
+    /did not ask to share/,
+  );
+  assert.equal(await status(first.id), "pending");
   for (const label of ["Approve", "Deny"]) {
     const command = dialog.getByRole("button", { name: label, exact: true });
     assert.equal(await command.getAttribute("aria-keyshortcuts"), label[0]);
@@ -215,7 +294,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
     data: { ...details, reason: "Report on the second file." },
   });
   await waiting.nth(1).waitFor();
-  assert.deepEqual(await accessShield(page, 2), emptyShield);
+  await accessShield(page, 2);
   async function checkRequestRow() {
     assert.doesNotMatch(await selected.textContent(), /Pending/);
     const requester = await selected.locator("strong").boundingBox();
@@ -261,16 +340,50 @@ export async function verifyAccess({ page, call, worker, failures }) {
   for (const region of [dialog, queue, reviewPane]) {
     assert.ok(await region.evaluate((d) => d.scrollWidth === d.clientWidth));
   }
-  const allow = dialog.getByRole("checkbox", { name: "Allow delegation" });
-  assert.equal(await allow.isChecked(), false);
-  await allow.check();
   await page.keyboard.press("Tab");
   await page.keyboard.press("a");
   await wait("Request approved.");
   await accessShield(page, 0);
-  assert.equal(await status(second.id), "approved");
+  const plain = await attempt("access.status", { id: second.id });
+  assert.equal(plain.status, "approved");
+  assert.equal(plain.delegable, false);
   assert.equal((await notify()).count, 1);
-  const approved = await attempt("access.status", { id: second.id });
+  assert.match(
+    (await attempt("delegate", { to: sibling }, notifications)).error,
+    /No eligible grant/,
+  );
+
+  // It has the role now, so all that is left to ask for is the sharing.
+  assert.match((await request()).error, /already assigned/);
+  const third = await request(sharing);
+  await accessShield(page, 1);
+  await queue.getByRole("tab", { name: "Pending 1" }).waitFor();
+  await pending.click();
+  await queue.getByRole("button").click();
+  await dialog
+    .getByRole("heading", {
+      name: `Allow ${probe} to share its permission to post notifications?`,
+    })
+    .waitFor();
+  await wait(sharing.sharing);
+  assert.equal(await dialog.locator("footer button").count(), 2);
+  await page.keyboard.press("w");
+  assert.equal(await status(third.id), "pending");
+  await page.keyboard.press("a");
+  await wait("Request approved.");
+  await accessShield(page, 0);
+  const approved = await attempt("access.status", { id: third.id });
+  assert.equal(approved.status, "approved");
+  assert.equal(approved.delegable, true);
+  // The new grant takes the place of the first. Nothing is held twice.
+  assert.equal(await status(second.id), "replaced");
+  assert.deepEqual(
+    (await read()).assignments
+      .filter((b) => b.managed && b.subject === actor.id)
+      .map((b) => b.id),
+    [approved.grant.id],
+  );
+  assert.match((await request(sharing)).error, /already assigned/);
   assert.equal(approved.grant.issuer.address, "/local/_auth");
   const derived = await attempt("delegate", { to: sibling }, notifications);
   assert.equal(derived.parent, approved.grant.id);
@@ -280,6 +393,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
       destination: notifications,
       data: { text: "Checked" },
     });
+  // Both requests posted once, and the sibling adds its own.
   assert.equal((await siblingNotify()).count, 2);
   assert.deepEqual(
     (await call(notifications, "get-state")).state.items.map(
@@ -289,24 +403,19 @@ export async function verifyAccess({ page, call, worker, failures }) {
   );
 
   await press("Assignments");
-  await choose("Actor", sibling.address);
-  await dialog
-    .locator("summary")
-    .filter({ hasText: name + " · delegated" })
-    .click();
+  await pick(sibling.address);
+  await expand(name, "delegated");
   await dialog.getByText("from " + approved.grant.id + ".").waitFor();
-  await choose("Actor", probe);
+  await pick(probe);
   await choose("Role", name);
   const revoke = async () => {
-    await dialog.locator("summary").filter({ hasText: name }).click();
+    await expand(name);
     await press("Revoke role");
     await wait("Assignment revoked.");
     await denied();
   };
-  const read = () =>
-    call("/local/_auth", "auth.access.read", { host: "/local" });
   const grants = await read();
-  const record = grants.issued.find((g) => g.request === second.id);
+  const record = grants.issued.find((g) => g.request === third.id);
   assert.equal(record.authority, grants.approvalGrant);
   assert.equal(record.approver.address, "/local/access");
   assert.ok(!approved.approval);
@@ -324,15 +433,17 @@ export async function verifyAccess({ page, call, worker, failures }) {
     ).error,
   );
   await press("Approvals");
+  await dialog.getByRole("button", { name: "Details" }).first().click();
   await press("Revoke approval branch");
   await wait("Approval authority revoked. Existing grants remain in place.");
   assert.equal((await read()).approvalGrant, null);
-  assert.equal(await status(second.id), "approved");
+  assert.equal(await status(third.id), "approved");
   assert.equal((await siblingNotify()).count, 3);
+  await expand("Filter");
   await dialog
     .getByLabel("Approval grant or branch")
     .selectOption(grants.approvalRoot);
-  await dialog.locator("summary").filter({ hasText: name }).click();
+  await dialog.getByRole("article").getByText("Details").click();
   await dialog
     .getByText("Grant " + record.id, { exact: false })
     .first()
@@ -342,13 +453,46 @@ export async function verifyAccess({ page, call, worker, failures }) {
   await press("Withdraw grant");
   await wait("Issued grant withdrawn.");
   await denied();
-  assert.equal(await status(second.id), "revoked");
+  assert.equal(await status(third.id), "revoked");
   assert.match((await siblingNotify()).error, /PermissionDenied/);
   await press("Enable approvals");
   await wait("New approval authority granted.");
   assert.notEqual((await read()).approvalGrant, grants.approvalGrant);
+
+  // Both at once: the operator can give the access and keep the sharing.
+  const fourth = await request(sharing);
+  // The tab counts what waits, so its name is not just the word.
+  await dialog.getByRole("button", { name: /^Requests/ }).click();
+  await queue.getByRole("button").first().click();
+  await dialog
+    .getByRole("heading", {
+      name: `Allow ${probe} to post notifications and share that with others?`,
+    })
+    .waitFor();
+  const footer = dialog.locator("footer button");
+  assert.deepEqual(
+    await footer.evaluateAll((all) => all.map((b) => b.ariaLabel)),
+    ["Deny", "Approve without sharing", "Approve and share"],
+  );
+  for (const region of [dialog, queue, reviewPane])
+    assert.ok(await region.evaluate((d) => d.scrollWidth === d.clientWidth));
+  await page.keyboard.press("w");
+  await wait("Request approved.");
+  const unshared = await attempt("access.status", { id: fourth.id });
+  assert.equal(unshared.status, "approved");
+  assert.equal(unshared.delegable, false);
+  assert.match(
+    (await attempt("delegate", { to: sibling }, notifications)).error,
+    /No eligible grant/,
+  );
   await press("Assignments");
-  await choose("Actor", probe);
+  await pick(probe);
+  await expand(name);
+  await press("Revoke role");
+  await wait("Assignment revoked.");
+  await denied();
+  await press("Assignments");
+  await pick(probe);
   await choose("Role", name);
   await press("Assign role");
   await wait("Role assigned.");
@@ -368,13 +512,14 @@ export async function verifyAccess({ page, call, worker, failures }) {
   // Same code and actor type, distinct live target identities.
   await page.keyboard.press("a");
   await press("Roles");
+  await press("New role");
   await dialog.getByLabel("Role name").fill("reporter-health");
   await choose("Target actor", probe);
   await dialog.getByText("health", { exact: true }).click();
   await press("Create role");
-  await wait("Role created. Choose Assignments to grant it.");
+  await wait("Role created. Assign it to grant access.");
   await press("Assignments");
-  await choose("Actor", chat);
+  await pick(chat);
   await choose("Role", "reporter-health");
   await press("Assign role");
   await wait("Role assigned.");
@@ -442,6 +587,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
   // A new active revision must not ride an old request.
   const outdated = await request();
   await review();
+  await expand("Details");
   await wait(actor.id);
   const target = await call("/local/_registry", "registry.describe", {
     address: notifications,
@@ -470,10 +616,14 @@ export async function verifyAccess({ page, call, worker, failures }) {
   assert.equal(await status(outdated.id), "expired");
   // Old decisions show the original permission, even after the active role
   // changed from notifications.post to health.
-  await queue.getByRole("button").filter({ hasText: "Revoked" }).click();
+  await queue
+    .getByRole("button")
+    .filter({ hasText: "Revoked" })
+    .first()
+    .click();
   await wait("notifications.post");
   await reviewPane.getByText(/Post messages visible/).waitFor();
-  assert.equal(await reviewPane.getByRole("button").count(), 0);
+  assert.equal(await dialog.locator("footer button").count(), 0);
   assert.match(
     (await attempt("health", {}, notifications)).error,
     /PermissionDenied/,
@@ -482,6 +632,7 @@ export async function verifyAccess({ page, call, worker, failures }) {
 
   const stale = await request();
   await review();
+  await expand("Details");
   await wait(actor.id);
   await worker().evaluate(async (address) => {
     const host = globalThis.testHost;

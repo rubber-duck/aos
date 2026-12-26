@@ -106,7 +106,7 @@ impl Workspace {
             else {
                 continue;
             };
-            match self.assign(manager, &mut policy, subject, &role.id.clone(), false) {
+            match self.assign(manager, &mut policy, subject, &role.id.clone(), false, None) {
                 Ok(id) => {
                     if let Some(record) = grant.approval {
                         self.approvals.insert(id.clone(), record);
@@ -176,7 +176,7 @@ impl Workspace {
             return Err("Policy changed. Review the current details and try again.".into());
         }
         match text(data, "op")? {
-            "approve" | "deny" => self.decide(manager, policy, from, data)?,
+            "approve" | "deny" => self.decide(manager, host, policy, from, data)?,
             "revoke-approval" | "enable-approval" => self.change_authority(manager, from, data)?,
             "revoke-issued" => self.withdraw(manager, host, policy, text(data, "issued")?)?,
             "revoke" => {
@@ -212,6 +212,7 @@ impl Workspace {
             "assign" => {
                 self.issue(
                     manager,
+                    host,
                     policy,
                     text(data, "subject")?,
                     text(data, "role")?,

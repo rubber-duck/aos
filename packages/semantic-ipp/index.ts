@@ -18,12 +18,24 @@ import {
 
 type Json = Record<string, unknown>;
 type Tone = "text" | "neutral" | "accent" | "amber" | "error";
-type Base = { id: string; label: string };
+/** What matters more or less than the rest. The look is up to this package. */
+export type Weight = {
+  emphasis?: "high" | "low";
+  size?: "small" | "medium" | "large";
+  attention?: boolean;
+  disabled?: boolean;
+};
+type Base = { id: string; label: string } & Weight;
 /** Straight-alpha sRGB pixels, four bytes each, from the top left. */
 export type Pixels = { width: number; height: number; rgba: Uint8Array };
 /** `action` is what your actor receives in `app.press`. */
 export type Element =
-  | (Base & { type: "group"; children: readonly Element[] })
+  | (Base & {
+      type: "group";
+      children: readonly Element[];
+      /** Below each other unless you say so. A narrow space starts new rows. */
+      arrange?: "column" | "row" | "grid";
+    })
   | (Base & { type: "text"; tone?: Tone; large?: boolean })
   | (Base & {
       type: "item";
@@ -31,12 +43,11 @@ export type Element =
       detail?: string;
       status?: string;
       tone?: Tone;
-      attention?: boolean;
       selected?: boolean;
       action?: string;
     })
   | (Base & { type: "link"; target: string; action: string })
-  | (Base & { type: "button"; action: string; disabled?: boolean })
+  | (Base & { type: "button"; action: string })
   | (Base & {
       type: "choice";
       options: readonly { id: string; label: string }[];
@@ -44,7 +55,6 @@ export type Element =
       selected?: string | readonly string[];
       /** Receives the option as `action:optionId`. */
       action: string;
-      disabled?: boolean;
     })
   | (Base & {
       type: "input";
@@ -53,7 +63,6 @@ export type Element =
       placeholder?: string;
       /** Pressed to start typing. The Shell owns the keyboard. */
       action: string;
-      disabled?: boolean;
     })
   | (Base & {
       type: "image";
@@ -105,7 +114,7 @@ function fit(value: string, size: number, space: number) {
   return chars.length > n ? `${chars.slice(0, n - 1).join("")}…` : value;
 }
 // Break between words, and inside a word only when it is wider than a line.
-function wrap(value: string, size: number, space: number, most = 12) {
+function wrap(value: string, size: number, space: number) {
   const n = Math.max(1, Math.floor(space / (size * advance)));
   const lines: string[] = [];
   let line = "";
@@ -121,7 +130,6 @@ function wrap(value: string, size: number, space: number, most = 12) {
     line = chars.join("");
   }
   if (line) lines.push(line);
-  if (lines.length > most) lines.splice(most - 1, Infinity, `${line}…`);
   return lines;
 }
 
@@ -129,6 +137,7 @@ function wrap(value: string, size: number, space: number, most = 12) {
  * Draw elements from top to bottom in `area`. Put the returned `elements` in
  * the window layout next to its parts and controls. Elements that do not fit
  * are left out of both the window and the description, and counted in `left`.
+ * `stops` are the heights where an element or a line of text begins.
  */
 export function drawElements(
   { parts, controls, ink, compact, scale = compact ? 1.45 : 1 }: Surface,
@@ -140,8 +149,11 @@ export function drawElements(
   const row = 34 * scale;
   const gap = 8 * scale;
   const bottom = area.y + area.height;
+  const stops: number[] = [];
   let y = area.y;
   let left = 0;
+  // The right end of the space for the element being drawn.
+  let edge = area.x + area.width;
 
   function box(at: Region, color: number[], layer: number, finish?: string) {
     parts.push({ ...at, color, layer, ...(finish && { finish }) });
@@ -178,47 +190,91 @@ export function drawElements(
       left++;
       return;
     }
-    const at = { x, y, width: area.x + area.width - x, height };
+    const at = { x, y, width: edge - x, height };
+    stops.push(y);
     y += height + gap;
     return at;
   }
+  // Side by side while each has room for a short label and its state.
+  function place(
+    items: readonly Element[],
+    x: number,
+    arrange: "column" | "row" | "grid" = "column",
+  ) {
+    const right = edge;
+    const fits = Math.floor((right - x + gap) / (130 * scale + gap));
+    const wanted =
+      arrange === "grid" ? Math.ceil(Math.sqrt(items.length)) : items.length;
+    const columns = Math.max(1, Math.min(fits, wanted));
+    if (arrange === "column" || columns < 2)
+      return items.map((item) => draw(item, x));
+    const width = (right - x + gap) / columns;
+    const nodes: ReturnType<typeof draw>[] = [];
+    for (let i = 0; i < items.length; i += columns) {
+      const top = y;
+      let low = y;
+      for (const [k, item] of items.slice(i, i + columns).entries()) {
+        y = top;
+        edge = x + (k + 1) * width - gap;
+        nodes.push(draw(item, x + k * width));
+        low = Math.max(low, y);
+      }
+      y = low;
+    }
+    edge = right;
+    return nodes;
+  }
 
   function draw(value: Element, x: number): SemanticNode | undefined {
-    const { id, label } = value;
+    const { id, label, emphasis, attention, disabled } = value;
+    const bold = emphasis === "high";
+    const quiet = disabled || emphasis === "low";
+    // What a label looks like, unless its element says otherwise.
+    const plain = attention ? ink.amber : quiet ? ink.neutral : ink.text;
+    const heading = { font: small, color: attention ? ink.amber : ink.neutral };
     switch (value.type) {
       case "group": {
-        const at = strip(small * 1.4, x);
+        const font = bold ? size : small;
+        const at = strip(font * 1.4, x);
         if (!at) return;
-        text(x, at.y, label, at.width, { font: small, color: ink.neutral });
-        const children = value.children
-          .map((child) => draw(child, x + 12 * scale))
-          .filter((node) => node !== undefined);
+        const color = bold ? plain : heading.color;
+        text(x, at.y, label, at.width, { font, color, bold });
+        const inside = x + 12 * scale;
+        const children = place(value.children, inside, value.arrange).filter(
+          (node) => node !== undefined,
+        );
         return element("group", id, label, {
           at: { ...at, height: y - gap - at.y },
-          state: { count: value.children.length },
+          state: { count: value.children.length, attention, disabled },
           children,
         });
       }
       case "text": {
-        const font = value.large ? size * 1.7 : size;
-        const lines = wrap(label, font, area.x + area.width - x);
+        const large = value.large || value.size === "large";
+        const font = size * (large ? 1.7 : value.size === "small" ? 0.8 : 1);
+        const lines = wrap(label, font, edge - x);
         const at = strip(font * 1.3 * lines.length, x);
         if (!at) return;
-        for (const [i, line] of lines.entries())
-          text(x, at.y + i * font * 1.3, line, at.width, {
-            font,
-            color: ink[value.tone ?? "text"],
-            bold: value.large,
-          });
-        return element("text", id, label, { at });
+        const color = value.tone && !attention ? ink[value.tone] : plain;
+        for (const [i, line] of lines.entries()) {
+          const top = at.y + i * font * 1.3;
+          if (i) stops.push(top);
+          text(x, top, line, at.width, { font, color, bold: large || bold });
+        }
+        return element("text", id, label, { at, state: { attention } });
       }
       case "item": {
-        const { kind, detail, status, tone, selected, attention } = value;
+        const { kind, detail, status, tone, selected } = value;
         const at = strip(detail ? row * 1.4 : row, x);
         if (!at) return;
-        box(at, selected ? ink.focus : ink.surface, 1, "row");
+        box(
+          at,
+          selected ? ink.focus : ink.surface,
+          1,
+          selected ? "current" : attention ? "attention" : "row",
+        );
         const mark = attention ? ink.amber : ink[tone ?? "accent"];
-        box({ ...at, width: 3, x: x + 3 }, mark, 2);
+        parts.push({ ...at, width: 5, color: mark, layer: 2 });
         const room = at.width - 24 * scale;
         const used = status
           ? text(
@@ -228,35 +284,47 @@ export function drawElements(
               room / 2,
               {
                 font: small,
-                color: attention ? ink.amber : ink[tone ?? "neutral"],
+                color: selected
+                  ? ink.text
+                  : attention
+                    ? ink.amber
+                    : ink[tone ?? "accent"],
                 end: true,
               },
             )
           : 0;
-        text(x + 14 * scale, at.y + 8 * scale, label, room - used - gap);
+        text(x + 14 * scale, at.y + 8 * scale, label, room - used - gap, {
+          color: quiet ? ink.neutral : ink.text,
+          bold,
+        });
         if (detail)
           text(x + 14 * scale, at.y + 28 * scale, detail, room, {
             font: small,
-            color: ink.neutral,
+            color: selected ? ink.text : ink.neutral,
           });
-        if (value.action) press(at, value.action, label);
-        const state = { selected, attention, status, detail };
+        const action = disabled ? undefined : value.action;
+        if (action) press(at, action, label);
+        const state = { selected, attention, status, detail, disabled };
         const node = element("item", id, label, { at, kind, state });
-        return value.action ? node : { ...node, actions: [] };
+        return action ? node : { ...node, actions: [] };
       }
       case "link":
       case "button": {
-        const disabled = value.type === "button" && value.disabled;
         const at = strip(row, x);
         if (!at) return;
-        if (value.type === "button") box(at, ink.surface, 2, "key");
+        if (value.type === "button")
+          box(at, ink.surface, 2, bold && !disabled ? "primary" : "key");
         const width = text(
           x + 14 * scale,
           middle(at, size),
           label,
           at.width - 28,
           {
-            color: disabled ? ink.neutral : ink.accent,
+            color:
+              value.type === "link" && !disabled && !attention
+                ? ink.accent
+                : plain,
+            bold,
           },
         );
         if (value.type === "link")
@@ -266,14 +334,18 @@ export function drawElements(
             2,
           );
         if (!disabled) press(at, value.action);
+        const state = { attention, disabled };
         return value.type === "link"
-          ? element("link", id, label, { at, state: { target: value.target } })
-          : element("button", id, label, { at, state: { disabled } });
+          ? element("link", id, label, {
+              at,
+              state: { ...state, target: value.target },
+            })
+          : element("button", id, label, { at, state });
       }
       case "choice": {
-        const { options, disabled } = value;
+        const { options } = value;
         const picked = [value.selected ?? []].flat();
-        const heading = small * 1.5;
+        const above = small * 1.5;
         // Share one row while every label fits, then use more rows.
         const longest = Math.max(
           ...options.map((o) => Array.from(o.label).length),
@@ -283,20 +355,19 @@ export function drawElements(
           Math.min(
             options.length,
             Math.floor(
-              (area.x + area.width - x) /
-                (longest * size * advance + 20 * scale + 4),
+              (edge - x) / (longest * size * advance + 20 * scale + 4),
             ),
           ),
         );
         const lines = Math.ceil(options.length / columns);
-        const at = strip(heading + lines * row + (lines - 1) * 4, x);
+        const at = strip(above + lines * row + (lines - 1) * 4, x);
         if (!at) return;
-        text(x, at.y, label, at.width, { font: small, color: ink.neutral });
+        text(x, at.y, label, at.width, heading);
         const width = at.width / columns;
         for (const [i, option] of options.entries()) {
           const cell = {
             x: x + (i % columns) * width,
-            y: at.y + heading + Math.floor(i / columns) * (row + 4),
+            y: at.y + above + Math.floor(i / columns) * (row + 4),
             width: width - 4,
             height: row,
           };
@@ -305,7 +376,7 @@ export function drawElements(
             cell,
             chosen ? ink.focus : ink.surface,
             2,
-            chosen ? undefined : "key",
+            chosen ? "current" : "field",
           );
           text(
             cell.x + 10 * scale,
@@ -313,7 +384,7 @@ export function drawElements(
             option.label,
             width - 20 * scale,
             {
-              color: chosen ? ink.accent : disabled ? ink.neutral : ink.text,
+              color: disabled ? ink.neutral : ink.text,
             },
           );
           if (!disabled)
@@ -327,18 +398,19 @@ export function drawElements(
               .map((o) => o.label)
               .join(", "),
             options: options.map((o) => o.label).join(", "),
+            attention,
             disabled,
           },
         });
       }
       case "input": {
-        const { value: typed = "", placeholder = "", disabled } = value;
-        const heading = small * 1.5;
-        const at = strip(heading + row, x);
+        const { value: typed = "", placeholder = "" } = value;
+        const above = small * 1.5;
+        const at = strip(above + row, x);
         if (!at) return;
-        text(x, at.y, label, at.width, { font: small, color: ink.neutral });
-        const field = { ...at, y: at.y + heading, height: row };
-        box(field, ink.surface, 2, "row");
+        text(x, at.y, label, at.width, heading);
+        const field = { ...at, y: at.y + above, height: row };
+        box(field, ink.surface, 2, "field");
         text(
           x + 10 * scale,
           middle(field, size),
@@ -350,7 +422,7 @@ export function drawElements(
         // The description says whether something was typed, never what.
         return element("input", id, label, {
           at,
-          state: { empty: !typed, purpose: placeholder, disabled },
+          state: { empty: !typed, purpose: placeholder, attention, disabled },
         });
       }
       case "image": {
@@ -361,7 +433,7 @@ export function drawElements(
           rgba.length > 16_777_216
         )
           throw Error(`${id} needs 4 bytes per pixel, up to 16 MB`);
-        const space = area.x + area.width - x;
+        const space = edge - x;
         const shrink = Math.min(
           1,
           space / width,
@@ -376,24 +448,35 @@ export function drawElements(
       case "progress": {
         const known = value.value !== undefined;
         const amount = Math.max(0, Math.min(1, value.value ?? 0));
-        const heading = small * 1.5;
-        const at = strip(heading + 6 * scale, x);
+        const above = small * 1.5;
+        const at = strip(above + 6 * scale, x);
         if (!at) return;
         const status =
           value.status ?? (known ? `${Math.round(amount * 100)}%` : "Working");
-        text(x, at.y, label, at.width * 0.7, { font: small });
+        text(x, at.y, label, at.width * 0.7, { font: small, color: plain });
         text(x + at.width, at.y, status, at.width * 0.3, {
           font: small,
           color: ink.accent,
           end: true,
         });
-        const bar = { ...at, y: at.y + heading, height: 6 * scale };
-        box(bar, ink.line, 1);
-        if (amount) box({ ...bar, width: bar.width * amount }, ink.accent, 2);
+        const bar = { ...at, y: at.y + above, height: 6 * scale };
+        box(bar, ink.line, 1, "track");
+        if (amount)
+          box({ ...bar, width: bar.width * amount }, ink.accent, 2, "run");
+        // A light runs along what is done, or along all of it when nobody
+        // knows how much that is.
+        if (amount < 1)
+          box(
+            { ...bar, width: bar.width * (amount || 1) },
+            ink.text,
+            3,
+            "glint",
+          );
         return element("progress", id, label, {
           at,
           state: {
             value: known ? Math.round(amount * 100) / 100 : undefined,
+            attention,
             status: value.status ?? (known ? undefined : status),
           },
         });
@@ -403,8 +486,8 @@ export function drawElements(
         const line = small * (action ? 2.4 : 1.7);
         const top = strip(small * 1.5, x);
         if (!top) return;
-        text(x, top.y, label, top.width, { font: small, color: ink.neutral });
-        const width = top.width / columns.length;
+        text(x, top.y, label, top.width, heading);
+        const width = top.width / Math.max(1, columns.length);
         const cells = (values: readonly string[], color: number[]) => {
           y -= gap;
           const at = strip(line, x);
@@ -424,8 +507,8 @@ export function drawElements(
         const children = rows.flatMap(({ id: name, cells: values }) => {
           const at = cells(values, name === selected ? ink.accent : ink.text);
           if (!at) return [];
-          if (name === selected) box(at, ink.focus, 1);
-          if (action) press(at, `${action}:${name}`);
+          if (name === selected) box(at, ink.focus, 1, "current");
+          if (action && !disabled) press(at, `${action}:${name}`);
           const node = element(
             "item",
             `${id}/${name}`,
@@ -436,19 +519,17 @@ export function drawElements(
         });
         return element("table", id, label, {
           at: { ...top, height: y - gap - top.y },
-          state: { columns: columns.join(", "), rows: rows.length },
+          state: { columns: columns.join(", "), rows: rows.length, attention },
           children,
         });
       }
     }
   }
-  const elements = content
-    .map((value) => draw(value, area.x))
-    .filter((node) => node !== undefined);
-  return { elements, height: Math.max(0, y - gap - area.y), left };
+  const elements = place(content, area.x).filter((node) => node !== undefined);
+  return { elements, height: Math.max(0, y - gap - area.y), left, stops };
 }
 
-export type GraphElement = Base & {
+export type GraphElement = { id: string; label: string } & {
   /** Mermaid, with optional layout annotations, or graph data. */
   graph: string | Graph;
 } & Omit<GraphOptions, "id">;
@@ -462,6 +543,7 @@ export function graphElement({
   label,
   graph: input,
   focus,
+  attention = [],
   ...options
 }: GraphElement) {
   const graph = typeof input === "string" ? parseMermaid(input) : input;
@@ -474,6 +556,7 @@ export function graphElement({
     ...options,
     id: id.replace(/[^a-zA-Z0-9_-]/g, "_"),
     ...(focus !== undefined && { focus: name(focus) }),
+    attention: attention.map(name),
   });
   return {
     view,

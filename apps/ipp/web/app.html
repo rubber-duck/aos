@@ -3,14 +3,18 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
   <title>AOS · IPP</title>
-  <link rel="icon" href="data:," />
+  <link rel="icon" href="/logo.svg" />
+  <link rel="modulepreload" href="/logo.mjs" />
+  <link rel="modulepreload" href="/ground.mjs" />
   <link rel="stylesheet" href="/login.css" />
   <body class="output">
     <canvas aria-label="AOS IPP surface" tabindex="0"></canvas>
     <main id="status" role="status">
+      <canvas id="loading" aria-hidden="true"></canvas>
       <p>Connecting to AOS…</p>
       <a hidden href="/">Reconnect</a>
     </main>
+    <script type="module" src="/loading.mjs"></script>
     <script type="module" src="/app.mjs"></script>
   </body>
 </html>

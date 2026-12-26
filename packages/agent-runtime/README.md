@@ -2,20 +2,20 @@
 
 `@aos/agent-runtime` owns the work queue, asynchronous inbox, tool dispatch, cancellation and optional voice. Each agent drives its installed CLI directly. AOS opens one review at a time per agent and accepts up to four additional queued reviews. All four providers retain the conversation across successful reviews by default. Each session actor owns a separate provider connection, queue, inbox and optional voice binding. Continuations stay in the original conversation.
 
-| Package | Native transport | Urgent reply while generating |
-| --- | --- | --- |
-| `@aos/codex` | Codex app-server | `turn/interrupt` for the active turn |
-| `@aos/claude` | Claude Code streaming JSON | Interrupt control request |
-| `@aos/agy` | Antigravity streaming JSON | Urgent first after the current result |
-| `@aos/muse` | Muse Session Protocol over `muse serve` | `turn/interrupt` for the active turn |
+| Package | Native transport | Urgent reply while generating | Stop a turn |
+| --- | --- | --- | --- |
+| `@aos/codex` | Codex app-server | `turn/interrupt` for the active turn | The same, and the session goes on |
+| `@aos/claude` | Claude Code streaming JSON | Interrupt control request | The same, and the session goes on |
+| `@aos/agy` | Antigravity streaming JSON | Urgent first after the current result | Ends the process and resumes the conversation |
+| `@aos/muse` | Muse Session Protocol over `muse serve` | `turn/interrupt` for the active turn | The same, and the session goes on |
 
-The [Antigravity input protocol](https://antigravity.google/docs/cli/headless/) accepts user messages and rejects interrupt controls. A process signal can exit the CLI, so the runtime keeps it running and waits for the generation boundary.
+The [Antigravity input protocol](https://antigravity.google/docs/cli/headless/) accepts user messages and rejects interrupt controls. A process signal can exit the CLI, so for an urgent reply the runtime keeps it running and waits for the generation boundary. Only a [stop](#stop-a-turn) ends the process.
 
 The native streaming CLI does not accept the ACP-only telemetry flag. [Antigravity telemetry preferences](https://antigravity.google/docs/cli/settings/) follow the signed-in account. AOS leaves that setting unchanged.
 
 ## Agent skills
 
-Codex, Claude, Antigravity and Muse share a [skill loader](skills.ts). Full and Chat sessions advertise the [actor](../../.agents/skills/aos-build-actor/SKILL.md) and [application](../../.agents/skills/aos-build-application/SKILL.md) guides by default. Try `$aos-build-actor Create an actor that counts completed jobs` or `$aos-build-application Build a shelf showing job progress`. A standalone dollar-prefixed name includes its guide once in the initial provider input for that request. The public prompt stays unchanged. Ordinary prompts let the model choose from the summaries. Provider conversations can retain earlier guide text.
+Codex, Claude, Antigravity and Muse share a [skill loader](skills.ts). Full and Chat sessions advertise the [actor](../../.agents/skills/aos-build-actor/SKILL.md) and [application](../../.agents/skills/aos-build-application/SKILL.md) guides by default. Try `$aos-build-actor Create an actor that counts completed jobs` or `$aos-build-application Build an Area showing job progress`. A standalone dollar-prefixed name includes its guide once in the initial provider input for that request. The public prompt stays unchanged. Ordinary prompts let the model choose from the summaries. Provider conversations can retain earlier guide text.
 
 - `aos_list_skills({})` returns the session's names and descriptions.
 - `aos_read_skill({name:"aos-build-actor"})` returns instructions and available resource names.
@@ -47,6 +47,8 @@ To update the bundled guides edit the named folders under `.agents/skills`. The 
 
 In the [Chat app](../../apps/ipp/README.md), `chat.create` on a provider factory creates a child. The browser attaches to that child with `chat.subscribe` and a cursor. It uses `chat.send`, `chat.history` and `chat.delete` for explicit operations. The app starts the isolated provider on the first prompt. A browser reconnect under the same login can return to the same live child.
 
+Pass `model` and `effort` in the options to choose them for a session. Without them Antigravity and Muse decide for themselves. Each provider's `./catalog` export is an actor that [lists what the installed tool offers](catalog.ts).
+
 For the native JS host, launch a trusted factory through `packages.spawn` on `/js/_packages`. This example binds Antigravity. Use `codex`, `claude`, `agy` or `muse` for `options.provider`.
 
 ```json
@@ -66,7 +68,7 @@ Send `session.open {}` to `/js/agy`. The `session.opened` reply is the exact chi
 
 The trusted factory uses `ctx.spawnScoped` to launch a child with provider process and transport access. It grants the opener access to the child. The child receives no administrator or project assignment. The opener can [discover and delegate a project grant](../../docs/plans/delegation.md#how-an-assistant-delegates-project-access-to-a-subagent) before starting a review. For a local opener declaring `review-complete`, the factory grants a callback to that registration. A remote opener’s host must separately allow that callback. Limit `session.open` to callers trusted to use the configured agent and its tools. The operator sets the provider, optional `providerVersion` range and child options on the factory. The opener cannot override them. The app uses its separate login-scoped factory and private host per conversation.
 
-The native launcher binds private provider storage to the actor's address and package. On restart, launch the same actor against the same state directory to resume its native ID. Codex uses `thread/resume`, Claude uses `--resume`, Antigravity uses `--conversation` and Muse uses `session/resume`. A failed or cancelled review closes the process. The next prompt still uses the saved ID. Running work remains interrupted and the host never resubmits it. Actor work checkpoints retain lifecycle status and omit conversation text. Standalone launchers can explicitly set `persistent: false` for one process per review without session reuse. The server Chat application always retains the native conversation and uses this flag only for process reuse.
+The native launcher binds private provider storage to the actor's address and package. On restart, launch the same actor against the same state directory to resume its native ID. Codex uses `thread/resume`, Claude uses `--resume`, Antigravity uses `--conversation` and Muse uses `session/resume`. A failed or cancelled review closes the process. A review that was stopped keeps it when the provider confirmed the stop. The next prompt still uses the saved ID. Running work remains interrupted and the host never resubmits it. Actor work checkpoints retain lifecycle status and omit conversation text. Standalone launchers can explicitly set `persistent: false` for one process per review without session reuse. The server Chat application always retains the native conversation and uses this flag only for process reuse.
 
 ## Direct agent launch
 
@@ -90,11 +92,41 @@ Send `review {"prompt":"Use the AOS read_file tool to read README.md and summari
 
 The server launches web conversations with `toolProfile: "chat"` and no project binding. [Chat instructions and tools](chat.ts) explain the native actor address, browser mount and separate OS and AOS permissions. Codex and Claude receive these as session instructions. Antigravity and Muse receive a separate context block alongside the prompt. The host can discover its own namespace and live peers. The chat profile allows local registry inspection and exact messages to described local targets. The provider adapter keeps its process and stream operations private.
 
+Prefer a known reference. A Stage opener or click supplies the actor ID and address, and a click identifies the element. Keep a screen number scoped to the Shell view and revision that supplied it. To find an unknown capability, query one host and scope. The following calls show the tool arguments.
+
+```js
+aos_find({ host: "/local", scope: "actors", text: "3D diagram", limit: 5 });
+aos_find({ host: "/local", scope: "packages", prefix: "@ipp/area" });
+aos_find({ host: "/local", scope: "screen", text: "SysDiagram" });
+aos_describe({ address: "/local/stages", action: "stage.open" });
+```
+
+Search returns `matches` and a nullable `cursor`. Repeat the same query with its cursor. Actor search accepts `prefix`, `actorType`, and `accepts` for an exact incoming message. The package catalog returns the import, owning name and version. Screen search requires `shell.read` in the originating tab. An inaccessible scope returns an error. A visible scope can have no matches. Supplying `action` to `aos_describe` returns just the selected definition, current access and matching requestable roles reported by the authorization actor. Supply `actorId` to pin an earlier registration. Rediscover a replaced actor before deciding what to do next.
+
 For a visible actor, `aos_describe` reports its message contract and checks each incoming action against the agent's current role bindings. The resulting `allowedActions` is a snapshot. The router checks the actual send, and the recipient can also enforce its own constraints. A package registry may describe publication even when only listing is granted. See the [web chat deployment](../../apps/ipp/README.md#agent-chat) for the default grants.
 
-When the launcher supplies `options.access` for the local `_auth`, the chat profile adds `aos_list_roles` (optional offset), `aos_request_role` (role, purpose and reason) and `aos_role_status` (request ID). The web deployment supplies independent `registry-publisher` and `registry-launcher` roles. Launch sends an exact package name and version to `packages.launch` in the server registry. The new browser actor requests its own grants in the tab that sent the turn. Wait for the [operator decision](../../apps/ipp/ACCESS.md), then verify the permission again on a follow-up turn. Approval does not resume a turn or change OS sandbox permissions.
+When the launcher supplies `options.access` for the local `_auth`, the chat profile adds `aos_list_roles` (optional offset), `aos_request_role` (role, purpose and reason, plus `delegable` and `sharing` when the agent needs to pass the access on) and `aos_role_status` (request ID). The web deployment supplies independent `registry-publisher` and `registry-launcher` roles. Launch sends an exact package name and version to `packages.launch` in the server registry. The new browser actor requests its own grants in the tab that sent the turn. Wait for the [operator decision](../../apps/ipp/ACCESS.md), then verify the permission again on a follow-up turn. Approval does not resume a turn or change OS sandbox permissions.
+
+### Chat dispatch and inbox
+
+```js
+aos_send({
+  to: "/local/stages",
+  type: "stage.open",
+  payload: { title: "Pipeline" },
+  replyDeadline: "30s",
+});
+```
+
+A successful tool call returns only `{ enqueued: true, messageId }`. The actor can send more messages or finish its turn. Direct replies, Stage events and local reminders arrive separately. An idle conversation resumes without polling. Normal inputs wait for the next provider boundary. Set `priority: "urgent"` on dispatch to request interruption where supported. Equal priorities preserve arrival order. The conversation takes up to eight inputs at a time, retains up to 128 and reports losses in `inboxDropped`. Refresh authoritative state after a gap. A screenshot becomes an image input beside the corresponding Shell reply after the host verifies the sender and the private stream is consumed.
+
+The optional `replyDeadline` is a positive whole number of milliseconds, seconds or minutes with suffix `ms`, `s` or `m`, up to one hour. Dispatch rejection creates no timer. The first direct reply from the pinned actor, including an acknowledgement, or a correlated host error clears it. Otherwise a single `reply.timeout` reports the target, original ID and deadline. It does not cancel, retry or discard a late reply. These timers and return paths belong to the live actor. Native dispatch reserves up to 256 outstanding return slots per sender and rejects new work at capacity.
+
+For an explicitly requested observation, send `subscribe` to the permitted actor's `_state-changes` or `_events` outbox with an empty payload and a tool option such as `watch: { task: "Import", event: "state-changed", duration: "1m", once: true }`. Only the exact source and requested event (`state-changed` or `activity`) enter the conversation. Standard outboxes provide no replay cursor. Subscribe before reading a snapshot, compare revisions and reread after a gap. Unsubscribe when done. A single-event watch also ends on its first match. Expiry and cancellation of the initiating turn remove the watch. The outbox checks access on policy changes and before forwarding. The Chat deployment grants no general outbox access.
 
 ## Worker replies and interruption
+
+The following completion rules apply to delegated worker reviews outside the Chat profile.
 
 Every `aos_send` returns `{"enqueued":true,"messageId":"…"}` once AOS accepts the dispatch. The agent can immediately send more work or finish generating. Exact-address sends expect a direct reply by default. A `review` tracks `review-complete`; a custom `replyType` can name another protocol's terminal event. For a one-way message use `expectReply: false` without a terminal type. Exact-address reviews always wait for completion. Wildcard sends are one-way. The harness registers advertised reply contracts for expected custom replies under the caller's authority. `aos_accept_messages` also registers unsolicited notifications.
 
@@ -103,6 +135,25 @@ Ordinary replies queue until the active generation ends. Set `priority: "urgent"
 Each inbox message gets a separate text block in the next native prompt. The JSON includes `sender` (the original actor ID and address), `message` (type and payload), `id`, `to`, `reply_to`, `correlation`, `causation`, and the AOS-assigned delivery `priority`. Absent causal links remain null. Match the return receipt's `messageId` to a direct response's `reply_to`; protocols such as `review-complete` can identify the original request in their payload. The mailbox holds up to 128 messages and delivers batches of at most eight. The first delivered block reports evicted notifications in `inboxDropped`. If every slot may be a pending reply and a possible completion cannot be retained, the review fails explicitly.
 
 The original caller receives a single `review-complete` after the agent handles its outstanding jobs and finishes the answer. A silent worker can keep that review open until cancellation. The actor's `_events` feed reports `inbox-queued`, `waiting`, and `resumed` with the provider prefix. Revocation or shutdown ends the live review.
+
+## Stop a turn
+
+Send `review.stop {"request":"…"}` with the `request` from `review-accepted` to end that one review. Only the actor that started the review may stop it. The answer is `review.stopping` with the status `stopping`, or `ended` when there is nothing left to stop, for example because the turn finished in the same moment. The outcome follows once in `review-complete`, with the status `cancelled`, `stopped: true` and the text that was there. A second stop for the same review changes nothing. A review that still waits in the queue is taken out.
+
+A stop also works while a tool call or a delegated job is running. The agent no longer waits for it. The stop leaves the other actor running. Worker reviews discard retired replies. Chat keeps its live direct return paths. Whatever the turn already did stays done.
+
+The session stays usable, and the next prompt goes on with the conversation:
+
+- Codex, Claude and Muse get their own interrupt. If the provider does not confirm it within eight seconds, the runtime ends the process.
+- Antigravity has no interrupt, so the runtime ends its process at once and resumes the same conversation with the next prompt.
+- After the end of a process the provider may not have saved the stopped turn. So the next prompt also quotes it as reference: up to 2,000 characters of the prompt and 4,000 of the reply, for the last three such turns. The quote is only in memory and is lost when the host restarts.
+- A session that writes to a provider’s original file always ends its process and gets no quote. Chat then leaves the unfinished turn out of that file.
+
+These rules are checked with [offline fixtures](../../scripts/agents/stop-fixture.mjs) for all four providers. They have not been checked against the signed-in services.
+
+## Words for a step
+
+Every tool call carries a [short sentence](steps.ts) in `<provider>.tool-request`, such as “Asks Packages to publish a package”, and in `<provider>.tool-result`, such as “Asked Packages to publish a package”. The runtime builds it from an allow-list per tool: the last part of an address, the description that the receiver declares for the message type or else the type, a skill or role name, a path inside the project, or a program with its first subcommand. Payload values, results, environment values and full command lines are never part of it. Descriptions come from other actors, so they are cut to one line of at most 96 characters without control characters. A failed call adds one of a few fixed reasons, such as “No access”.
 
 ## Optional voice
 
@@ -136,7 +187,7 @@ The existing local Codex and Claude adapters use the official Codex app-server a
 
 ## Verification
 
-Run `node --test scripts/js/agent.test.mjs scripts/js/agent-inbox.test.mjs` after building the host for offline fixture coverage. For signed-in Agy and Muse, `AOS_AGENT_LIVE=1 node --test scripts/js/agent.test.mjs` performs one live task per provider, using a fresh temporary filesystem and a random file value. It checks both the returned value and the correlated AOS file-tool event.
+Run `node --test scripts/js/agent.test.mjs scripts/js/agent-inbox.test.mjs scripts/js/agent-stop.test.mjs scripts/js/agent-steps.test.mjs` after building the host for offline fixture coverage. For signed-in Agy and Muse, `AOS_AGENT_LIVE=1 node --test scripts/js/agent.test.mjs` performs one live task per provider, using a fresh temporary filesystem and a random file value. It checks both the returned value and the correlated AOS file-tool event.
 
 Run `AOS_SESSION_LIVE=agy,muse,codex node --test --test-name-pattern='Session children' scripts/js/agent.test.mjs` to check two independent conversations per selected signed-in provider. The test stores a random value in each conversation and verifies recall across separate reviews and sibling closure. Add `claude` when signed in.
 

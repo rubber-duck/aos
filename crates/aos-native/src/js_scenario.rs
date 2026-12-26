@@ -98,6 +98,7 @@ async fn setup(
         "claude",
         "claude-stream",
         "agy",
+        "agy-models",
         "muse",
     ] {
         profiles.insert(

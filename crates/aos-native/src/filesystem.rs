@@ -283,6 +283,28 @@ impl Streams {
         entry: &str,
         producer: Arc<Context>,
     ) -> Result<StreamRef> {
+        self.spool_bytes(bytes, cause, entry, producer, None)
+    }
+
+    /// Same recipient-only transfer checks as a snapshot, with no graph scopes.
+    pub fn register_private_bytes(
+        &self,
+        bytes: Vec<u8>,
+        cause: &Envelope,
+        entry: &str,
+        producer: Arc<Context>,
+    ) -> Result<StreamRef> {
+        self.spool_bytes(bytes, cause, entry, producer, Some(Arc::from([])))
+    }
+
+    fn spool_bytes(
+        &self,
+        bytes: Vec<u8>,
+        cause: &Envelope,
+        entry: &str,
+        producer: Arc<Context>,
+        required_scopes: Option<Arc<[String]>>,
+    ) -> Result<StreamRef> {
         use std::io::{Seek, Write};
         let mut file = tempfile::tempfile().map_err(|e| e.to_string())?;
         file.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -293,7 +315,7 @@ impl Streams {
             cause,
             entry,
             producer,
-            None,
+            required_scopes,
         )
     }
 
@@ -344,8 +366,13 @@ impl Streams {
         } else {
             let mut nonce = [0; 16];
             getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+            let kind = if required_scopes.as_deref() == Some(&[]) {
+                "private"
+            } else {
+                "graph"
+            };
             format!(
-                "{}/graph-{:032x}",
+                "{}/{kind}-{:032x}",
                 self.context.actor.address,
                 u128::from_le_bytes(nonce)
             )

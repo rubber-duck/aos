@@ -19,6 +19,7 @@ import {
   product,
   ipp,
 } from "./compile.mjs";
+import { logoSvg } from "./web/logo.mjs";
 
 // The native Shell is the browser Shell with other devices around it. Take the
 // files that were built for the web, and IPP's client for this machine.
@@ -76,8 +77,6 @@ export async function bundle(platform, target, development = false, web) {
         : join(ipp, "target/font-assets/shure-tech-mono.ippf"),
       join(target, "shure-tech-mono.ippf"),
     );
-    for (const name of ["tabler.ippf", "TablerIcons-MIT.txt"])
-      await copyFile(join("apps/ipp/assets", name), join(target, name));
     for (const name of [
       "ShureTechMono-OFL.txt",
       "ShureTechMono-Nerd-Font-README.md",
@@ -88,6 +87,8 @@ export async function bundle(platform, target, development = false, web) {
       join(target, "ipp/runtime.wasm"),
     );
     await cp("apps/ipp/web", target, { recursive: true });
+    await writeFile(join(target, "logo.svg"), logoSvg());
+    await writeFile(join(target, "logo-name.svg"), logoSvg({ name: true }));
     // Native-only builds have no esbuild, so load it here.
     const { build: bundleModule } = await import("esbuild");
     await bundleModule({
@@ -96,6 +97,7 @@ export async function bundle(platform, target, development = false, web) {
       format: "esm",
       bundle: true,
       alias: {
+        "@aos/semantic-ipp": "./packages/semantic-ipp/index.ts",
         "@aos/semantic-vocabulary": "./packages/semantic-vocabulary/index.ts",
         "@ipp/graph": "./packages/ipp-graph/index.ts",
       },

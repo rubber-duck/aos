@@ -1,4 +1,4 @@
-import { role } from "./instances.mjs";
+import { role } from "./areas.mjs";
 import { incoming } from "./shell.mjs";
 
 // A local grant permits using the adapter. The login's pinned build and

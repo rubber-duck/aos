@@ -31,7 +31,7 @@ export async function compileScreen(platform, draft) {
 
 export async function compileApplications(compileApp = compileUI) {
   const builds = await Promise.all(
-    ["chat"].map(async (name) => [
+    ["chat", "stages"].map(async (name) => [
       name,
       JSON.parse(await compileApp("browser", `apps/ipp/${name}`)),
     ]),
@@ -46,13 +46,15 @@ async function uiDependencies(platform, development = false, app) {
   if (development) sdk.manifest.version = pin(platform, sdk.modules);
   // The authoring catalog has everything. An app gets what it asks for.
   const wanted = Object.keys(app?.manifest.dependencies ?? {});
-  const drawn = wanted.includes("@aos/semantic-ipp");
+  const stage = wanted.includes("@aos/stage");
+  const drawn = stage || wanted.includes("@aos/semantic-ipp");
   const packages = ["aos", "ipp"];
   if (!app || drawn || wanted.includes("@aos/semantic-vocabulary"))
     packages.push("semantic-vocabulary");
   if (!app || drawn || wanted.includes("@ipp/graph"))
     packages.push("ipp-graph");
   if (!app || drawn) packages.push("semantic-ipp");
+  if (!app || stage) packages.push("stage");
   return [
     ...(await Promise.all(packages.map((name) => source(`packages/${name}`)))),
     sdk,

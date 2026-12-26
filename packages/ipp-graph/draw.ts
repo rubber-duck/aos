@@ -1,28 +1,33 @@
+import { placeCaptions, type Written } from "./captions";
 import type { DepthOptions } from "./depth";
-import { arrange, type Point } from "./layout";
-import { add, Geometry, mul, pane, cable } from "./geometry";
-import { symbol } from "./symbol";
+import { type Point, type Route, settle } from "./layout";
 import type { Graph, Links } from "./model";
-type Label = {
-  text: string;
-  at: Point;
-  color: string;
-  size: number;
-  width: number;
-  height: number;
-  tilt: number;
-};
-const ice: Point = [0.24, 0.65, 0.76],
-  gold: Point = [1, 0.68, 0.26];
+import {
+  bodyHeight,
+  inset,
+  labelSize,
+  lip,
+  nameSize,
+  type Block,
+  shorten,
+  type Slab,
+  textWidth,
+} from "./platforms";
+import { symbolFor } from "./symbol";
 
 export type GraphOptions = {
   /** Stable within the host world. */
   id: string;
-  /** Shelf-local lower corner and dimensions in world units. */
+  /**
+   * Lower corner at the back and dimensions of the space for the graph, in
+   * cells of the Area. The graph uses the whole cells inside of it.
+   */
   origin?: Point;
   size: Point;
   mode?: "flat" | "spatial";
   focus?: string;
+  /** Nodes that need attention. They and their names turn yellow. */
+  attention?: readonly string[];
   /** Combine links between platforms. Original routes remain available through arrange. */
   links?: Links;
   /** Show a single connection, indexed within the focused node's visible links. */
@@ -38,311 +43,206 @@ export type GraphVolume = {
   action: string;
   tip: string;
 };
+/** From 1 for what is chosen, over 0 at rest, to -1 for what steps back. */
+type Lit = { lit: number };
+type Shape = "box" | "round" | "store" | "hexagon" | "pill";
+export type GraphBlock = Lit & {
+  id: string;
+  shape: Shape;
+  /** Its lower left corner at the back, and its width and height. */
+  at: Point;
+  size: [number, number];
+  /** Lines on its front, around `at`. */
+  symbol?: { name: string; strokes: number[][]; at: Point; size: number };
+  attention?: boolean;
+  emphasis?: "high" | "low";
+};
+export type GraphLink = Lit & {
+  id: string;
+  path: Point[];
+  arrow: "forward" | "both" | "none";
+  dotted: boolean;
+  /** The nodes at its ends. */
+  nodes: string[];
+};
+/** `at` is the left end of its middle line. */
+export type GraphLabel = Written & { tone: "text" | "neutral" | "amber" };
 
+/** The middle of the space for a graph, for a camera. */
 export function graphCenter({
   origin = [0, 0, 0],
   size,
 }: Pick<GraphOptions, "origin" | "size">): Point {
-  return add(origin, [size[0] / 2, size[1] * 0.435, size[2] / 2]);
+  return [
+    origin[0] + size[0] / 2,
+    origin[1] + size[1] * 0.435,
+    origin[2] + size[2] / 2,
+  ];
 }
 
-function brackets(mesh: Geometry, at: Point, size: Point) {
-  for (const x of [-1, 1])
-    for (const y of [-1, 1]) {
-      const p = add(at, [
-        x * (size[0] / 2 + 0.22),
-        y * (size[1] / 2 + 0.21),
-        size[2] / 2 + 0.065,
-      ]);
-      for (const d of [
-        [-x * 0.27, 0, 0],
-        [0, -y * 0.26, 0],
-      ] as Point[])
-        mesh.tube(p, add(p, d), 0.028, 0.028, gold);
-    }
-}
+const shapes: Record<string, Shape> = {
+  round: "round",
+  cylinder: "store",
+  diamond: "hexagon",
+  circle: "pill",
+};
 
+/**
+ * Prepares a graph as plain data. Slabs, blocks, links and labels count in
+ * units of `step` cells from `corner`. Volumes are in cells, like the origin.
+ */
 export function graphView(graph: Graph, options: GraphOptions) {
-  const { id, origin = [0, 0, 0], size, focus, mode = "spatial" } = options;
-  const links = options.links ?? graph.layout?.links;
+  const { id, origin, size, focus, mode = "spatial" } = options;
   if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id))
     throw Error("Invalid graph view ID");
-  if (
-    size.length !== 3 ||
-    size.some((v) => !Number.isFinite(v) || v <= 0) ||
-    origin.length !== 3 ||
-    !origin.every(Number.isFinite)
-  )
-    throw Error("Invalid graph bounds");
   if (mode !== "flat" && mode !== "spatial") throw Error("Invalid graph mode");
-  const spatial = mode === "spatial";
-  const { nodes, boxes, paths, layers, trays, bundles } = arrange(
+  const { plan, step, edges, layers, world, ...layout } = settle(
     graph,
-    spatial,
-    options.depth,
+    mode === "spatial",
+    options.depth ?? {},
+    { origin, size, links: options.links },
   );
-  const connections = focus
-    ? paths.filter((e) => e.source === focus || e.target === focus)
-    : [];
-  const selected =
-    options.connection === undefined
-      ? undefined
-      : connections[options.connection];
-  if (options.connection !== undefined && !selected)
+  const touching = edges.flatMap((e, i) =>
+    focus !== undefined && (e.source === focus || e.target === focus)
+      ? [i]
+      : [],
+  );
+  const chosen =
+    options.connection === undefined ? undefined : touching[options.connection];
+  if (options.connection !== undefined && chosen === undefined)
     throw Error("Unknown graph connection");
-  const grouped =
-    spatial &&
-    boxes.length > 0 &&
-    (links === "bundled" ||
-      (links !== "all" &&
-        ((trays.length > boxes.length && layers.length > 1) ||
-          (paths.length > 1.5 * nodes.length &&
-            bundles.some((b) => b.links.length > 1)))));
-  const bundled = grouped && !selected;
+  const bundled = layout.bundled && chosen === undefined;
+
   const neighbors = new Set<string>();
-  if (grouped || selected)
-    for (const e of selected ? [selected] : connections) {
-      neighbors.add(e.target);
-      neighbors.add(e.source);
+  for (const i of chosen === undefined ? touching : [chosen])
+    neighbors.add(edges[i].source).add(edges[i].target);
+  const litNode = (node: string) =>
+    node === focus ? 1 : neighbors.has(node) ? 0.3 : 0;
+  const litLink = (some: boolean) => (some ? 1 : touching.length ? -1 : 0);
+
+  const links: GraphLink[] = [];
+  const captions: { text: string; path: Point[] }[] = [];
+  let connections: Route[];
+  if (bundled) {
+    for (const { source, target, links: members, path } of layout.bundles()) {
+      const nodes = members.flatMap((i) => [edges[i].source, edges[i].target]);
+      links.push({
+        id: `bundle ${source} ${target}`,
+        path,
+        arrow: "none",
+        dotted: members.every((i) => edges[i].dotted),
+        nodes,
+        lit: litLink(members.some((i) => touching.includes(i))),
+      });
     }
-  const center = graphCenter(options);
-  // Fit each instance independently. Reserve space above the center for
-  // group titles and account for detours beyond the first and last nodes.
-  const extent = [0, 0, 0, 0];
-  function include([x, y, z]: Point, [w, h, d]: Point) {
-    extent[0] = Math.max(extent[0], Math.abs(x) + w / 2);
-    extent[1] = Math.max(extent[1], -y + h / 2);
-    extent[2] = Math.max(extent[2], Math.abs(z) + d / 2);
-    extent[3] = Math.max(extent[3], y + h / 2);
+    const routes = layout.routes(touching);
+    connections = touching.map((i) => ({ ...edges[i], path: routes[i] }));
+  } else {
+    const drawn = chosen === undefined ? edges.map((_, i) => i) : [chosen];
+    // Without bundles a link keeps the way it has among all others.
+    const routes = layout.routes(layout.bundled ? touching : undefined);
+    const count = new Map<string, number>();
+    for (const i of drawn) {
+      const { source, target, arrow, dotted, label } = edges[i];
+      const name = `${source} ${target}`;
+      const nth = count.get(name) ?? 0;
+      count.set(name, nth + 1);
+      links.push({
+        id: `link ${name} ${nth}`,
+        path: routes[i],
+        arrow,
+        dotted,
+        nodes: [source, target],
+        lit: litLink(touching.includes(i)),
+      });
+      captions.push({ text: shorten(label), path: routes[i] });
+    }
+    connections = touching.map((i) => ({ ...edges[i], path: routes[i] }));
   }
-  for (const item of [...nodes, ...boxes, ...trays])
-    include(item.at, item.size);
-  for (const tray of trays)
-    if (tray.titleAt) include(tray.titleAt, [tray.size[0], 0.83, 0.1]);
-  if (grouped)
-    for (const b of bundles)
-      for (const p of b.path) include(p, [0.2, 0.2, 0.2]);
-  else
-    for (const route of paths) {
-      for (const point of route.path) include(point, [0.25, 0.25, 0.25]);
-      if (route.label) include(route.labelAt, [3.2, 1.1, 0.3]);
-    }
-  const scale = Math.min(
-    1.48,
-    (size[0] * 0.49) / (extent[0] || 1),
-    (size[1] * 0.412) / (extent[1] || 1),
-    (size[2] * 0.455) / (extent[2] || 1),
-    (size[1] * 0.54) / (extent[3] || 1),
-  );
-  const place = (point: Point) => add(center, point, scale);
-  const mesh = new Geometry(place);
-  const skins = new Map<string, Geometry>();
-  const labels: Label[] = [];
+
+  const labels: GraphLabel[] = [];
+  const urgent = new Set(options.attention);
+  for (const { kind, label, x, z, d, high } of plan.slabs) {
+    if (kind !== "tray" || !label) continue;
+    const at: Point = [x + 0.3, high - 0.5, z + d - inset + 0.02];
+    labels.push({ text: shorten(label), at, size: nameSize, tone: "neutral" });
+  }
   const volumes: GraphVolume[] = [];
-  function glass(
-    at: Point,
-    size: Point,
-    form: string,
-    shape: string,
-    hot = false,
-  ) {
-    // Keep every shape in its original batch when focus changes. Moving
-    // it between materials can leave a hole while IPP loads the new mesh.
-    const batch = skins.get(form) ?? new Geometry(place);
-    skins.set(form, batch);
-    pane(batch, at, size, shape, !spatial, hot);
-  }
-  function label(
-    value: string,
-    at: Point,
-    w: number,
-    em: number,
-    color = "#f1ffff",
-    tilt = 0,
-  ) {
-    const chars = Array.from(value);
-    const text =
-      chars.length > 23 ? chars.slice(0, 20).join("") + "..." : value;
-    const size = Math.min(em, (w - 0.12) / (0.54 * Array.from(text).length));
+  const blocks = plan.blocks.map((block): GraphBlock => {
+    const { node, x, y, z, w, h } = block;
+    const front = z + 1 - inset + 0.02;
+    const text = shorten(node.label);
+    const size = labelSize(node);
     labels.push({
       text,
-      at: place(at),
-      width: w * scale,
-      height: w * 0.34 * scale,
-      size: size * scale,
-      color,
-      tilt,
+      at: [
+        x + (w - textWidth(text, size)) / 2,
+        y + (bodyHeight(node) - lip) / 2,
+        front,
+      ],
+      size,
+      tone: urgent.has(node.id)
+        ? "amber"
+        : node.emphasis === "low"
+          ? "neutral"
+          : "text",
     });
-  }
-  for (const box of boxes) glass(box.at, box.size, box.kind, "box");
-  for (const tray of trays) {
-    if (trays.length > boxes.length) glass(tray.at, tray.size, "tray", "box");
-    if (tray.titleAt && tray.label) {
-      const w = Math.min(
-        tray.size[0],
-        Math.max(2.5, 0.78 + 0.29 * tray.label.length),
-      );
-      glass(tray.titleAt, [w, 1, 0.075], "heading", "plaque");
-      label(
-        tray.label,
-        add(tray.titleAt, [0, 0, 0.085]),
-        w - 0.31,
-        0.55,
-        "#effaff",
-      );
-    }
-  }
-  if (bundled)
-    for (const b of bundles) {
-      const focused = b.links.some(
-        (i) => paths[i].source === focus || paths[i].target === focus,
-      );
-      const color = focused ? gold : connections.length ? mul(ice, 0.48) : ice;
-      cable(
-        mesh,
-        b.path,
-        color,
-        b.links.every((i) => paths[i].dotted),
-        "none",
-        0.045,
-      );
-      for (const pt of [b.path[0], b.path[b.path.length - 1]])
-        glass(pt, [0.18, 0.16, 0.18], "port", "box", focused);
-    }
-  for (const node of nodes) {
-    const { at, size, kind } = node;
-    const [w, , d] = size;
-    const hot = node.id === focus;
-    const store = kind === "cylinder";
-    const color = hot ? gold : ice;
-    const shape =
-      kind === "circle" || kind === "diamond" || (store && !node.plaque)
-        ? kind
-        : "box";
-    if (node.plaque) glass(at, size, "plaque", "plaque", hot);
-    else glass(at, size, node.hub ? "hub" : shape, shape, hot);
-    const hitShape =
-      !spatial && kind === "circle"
-        ? "cylinder"
-        : !spatial && kind === "diamond"
-          ? "lozenge"
-          : shape;
+    const shape = node.hub ? "box" : (shapes[node.kind] ?? "box");
     volumes.push({
-      at: place(at),
-      size: mul(size, scale),
-      shape: hitShape,
       viewId: id,
       nodeId: node.id,
+      ...solid(block, world, step),
+      shape,
       action: `graph:${id}:${node.id}`,
       tip: node.label,
     });
-    if (!spatial) {
-      label(
-        node.label,
-        add(at, [0, 0.55, 0.18]),
-        w - 0.14,
-        0.54,
-        hot ? "#ffedbf" : "#f1ffff",
-        0.99,
-      );
-      continue;
-    }
-    if (hot) brackets(mesh, at, size);
-    if (boxes.length) {
-      const front = add(at, [0, 0, d / 2 + 0.065]);
-      if (node.hub)
-        symbol(mesh, add(front, [0, 0.34, 0]), node.label, false, color, 1.84);
-      const icon = store && node.plaque;
-      if (icon)
-        symbol(
-          mesh,
-          add(front, [-w / 2 + 0.41, 0, 0]),
-          node.label,
-          true,
-          hot ? gold : ice,
-          0.76,
-        );
-      label(
-        node.label,
-        add(front, [icon ? 0.31 : 0, node.hub ? -0.72 : 0, 0.019]),
-        w - (icon ? 0.9 : node.hub ? 0.54 : 0.3),
-        node.hub ? 0.54 : 0.48,
-        hot || (selected && neighbors.has(node.id))
-          ? "#ffe09b"
-          : neighbors.has(node.id)
-            ? "#baf5ff"
-            : "#f6fbff",
-        0.075,
-      );
-      continue;
-    }
-    const face = add(at, [store ? 0.46 : 0, store ? 0.24 : 0, d / 2 + 0.055]);
-    const icon =
-      shape === "box" || store
-        ? symbol(
-            mesh,
-            add(face, store ? [0, 0.37, 0] : [-w / 2 + 0.62, 0, 0]),
-            node.label,
-            store,
-            color,
-          )
-        : false;
-    const dx = icon && !store ? 0.5 : 0;
-    label(
-      node.label,
-      add(face, [dx, store ? -0.49 : 0, 0.04]),
-      w - 2 * dx - 0.2,
-      store ? 0.47 : 0.54,
-      hot ? "#ffedbf" : "#f1ffff",
-      0.1,
-    );
-  }
-  if (!bundled)
-    for (const {
-      source,
-      target,
-      path,
-      arrow,
-      dotted,
-      label: caption,
-      labelAt,
-    } of selected ? [selected] : paths) {
-      const hot = source === focus || target === focus;
-      const color = hot ? gold : ice;
-      cable(mesh, path, dotted ? mul(color, 0.76) : color, dotted, arrow);
-      if (
-        path.length === 2 &&
-        path[0][0] === path[1][0] &&
-        path[0][2] === path[1][2] &&
-        [source, target].every((id) =>
-          nodes.some((n) => n.id === id && n.kind === "cylinder" && !n.plaque),
-        )
-      ) {
-        glass(
-          mul(add(path[0], path[1]), 0.5),
-          [0.76, Math.abs(path[1][1] - path[0][1]), 0.76],
-          "sleeve",
-          "cylinder",
-        );
-      }
-      for (const endpoint of [path[0], path[path.length - 1]])
-        glass(endpoint, [0.235, 0.235, 0.235], "port", "box", hot);
-      if (caption && !selected)
-        label(caption, labelAt, 3.2, 0.43, hot ? "#ffde8a" : "#cfffff", 0.26);
-    }
-  mesh.flush();
-  const glassMeshes = Array.from(skins, ([form, batch]) => {
-    batch.flush();
-    return batch.batches.map((data, index) => ({ form, index, data }));
-  }).flat();
+    return {
+      id: node.id,
+      shape,
+      at: [x, y, z],
+      size: [w, h],
+      lit: litNode(node.id),
+      ...(node.emphasis && { emphasis: node.emphasis }),
+      ...(urgent.has(node.id) && { attention: true }),
+      ...(node.hub && {
+        symbol: {
+          ...symbolFor(node.label),
+          at: [x + w / 2, y + h - 0.64, front - 0.01],
+          size: 0.4,
+        },
+      }),
+    };
+  });
+  for (const caption of placeCaptions(captions, labels, plan))
+    if (caption) labels.push({ ...caption, tone: "neutral" });
   return {
     id,
-    meshes: mesh.batches,
-    glassMeshes,
+    /** The size of a unit in cells: 1, 1/2, 1/4 and so on. */
+    step,
+    corner: world([0, 0, 0]),
+    size: [plan.width, plan.height, plan.depth] as Point,
+    slabs: plan.slabs as readonly Slab[],
+    blocks,
+    links,
     labels,
     volumes,
     layers,
     bundled,
-    connections,
+    connections: connections.map(
+      (c): Route => ({ ...c, path: c.path.map(world) }),
+    ),
+  };
+}
+
+/** What a block fills in the World, without the gap around it. */
+function solid(
+  { x, y, z, w, h }: Block,
+  world: (p: Point) => Point,
+  step: number,
+) {
+  const tall = h - lip;
+  return {
+    at: world([x + w / 2, y + tall / 2, z + 0.5]),
+    size: [w - 2 * inset, tall, 1 - 2 * inset].map((n) => n * step) as Point,
   };
 }

@@ -222,23 +222,49 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
         fixture: true,
       },
     });
-    async function attempt() {
+    await client.call(address + "/_events", "subscribe");
+    async function attempt(prompt = "chat-fixture: publish") {
       const { request } = await client.call(address, "review", {
-        prompt: "chat-fixture: publish",
+        prompt,
       });
-      for (let i = 0; i < 600; i++) {
-        const outcome = client.events.find(
-          (e) =>
-            e.message.type === "review-complete" &&
-            e.message.payload.request === request,
-        )?.message.payload;
-        if (outcome) {
-          assert.equal(outcome.status, "completed", JSON.stringify(outcome));
-          return JSON.parse(outcome.text.slice("Codex received ".length));
-        }
-        await new Promise((resolve) => setTimeout(resolve, 30));
+      const wait = (matches) =>
+        client.waitForEvent(
+          (e) => e.from.id === actor.id && matches(e.message),
+          { timeoutMs: 20000 },
+        );
+      const {
+        message: { payload: outcome },
+      } = await wait(
+        (m) => m.type === "review-complete" && m.payload.request === request,
+      );
+      assert.equal(outcome.status, "completed", JSON.stringify(outcome));
+      let text = outcome.text;
+      if (!text) {
+        // A slow publication can finish after the dispatching turn ended.
+        // Observe its causally linked turn through the agent's own feed.
+        const {
+          message: {
+            payload: { data },
+          },
+        } = await wait(
+          (m) =>
+            m.type === "activity" &&
+            m.payload.phase === "codex.turn-started" &&
+            m.payload.data.origin === request,
+        );
+        await wait(
+          (m) =>
+            m.type === "activity" &&
+            m.payload.phase === "codex.completed" &&
+            m.payload.data.request === data.request,
+        );
+        const work = await client.call(address, "work.get", {
+          id: data.request,
+        });
+        assert.equal(work.status, "completed", JSON.stringify(work));
+        text = work.summary;
       }
-      assert.fail("Missing chat completion");
+      return JSON.parse(text.slice("Codex received ".length));
     }
     const denied = { allowed: false, denied: true };
     assert.deepEqual(await attempt(), denied);
@@ -257,6 +283,70 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
     assert.deepEqual(await attempt(), denied);
     const listing = await client.call("/js/_packages", "packages.list");
     assert.ok(listing.packages.some((p) => p.name === "@chat-fixture"));
+
+    // A named watch can wake the same standalone session after its original
+    // review has completed. Grant only the source and its one event feed.
+    const counter = "/js/watch-counter";
+    const feed = counter + "/_events";
+    const { actor: source } = await client.call(
+      "/js/_packages",
+      "packages.spawn",
+      {
+        name: "@aos/counter",
+        version: "^1.0.0",
+        address: counter,
+        authority: "scoped",
+        grants: [],
+      },
+    );
+    for (const [target, actions] of [
+      [counter, ["describe"]],
+      [feed, ["describe", "subscribe", "unsubscribe"]],
+    ]) {
+      const owner = await resource(target);
+      await auth("roles.assign", {
+        expectedRevision: 1,
+        role: await role(
+          "watch-" + actions.length,
+          permissions(owner, ...actions),
+        ),
+        subject: actor.id,
+        scope: { kind: "resource", id: owner.id, descendants: false },
+      });
+    }
+    const watch = await attempt(
+      "chat-fixture: query " +
+        JSON.stringify([
+          "aos_send",
+          {
+            to: feed,
+            type: "subscribe",
+            payload: {},
+            expectReply: true,
+            watch: {
+              task: "Count one increment",
+              event: "activity",
+              duration: "30s",
+              once: true,
+            },
+          },
+        ]),
+    );
+    assert.equal(watch.type, "subscribed");
+    const since = client.events.length;
+    await client.call(counter, "increment");
+    const completed = await client.waitForEvent(
+      (e) =>
+        e.from.id === actor.id &&
+        e.message.type === "activity" &&
+        e.message.payload.phase === "codex.completed",
+      { since, timeoutMs: 20000 },
+    );
+    const work = await client.call(address, "work.get", {
+      id: completed.message.payload.data.request,
+    });
+    assert.equal(work.summary, "Counter incremented by " + source.id);
+    assert.equal((await client.call(feed, "get-state")).state.observers, 0);
   } finally {
     client?.close();
     if (runtime) await runtime.close();

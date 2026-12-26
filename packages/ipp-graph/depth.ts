@@ -122,7 +122,7 @@ function stages(ids: string[], edges: Edge[]): DepthLayer[] {
   for (const [i, nodeIds] of members.entries()) {
     layers.push({
       id: "stage-" + (i + 1),
-      label: members.length > 1 ? "Stage " + (i + 1) : "",
+      label: members.length > 1 ? "Step " + (i + 1) : "",
       nodeIds: nodeIds.sort(),
     });
   }

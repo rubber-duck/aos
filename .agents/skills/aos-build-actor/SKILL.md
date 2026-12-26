@@ -9,7 +9,7 @@ Start from [the manifest](assets/package.json) and [the tally actor](assets/inde
 
 ## Locate the operation
 
-- Identify which host will own the actor and who needs to call it. Use `aos_discover({})`, then `aos_discover({host:"/local"})` with the actual local prefix. Resolve addresses from this actor's perspective. A Web Chat agent runs on the server. Its own `/local` appears as `/server` to the browser. The browser has its own `/local`. Never infer the operator's tab from a mount name.
+- Identify which host will own the actor and who needs to call it. Reuse known references. In Chat, use `aos_find({scope:"actors",host:"/local",accepts:"stage.open"})` with the actual host and message when you need discovery. Resolve addresses from this actor's perspective. A Web Chat agent runs on the server. Its own `/local` appears as `/server` to the browser. The browser has its own `/local`. Never infer the operator's tab from a mount name.
 - Use `aos_describe({address:"/local/_packages"})` and inspect the target actors too. Check allowedActions where provided. `_registry` lists actors, `_packages` holds code, and `_auth` controls grants. A read-only filesystem is compatible with authorized AOS writes.
 - Send `packages.list` with an empty payload to the package service. Verify dependencies and choose a fresh immutable name/version. Use an application namespace, never replace host libraries. If these tools are absent, produce the source and identify the untested steps.
 
@@ -29,19 +29,18 @@ Design the owning actor’s protocol first. Separate commands from observation. 
 
 ## Publish and verify
 
-- Only publish when requested or needed for the authorized task. If denied in Chat, call `aos_list_roles({})`. For publication use `aos_request_role({role:"registry-publisher",purpose:"Publish @demo/tally 1.0.0 on the server",reason:"Compile the requested counter against the host SDK"})` with the actual scope and reason. Direct the operator to the shield → /server. Keep the ID. On follow-up use `aos_role_status({id})`, recheck current grants and respect denial or revocation. Never ask for credentials.
-- Parse the manifest as an object, keep source as text and include each relative module under its exact `./` path. Send the following tool arguments with real values.
+- Only publish when requested or needed for the authorized task. If denied in Chat, call `aos_list_roles({})`. For publication use `aos_request_role({role:"registry-publisher",purpose:"Publish @demo/tally 1.0.0 on the server",reason:"Compile the requested counter against the host SDK"})` with the actual scope and reason. Tell the operator that the request is under Waiting at the top right. Keep the ID. On follow-up use `aos_role_status({id})`, recheck current grants and respect denial or revocation. Never ask for credentials.
+- Parse the manifest as an object, keep source as text and include each relative module under its exact `./` path. Send the following tool arguments with real values. Dispatch gives a receipt. Check the inbox reply for the publication outcome.
 
 ```js
 aos_send({
   to: "/local/_packages",
   type: "packages.publish",
-  expectReply: true,
   payload: { package: { manifest, modules: { "./index.ts": source } } },
 });
 ```
 
 - Check the correlated result for a package ID and builds or unchanged. If a harness returns only an enqueue receipt, wait for the corresponding reply. Fix compiler diagnostics before reporting success. Changed published source requires a new version.
 - When granted, `packages.build` accepts `{name, version, export:".", platform:"native"}`. Keep the returned build ID. Only a trusted administrator may use `packages.spawn` with a native build, a fresh address, explicit `authority:"scoped"`, options and minimal grants. Ordinary Chat publication gives no launch authority. Report exactly what was compiled, launched and tested.
-- To run an exact browser package in the tab that issued this turn, request `registry-launcher` separately through Access Control. Once `packages.launch` is allowed, send `aos_send({to:"/local/_packages",type:"packages.launch",expectReply:true,payload:{name:manifest.name,version:manifest.version}})`. Only the browser root export runs. Report the actor address, build and status. The new actor starts without application permissions. Use `ctx.options.access` to call `access.roles`, `access.request` and `access.status` for itself. Return from startup without waiting for approval, handle `access.changed` and check live grants. Consult the application skill for rendering.
+- To run an exact browser package in the tab that issued this turn, request `registry-launcher` separately through Access Control. Once `packages.launch` is allowed, send `aos_send({to:"/local/_packages",type:"packages.launch",payload:{name:manifest.name,version:manifest.version}})`. Only the browser root export runs. Report the actor address, build and status from the inbox reply. The new actor starts without application permissions. Use `ctx.options.access` to call `access.roles`, `access.request` and `access.status` for itself. Return from startup without waiting for approval, handle `access.changed` and check live grants. Consult the application skill for rendering.
 - Exercise the real actor with a permitted caller. For the fresh example send `tally.add` with `{"amount":2}`, expect `tally.result` with count 2, then check invalid input, unauthorized callers and unchanged observed state. Check another update and restart if persistence is required.

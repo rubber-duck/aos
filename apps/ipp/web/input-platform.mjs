@@ -6,6 +6,13 @@ export function inputPlatform(canvas, editor, notice) {
     canvas.style.height = height > 0 ? height + "px" : "100dvh";
   }
   window.visualViewport?.addEventListener("resize", viewport);
+  // Before anything else sees the key.
+  function hold(event) {
+    if (event.isComposing || !editor.hold(event)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+  window.addEventListener("keydown", hold, true);
   const picker = document.createElement("input");
   picker.type = "file";
   picker.hidden = true;
@@ -48,6 +55,7 @@ export function inputPlatform(canvas, editor, notice) {
     },
     close() {
       window.visualViewport?.removeEventListener("resize", viewport);
+      window.removeEventListener("keydown", hold, true);
       picker.remove();
       editor.close();
     },

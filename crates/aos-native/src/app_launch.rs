@@ -20,6 +20,11 @@ struct Browser {
     workspace: String,
 }
 
+struct Capture {
+    browser: Browser,
+    bytes: Option<Vec<u8>>,
+}
+
 struct Artifact {
     browser: Browser,
     bytes: Vec<u8>,
@@ -34,6 +39,7 @@ struct State {
     turns: BTreeMap<(String, String), Browser>,
     calls: BTreeMap<String, Browser>,
     artifacts: BTreeMap<String, Artifact>,
+    captures: BTreeMap<String, Capture>,
 }
 
 #[derive(Default)]
@@ -82,6 +88,9 @@ impl Launches {
         let mut state = self.state.lock().unwrap();
         state.browsers.remove(controller);
         state.delivered.retain(|(c, _), _| c != controller);
+        state
+            .captures
+            .retain(|_, c| c.browser.controller != controller);
         state.turns.retain(|_, b| b.controller != controller);
         state.calls.retain(|_, b| b.controller != controller);
         state
@@ -159,7 +168,10 @@ impl Launches {
         build: Build,
     ) -> Result<Value> {
         let browser = self.destination(request)?;
-        self.install(registry, Some(request), browser, build).await
+        let root = registry.host.address("");
+        let agent = request.from.address.strip_prefix(&root).map(str::to_owned);
+        self.install(registry, Some(request), browser, build, agent)
+            .await
     }
 
     /// Pass a message on to one fixed service of the browser behind this turn.
@@ -181,6 +193,63 @@ impl Launches {
         Ok(reply.message.payload)
     }
 
+    // Only the addressed Shell receives this upload ticket. Never accept a
+    // stream reference or a destination supplied in the browser's reply.
+    pub async fn capture(
+        &self,
+        actor: &Context,
+        request: &Envelope,
+        mut payload: Value,
+    ) -> Result<Vec<u8>> {
+        let browser = self.destination(request)?;
+        let ticket = crate::app_server::secret()?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.captures.len() >= 8 {
+                return Err("Screen capture busy".into());
+            }
+            state.captures.insert(
+                ticket.clone(),
+                Capture {
+                    browser,
+                    bytes: None,
+                },
+            );
+        }
+        payload["ticket"] = json!(ticket);
+        let reply = self
+            .forward(actor, request, payload, "/shell", "shell.result")
+            .await;
+        let capture = self.state.lock().unwrap().captures.remove(&ticket);
+        reply?;
+        let current = self.destination(request)?;
+        capture
+            .filter(|c| c.browser.controller == current.controller)
+            .and_then(|c| c.bytes)
+            .ok_or_else(|| "No image from the prompting screen".into())
+    }
+
+    pub fn can_upload(&self, ticket: &str, login: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .captures
+            .get(ticket)
+            .is_some_and(|c| c.browser.login == login && c.bytes.is_none())
+    }
+
+    pub fn upload(&self, ticket: &str, login: &str, bytes: Vec<u8>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(capture) = state.captures.get_mut(ticket) else {
+            return false;
+        };
+        if capture.browser.login != login || capture.bytes.is_some() {
+            return false;
+        }
+        capture.bytes = Some(bytes);
+        true
+    }
+
     pub fn delivered(&self, controller: &str, id: &str, name: &str) -> bool {
         self.state
             .lock()
@@ -195,6 +264,7 @@ impl Launches {
         registry: &Context,
         controller: &str,
         build: Build,
+        agent: Option<String>,
     ) -> Result<Value> {
         let browser = self
             .state
@@ -204,7 +274,7 @@ impl Launches {
             .get(controller)
             .cloned()
             .ok_or("No connected browser")?;
-        self.install(registry, None, browser, build).await
+        self.install(registry, None, browser, build, agent).await
     }
 
     async fn install(
@@ -213,6 +283,7 @@ impl Launches {
         parent: Option<&Envelope>,
         browser: Browser,
         build: Build,
+        agent: Option<String>,
     ) -> Result<Value> {
         let ticket = crate::app_server::secret()?;
         let bytes = serde_json::to_vec(&build).map_err(|e| e.to_string())?;
@@ -238,7 +309,7 @@ impl Launches {
         }
         let address = format!("{}/_packages", browser.alias);
         let payload = json!({"ticket":ticket, "controller":browser.controller, "build":build.id,
-            "name":build.package, "version":build.version});
+            "name":build.package, "version":build.version, "agent":agent});
         let reply = registry
             .call(&address, "packages.install", payload, parent)
             .await;
@@ -258,6 +329,30 @@ impl Launches {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_uploads_are_single_use_and_retired_with_the_link() {
+        let launches = Launches::default();
+        launches.connect("first", "/browser", "owner", "home");
+        {
+            let mut state = launches.state.lock().unwrap();
+            let browser = state.browsers["first"].clone();
+            state.captures.insert(
+                "live".into(),
+                Capture {
+                    browser,
+                    bytes: None,
+                },
+            );
+        }
+        assert!(!launches.can_upload("live", "other"));
+        assert!(!launches.upload("live", "other", vec![1]));
+        assert!(launches.can_upload("live", "owner"));
+        assert!(launches.upload("live", "owner", vec![2]));
+        assert!(!launches.upload("live", "owner", vec![3]));
+        launches.disconnect("first");
+        assert!(launches.state.lock().unwrap().captures.is_empty());
+    }
 
     #[test]
     fn artifacts_are_login_bound_single_use_and_retired_with_the_link() {

@@ -18,16 +18,14 @@
     "id": "agy",
     "label": "Antigravity",
     "package": "agy",
-    "profiles": ["agy"],
-    "models": ["default"],
-    "efforts": ["default"]
+    "profiles": ["agy", "agy-models"],
+    "discover": true
   },
   {
     "id": "muse",
     "label": "Muse",
     "package": "muse",
     "profiles": ["muse"],
-    "models": ["default"],
-    "efforts": ["default"]
+    "discover": true
   }
 ]

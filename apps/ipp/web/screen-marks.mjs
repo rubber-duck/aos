@@ -78,11 +78,12 @@ export function drawMarks(overlay, marks, { width, height }, base = 0) {
         color: palette.page,
         alpha: 1,
         layer: base,
-        finish: "dialog",
+        finish: "tip",
       },
       { x: x + 10, y: y + 7, label: text, size, color, layer: base + 1 },
     );
   }
+  for (const part of parts) part.group = "mark:all";
   overlay.parts.unshift(...parts);
   overlay.marks = parts;
 }

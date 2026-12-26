@@ -41,8 +41,9 @@ async function useScreen() {
         elements: [Number(element)],
         note: "Almost full",
       });
-      await callTool("aos_show_question", {
+      await callTool("aos_open_stage", {
         title: "Free up space",
+        place: "shell",
         near: Number(element),
         elements: [
           {
@@ -58,7 +59,7 @@ async function useScreen() {
     for (const role of [
       "screen-reader",
       "screen-highlighter",
-      "world-presenter",
+      "stage-presenter",
     ]) {
       const { id } = await callTool("aos_request_access", {
         role,
@@ -139,11 +140,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     void useScreen();
   else if (
     method === "thread/realtime/appendText" &&
-    /^I (answered|closed)/.test(params.text)
+    /^On your Stage /.test(params.text)
   )
     void callTool("aos_point", {
       elements: [1],
-      note: params.text.split("\n").at(-1),
+      note: params.text.split("): ").at(-1),
     });
   else if (method === "thread/realtime/appendText" && params.role === "user") {
     const task = JSON.parse(params.text);

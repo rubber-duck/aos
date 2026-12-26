@@ -1,15 +1,16 @@
 import { Children, Entity, createRoot } from "@ipp/react";
-import { Layout, Style, Text } from "@ipp/react/gui";
+import { Layout, Style } from "@ipp/react/gui";
 import {
   WindowStack,
   WindowHeader,
   WindowSidebar,
   windowStackLayout,
 } from "@ipp/react/gui-kit";
-import { cyberGlassSkin, ink, Surface } from "./cyber-glass.jsx";
+import { cyberGlassSkin, Icon, ink, Surface } from "./cyber-glass.jsx";
+import { FadeParts } from "./fade.jsx";
+import { createTouch } from "./motion.jsx";
 import { glassProgram } from "./scene.jsx";
 import { WindowPane } from "./controls.jsx";
-import { symbols } from "./symbols.js";
 
 const scope = {
   temporary: true,
@@ -26,7 +27,7 @@ const scope = {
 
 function Sidebar({ sidebar, top, icons }) {
   const { size, actions, horizontal, width, height } = sidebar;
-  const glyph = horizontal ? 27 : 19;
+  const glyph = Math.round(size * (horizontal ? 0.48 : 0.43));
   const offset = (size - glyph) / 2;
   const [red, green, blue] = ink.text;
   return (
@@ -43,7 +44,12 @@ function Sidebar({ sidebar, top, icons }) {
                 green={green}
                 blue={blue}
               />
-              <Text source={icons} text={symbols[icon]} font_size={glyph} />
+              <Icon
+                id={"symbol/" + action}
+                name={icon}
+                size={glyph}
+                icons={icons}
+              />
             </Entity>
           </Children>
         </Entity>
@@ -101,6 +107,17 @@ function projected(slot, layout, range) {
   };
 }
 
+// Another `page` in the same window fades in. The surface that every page
+// stands on stays.
+function paged({ parts, page }) {
+  if (page === undefined) return parts;
+  return parts.map((part) =>
+    part.finish === "page" || part.group
+      ? part
+      : { ...part, group: "page:" + page },
+  );
+}
+
 // The app authors each canvas inside its own world. Only placement and
 // hit regions cross the actor boundary. The root grid never sees the paint.
 export async function createWindow(
@@ -112,7 +129,9 @@ export async function createWindow(
   icons,
   {
     x = 1,
-    y = 0,
+    floor = 0,
+    // A window hovers above the tiles, clear of the highest one.
+    y = floor + 0.25,
     z = 2,
     width = 8,
     units = 60,
@@ -123,6 +142,39 @@ export async function createWindow(
   const root = createRoot(world, { host, contract });
   const shader = await glassProgram(world, contract);
   const skin = cyberGlassSkin(contract);
+  const arrival = { contract, world, reduced };
+  // Each window has its own, by the pane and the window's name.
+  const touches = new Map();
+  let shown = [];
+  function touchOf(name) {
+    if (!touches.has(name)) touches.set(name, createTouch());
+    return touches.get(name);
+  }
+  /** The controls called `action`: on front pages, or a header behind them. */
+  function find(action) {
+    return shown.flatMap(({ id, layout }) => {
+      const { stack, controls } = layout;
+      const front = stack?.front ?? "page";
+      const behind = (stack?.windows ?? []).filter(
+        (w) => w.action === action && w.id !== front,
+      );
+      return [
+        ...controls
+          .filter((c) => c.action === action)
+          .map((at) => ({ name: `${id}/${front}`, at })),
+        ...behind.map((w) => ({
+          name: `${id}/${w.id}`,
+          at: {
+            action,
+            x: 0,
+            y: 0,
+            width: width * units,
+            height: stack.headerHeight ?? 1,
+          },
+        })),
+      ];
+    });
+  }
   function place(layout, x, id) {
     const { height, stack } = layout;
     const bounds = { x, y, z, width, height, unitsPerMetre: units };
@@ -136,15 +188,21 @@ export async function createWindow(
       behind: stack?.behind ?? 0,
       position: stack?.position ?? 0,
     });
+    const trim = id + "-trim";
     const node = (
       <>
-        <WindowPane
-          id={id + "-trim"}
-          at={[x, y, z]}
-          width={width}
-          height={height}
-          shader={shader}
-        />
+        <FadeParts {...arrival} id={trim} targets={[trim]}>
+          {(appear) => (
+            <WindowPane
+              id={trim}
+              at={[x, y, z]}
+              width={width}
+              height={height}
+              shader={shader}
+              appear={appear}
+            />
+          )}
+        </FadeParts>
         <WindowStack id={id} create={scope} slots={range.slots}>
           {({ depth, window, headerHeight }) => {
             const parts = depth
@@ -159,8 +217,9 @@ export async function createWindow(
                     layer: 0,
                   },
                 ]
-              : layout.parts;
-            const limit = headerHeight >= 56 ? 19 : 38;
+              : paged(layout);
+            const limit =
+              headerHeight >= 56 ? 19 : Math.round(1368 / headerHeight);
             const title = Array.from(window.title ?? "");
             const rule = {
               x: 0,
@@ -168,14 +227,30 @@ export async function createWindow(
               width: width * units,
               height: 1,
               color: depth ? ink.line : ink.accent,
-              alpha: depth ? 1 : 0.55,
+              alpha: depth ? 1 : 0.35,
               layer: 2,
+            };
+            const header = {
+              x: 2,
+              y: 2,
+              width: width * units - 4,
+              height: headerHeight - 3,
+              finish: "header",
+              layer: 1,
             };
             return (
               <Surface
-                {...{ skin, contract, font, reduced, icons }}
+                {...{ skin, contract, font, reduced, icons, world }}
+                touch={touchOf(`${id}/${window.id}`)}
+                extra={(action) =>
+                  !depth &&
+                  stack?.sidebar?.actions.some((a) => a.action === action)
+                    ? ["symbol/" + action]
+                    : []
+                }
                 fontSize={stack ? headerHeight * 0.42 : 17}
-                parts={stack ? [...parts, rule] : parts}
+                parts={stack ? [...parts, header, rule] : parts}
+                flow={depth ? undefined : layout.flow}
               >
                 {stack && (
                   <WindowHeader
@@ -210,7 +285,26 @@ export async function createWindow(
     };
   }
   return {
+    /**
+     * Show that the control `action` is under the pointer or `pressed`. With
+     * no action, nothing is. `nth` tells controls with the same action apart.
+     * This draws no page again.
+     */
+    touch({ action, nth = 0, pressed } = {}) {
+      const { name, at } = (action && find(action)[nth]) || {};
+      if (name) touchOf(name).set(at, pressed === true);
+      for (const [other, touch] of touches)
+        if (other !== name) touch.set(undefined);
+    },
     async render(layout, beside) {
+      shown = [
+        { id: "pane", layout },
+        ...(beside ? [{ id: "beside", layout: beside }] : []),
+      ];
+      for (const { id, layout } of shown)
+        touches
+          .get(`${id}/${layout.stack?.front ?? "page"}`)
+          ?.keep(layout.controls);
       const first = place(layout, x, "pane");
       const second = beside && place(beside, x + width + 1, "beside");
       await root.render(
@@ -224,6 +318,9 @@ export async function createWindow(
         planes: [...first.planes, ...(second?.planes ?? [])],
       };
     },
-    close: () => root.unmount(),
+    close() {
+      for (const touch of touches.values()) touch.close();
+      return root.unmount();
+    },
   };
 }

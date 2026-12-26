@@ -5,8 +5,8 @@ use smol::channel::{Sender, bounded};
 use std::collections::VecDeque;
 
 // Even a control character escaped as six JSON bytes fits, leaving room
-// for the bounded tool log, summary and authenticated envelopes.
-const CHARS: usize = 8000;
+// for the bounded tool log, the queue, the summary and authenticated envelopes.
+const CHARS: usize = 5000;
 pub(super) fn part(message: &Value, offset: usize) -> Value {
     let Some(text) = message["text"].as_str() else {
         return message.clone();
@@ -41,6 +41,8 @@ struct Listener {
 #[derive(Default)]
 pub(super) struct Feed {
     position: u64,
+    /// The queue as every viewer has it by now.
+    queue: Value,
     recent: VecDeque<Arc<Value>>,
     listeners: BTreeMap<String, Listener>,
 }
@@ -63,26 +65,43 @@ impl Feed {
         let Some(last) = conversation.messages.last() else {
             return;
         };
-        let epoch = &conversation.runtime.agent.id;
         loop {
             let mut reply = part(last, offset);
             let next = reply.as_object_mut().unwrap().remove("next");
-            let previous = self.cursor(epoch);
-            self.position += 1;
-            let mut event = json!({"previous":previous,"cursor":self.cursor(epoch),"chat":conversation.summary,"append":offset>0,"reply":reply,"length":conversation.messages.len()});
+            let mut event = json!({"append":offset>0,"reply":reply});
             if last["status"] == "accepted" {
                 event["user"] = conversation.messages[conversation.messages.len() - 2].clone();
             }
             if next.is_some() {
-                event["chat"]["status"] = json!("streaming");
                 event["reply"]["status"] = json!("streaming");
             }
-            self.recent.push_back(Arc::new(event));
-            if self.recent.len() > 512 {
-                self.recent.pop_front();
-            }
+            self.push(conversation, event, next.is_some());
             let Some(n) = next else { break };
             offset = n.as_u64().unwrap() as usize;
+        }
+    }
+    /// The queue or the state of the turn differs, and the reply does not.
+    pub(super) fn refresh(&mut self, conversation: &Conversation) {
+        self.push(conversation, json!({}), false);
+    }
+    fn push(&mut self, conversation: &Conversation, mut event: Value, partial: bool) {
+        let epoch = &conversation.runtime.agent.id;
+        event["previous"] = json!(self.cursor(epoch));
+        self.position += 1;
+        event["cursor"] = json!(self.cursor(epoch));
+        event["length"] = json!(conversation.messages.len());
+        event["chat"] = conversation.summary.clone();
+        if partial {
+            event["chat"]["status"] = json!("streaming");
+        }
+        let queue = conversation.queue.view();
+        if self.queue != queue {
+            event["queue"] = queue.clone();
+            self.queue = queue;
+        }
+        self.recent.push_back(Arc::new(event));
+        if self.recent.len() > 512 {
+            self.recent.pop_front();
         }
         // Coalescing wakes never drops a delta. Each subscriber advances
         // independently after its own browser acknowledges delivery.

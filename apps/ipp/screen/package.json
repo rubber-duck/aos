@@ -1,14 +1,14 @@
 {
   "manifestVersion": 1,
   "name": "@app/screen",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Interactive IPP canvas for the AOS app",
   "exports": {
     ".": "./index.ts"
   },
   "dependencies": {
-    "@aos": "1.9.0",
-    "@ipp": "1.0.0",
-    "@ipp/sdk": "1.0.0"
+    "@aos": "1.10.0",
+    "@ipp": "2.2.0",
+    "@ipp/sdk": "1.1.0"
   }
 }

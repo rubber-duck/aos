@@ -243,16 +243,17 @@ pub(super) async fn start_local(
     let processes = Processes::start(&host, profiles, streams.clone())?;
     let audio = audio::Audio::start(&host, streams.clone(), true)?;
     let packages = dir.join("packages");
-    // Only the trusted native bundle can seed this new, private registry.
+    let mut catalog = Packages::new(&packages, bundle)?;
+    // Only the trusted native bundle can add to this private registry by
+    // itself. Without its new versions the saved ones still work.
     if let Some(seed) = seed
-        && !packages.join("catalog.json").exists()
+        && let Err(error) = catalog.add_bundled(seed)
     {
-        std::fs::create_dir_all(&packages).map_err(|e| e.to_string())?;
-        std::fs::copy(seed, packages.join("catalog.json")).map_err(|e| e.to_string())?;
+        eprintln!("Bundled packages were not added: {error}");
     }
     let service = JavaScript::new(
         host.clone(),
-        Packages::new(&packages, bundle)?,
+        catalog,
         processes,
         streams,
         bundle,

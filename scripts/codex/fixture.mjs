@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 import { disabledFeatures, EFFORT, MODEL } from "./policy.mjs";
 
 import { ModelInbox, skillFixture } from "../agents/model-inbox-fixture.mjs";
+import { StopFixture } from "../agents/stop-fixture.mjs";
 let activeTurn;
 let effort = EFFORT,
   model = MODEL;
@@ -47,6 +48,16 @@ const inbox = new ModelInbox((text) =>
   }),
 );
 
+const stop = new StopFixture({
+  say: (delta) =>
+    send({
+      method: "item/agentMessage/delta",
+      params: { threadId, turnId: activeTurn, itemId: "answer", delta },
+    }),
+  finish: (text) => inbox.end(text),
+  call: (args) => call(activeTurn, "aos_send", args),
+  resumed: () => resumed,
+});
 const pending = new Map();
 let serial = 1000;
 let turns = 0;
@@ -64,6 +75,13 @@ async function call(
     return { messages: inbox.messages.splice(0) };
   if (!tools.some((t) => t.name === tool))
     throw new Error("fixture tool not declared");
+  const chatSend =
+    tool === "aos_send" && tools.some((t) => t.name === "aos_find");
+  const waitForInput = args.expectReply;
+  if (chatSend) {
+    args = { ...args };
+    delete args.expectReply;
+  }
   const id = ++serial;
   const callId = `fixture-call-${id}`;
   const item = {
@@ -94,10 +112,19 @@ async function call(
     throw new Error(result.contentItems[0].text);
   const receipt = JSON.parse(result.contentItems[0].text);
   if (
+    chatSend &&
+    result.success &&
+    (!receipt.enqueued ||
+      !receipt.messageId ||
+      Object.keys(receipt).length !== 2 ||
+      result.contentItems.length !== 1)
+  )
+    throw Error("Expected only the dispatch receipt");
+  if (
     tool === "aos_send" &&
     receipt.enqueued &&
     receipt.messageId &&
-    args.expectReply &&
+    waitForInput &&
     !["review", "block", "compute"].includes(args.type)
   ) {
     const reply = await inbox.response(receipt.messageId);
@@ -120,9 +147,39 @@ async function call(
   return JSON.parse(result.contentItems[0].text);
 }
 async function review(turnId, prompt, blocks) {
-  // An answer to a World arrives as an ordinary prompt, written by the host.
-  if (/^(chat-fixture:|Answer to ")/.test(prompt)) {
+  if (prompt.startsWith("stop-fixture: ") && owned)
+    log({ type: "user_message", message: prompt });
+  if (await stop.start(prompt, blocks)) return;
+  // The host sends World answers and Stage interactions as Chat prompts.
+  if (/^(chat-fixture:|Answer to "|On your Stage ")/.test(prompt)) {
     if (owned) log({ type: "user_message", message: prompt });
+    if (prompt.startsWith("chat-fixture: query ")) {
+      const [tool, args, denied] = JSON.parse(
+        prompt.slice("chat-fixture: query ".length),
+      );
+      prompt = JSON.stringify(await call(turnId, tool, args, denied));
+    }
+    if (prompt === "chat-fixture: urgent") {
+      inbox.interrupted = false;
+      await call(turnId, "aos_send", {
+        to: "/local/importer",
+        type: "import.check",
+        payload: { urgentProbe: true },
+        priority: "urgent",
+      });
+      // Only a native interrupt ends this generation.
+      return;
+    }
+    if (prompt === "chat-fixture: reminder") {
+      const receipt = await call(turnId, "aos_send", {
+        to: "/local/importer",
+        type: "import.run",
+        payload: { late: true },
+        replyDeadline: "1s",
+      });
+      inbox.reminder = receipt.messageId;
+      prompt = JSON.stringify(receipt);
+    }
     if (prompt === "chat-fixture: native") {
       if (
         !resumed ||
@@ -252,14 +309,24 @@ async function review(turnId, prompt, blocks) {
     if (/^chat-fixture: (shell|send) /.test(prompt)) {
       const [, to = "/local/shell", type, payload] =
         /^chat-fixture: (?:shell|send (\S+)) (\S+) (.*)$/s.exec(prompt);
-      const { allowedActions } = await call(turnId, "aos_describe", {
-        address: to,
-      });
+      const pinned =
+        inbox.stage?.address === to && type.startsWith("stage.")
+          ? inbox.stage.id
+          : undefined;
+      const { allowedActions } = pinned
+        ? { allowedActions: [type] }
+        : await call(turnId, "aos_describe", { address: to });
       const allowed = allowedActions.includes(type);
       const result = await call(
         turnId,
         "aos_send",
-        { to, type, expectReply: true, payload: JSON.parse(payload) },
+        {
+          to,
+          type,
+          actorId: pinned,
+          expectReply: true,
+          payload: JSON.parse(payload),
+        },
         !allowed,
       );
       prompt = JSON.stringify(
@@ -268,12 +335,17 @@ async function review(turnId, prompt, blocks) {
           : { denied: true, allowedActions },
       );
     }
-    if (prompt === "chat-fixture: request publish") {
+    const shared = prompt === "chat-fixture: request publish shared";
+    if (shared || prompt === "chat-fixture: request publish") {
       const { roles } = await call(turnId, "aos_list_roles", {});
       const request = await call(turnId, "aos_request_role", {
         role: "registry-publisher",
         purpose: "Publish @chat-fixture.",
         reason: "Share this package with other applications.",
+        ...(shared && {
+          delegable: true,
+          sharing: "The release worker, to publish the next version.",
+        }),
       });
       await call(
         turnId,
@@ -373,6 +445,48 @@ async function review(turnId, prompt, blocks) {
       });
       prompt = "the host list and updated the work summary.";
     }
+    // Several kinds of steps, one of them refused. With "hold" the last one
+    // waits for an answer that never comes.
+    if (prompt.startsWith("chat-fixture: steps")) {
+      const importer = (type, payload = {}) =>
+        call(turnId, "aos_send", {
+          to: "/local/importer",
+          type,
+          payload,
+          expectReply: true,
+        });
+      await call(turnId, "aos_discover", {});
+      await call(turnId, "aos_describe", { address: "/local/importer" });
+      for (const name of ["aos-build-actor", "aos-build-application"])
+        await call(turnId, "aos_read_skill", { name });
+      await importer("import.check", { token: "secret-in-a-payload" });
+      await importer("import.check", { token: "secret-in-a-payload" });
+      await importer("import.odd");
+      const refused = await importer("import.undo", {
+        token: "secret-in-a-payload",
+      });
+      if (refused.type !== "error")
+        throw Error("Expected an actor error after the receipt");
+      await call(
+        turnId,
+        "aos_send",
+        {
+          to: "/local/_packages",
+          type: "packages.publish",
+          payload: { token: "secret-in-a-payload" },
+          expectReply: true,
+        },
+        true,
+      );
+      if (prompt.endsWith("hold")) {
+        await stop.start(
+          "stop-fixture: call /local/importer import.run",
+          blocks,
+        );
+        return;
+      }
+      prompt = "the last import. It is fine, so nothing had to change.";
+    }
     if (prompt === "chat-fixture: settings") prompt = `${model} / ${effort}`;
     if (prompt === "chat-fixture: long stream") {
       const first =
@@ -399,7 +513,7 @@ async function review(turnId, prompt, blocks) {
         method: "item/agentMessage/delta",
         params: { threadId, turnId, itemId: "answer", delta: "Draft reply" },
       });
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+      await new Promise((resolve) => setTimeout(resolve, 4000));
     }
     send({
       method: "turn/completed",
@@ -1076,6 +1190,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     };
   } else if (method === "turn/interrupt") {
     send({ id, result: {} });
+    inbox.interrupted = true;
+    if (stop.interrupt()) continue;
     send({
       method: "turn/completed",
       params: {
@@ -1094,7 +1210,82 @@ for await (const line of createInterface({ input: process.stdin })) {
       method: "turn/started",
       params: { threadId, turn: { id: turnId } },
     });
-    if (inbox.deliver(params.input)) continue;
+    const blocks = params.input.filter((b) => b.type === "text");
+    let first;
+    try {
+      first = JSON.parse(blocks[0].text);
+    } catch {}
+    if (first?.message?.type === "stage.opened")
+      inbox.stage = first.message.payload.actor;
+    if (
+      first?.sender?.address === "/js/watch-counter" &&
+      first.message.type === "activity" &&
+      first.message.payload.phase === "counter.incremented"
+    ) {
+      inbox.end("Counter incremented by " + first.sender.id);
+      continue;
+    }
+    if (first?.message?.type === "stage.event") {
+      inbox.stage = first.sender;
+      const {
+        id,
+        sender,
+        causation,
+        message: { payload },
+      } = first;
+      if (
+        !id ||
+        !causation ||
+        !sender.id ||
+        sender.address !== payload.stage ||
+        !payload.revision ||
+        !payload.event
+      )
+        throw Error("Missing Stage event metadata");
+      inbox.end("Codex received " + payload.text);
+      continue;
+    }
+    if (
+      first?.message?.type === "import.result" &&
+      first.message.payload.late
+    ) {
+      if (first.reply_to !== inbox.reminder) throw Error("Wrong late reply");
+      inbox.end("Late reply for " + inbox.reminder);
+      continue;
+    }
+    if (
+      first?.message?.type === "import.result" &&
+      first.message.payload.urgentProbe
+    ) {
+      if (first.priority !== "urgent" || !inbox.interrupted)
+        throw Error("Missing native interrupt");
+      inbox.end('Codex received {"interrupted":true}');
+      continue;
+    }
+    if (first?.message?.type === "reply.timeout") {
+      if (first.message.payload.messageId !== inbox.reminder)
+        throw Error("Unknown reminder");
+      inbox.end("No reply yet for " + inbox.reminder);
+      continue;
+    }
+    if (
+      first?.message?.type === "shell.result" &&
+      first.message.payload.mediaType === "image/png"
+    ) {
+      const image = params.input.find((b) => b.type === "image");
+      if (!image?.url.startsWith("data:image/png;base64,"))
+        throw Error("Missing screen image at provider boundary");
+      const png = Buffer.from(image.url.split(",")[1], "base64");
+      const { width, height, bytes, stream } = first.message.payload;
+      if (
+        png.length !== bytes ||
+        png.readUInt32BE(16) !== width ||
+        png.readUInt32BE(20) !== height ||
+        stream
+      )
+        throw Error("Screen receipt does not match image");
+    }
+    if (inbox.deliver(blocks)) continue;
     const prompt = params.input[0].text;
     void inbox
       .start(prompt, (args) => call(turnId, "aos_send", args))

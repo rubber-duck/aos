@@ -1,28 +1,54 @@
-import { accessStore } from "./access-store.mjs";
 import { localAccessPolicy } from "./access-policy.mjs";
-import { role } from "./instances.mjs";
+import { accessStore } from "./access-store.mjs";
+import { role } from "./areas.mjs";
 import { incoming } from "./shell.mjs";
 
 const operations = {
   "access.roles": incoming("List requestable roles in this browser session"),
-  "access.request": incoming("Ask the operator for a role for yourself"),
+  "access.request": incoming(
+    "Ask the operator for a role for yourself. Only if you will share it, add delegable: true and say in sharing who gets it and why. That also works for a role you hold.",
+  ),
   "access.status": incoming("Read the outcome of your request"),
 };
 
 // The controller owns the only administrative channel. The ordinary AOS
 // mailbox has no decision, assignment or arbitrary policy operation.
-export async function startAccess(host, port, invalidate, onCount, peer) {
+export async function startAccess(host, port, invalidate, onRequests, peer) {
   const address = `${host.namespace}/access`;
   const counts = { [host.namespace]: 0 };
   const versions = new Map();
+  // What waits for a decision on each host, for the Shell's own list.
+  const requested = new Map();
+  let operate;
+  const reading = new Set();
   function publishCount(scope, size, version) {
     if (versions.has(scope) && version <= versions.get(scope)) return;
-    const previous = counts[scope] ?? 0;
     counts[scope] = size;
     versions.set(scope, version);
     const count = Object.values(counts).reduce((sum, n) => sum + n, 0);
     port.postMessage({ count, counts, changed: scope, version });
-    if (previous !== size) onCount(count);
+    if (size) void list(scope);
+    else if (requested.delete(scope)) onRequests();
+  }
+  // The feed only counts. Read the requests themselves when there are any.
+  async function list(scope) {
+    if (!operate || reading.has(scope)) return;
+    reading.add(scope);
+    try {
+      for (;;) {
+        const { pending, version } = await snapshot(scope);
+        if (version < versions.get(scope)) continue;
+        if (pending.length) requested.set(scope, pending);
+        else requested.delete(scope);
+        break;
+      }
+    } catch (error) {
+      // A change while reading brings another count, which starts over.
+      console.info("Access requests changed while reading", error);
+    } finally {
+      reading.delete(scope);
+    }
+    onRequests();
   }
   const service = host.register(
     address,
@@ -91,7 +117,7 @@ export async function startAccess(host, port, invalidate, onCount, peer) {
     subject: service.actor.id,
   });
   const { hosts } = await host.rpc(service, authority, "auth.hosts");
-  const operate = (scope, operation, args = {}) =>
+  operate = (scope, operation, args = {}) =>
     host.rpc(service, authority, "auth.access." + operation, {
       host: scope,
       args,
@@ -158,5 +184,25 @@ export async function startAccess(host, port, invalidate, onCount, peer) {
       port.postMessage({ scope, error: error ?? cause.message });
     }
   };
-  return { address, requests, delegation };
+  for (const scope of hosts) if (counts[scope]) void list(scope);
+  return {
+    address,
+    requests,
+    delegation,
+    /** Requests that wait for the user, in the words of this host's policy. */
+    waiting: () =>
+      [...requested].flatMap(([scope, items]) =>
+        items.map(({ id, subject, permissions, sharing, requested }) => ({
+          address: `access:${scope}/${id}`,
+          scope,
+          id,
+          agent: subject.address,
+          local: scope === host.namespace,
+          created: requested,
+          what: permissions.length === 1 ? permissions[0].title : undefined,
+          size: permissions.length,
+          sharing: !!sharing,
+        })),
+      ),
+  };
 }

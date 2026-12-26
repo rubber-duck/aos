@@ -233,6 +233,48 @@ impl Mesh {
         self.quad([x, y, b], [r, y, b], [r, t, b], [x, t, b], 1);
         Ok(())
     }
+    // The floor of an application, cut into its cells so that each can move
+    // on its own. U and V run over the whole face, as in a block. The third
+    // color lane packs the face and the cell into 14 bits. IPP takes lanes
+    // from 0 to 1 only. The floor is only seen from above, so it has no
+    // underside.
+    fn tiles(&mut self, bounds: Bounds) -> Result<(), String> {
+        let (lo, hi) = bounds.corners(false)?;
+        let [x, y, z] = lo.world();
+        let [r, t, b] = hi.world();
+        let [columns, _, rows] = std::array::from_fn(|i| hi.0[i] - lo.0[i]);
+        if columns > 32 || rows > 32 {
+            return Err("A floor has at most 32 cells per side".into());
+        }
+        let (w, d) = (r - x, b - z);
+        for row in 0..rows {
+            for column in 0..columns {
+                let (i, k) = (x + column as f32, z + row as f32);
+                let (j, l) = (i + 1., k + 1.);
+                let first = self.vertices.len();
+                self.quad([i, t, l], [j, t, l], [j, t, k], [i, t, k], 3);
+                self.quad([j, y, k], [i, y, k], [i, t, k], [j, t, k], 1);
+                self.quad([i, y, l], [j, y, l], [j, t, l], [i, t, l], 1);
+                self.quad([i, y, k], [i, y, l], [i, t, l], [i, t, k], 2);
+                self.quad([j, y, l], [j, y, k], [j, t, k], [j, t, l], 2);
+                let cell = (column + 64 * row) as f32;
+                for (n, v) in self.vertices[first..].iter_mut().enumerate() {
+                    let [px, _, pz, ..] = *v;
+                    v[3] = match n / 4 {
+                        1 => (r - px) / w,
+                        3 => (pz - z) / d,
+                        4 => (b - pz) / d,
+                        _ => (px - x) / w,
+                    };
+                    if n < 4 {
+                        v[4] = (b - pz) / d;
+                    }
+                    v[5] = (v[5] + cell) / 2048.;
+                }
+            }
+        }
+        Ok(())
+    }
     fn port(&mut self, port: Socket) -> Result<(), String> {
         let (center, _) = port.locate()?;
         let [x, y, z] = center.world();
@@ -245,6 +287,21 @@ impl Mesh {
             face(-0.75, 0.75),
             4,
         );
+        Ok(())
+    }
+    // One cell of a floor's edge, from its upper side down to the ground. V is
+    // 0 at the foot. Like a port, it faces away from the floor.
+    fn drop(&mut self, port: Socket) -> Result<(), String> {
+        let (center, _) = port.locate()?;
+        let (_, hi) = port.on.corners(false)?;
+        let [x, _, z] = center.world();
+        let top = hi.world()[1];
+        if top <= 0. {
+            return Err("A drop needs a floor above the ground".into());
+        }
+        let (dx, dz) = port.edge.tangent();
+        let at = |u: f32, y: f32| [x + dx * u, y, z + dz * u];
+        self.quad(at(-0.5, 0.), at(0.5, 0.), at(0.5, top), at(-0.5, top), 4);
         Ok(())
     }
     fn connection(&mut self, path: &[Point], from: Edge, to: Edge) {
@@ -348,6 +405,9 @@ enum Shape {
     Block {
         bounds: Bounds,
     },
+    Tiles {
+        bounds: Bounds,
+    },
     Plane {
         at: Vec3,
         width: f32,
@@ -357,6 +417,9 @@ enum Shape {
         bounds: Bounds,
     },
     Port {
+        port: Socket,
+    },
+    Drop {
         port: Socket,
     },
     Connection {
@@ -379,6 +442,7 @@ pub fn geometry(spec: &str) -> Result<Geometry, String> {
         }
         Shape::Shelf { bounds, below } => mesh.shelf(bounds, below)?,
         Shape::Block { bounds } => mesh.block(bounds, false)?,
+        Shape::Tiles { bounds } => mesh.tiles(bounds)?,
         Shape::Plane { at, width, depth } => {
             // Light received by an existing, horizontal surface. Keep the
             // footprint snapped. Depth bias is applied only at draw time.
@@ -397,6 +461,7 @@ pub fn geometry(spec: &str) -> Result<Geometry, String> {
         }
         Shape::Pane { bounds } => mesh.block(bounds, true)?,
         Shape::Port { port } => mesh.port(port)?,
+        Shape::Drop { port } => mesh.drop(port)?,
         Shape::Connection { from, to, via } => {
             mesh.connection(&route(from, to, &via)?, from.edge, to.edge);
         }
@@ -416,6 +481,26 @@ mod tests {
         edge: Edge::Front,
         offset: 2.,
     };
+    #[test]
+    fn a_drop_reaches_from_the_top_of_its_floor_to_the_ground() {
+        let mut mesh = Mesh::default();
+        mesh.drop(START).unwrap();
+        let g = mesh.finish();
+        let floor = {
+            let mut block = Mesh::default();
+            block.block(BASE, false).unwrap();
+            block.finish()
+        };
+        let top = floor.center[1] + floor.size[1] / 2.;
+        assert_eq!(g.size, [1., top, 0.]);
+        assert_eq!(g.center[1], top / 2.);
+        assert_eq!(g.center[2], floor.center[2] + floor.size[2] / 2.);
+        let sunk = Bounds {
+            at: [0., -1., 0.],
+            size: [2., 1., 2.],
+        };
+        assert!(Mesh::default().drop(Socket { on: sunk, ..START }).is_err());
+    }
     #[test]
     fn receiving_plane_is_snapped_to_the_actual_surface() {
         let g =
@@ -477,6 +562,67 @@ mod tests {
         stack.shelf(BASE, 0.48).unwrap();
         assert_eq!(stack.finish().center, [-4., 0.5, -2.]);
         assert!(Mesh::default().shelf(BASE, 1.25).is_err());
+    }
+    #[test]
+    fn a_tiled_floor_is_the_same_slab_in_pieces() {
+        for (columns, rows) in [(1, 1), (10, 3), (3, 10), (32, 32)] {
+            let bounds = Bounds {
+                at: [-5., 0.75, 3.],
+                size: [columns as f32, 0.5, rows as f32],
+            };
+            let mut slab = Mesh::default();
+            slab.block(bounds, false).unwrap();
+            let mut floor = Mesh::default();
+            floor.tiles(bounds).unwrap();
+            assert_eq!(floor.vertices.len(), columns * rows * 20);
+            assert!(floor.vertices.len() <= usize::from(u16::MAX));
+            assert!(floor.vertices.iter().all(|v| (0. ..=1.).contains(&v[5])));
+            let bits = |v: &[f32; 6]| (v[5] * 16384.) as usize;
+            let face = |v: &[f32; 6]| bits(v) % 8;
+            let block = |v: &[f32; 6]| (v[5] * 8.) as usize;
+            // U and V follow the position as on the block, on every face.
+            let [low, high] = [
+                bounds.at,
+                std::array::from_fn(|i| bounds.at[i] + bounds.size[i]),
+            ];
+            for quad in slab.vertices.as_chunks::<4>().0 {
+                let [a, b, _, d] = quad;
+                if block(a) == 3 && a[1] == low[1] {
+                    continue;
+                }
+                let axis = (0..3).find(|&i| quad.iter().all(|v| v[i] == a[i])).unwrap();
+                let mut area = 0.;
+                for tile in floor.vertices.as_chunks::<4>().0 {
+                    if face(&tile[0]) != block(a) || tile[0][axis] != a[axis] {
+                        continue;
+                    }
+                    if tile.iter().any(|v| v[axis] != a[axis]) {
+                        continue;
+                    }
+                    for v in tile {
+                        for i in 0..3 {
+                            let at = a[i] + v[3] * (b[i] - a[i]) + v[4] * (d[i] - a[i]);
+                            assert!((at - v[i]).abs() < 1e-4);
+                        }
+                    }
+                    area += (tile[1][3] - tile[0][3]) * (tile[3][4] - tile[0][4]);
+                }
+                assert!((area - 1.).abs() < 1e-4);
+            }
+            // Every vertex names its own cell.
+            for (n, v) in floor.vertices.iter().enumerate() {
+                let cell = bits(v) / 8;
+                assert_eq!((cell % 64, cell / 64), (n / 20 % columns, n / 20 / columns));
+                assert!((low[0] + (cell % 64) as f32 - v[0]).abs() <= 1.);
+                assert!((low[2] + (cell / 64) as f32 - v[2]).abs() <= 1.);
+            }
+            let (floor, slab) = (floor.finish(), slab.finish());
+            assert_eq!((floor.center, floor.size), (slab.center, slab.size));
+            assert_eq!(high[1], 1.25);
+        }
+        assert!(
+            geometry(r#"{"shape":"tiles","bounds":{"at":[0,0,0],"size":[33,0.5,2]}}"#).is_err()
+        );
     }
     #[test]
     fn chrome_and_lights_have_separate_faces_and_matching_footprints() {

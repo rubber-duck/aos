@@ -1,37 +1,149 @@
 import type { ObjectValue } from "@aos";
+import type { Scale } from "./scale";
 
-type ToolCall = {
+/** One call as the server reports it. It never sends arguments or results. */
+type Call = {
   name: string;
-  status: "running" | "completed" | "failed" | "unknown";
+  /** What it did, or does while it runs. Other actors word a part of it. */
+  text?: string;
+  kind?: string;
+  status: "running" | "completed" | "failed" | "stopped" | "unknown";
   elapsedMs?: number;
-  resultBytes?: number;
+  reason?: string;
+};
+type Row = {
+  text: string;
+  status: Call["status"];
+  kind?: string;
+  count: number;
+  elapsed: number;
+  reason: string;
+  /** The rest of each phrase, when several share their first word. */
+  items?: string[];
 };
 
+const effects = new Set(["ask", "edit", "run"]);
+/** A stop does not take back what this turn has already done. */
+export const hadEffects = (message: ObjectValue) =>
+  ((message.tools ?? []) as Call[]).some(
+    (call) => effects.has(call.kind ?? "") && call.status !== "failed",
+  );
+/** What the agent does right now, if it uses a tool. */
+export const currentStep = (message: ObjectValue) =>
+  ((message.tools ?? []) as Call[])
+    .filter((call) => call.status === "running" && call.kind !== "note")
+    .pop()?.text;
+
+/** The same call again counts up, and a run of files takes one line. */
+export function toolRows(calls: Call[]): Row[] {
+  const rows: Row[] = [];
+  for (const call of calls) {
+    const { status, kind, reason = "", elapsedMs = 0 } = call;
+    const text = call.text ?? `Used ${call.name}`;
+    const last = rows.at(-1);
+    if (
+      last?.text === text &&
+      last.status === status &&
+      last.reason === reason
+    ) {
+      last.count++;
+      last.elapsed += elapsedMs;
+    } else
+      rows.push({ text, status, kind, reason, count: 1, elapsed: elapsedMs });
+  }
+  const folded: Row[] = [];
+  for (let i = 0; i < rows.length; ) {
+    const verb = rows[i].text.split(" ", 1)[0];
+    let end = i;
+    while (
+      rows[end]?.kind === "read" &&
+      rows[end].status === "completed" &&
+      rows[end].text.startsWith(verb + " ")
+    )
+      end++;
+    if (end - i < 3) {
+      folded.push(rows[i++]);
+      continue;
+    }
+    const some = rows.slice(i, end);
+    folded.push({
+      ...rows[i],
+      text: verb,
+      count: 1,
+      elapsed: some.reduce((sum, row) => sum + row.elapsed, 0),
+      items: some.map((row) => row.text.slice(verb.length + 1)),
+    });
+    i = end;
+  }
+  return folded;
+}
+
 function duration(ms: number) {
-  return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(1) + " s";
+  // Less than a second says nothing to anyone.
+  if (ms < 1000) return "";
+  if (ms < 60_000) return (ms / 1000).toFixed(ms < 10_000 ? 1 : 0) + " s";
+  return Math.round(ms / 60_000) + " min";
 }
-
-function volume(bytes: number) {
-  return bytes < 1024 ? bytes + " B" : (bytes / 1024).toFixed(1) + " KiB";
+const cut = (text: string, room: number) => {
+  const chars = Array.from(text);
+  return chars.length > room
+    ? chars
+        .slice(0, Math.max(1, room - 1))
+        .join("")
+        .trimEnd() + "…"
+    : text;
+};
+/** As many names as fit, then how many more. */
+function phrase({ text, items }: Row, room: number) {
+  if (!items) return cut(text, room);
+  for (let shown = items.length; shown > 0; shown--) {
+    const rest = items.length - shown;
+    const line =
+      `${text} ${items.slice(0, shown).join(", ")}` +
+      (rest ? ` and ${rest} more` : "");
+    if (Array.from(line).length <= room) return line;
+  }
+  return `${text} ${items.length} things`;
 }
+const outcomes = {
+  running: "",
+  completed: "",
+  failed: "Failed",
+  stopped: "Stopped",
+  unknown: "No result",
+};
 
-export function toolLog(message: ObjectValue, expanded: boolean) {
-  const calls = (message.tools ?? []) as ToolCall[];
+/**
+ * What an agent did in one turn. One step is a plain line. Several fold into
+ * the one that matters most, and a press opens the rest.
+ */
+export function toolLog(
+  message: ObjectValue,
+  expanded: boolean,
+  id: string,
+  scale: Scale,
+  /** The turn still runs and says so itself, at its end. */
+  live = false,
+) {
+  const all = (message.tools ?? []) as Call[];
+  // The line at the end of the turn already shows the step it is on.
+  const calls = live ? all.filter((c) => c.status !== "running") : all;
   if (!calls.length) return;
-  const running = calls.filter((c) => c.status === "running").length;
+  const rows = toolRows(calls);
+  const omitted = Number(message.toolsOmitted ?? 0);
+  const count = calls.length + omitted;
   const failed = calls.filter((c) => c.status === "failed").length;
-  const missing = calls.filter((c) => c.status === "unknown").length;
-  const summary = running
-    ? running + " running"
-    : failed
-      ? failed + " failed"
-      : missing
-        ? missing + " unknown"
-        : "Completed";
-  const count = calls.length + (message.toolsTruncated ? "+" : "");
-  const title = calls.length === 1 ? calls[0].name : count + " tool calls";
-  // Logical transcript rows include the disclosure, details and breathing room.
-  const height = 2 + (expanded ? calls.length * 2 : 0);
+  const single = rows.length === 1 && !omitted;
+  const main =
+    rows.filter((row) => effects.has(row.kind ?? "")).pop() ??
+    rows[rows.length - 1];
+  const open = expanded && !single;
+  const list = open ? rows.length + (omitted ? 1 : 0) : 0;
+  const { lead } = scale;
+  const fold = { from: lead, rows: list };
+  const height = lead + list;
+  // A line of air before the reply. The lead of a phone already has some.
+  const air = lead > 1 && !list ? 0 : 1;
 
   function paint(
     parts: ObjectValue[],
@@ -43,115 +155,108 @@ export function toolLog(message: ObjectValue, expanded: boolean) {
     start: number,
     end: number,
   ) {
-    const font = step * 0.76;
-    const inset = step * 0.6;
-    const rect = (
-      left: number,
-      top: number,
-      w: number,
-      h: number,
-      color: number[],
-      alpha = 1,
-    ) =>
-      parts.push({
-        x: left,
-        y: top,
-        width: w,
-        height: h,
-        color,
-        layer: 2,
-        alpha,
-      });
+    const { font } = scale;
+    const advance = font * 0.54;
+    const line = (row: number) => y + row * step;
+    const visible = (row: number) => row >= start && row < end;
     const label = (
       text: string,
       left: number,
-      top: number,
+      row: number,
       color: number[],
-      size = font,
-    ) => parts.push({ x: left, y: top, label: text, color, layer: 4, size });
-    const right = (text: string, size = font) =>
-      x + width - inset - text.length * size * 0.54;
-    const fit = (text: string, room: number) => {
-      const n = Math.max(3, Math.floor(room / (font * 0.54)));
-      return text.length > n ? text.slice(0, n - 3) + "..." : text;
+    ) => {
+      if (text)
+        parts.push({
+          x: left,
+          y: line(row || (lead - 1) / 2),
+          label: text,
+          color,
+          layer: 4,
+          size: font,
+        });
     };
-    const tone = failed ? ink.error : missing ? ink.amber : ink.accent;
-    const line = (row: number) => y + row * step;
-    const visible = (row: number) => row >= start && row < end;
-    const bottom = Math.min(end, height - 0.25);
-    if (bottom > start)
-      rect(x, line(start), width, (bottom - start) * step, ink.surface, 0.84);
+    const tone = (status: Call["status"]) =>
+      status === "failed"
+        ? ink.error
+        : status === "unknown"
+          ? ink.amber
+          : ink.neutral;
+    // Words on the left, and what is quiet or went wrong on the right.
+    const write = (
+      row: Row,
+      at: number,
+      left: number,
+      color: number[],
+      notes: [string, number[]][] = [
+        [
+          row.reason || outcomes[row.status] || duration(row.elapsed),
+          tone(row.status),
+        ],
+        [row.count > 1 ? `×${row.count}` : "", ink.neutral],
+      ],
+    ) => {
+      let right = x + width;
+      for (const [note, color] of notes) {
+        if (!note) continue;
+        label(note, right - note.length * advance, at, color);
+        right -= (note.length + 2) * advance;
+      }
+      const room = Math.floor((right - left) / advance);
+      label(phrase(row, room), left, at, color);
+    };
+    const inset = font * 1.5;
     if (visible(0)) {
-      const top = line(0.32);
-      parts.push({
-        x: x + inset,
-        y: top,
-        width: font,
-        height: font,
-        color: tone,
-        finish: expanded ? "collapseIcon" : "expandIcon",
-        layer: 4,
-      });
-      const left = x + inset * 2 + font;
-      label(fit(title, right(summary) - left - inset), left, top, ink.text);
-      label(summary, right(summary), top, tone);
-    }
-    if (!expanded) return;
-    for (const [i, call] of calls.entries()) {
-      const row = 2 + i * 2;
-      if (row >= end) break;
-      if (row + 2 <= start) continue;
-      const color =
-        call.status === "failed"
-          ? ink.error
-          : call.status === "completed"
-            ? ink.accent
-            : ink.amber;
-      const status =
-        call.status === "completed"
-          ? "Done"
-          : call.status === "running"
-            ? "Running"
-            : call.status === "failed"
-              ? "Failed"
-              : "Unknown";
-      const top = Math.max(row, start);
-      rect(
-        x + inset,
-        line(top),
-        1.5,
-        (Math.min(row + 1.6, bottom) - top) * step,
-        color,
-      );
-      const left = x + 2 * inset;
-      if (visible(row)) {
-        label(
-          fit(call.name, right(status) - left - inset),
-          left,
-          line(row),
-          ink.text,
-        );
-        label(status, right(status), line(row), color);
-      }
-      if (visible(row + 1)) {
-        const metrics = [
-          call.elapsedMs !== undefined ? duration(call.elapsedMs) : "",
-          call.resultBytes !== undefined
-            ? volume(call.resultBytes) + " returned"
-            : "",
-        ].filter(Boolean);
-        label(
-          metrics.join("  ·  ") ||
-            (call.status === "running"
-              ? "Awaiting result"
-              : "No result reported"),
-          left,
-          line(row + 0.9),
+      if (single) write(main, 0, x, ink.neutral);
+      else {
+        parts.push({
+          x,
+          y: line((lead - 1) / 2) + font * 0.08,
+          width: font,
+          height: font,
+          color: failed ? ink.error : ink.accent,
+          finish: open ? "collapseIcon" : "expandIcon",
+          turns: id,
+          layer: 4,
+        });
+        write(
+          open
+            ? { ...main, text: `${count} steps`, items: undefined, count: 1 }
+            : main,
+          0,
+          x + inset,
           ink.neutral,
-          font * 0.91,
+          [
+            [failed ? `${failed} failed` : "", ink.error],
+            // A phone has no room for both.
+            [open || (failed && lead > 1) ? "" : `${count} steps`, ink.neutral],
+          ],
         );
       }
+    }
+    for (let i = 0; i < list; i++) {
+      const at = lead + i;
+      if (!visible(at)) continue;
+      const row = rows[omitted ? i - 1 : i];
+      // The rule joins the steps and shows which of them went wrong.
+      const color = row ? tone(row.status) : ink.line;
+      parts.push({
+        x: x + font / 2 - 0.4,
+        y: line(at),
+        width: row && row.status !== "completed" ? 1.6 : 0.8,
+        height: step,
+        color: color === ink.neutral ? ink.line : color,
+        alpha: 1,
+        layer: 2,
+      });
+      if (row) write(row, at, x + inset, ink.text);
+      else
+        label(
+          `${omitted} earlier ${omitted === 1 ? "step" : "steps"}`,
+          x + inset,
+          at,
+          ink.neutral,
+        );
     }
   }
-  return { height, paint };
+  return { height, air, fold, single, paint };
 }

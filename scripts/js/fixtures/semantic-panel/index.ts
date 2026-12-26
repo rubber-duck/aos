@@ -3,7 +3,7 @@ import { drawElements, type Element, graphElement } from "@aos/semantic-ipp";
 import { createGraphScene } from "@ipp/graph";
 import * as contract from "@ipp/sdk";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
-import { openSubgrid } from "@ipp/subgrid";
+import { openArea } from "@ipp/area";
 import { windowHeader } from "@ipp/window";
 
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
@@ -18,6 +18,7 @@ declare const ippGrid: {
     icons: string,
   ): Promise<{
     render(layout: object): Promise<{ planes: ObjectValue[] }>;
+    touch(at: ObjectValue): void;
     close(): Promise<void>;
   }>;
 };
@@ -39,7 +40,7 @@ const pipeline = `flowchart LR
 `;
 
 let host: IppHostClient;
-let area: Awaited<ReturnType<typeof openSubgrid<IppClient>>>;
+let area: Awaited<ReturnType<typeof openArea<IppClient>>>;
 let pane: Awaited<ReturnType<typeof ippGrid.createWindow>>;
 let scene: Awaited<ReturnType<typeof createGraphScene>>;
 let font: string;
@@ -112,6 +113,7 @@ export default defineActor<State>({
     messages: {
       "app.layout": message(["incoming"], "Set viewport"),
       "app.press": message(["incoming"], "Press an element"),
+      "app.touch": message(["incoming"], "Point at an element"),
       "app.drawn": message(["outgoing"], "Drawn window and graph"),
     },
   },
@@ -120,21 +122,27 @@ export default defineActor<State>({
     host = await IppHostClient.connectTransport(
       new PortTransport(ippEndpoint.port, ippEndpoint.connection),
     );
-    area = await openSubgrid<IppClient>(
-      ctx,
+    area = await openArea<IppClient>(ctx, host, String(ctx.options.manager), {
+      width: 24,
+      depth: 8,
+      elevation: 0.25,
+      title: "Ingest",
+    });
+    scene = await createGraphScene(
+      area.world,
+      contract,
       host,
-      String(ctx.options.manager),
-      {
-        width: 24,
-        depth: 8,
-        elevation: 0.25,
-        title: "Ingest",
-      },
+      ctx.options.reducedMotion === true,
     );
-    scene = await createGraphScene(area.world, contract, host);
   },
   async receive(request, ctx) {
     const { type, payload } = request.message;
+    if (type === "app.touch") {
+      pane?.touch(payload);
+      await scene?.touch(payload);
+      await ctx.reply(request, "app.drawn", {});
+      return;
+    }
     const graph = () =>
       graphElement({
         id: "pipeline",
@@ -203,6 +211,7 @@ export default defineActor<State>({
         z: 4,
         width: 24,
         height: 6.5,
+        touch: true,
         planes,
         volumes: scene.volumes,
         elements: [node],

@@ -2,8 +2,8 @@ import { appendFileSync, existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { connect, host } from "./semantic-transport.mjs";
 import { reviewRoles } from "./review-roles.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 /** One fresh subscription session, through the real native actor transport. */
 export async function runSession({

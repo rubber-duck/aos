@@ -1,7 +1,7 @@
-import { boxProjection, planeProjection } from "./projection.mjs";
 import { palette } from "./cyber-glass.mjs";
 import { pickControl } from "./navigation.mjs";
 import { overlayLayout } from "./overlay-layout.mjs";
+import { boxProjection, planeProjection } from "./projection.mjs";
 import { drawMarks } from "./screen-marks.mjs";
 import { voiceMeter } from "./voice-meter.mjs";
 
@@ -52,35 +52,56 @@ export function applications(
   loadApps,
   voice,
   shell,
-  toggleStatus,
   services,
   access,
   view,
-  worlds,
+  stages,
+  agents,
+  openAccess,
+  enter,
 ) {
   const root = "/apps";
   const { session, dirty } = services;
+  // What each application draws, by the address of its Area.
   const surfaces = new Map();
+  // An application can only say what is on its own floor.
+  const surfaceOf = (area) => {
+    const surface = surfaces.get(`${area.owner} ${area.address}`);
+    return surface && { ...surface, owner: area.owner };
+  };
+  const drawing = (owner) =>
+    [...surfaces].filter(([key]) => key.startsWith(`${owner} `));
+  function forget(owner) {
+    for (const [key] of drawing(owner)) surfaces.delete(key);
+  }
   let viewport,
     scene,
     phase = voice ? "idle" : "unsupported",
     level = {},
     moved = -Infinity,
-    focused;
-  async function spawn(name) {
+    focused,
+    // The application whose window is under the pointer.
+    touching,
+    // What is still to open. The Shell arrives empty.
+    waiting = [],
+    // Where the camera was last time. It starts in the World's home view,
+    // which the loading screen shows too, and flies there from it.
+    lastView;
+  async function spawn(name, own) {
     const grants = [allocation, access.requests, access.delegation];
     const address = `${root}/${name}`;
     const builds = await loadApps();
-    const config = Object.hasOwn(session.applications, name)
-      ? session.applications[name]
-      : {};
+    const config =
+      own ??
+      (Object.hasOwn(session.applications, name)
+        ? session.applications[name]
+        : {});
     const options = { ...config.options, access: access.address };
     if (config.shell) {
       options.shell = shell.address;
       options.shellResource = shell.resource;
       grants.push(shell.edges);
     }
-    if (config.attention) grants.push(shell.attention);
     if (config.routes) {
       options.services = services.address;
       options.server = services.alias;
@@ -133,43 +154,166 @@ export function applications(
     return entry;
   }
   async function close(address) {
-    surfaces.delete(address);
+    forget(address);
     const entry = host.entries.get(address);
     if (entry) await host.stop(entry);
   }
+  async function open(name) {
+    if (!Object.hasOwn(await loadApps(), name)) return;
+    if (host.entries.has(`${root}/${name}`)) return;
+    const { address } = (await spawn(name)).actor;
+    const record = await host.call(
+      `${host.namespace}/_registry`,
+      "registry.describe",
+      { address },
+    );
+    if (record.description.messages["app.layout"]) await layout(address);
+    const area = (await snapshot()).areas.find((a) => a.owner === address);
+    if (area) await shell.activate(area.address);
+  }
+  const launchable = (name) =>
+    Object.hasOwn(session.applications, name) || name?.startsWith("app/");
   async function toggle(group) {
-    if (
-      Object.hasOwn(session.applications, group) ||
-      group.startsWith("app/")
-    ) {
-      const name = group.replace(/^app\//, "");
-      if (!Object.hasOwn(await loadApps(), name)) return;
-      const address = `${root}/${name}`;
-      if (host.entries.has(address)) {
-        dirty.delete(address);
-        await close(address);
-        return;
-      }
-      const entry = await spawn(name);
-      const record = await host.call(
-        `${host.namespace}/_registry`,
-        "registry.describe",
-        { address: entry.actor.address },
-      );
-      if (record.description.messages["app.layout"])
-        await layout(entry.actor.address);
-      const area = (await snapshot()).subgrids.find(
-        (a) => a.owner === entry.actor.address,
-      );
-      if (area) await shell.activate(area.address);
+    if (!launchable(group)) return;
+    const name = group.replace(/^app\//, "");
+    const address = `${root}/${name}`;
+    if (!host.entries.has(address)) return open(name);
+    if (!Object.hasOwn(await loadApps(), name)) return;
+    dirty.delete(address);
+    await close(address);
+  }
+  async function openFirst(name) {
+    await open(name.replace(/^app\//, ""));
+    // Frame a configured launch once. Activation never moves the camera.
+    const frame = session.applications[name]?.frame;
+    if (!frame) return;
+    const area = (await snapshot()).areas.find(
+      (a) => a.owner === root + "/" + name,
+    );
+    if (!area) return;
+    const hint =
+      typeof frame === "string"
+        ? shell.viewpoint(area.address, frame)
+        : undefined;
+    focused = { address: area.address, hint };
+    return host.call(manager, "screen.view", jump(area, hint));
+  }
+  // One step per application, so that each appears as soon as it is ready.
+  function startup(saved, requested) {
+    const launch = requested || session.launch;
+    if (!saved) return launchable(launch) ? [() => openFirst(launch)] : [];
+    const steps = saved.apps.map(
+      (app) => () => shell.session.restore(app, open),
+    );
+    // Validate requested and saved built-ins before per-app recovery
+    // can skip a launch or turn a build mismatch into a warning.
+    if (requested || saved.apps.some((app) => !app.build)) {
+      const [first] = steps;
+      steps[0] = async () => {
+        await loadApps();
+        await first?.();
+      };
     }
+    if (saved.active)
+      steps.push(async () => {
+        const [name, index] = saved.active;
+        const area = (await snapshot()).areas.filter(
+          (a) => a.owner === root + "/" + name,
+        )[index];
+        await shell.activate(area?.address ?? null);
+      });
+    return steps;
+  }
+  async function openNext() {
+    enter();
+    if (lastView) await host.call(manager, "screen.view", lastView);
+    lastView = undefined;
+    const next = await waiting[0]?.();
+    waiting.shift();
+    if (!waiting.length) {
+      shell.session.opened();
+      if (stages.busy) stages.repaint();
+    }
+    return next;
   }
   async function layout(address) {
-    const { surface } = await host.call(address, "app.layout", viewport);
-    if (surface) surfaces.set(address, surface);
+    await applyAction(
+      address,
+      await host.call(address, "app.layout", viewport),
+    );
+  }
+  // One application of the Shell draws every Stage that stands on the grid. It
+  // starts with the first one, after the World has opened.
+  const stand = `${root}/stages`;
+  async function placeStages() {
+    if (waiting.length || !(stages.busy || host.entries.has(stand))) return;
+    if (!host.entries.has(stand)) await spawn("stages", { shell: true });
+    const { areas } = await snapshot();
+    const news = stages.news(host.entries.get(stand).actor.id, (near) => {
+      const about =
+        (near !== undefined && view.locate(near).area) ||
+        areas.find((a) => a.address === shell.snapshot().active);
+      return about && { x: about.x + about.width + 1, z: about.z };
+    });
+    if (!news.length) return;
+    if (!drawing(stand).length) await layout(stand);
+    for (const { type, payload } of news) await host.call(stand, type, payload);
+    await applyAction(stand, await host.call(stand, "app.refresh", {}));
+  }
+  // The conversation in front. Only the application that has all of them can
+  // say so. Any other could claim to show one.
+  const chat = `${root}/chat`;
+  function currentAgent() {
+    const { about } = shell.snapshot();
+    return about?.by === chat ? about.agent : undefined;
+  }
+  // The path of an agent here or on the server, or of the agent that opened
+  // the application which asks.
+  function agentOf(address) {
+    if (address.startsWith(`${root}/`))
+      return host.entries.get(address)?.opener;
+    return address
+      .replace(`${services.alias}/`, "/local/")
+      .replace(/^\/local\//, "");
+  }
+  /** What the Shell's own lists show. */
+  function lists(state) {
+    const items = stages.waiting();
+    const asks = new Map();
+    for (const item of items)
+      asks.set(
+        agentOf(item.agent),
+        item.request ? "Asks for access" : `Asks: ${item.title}`,
+      );
+    const windows = state.windows
+      .map((window) => {
+        const owner = host.entries.get(window.address)?.state.owner;
+        const stage = owner === stand ? stages.at(window.address) : undefined;
+        return stage
+          ? {
+              ...window,
+              owner,
+              title: stage.title,
+              agent: agentOf(stage.agent),
+            }
+          : { ...window, owner, agent: host.entries.get(owner)?.opener };
+      })
+      // Its conversations are in the list themselves.
+      .filter(({ owner }) => owner !== chat || !agents.available);
+    const list = agents.list({
+      windows,
+      asks,
+      current: currentAgent(),
+      open: state.menu === "agents",
+    });
+    return {
+      ...state,
+      agents: { ...list, available: agents.available },
+      waiting: { count: items.length, open: stages.open },
+    };
   }
   async function decorate(next) {
-    const state = shell.snapshot();
+    const state = lists(shell.snapshot());
     if ((next.grid.active ?? null) !== state.active)
       next = await host.call(manager, "screen.active", {
         address: state.active,
@@ -180,11 +324,13 @@ export function applications(
       viewport.height,
       next.view,
     );
-    for (const area of next.subgrids) {
-      const pane = surfaces.get(area.owner);
-      if (pane?.address === area.address) {
+    for (const area of next.areas) {
+      const pane = surfaceOf(area);
+      if (pane) {
+        const { seen } = pane;
         for (const plane of pane.planes ?? (pane.volumes ? [] : [pane]))
-          controls.push(...project(next, area, plane, viewport));
+          for (const c of project(next, area, plane, viewport))
+            controls.push({ ...c, seen });
         for (const {
           at: [x, y, z],
           size,
@@ -201,6 +347,7 @@ export function applications(
             ...rect,
             action,
             tip,
+            seen,
             address: area.address,
             application: area.owner,
           });
@@ -211,8 +358,14 @@ export function applications(
     if (voice) voiceMeter(overlay, voice.address, phase, level);
     if (overlay.modal) controls.length = 0;
     const seen = {
-      areas: next.subgrids,
-      surfaces,
+      areas: next.areas,
+      surfaceOf,
+      stageOf(area) {
+        if (area.owner !== stand) return;
+        const stage = stages.at(area.address);
+        const nodes = stages.describe(area.address, surfaceOf(area));
+        return stage && { ...stage, nodes };
+      },
       camera: next.view,
       active: state.active,
       modal: !!overlay.modal,
@@ -220,30 +373,32 @@ export function applications(
       controls,
     };
     view.update(seen);
-    const cards = overlay.modal ? undefined : addWorlds(overlay);
+    const cards = overlay.modal ? undefined : addCards(overlay);
     controls.push(...overlay.controls);
     if (cards) {
       view.update({ ...seen, cards: cards.list });
       drawMarks(overlay, view.marks(), viewport, cards.parts.length ? 8 : 0);
       overlay.parts.unshift(...cards.parts);
     }
-    scene = { ...next, controls, voice: phase, overlay };
+    scene = {
+      ...next,
+      controls,
+      voice: phase,
+      overlay,
+      opening: waiting.length > 0,
+    };
     shell.session.record(next, state.active);
     return scene;
   }
-  // Worlds lie over the applications and under every menu and notice.
-  function addWorlds(overlay) {
-    const cards = worlds?.cards(viewport, overlay, view.place) ?? {
-      parts: [],
-      controls: [],
-      list: [],
-    };
+  // Cards lie over the applications and under every menu and notice.
+  function addCards(overlay) {
+    const cards = stages.cards(viewport, overlay, view.place);
     if (!cards.parts.length) return cards;
     for (const part of overlay.parts) part.layer += 12;
     const composer = overlay.controls.find((c) => c.editor);
     if (composer) composer.editorLayer += 12;
-    if (worlds.editing && composer) {
-      // There is one keyboard. While a World has it, the input line waits.
+    if (stages.editing && composer) {
+      // There is one keyboard. While a card has it, the input line waits.
       const label = Array.from(composer.editor.placeholder);
       const size = composer.height >= 54 ? 18 : 16;
       const room = Math.floor((composer.width - 20) / (size * 0.54));
@@ -265,28 +420,25 @@ export function applications(
           c.action = "compose";
         }
     }
-    overlay.editing = !!worlds.editing;
-    overlay.cards = [cards.parts, worlds.editing];
+    overlay.editing = !!stages.editing;
+    overlay.cards = [cards.parts, stages.editing];
     overlay.controls.unshift(...cards.controls);
     return cards;
   }
   function jump(area, hint) {
     if (!area) return { view: "world" };
-    const pane = surfaces.get(area.owner);
+    const pane = surfaceOf(area);
+    hint ??= pane?.view;
     // Keep the focused canvas clear of the Shell on short landscape screens.
-    const fit =
-      pane?.address === area.address
-        ? (pane.height * viewport.height) /
-          Math.max(100, viewport.height - (pane.verticalMargin ?? 120))
-        : 0;
+    const fit = pane
+      ? (pane.height * viewport.height) /
+        Math.max(100, viewport.height - (pane.verticalMargin ?? 120))
+      : 0;
     if (hint) {
       // Preserve the chosen viewpoint even if the actor later replaces its
       // hints. Refit a responsive pane around its new vertical midpoint.
       const [x, y, z] = hint.target;
-      const delta =
-        hint.paneHeight && pane?.address === area.address
-          ? pane.height - hint.paneHeight
-          : 0;
+      const delta = hint.paneHeight && pane ? pane.height - hint.paneHeight : 0;
       return {
         address: area.address,
         pose: [
@@ -304,7 +456,7 @@ export function applications(
         ],
       };
     }
-    if (pane?.address !== area.address) return { address: area.address };
+    if (!pane) return { address: area.address };
     return {
       address: area.address,
       pose: [
@@ -321,8 +473,67 @@ export function applications(
       ],
     };
   }
+  async function fly(area) {
+    await shell.activate(area.address);
+    focused = { address: area.address };
+    return host.call(manager, "screen.view", jump(area));
+  }
+  /** Bring Chat to the front, on one conversation or one of its pages. */
+  async function openChat(payload) {
+    if (!host.entries.has(chat)) await open("chat");
+    await applyAction(chat, await host.call(chat, "app.open", payload));
+    const area = (await snapshot()).areas.find((a) => a.owner === chat);
+    if (area) return fly(area);
+  }
+  /** A press on something the Shell itself drew. */
+  async function shellAction(action) {
+    const at = action.indexOf(":");
+    const [verb, name] = [action.slice(0, at), action.slice(at + 1)];
+    if (action === "menu:waiting") return stages.toggle();
+    if (verb === "menu") return shell.toggleMenu(name);
+    if (action === "agents:more") return shell.nextPage();
+    if (!action) return;
+    if (verb === "close") {
+      const stage = stages.at(name);
+      if (stage) return void stages.act(stage.address, { event: "close" });
+      const owner = host.entries.get(name)?.state.owner;
+      if (owner && host.entries.get(owner)?.build) await close(owner);
+      return;
+    }
+    shell.dismissMenu();
+    if (action === "agents:access") return openAccess();
+    if (action === "agents:new") return openChat({ view: "new" });
+    if (action === "agents:all") return openChat({ view: "chats" });
+    if (verb === "agent") return openChat({ agent: name });
+    const { areas } = await snapshot();
+    if (verb === "window") {
+      const area = areas.find((a) => a.address === name);
+      if (area) return fly(area);
+    }
+    if (verb === "viewpoint") {
+      const { active } = shell.snapshot();
+      const hint = shell.viewpoint(active, name);
+      const area = areas.find((a) => a.address === active);
+      if (!hint || !area) return;
+      focused = {
+        address: active,
+        hint: { ...hint, paneHeight: surfaceOf(area)?.height },
+      };
+      return host.call(manager, "screen.view", jump(area, hint));
+    }
+  }
   async function applyAction(owner, result) {
-    if (result?.surface) surfaces.set(owner, result.surface);
+    for (const surface of result?.surfaces ?? [result?.surface])
+      if (surface) surfaces.set(`${owner} ${surface.address}`, surface);
+    if (owner !== stand) return;
+    stages.drew(result ?? {});
+    const { act } = result ?? {};
+    if (act) stages.act(act.stage, act);
+  }
+  async function toStage(name) {
+    const { areas } = await snapshot();
+    const area = areas.find((a) => a.address === stages.floorOf(name));
+    return area && fly(area);
   }
   const snapshot = () => host.call(manager, "screen.snapshot");
   // An assistant can bring something into view, but never against the user's
@@ -332,7 +543,7 @@ export function applications(
       if (performance.now() - moved < 1500)
         throw Error("The user is moving the view. Ask before trying again.");
       const { area, target, card } = view.locate(element);
-      // A World is part of the Shell, so it never leaves the screen.
+      // A card is part of the Shell, so it never leaves the screen.
       if (card) return done();
       if (!area) throw Error("That element is no longer on screen");
       focused = target ? undefined : { address: area.address };
@@ -360,7 +571,21 @@ export function applications(
       fail(error);
     }
   }
+  // Only a hand on the controls shows that somebody is there to see a result.
+  const present = new Set(
+    "point press navigate view scroll input key reposition"
+      .split(" ")
+      .map((name) => `screen.${name}`),
+  );
   return async function screen(name, payload) {
+    const result = await run(name, payload);
+    if (present.has(name)) {
+      const current = currentAgent();
+      if (current) agents.look(current);
+    }
+    return result;
+  };
+  async function run(name, payload) {
     if (name === "screen.hint") {
       const { hover } = payload;
       const target = scene.controls.find(
@@ -394,17 +619,20 @@ export function applications(
       const w = text.length * 7.56 + 20;
       const left = Math.max(6, Math.min(viewport.width - w - 6, x - 12));
       const top = y < 50 ? y + 22 : y - 43;
+      const group = `tip:${text}`;
       overlay.parts.push(
         {
+          group,
           x: left,
           y: top,
           w,
           h: 30,
           color: palette.page,
           layer: 100,
-          finish: "dialog",
+          finish: "tip",
         },
         {
+          group,
           x: left + 10,
           y: top + 7,
           label: text,
@@ -416,8 +644,26 @@ export function applications(
       overlay.hint = { text, left, top };
       return { ...scene, overlay };
     }
+    if (name === "screen.touch") {
+      // The pointer moved from one application's window to another's, or away.
+      const target = scene.controls.find(
+        (c) =>
+          c.application &&
+          c.address === payload.address &&
+          c.action === payload.action,
+      )?.application;
+      const last = touching;
+      touching = target;
+      for (const owner of new Set([last, target]))
+        if (drawing(owner).some(([, surface]) => surface.touch))
+          await host
+            .call(owner, "app.touch", owner === target ? payload : {})
+            // It may just have closed, and this is only for show.
+            .catch(() => {});
+      return {};
+    }
     if (name === "screen.draft") {
-      worlds?.draft(payload);
+      stages.draft(payload);
       return {};
     }
     if (name === "screen.point") {
@@ -430,8 +676,9 @@ export function applications(
       // The message that asks something also changes the agent's own window,
       // which takes far longer to draw. Show the question first and let the
       // applications follow in the next picture.
-      const ahead = worlds?.takeAsked() && dirty.size > 0;
-      if (ahead) worlds.repaint();
+      const ahead = stages.takeAsked() && (dirty.size > 0 || stages.busy);
+      if (ahead) stages.repaint();
+      else await placeStages();
       const batch = ahead ? [] : [...dirty];
       if (!ahead) dirty.clear();
       for (const [owner, id] of batch) {
@@ -446,30 +693,32 @@ export function applications(
               console.warn("Package layout failed", e);
             }
           }
-        } else if (surfaces.has(owner))
+        } else if (drawing(owner).length) {
+          const { active } = shell.snapshot();
           await applyAction(
             owner,
             await host.call(entry.actor, "app.refresh", {
-              active: surfaces.get(owner).address === shell.snapshot().active,
+              active: surfaces.has(`${owner} ${active}`),
             }),
           );
+        }
       }
     }
     if (name === "screen.reposition") {
-      const { address, x, z } = payload;
+      const { address, x, z, held } = payload;
       const target = scene.controls.find(
-        (c) => c.shelf && c.address === address,
+        (c) => c.area && c.address === address,
       );
       if (
         target &&
-        !shell.snapshot().dialog &&
-        !scene.overlay.menu &&
+        (!held || (!shell.snapshot().dialog && !scene.overlay.menu)) &&
         host.entries.get(address)?.ownerId
       ) {
         try {
-          const moved = await host.call(address, name, { x, z });
-          if (moved.x !== target.shelf.x || moved.z !== target.shelf.z)
+          const moved = await host.call(address, name, { x, z, held });
+          if (moved.x !== target.area.x || moved.z !== target.area.z)
             focused = undefined;
+          if (!held) stages.moved(address, moved);
         } catch (error) {
           // A release can be ahead of this gesture in the instance mailbox.
           if (host.entries.get(address)?.ownerId) throw error;
@@ -486,20 +735,19 @@ export function applications(
           c.address === payload.address &&
           c.scroll.id === payload.id,
       );
-      if (target && !shell.snapshot().dialog) {
+      if (target?.stage) stages.scroll(payload);
+      else if (target && !shell.snapshot().dialog) {
         await shell.activate(target.address);
-        const { surface } = await host.call(
+        await applyAction(
           target.application,
-          "app.scroll",
-          payload,
+          await host.call(target.application, "app.scroll", payload),
         );
-        surfaces.set(target.application, surface);
       }
       return decorate(await snapshot());
     }
-    if (name === "screen.input" && payload.world) {
-      worlds.draft({ ...payload, element: payload.key, value: payload.text });
-      worlds.next(payload);
+    if (name === "screen.input" && payload.stage) {
+      stages.draft({ ...payload, element: payload.key, value: payload.text });
+      stages.next(payload);
       return decorate(await snapshot());
     }
     if (name === "screen.input" || name === "screen.key") {
@@ -511,6 +759,9 @@ export function applications(
       };
     }
     if (name === "world.info") return host.call(manager, name, payload);
+    if (name === "screen.open") {
+      return decorate((await openNext()) ?? (await snapshot()));
+    }
     if (name === "screen.level" || name === "screen.voice") {
       if (name === "screen.level") level = payload;
       else {
@@ -526,47 +777,34 @@ export function applications(
       services.reducedMotion = viewport.reducedMotion;
       const { width, height, reducedMotion } = payload;
       const saved = first && shell.session.saved;
+      const { view: savedView, pose, ...restore } = saved || {};
       let next = await host.call(manager, name, {
         width,
         height,
         bloom: saved?.bloom ?? payload.bloom,
-        restore: saved || undefined,
+        restore: saved ? restore : undefined,
         reducedMotion,
       });
-      const launch = payload.launch || session.launch;
-      if (saved) {
-        // Validate requested and saved built-ins before per-app recovery
-        // can skip a launch or turn a build mismatch into a warning.
-        if (payload.launch || saved.apps.some((app) => !app.build))
-          await loadApps();
-        await shell.session.restore(toggle);
-        next = await snapshot();
-        const [name, index] = saved.active ?? [];
-        const area = next.subgrids.filter((a) => a.owner === root + "/" + name)[
-          index
-        ];
-        await shell.activate(area?.address ?? null);
-      } else if (first && launch) {
-        await toggle(launch);
-        next = await snapshot();
-        // Frame a configured launch once. Activation never moves the camera.
-        const frame = session.applications[launch]?.frame;
-        if (frame) {
-          const area = next.subgrids.find(
-            (a) => a.owner === root + "/" + launch,
-          );
-          if (area) {
-            const hint =
-              typeof frame === "string"
-                ? shell.viewpoint(area.address, frame)
-                : undefined;
-            focused = { address: area.address, hint };
-            next = await host.call(manager, "screen.view", jump(area, hint));
-          }
+      if (first) {
+        waiting = startup(saved, payload.launch);
+        if (pose || savedView === "plan") {
+          lastView = { view: savedView, pose };
+          if (!waiting.length) waiting = [async () => {}];
         }
-      } else if (!first) {
-        for (const address of surfaces.keys()) await layout(address);
-        const area = next.subgrids.find((a) => a.address === focused?.address);
+        if (waiting.length && !reducedMotion) {
+          // The first one loads while the loading mark is still on screen.
+          const loading = waiting[0]();
+          loading.catch(() => {});
+          waiting[0] = () => loading;
+        } else {
+          // Without the flight of the mark there is nothing to wait for.
+          do next = (await openNext()) ?? (await snapshot());
+          while (waiting.length);
+        }
+      } else {
+        const owners = [...surfaces.keys()].map((key) => key.split(" ")[0]);
+        for (const address of new Set(owners)) await layout(address);
+        const area = next.areas.find((a) => a.address === focused?.address);
         if (area)
           next = await host.call(
             manager,
@@ -582,19 +820,24 @@ export function applications(
     )
       return decorate(await snapshot());
     if (name === "screen.toggle") {
-      if (payload.group === "status") await toggleStatus();
-      else {
-        await toggle(payload.group);
-        focused = undefined;
-      }
+      await toggle(payload.group);
+      focused = undefined;
       return decorate(await snapshot());
+    }
+    if (name === "screen.act") {
+      const next = await shellAction(payload.action);
+      return decorate(next ?? (await snapshot()));
     }
     if (name === "screen.press" || name === "screen.dismiss") {
       if (name === "screen.dismiss") view.clear();
-      // A background notice may change the overlay while a world or tray
-      // press is queued. Re-pick its exact instance and action below.
+      // A background notice may change the overlay while a card or tray
+      // press is queued. Re-pick its exact instance and action below. What a
+      // list or the input line offers can move meanwhile, so it is found by
+      // what it does. A dialog is only answered as it was shown.
+      const named = payload.hit?.owner && !shell.snapshot().dialog;
       if (
-        !payload.hit &&
+        !named &&
+        (!payload.hit || payload.hit.owner) &&
         !shell.current(payload.revision ?? scene.overlay.revision)
       )
         return decorate(await snapshot());
@@ -603,25 +846,38 @@ export function applications(
           ? scene.controls.findLast(
               (c) => c.anchor === "dialog" && c.action === "dismiss",
             )
-          : pickControl(scene.controls, payload.x, payload.y);
+          : named
+            ? scene.controls.find(
+                (c) =>
+                  c.overlay &&
+                  !c.tray &&
+                  !c.stage &&
+                  c.owner === payload.hit.owner &&
+                  c.action === payload.hit.action,
+              )
+            : pickControl(scene.controls, payload.x, payload.y);
+      if (named && !target) return decorate(await snapshot());
       if (
         payload.hit &&
+        !payload.hit.owner &&
         (shell.snapshot().dialog ||
           target?.action !== payload.hit.action ||
           (payload.hit.tray
             ? target?.tray !== payload.hit.tray
-            : payload.hit.world
-              ? target?.world !== payload.hit.world ||
+            : payload.hit.stage
+              ? target?.stage !== payload.hit.stage ||
                 target.version !== payload.hit.version
               : target?.overlay || target?.address !== payload.hit.address))
       )
         return decorate(await snapshot());
-      if (target?.world) {
-        worlds.press(target);
-        return decorate(await snapshot());
+      if (target?.stage) {
+        const { seen = target.seen } = payload.hit ?? {};
+        const there = stages.press({ ...target, seen });
+        const next = there && (await toStage(there));
+        return decorate(next || (await snapshot()));
       }
-      if (worlds?.editing) {
-        worlds.stopEditing();
+      if (stages.editing) {
+        stages.stopEditing();
         if (target?.action === "compose") {
           const next = await decorate(await snapshot());
           next.overlay.refocus = true;
@@ -629,25 +885,11 @@ export function applications(
         }
       }
       if (target?.overlay) {
-        const result = await shell.dispatch(target);
-        if (result?.hint && target.owner === shell.address) {
-          const area = scene.subgrids.find(
-            (a) => a.address === result.instance,
-          );
-          if (area) {
-            focused = {
-              address: area.address,
-              hint: {
-                ...result.hint,
-                paneHeight: surfaces.get(area.owner)?.height,
-              },
-            };
-            return decorate(
-              await host.call(manager, "screen.view", jump(area, result.hint)),
-            );
-          }
+        if (target.owner === shell.address) {
+          const next = await shellAction(target.action);
+          return decorate(next ?? (await snapshot()));
         }
-        await applyAction(target.owner, result);
+        await applyAction(target.owner, await shell.dispatch(target));
         return decorate(await snapshot());
       }
       if (
@@ -660,21 +902,25 @@ export function applications(
         await shell.activate(target?.address ?? null);
       if (target?.application && (!target.scroll || target.scroll.click)) {
         const result = await host.call(target.application, "app.press", {
+          instance: target.address,
           action: target.action,
+          seen: payload.hit?.seen,
         });
         await applyAction(target.application, result);
-        return decorate(await snapshot());
+        const next = await decorate(await snapshot());
+        if (result.typing) next.overlay.refocus = true;
+        return next;
       }
       return decorate(await snapshot());
     }
     if (name === "screen.navigate" || name === "screen.view")
       moved = performance.now();
     if (name === "screen.view" && payload.address) {
-      const area = scene.subgrids.find((a) => a.address === payload.address);
+      const area = scene.areas.find((a) => a.address === payload.address);
       focused = area ? { address: area.address } : undefined;
       payload = jump(area);
     } else if (name === "screen.navigate" || name === "screen.view")
       focused = undefined;
     return decorate(await host.call(manager, name, payload));
-  };
+  }
 }

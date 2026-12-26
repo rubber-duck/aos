@@ -111,7 +111,11 @@ pub(super) struct Room {
     pub(super) endpoint: Endpoint,
     pub(super) feed: feed::Feed,
     summary: Value,
-    answers: smol::channel::Sender<(String, String)>,
+    pub(super) row: Value,
+    pub(super) change: u64,
+    answers: smol::channel::Sender<(String, String, Value)>,
+    /// Wakes the conversation when a screen of its login has gone.
+    nudge: smol::channel::Sender<()>,
 }
 #[derive(Default)]
 pub(super) struct Directory {
@@ -121,6 +125,10 @@ pub(super) struct Directory {
     pub(super) loaded: std::collections::BTreeSet<String>,
     pub(super) clients: BTreeMap<String, String>,
     pub(super) rooms: BTreeMap<String, Room>,
+    pub(super) viewers: BTreeMap<String, agents::Viewer>,
+    /// When the result ended that the user last looked at, by conversation.
+    pub(super) seen: BTreeMap<String, u64>,
+    pub(super) changes: u64,
 }
 
 impl Chat {
@@ -332,9 +340,11 @@ impl Chat {
             transcript,
             source,
             checkpoint,
+            Default::default(),
         )
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn install(
         self: &Arc<Self>,
         login: &str,
@@ -343,6 +353,7 @@ impl Chat {
         transcript: Vec<Value>,
         source: Option<history::Source>,
         checkpoint: checkpoint::Checkpoint,
+        queue: queue::Queue,
     ) -> Result<Value> {
         let login = login.to_owned();
         let provider = summary["provider"].as_str().ok_or("Missing provider")?;
@@ -352,14 +363,44 @@ impl Chat {
             .driver
             .host
             .address(&format!("{provider}/{id}"));
+        let prompt = json!({"type":"string","minLength":1,"maxLength":8192});
+        let source_id = json!({"type":"string","pattern":"^[0-9a-f-]{36}$"});
+        let item = json!({"type":"string","pattern":"^[0-9a-f]{16}$"});
         let actions = &[
             (
                 "chat.send",
                 schema::object(
-                    json!({"prompt":{"type":"string","minLength":1,"maxLength":8192},"writeTo":{"type":"string","pattern":"^[0-9a-f-]{36}$"}}),
+                    json!({"prompt":prompt,"writeTo":source_id,"key":{"type":"string","minLength":1,"maxLength":64}}),
                     &["prompt"],
                 ),
             ),
+            (
+                "chat.stop",
+                schema::object(
+                    json!({"request":{"type":"string","minLength":1,"maxLength":256}}),
+                    &["request"],
+                ),
+            ),
+            (
+                "chat.queue.open",
+                schema::object(json!({"id":item}), &["id"]),
+            ),
+            (
+                "chat.queue.change",
+                schema::object(
+                    json!({"id":item,"prompt":prompt,"writeTo":source_id}),
+                    &["id"],
+                ),
+            ),
+            (
+                "chat.queue.remove",
+                schema::object(json!({"id":item}), &["id"]),
+            ),
+            (
+                "chat.queue.now",
+                schema::object(json!({"id":item,"writeTo":source_id}), &["id"]),
+            ),
+            ("chat.queue.resume", schema::object(json!({}), &[])),
             (
                 "chat.poll",
                 schema::object(
@@ -399,9 +440,14 @@ impl Chat {
         let session = self
             .open(&address, &summary, native, &checkpoint, source.as_ref())
             .await?;
-        let (answers, answered) = bounded(8);
+        let (answers, answered) = smol::channel::unbounded();
+        let (nudge, nudged) = bounded(1);
+        let stoppable = session.stoppable;
         let mut conversation = Conversation {
-            answers: Default::default(),
+            queue,
+            changed: false,
+            asked: false,
+            sends: Default::default(),
             dirty: checkpoint.version == 0 || checkpoint.interrupted,
             checkpoint,
             summary: summary.clone(),
@@ -409,6 +455,13 @@ impl Chat {
             source,
             messages: transcript,
         };
+        if stoppable {
+            conversation.summary["stop"] = json!(true);
+        }
+        if !conversation.queue.items().is_empty() {
+            conversation.touch();
+        }
+        let created = conversation.summary.clone();
         let installation = (|| {
             let child = self.runtime.service.context(&address)?;
             let mut endpoint = Endpoint::new(child.clone(), actions, Some(inbox.clone()))?;
@@ -453,17 +506,23 @@ impl Chat {
                     },
                 )?;
             conversation.save()?;
+            d.changes += 1;
+            let change = d.changes;
             d.rooms.insert(
                 id.clone(),
                 Room {
                     _membership: membership,
                     feed: Default::default(),
-                    login,
+                    login: login.clone(),
                     endpoint,
-                    summary: summary.clone(),
+                    summary: conversation.summary.clone(),
+                    row: agents::row(&conversation),
+                    change,
                     answers,
+                    nudge,
                 },
             );
+            d.wake(&login);
             Ok(child)
         })();
         let child = match installation {
@@ -473,12 +532,12 @@ impl Chat {
                 return Err(error);
             }
         };
-        if let Some(worlds) = self.worlds.get()
+        if let Some(stages) = self.stages.get()
             && let Err(error) = self
                 .workspace(subject)
-                .and_then(|(_, workspace)| worlds.adopt(&workspace, &child.actor))
+                .and_then(|(_, workspace)| stages.adopt(&workspace, &child.actor))
         {
-            eprintln!("A conversation lost its Worlds: {error}");
+            eprintln!("A conversation lost its Stages: {error}");
         }
         let chat = self.clone();
         smol::spawn(async move {
@@ -486,12 +545,21 @@ impl Chat {
             loop {
                 // Native commands, agent output and completion wake the same
                 // serialized conversation, even with no attached viewer.
-                if conversation.answer().await {
+                if conversation.queue.abandon(|who| chat.authorized(&id, who)) {
+                    conversation.touch();
+                }
+                if conversation.deliver().await {
                     let _ = conversation.save();
-                    chat.update(&id, &conversation, 0);
+                    if conversation.pending() {
+                        conversation.changed = false;
+                        chat.update(&id, &conversation, Some(0));
+                    }
+                }
+                if std::mem::take(&mut conversation.changed) {
+                    chat.update(&id, &conversation, None);
                 }
                 let next = smol::future::or(
-                    async { inbox.recv().await.ok().map(|m| Some((true, m))) },
+                    async { inbox.recv().await.ok().map(|m| Ok((true, m))) },
                     smol::future::or(
                         async {
                             smol::future::or(
@@ -500,24 +568,35 @@ impl Chat {
                             )
                             .await
                             .ok()
-                            .map(|m| Some((false, m)))
+                            .map(|m| Ok((false, m)))
                         },
-                        async {
-                            let Ok(answer) = answered.recv().await else {
-                                return std::future::pending().await;
-                            };
-                            conversation.answers.push_back(answer);
-                            Some(None)
-                        },
+                        smol::future::or(
+                            async {
+                                let Ok(answer) = answered.recv().await else {
+                                    return std::future::pending().await;
+                                };
+                                Some(Err(Some(answer)))
+                            },
+                            async {
+                                if nudged.recv().await.is_err() {
+                                    return std::future::pending().await;
+                                }
+                                Some(Err(None))
+                            },
+                        ),
                     ),
                 )
                 .await;
-                let next = match next {
-                    Some(None) => continue,
-                    other => other.flatten(),
-                };
-                let Some((command, request)) = next else {
-                    break;
+                let (command, request) = match next {
+                    Some(Ok(message)) => message,
+                    Some(Err(answer)) => {
+                        if let Some(answer) = answer {
+                            conversation.answered(answer);
+                            let _ = conversation.save();
+                        }
+                        continue;
+                    }
+                    None => break,
                 };
                 if !command {
                     if let Some(offset) = conversation.receive(request).await {
@@ -525,7 +604,8 @@ impl Chat {
                         while conversation.save().is_err() && !inbox.is_closed() {
                             smol::Timer::after(std::time::Duration::from_secs(1)).await;
                         }
-                        chat.update(&id, &conversation, offset);
+                        conversation.changed = false;
+                        chat.update(&id, &conversation, Some(offset));
                     }
                     continue;
                 }
@@ -555,7 +635,13 @@ impl Chat {
                         continue;
                     }
                     deleted = true;
-                    chat.directory.lock().unwrap().rooms.remove(&id);
+                    {
+                        let mut d = chat.directory.lock().unwrap();
+                        if let Some(room) = d.rooms.remove(&id) {
+                            d.seen.remove(&id);
+                            d.wake(&room.login);
+                        }
+                    }
                     let _ = child.reply(&request, "chat.result", json!({"status":"deleted"}));
                     break;
                 }
@@ -565,7 +651,7 @@ impl Chat {
                     continue;
                 }
                 if request.message.kind == "chat.send" && result["status"] == "accepted" {
-                    chat.update(&id, &conversation, 0);
+                    chat.update(&id, &conversation, Some(0));
                 }
                 let _ = child.reply(&request, "chat.result", result);
             }
@@ -578,24 +664,36 @@ impl Chat {
             }
         })
         .detach();
-        Ok(json!({"status":"created","chat":summary}))
+        Ok(json!({"status":"created","chat":created}))
     }
     /// Whether this exact registration is a conversation that takes prompts.
     pub fn holds(&self, agent: &ActorRef) -> bool {
         let d = self.directory.lock().unwrap();
         d.rooms.values().any(|r| &r.endpoint.actor.actor == agent)
     }
-    pub fn answer(&self, agent: &ActorRef, controller: &str, prompt: String) {
+    pub fn answer(&self, agent: &ActorRef, controller: &str, prompt: String, event: Envelope) {
         let d = self.directory.lock().unwrap();
         if let Some(room) = d.rooms.values().find(|r| &r.endpoint.actor.actor == agent) {
-            // A full queue keeps the answer in its World, where it is saved.
-            let _ = room.answers.try_send((controller.to_owned(), prompt));
+            let _ =
+                room.answers
+                    .try_send((controller.to_owned(), prompt, json!({"events":[event]})));
         }
     }
-    fn update(&self, id: &str, conversation: &Conversation, offset: usize) {
-        if let Some(room) = self.directory.lock().unwrap().rooms.get_mut(id) {
-            room.summary = conversation.summary.clone();
-            room.feed.publish(conversation, offset);
+    /// Tell every screen of this login. Without an offset the reply is the same.
+    fn update(&self, id: &str, conversation: &Conversation, offset: Option<usize>) {
+        let mut d = self.directory.lock().unwrap();
+        let Directory { rooms, changes, .. } = &mut *d;
+        let Some(room) = rooms.get_mut(id) else {
+            return;
+        };
+        room.summary = conversation.summary.clone();
+        match offset {
+            Some(offset) => room.feed.publish(conversation, offset),
+            None => room.feed.refresh(conversation),
+        }
+        if room.describe(agents::row(conversation), changes) {
+            let login = room.login.clone();
+            d.wake(&login);
         }
     }
     fn authorized(&self, id: &str, subject: &str) -> bool {
@@ -608,10 +706,12 @@ impl Chat {
 impl Directory {
     fn revoke(&mut self, subject: &str) {
         self.clients.remove(subject);
+        self.viewers.remove(subject);
         for f in &mut self.factories {
             f.revoke(subject);
         }
         for r in self.rooms.values_mut() {
+            let _ = r.nudge.try_send(());
             r.feed.remove(subject);
             r.endpoint.revoke(subject);
         }

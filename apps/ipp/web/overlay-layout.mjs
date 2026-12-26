@@ -1,17 +1,34 @@
 // Screen coordinates in CSS pixels. Paint and pointer targets are produced
 // together so they stay aligned across window sizes and camera changes.
+import { agentsButton, agentsPanel, waitingButton } from "./agent-list.mjs";
 import { palette } from "./cyber-glass.mjs";
+
 const { page: surface, text: ink, accent: cyan, amber, line } = palette;
 export function overlayLayout(
-  { widgets, dialog, revision, active, menu, shortcuts },
+  {
+    widgets,
+    dialog,
+    revision,
+    active,
+    menu,
+    shortcuts,
+    owner: shell,
+    agents,
+    waiting,
+    views,
+    page,
+  },
   { width, height },
 ) {
   const parts = [],
     controls = [];
   let layer = 1;
+  // Parts of the same group come and go together, see grid/motion.jsx.
+  let group;
+  const add = (part) => parts.push(group ? { ...part, group } : part);
   function box(x, y, w, h, color, alpha = 1, finish) {
     if (w > 0 && h > 0)
-      parts.push({
+      add({
         x,
         y,
         w,
@@ -23,7 +40,14 @@ export function overlayLayout(
       });
   }
   function text(x, y, label, size, color) {
-    parts.push({ x, y, label, size, color, layer: layer + 3 });
+    add({ x, y, label, size, color, layer: layer + 3 });
+  }
+  // Progress is a row of tiles. A light runs along them until it is done.
+  function bar(x, y, w, h, value) {
+    const done = w * Math.max(0, Math.min(1, value));
+    box(x, y, w, h, line, 1, "track");
+    box(x, y, done, h, cyan, 1, "run");
+    if (value < 1) box(x, y, done, h, ink, 1, "glint");
   }
   function panel(x, y, w, h, finish = "sheet") {
     box(x, y, w, h, surface, 1, finish);
@@ -94,15 +118,13 @@ export function overlayLayout(
         y + (h - font) / 2 - 1,
         label,
         font,
-        current
-          ? cyan
-          : action && (primary || selected)
-            ? surface
-            : tone === "amber" || anchor === "top-center"
-              ? amber
-              : selected || tone === "accent"
-                ? cyan
-                : ink,
+        action && (primary || selected)
+          ? ink
+          : tone === "amber"
+            ? amber
+            : selected || tone === "accent"
+              ? cyan
+              : ink,
       );
       at += size;
     }
@@ -120,68 +142,39 @@ export function overlayLayout(
       ? label
       : label.slice(0, Math.max(1, n - 3)) + "...";
   };
+  // A single lit tile.
   function dot(x, y, d, color) {
-    parts.push({ x, y, w: d, h: d, radius: d / 2, color, layer, alpha: 1 });
-  }
-  function icon(x, y, views) {
-    box(
-      x - 3,
-      y - 3,
-      24,
-      24,
-      views ? amber : cyan,
-      1,
-      views ? "viewsIcon" : "appsIcon",
-    );
-  }
-  function chevron(x, y, open) {
-    box(x - 4, y - 6, 17, 17, ink, 1, open ? "collapseIcon" : "expandIcon");
+    add({ x, y, w: d, h: d, color, layer, alpha: 1 });
   }
   const input = widgets.find((w) => w.layout === "input");
-  let nextMenu = pad,
-    popup;
   let left = pad,
     right = width - pad;
-  for (const widget of widgets.filter((w) => w.layout === "menu")) {
-    const { anchor, owner, items } = widget;
-    const [trigger, ...choices] = items;
-    const views = trigger.action === "menu:views";
-    const folded = compact && views;
-    const iconOnly = folded && input && width < 480;
-    const glyph = views || !compact;
-    const x = folded ? pad : nextMenu;
-    const y = folded ? bottom : top;
-    const title = truncate(
-      trigger.text,
-      compact ? Math.max(45, width - 250) : 180,
-    );
-    let at = x;
-    if (views && !compact) box(x - 15, y + 13, 1, 18, line);
-    if (glyph) {
-      icon(at + (iconOnly ? 10 : 0), y + 13, views);
-      at += 32;
-    }
-    if (!iconOnly) {
-      text(
-        at,
-        y + (h - fontSize) / 2 - 1,
-        title,
-        fontSize,
-        views ? amber : cyan,
-      );
-      at += length(title);
-      if (!folded) {
-        chevron(Math.round(at + 12), y + 19, choices.length > 0);
-        at += 24;
-      }
-    }
-    const w = Math.max(h, Math.ceil(at - x) + 6);
-    if (trigger.attention) dot(x + w - 4, y + 6, 6, amber);
-    target(anchor, owner, trigger.action, x, y, w, h);
-    if (folded) left = x + w + 4;
-    else nextMenu = x + w + 30;
-    if (choices.length) popup = { anchor, owner, choices, x, y, folded };
-  }
+  // What the Shell itself draws. A press names what it is for, so a list that
+  // changes under the pointer cannot turn it into something else.
+  const pen = {
+    box,
+    text,
+    dot,
+    panel,
+    length,
+    truncate,
+    raise: () => layer++,
+    press(action, x, y, w, h, tip) {
+      target("shell", shell, action, x, y, w, h);
+      Object.assign(controls.at(-1), { tray: shell.id, ...(tip && { tip }) });
+    },
+  };
+  const nextMenu =
+    pad +
+    agentsButton(pen, agents, {
+      x: pad,
+      y: top,
+      h,
+      open: menu === "agents",
+      compact,
+    }) +
+    30;
+  layer += 4;
 
   // Icons always reserve one touch target. Changing the count must not
   // displace adjacent controls, even when it crosses the 9+ threshold.
@@ -189,7 +182,7 @@ export function overlayLayout(
     const count = typeof badge === "number" && badge > 0;
     const color = tone === "amber" ? amber : cyan;
     const lit = badge || ["amber", "accent"].includes(tone);
-    box(x + 9, y + 10, 24, 24, lit ? color : ink, 1, icon + "Icon");
+    box(x + 10, y + 10, 24, 24, lit ? color : ink, 1, icon + "Icon");
     if (badge) {
       layer++;
       if (count) {
@@ -200,7 +193,6 @@ export function overlayLayout(
           y: y + 1,
           w,
           h: 16,
-          radius: 8,
           color: amber,
           alpha: 1,
           layer,
@@ -214,47 +206,18 @@ export function overlayLayout(
     controls.at(-1).tip = count ? `${title} (${badge})` : title;
   }
 
-  // Pack the trusted status row first, then other tray contributions.
-  // Notices and settings start below the last occupied tray row.
+  // What waits for the user has the corner, then come the tray icons. Notices
+  // start below the last occupied tray row.
   const rightWidgets = widgets.filter((w) => w.anchor === "top-right");
-  const status = rightWidgets.find((w) => w.layout === "status");
   let trayX = width - pad,
     trayY = top;
-  if (status) {
-    const items = status.items.filter((item) => !item.icon);
-    const more = items.at(-1);
-    if (more.text === "...") {
-      for (let i = 0; i < 3; i++) dot(trayX - 21 + i * 9, top + 21, 3, ink);
-    } else box(trayX - 22, top + 12, 20, 20, cyan, 1, "closeIcon");
-    trayX -= 38;
-    for (const { text: label } of items.slice(0, -1).reverse()) {
-      if (label === "Online" || label === "Offline") {
-        trayX -= 9;
-        dot(
-          trayX,
-          top + 18,
-          9,
-          label === "Online" ? palette.online : palette.error,
-        );
-      } else {
-        trayX -= length(label, 16);
-        text(trayX, top + 13, label, 16, ink);
-      }
-      trayX -= 14;
-    }
-    trayX = Math.min(trayX, width - pad - h);
-    target(
-      "top-right",
-      status.owner,
-      more.action,
-      trayX,
-      top,
-      width - pad - trayX,
-      h,
-    );
+  if (waiting.count) {
+    trayX -=
+      waitingButton(pen, waiting, { right: trayX, y: top, h, compact }) + 6;
+    controls.at(-1).anchor = "top-right";
+    layer += 4;
   }
   const trays = rightWidgets.filter((w) => w.layout === "tray");
-  if (status) trays.unshift(status);
   for (const { items, owner } of trays) {
     for (const item of items) {
       if (!item.icon) continue;
@@ -267,15 +230,16 @@ export function overlayLayout(
       trayIcon(owner, item, trayX, trayY);
     }
   }
-  let stack = trays.length ? trayY + h + 5 : top;
+  let stack = trays.length || waiting.count ? trayY + h + 5 : top;
   for (const widget of rightWidgets) {
     const { anchor, items, owner, layout } = widget;
-    if (layout === "status" || layout === "tray") continue;
+    if (layout === "tray") continue;
     const y = stack;
     if (y + h > bottom - 6) break;
     stack += h + 5;
     const w = Math.min(available, layout === "message" ? 322 : 278);
     const x = width - pad - w;
+    group = `notice:${owner.address}/${items[0]?.text}`;
     panel(x, y, w, h);
     target(anchor, owner, "", x, y, w, h);
     if (layout === "message") {
@@ -288,6 +252,7 @@ export function overlayLayout(
       target(anchor, owner, close.action, x + w - h, y, h, h);
     } else row(items, anchor, owner, x + 5, y, w - 10, h);
     layer += 4;
+    group = undefined;
   }
 
   // The six logical anchors remain available to actors. Reserve the outer
@@ -298,12 +263,7 @@ export function overlayLayout(
   const order = ["bottom-right", "bottom-left", "bottom-center"];
   let above = bottom - h - 4;
   for (const w of widgets) {
-    if (
-      !w.anchor.startsWith("top-") ||
-      w.layout === "menu" ||
-      w.anchor === "top-right"
-    )
-      continue;
+    if (!w.anchor.startsWith("top-") || w.anchor === "top-right") continue;
     const span = Math.min(available, measure(w.items));
     // Extra contributions must not overlap a notice or a settings row.
     if (
@@ -324,8 +284,7 @@ export function overlayLayout(
     const primary = anchor === "bottom-right";
     const start = anchor === "bottom-left";
     if (compact && widget === progress && !items.some((i) => i.action)) {
-      box(pad, top + 40, 80, 2, line);
-      box(pad, top + 40, 80 * widget.progress, 2, cyan);
+      bar(pad, top + 40, 80, 4, widget.progress);
       continue;
     }
     const gap = right - left;
@@ -343,15 +302,17 @@ export function overlayLayout(
         ? (width - span) / 2
         : Math.max(left, Math.min(right - span, (width - span) / 2));
       const bar = stack
-        ? Math.min(60, Math.max(44, Math.floor(room)))
+        ? Math.min(52, Math.max(44, Math.floor(room)))
         : height < 460
           ? 44
-          : 60;
+          : 52;
       const y = (stack ? bottom - 6 : bottom + h) - bar;
-      const clip = field.attach ? (compact ? h : 56) : 10;
+      const clip = field.attach ? (compact ? h : 52) : 10;
       const send = compact
         ? Math.min(54, Math.max(h, span - clip - minEditor))
-        : 68;
+        : 60;
+      // What runs now can be ended from here, next to the way to send.
+      const halt = field.stop ? send - 6 : 0;
       const end = x + span;
       panel(x, y, span, bar, "composer");
       if (field.attach) {
@@ -370,16 +331,48 @@ export function overlayLayout(
           tip: "Insert a text file",
         });
       }
-      target(anchor, owner, "compose", x + clip, y, span - clip - send, bar);
+      target(
+        anchor,
+        owner,
+        "compose",
+        x + clip,
+        y,
+        span - clip - halt - send,
+        bar,
+      );
       Object.assign(controls.at(-1), { editor: field, editorLayer: layer + 2 });
+      if (halt) {
+        const at = end - send - halt;
+        const { action, label, busy } = field.stop;
+        if (busy)
+          for (let i = 0; i < 3; i++)
+            dot(at + halt / 2 - 10 + i * 8, y + bar / 2 - 2, 4, ink);
+        else {
+          box(at + 6, y + 7, halt - 6, bar - 14, cyan, 1, "key");
+          layer++;
+          box(
+            at + 3 + halt / 2 - 11,
+            y + (bar - 22) / 2,
+            22,
+            22,
+            ink,
+            1,
+            "stopIcon",
+          );
+          target(anchor, owner, action, at, y, halt, bar);
+          controls.at(-1).tip = label;
+          layer--;
+        }
+      }
       if (!field.disabled) {
-        box(end - send - 8, y, send + 8, bar, cyan, 1, "sendFacet");
+        // The tile lies inside the bar. A press anywhere around it counts.
+        box(end - send + 7, y + 7, send - 14, bar - 14, cyan, 1, "send");
         layer++;
         box(
-          end - send / 2 - 10,
-          y + (bar - 25) / 2,
-          25,
-          25,
+          end - send / 2 - 12,
+          y + (bar - 24) / 2,
+          24,
+          24,
           ink,
           1,
           "sendIcon",
@@ -410,40 +403,29 @@ export function overlayLayout(
       box(x + span + 6, y + 12, 1, 20, line);
     row(items, anchor, owner, x, y, span, h);
     if (widget.progress != null) {
-      box(x, y + h - 3, span, 3, line);
-      box(x, y + h - 3, span * widget.progress, 3, cyan);
+      bar(x, y + h - 4, span, 4, widget.progress);
     }
     layer += 4;
   }
-  if (popup) {
-    const { anchor, owner, choices, x, y, folded } = popup;
-    const w = Math.min(
-      available,
-      Math.max(156, ...choices.map((i) => length(i.text, 16) + 42)),
-    );
-    const menuHeight = choices.length * h + 8;
-    const at = folded ? y - menuHeight - 4 : y + h + 4;
-    panel(x, at, w, menuHeight, "dialog");
-    target(anchor, owner, "", x, at, w, menuHeight);
-    choices.forEach(({ text: label, action, tone, attention }, i) => {
-      const rowY = at + 4 + i * h;
-      if (tone === "selected") box(x + 5, rowY, w - 10, h, cyan, 1, "current");
-      text(
-        x + 16,
-        rowY + 13,
-        truncate(label, w - 32, 16),
-        16,
-        tone === "selected" ? cyan : ink,
-      );
-      if (attention) dot(x + w - 17, rowY + 19, 6, amber);
-      target(anchor, owner, action, x, rowY, w, h);
+  if (menu === "agents") {
+    group = "menu:agents";
+    agentsPanel(pen, agents, {
+      x: pad,
+      y: top + h + 4,
+      w: Math.min(available, 366),
+      bottom: height - top,
+      views,
+      page,
     });
     layer += 4;
+    group = undefined;
   }
   if (dialog) {
     controls.length = 0;
     const { owner, rows, title } = dialog;
+    group = "veil:dialog";
     box(0, 0, width, height, palette.veil, 0.6);
+    group = `dialog:${owner.address}`;
     layer++;
     const w = Math.min(444, width - 2 * pad);
     const step = Math.min(54, (height - 112 - 2 * pad) / rows.length);

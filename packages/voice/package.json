@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@aos/voice",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Standalone WebRTC coordinator for native agent workers",
   "exports": {
     ".": {
@@ -11,6 +11,6 @@
   "dependencies": {
     "@aos": "^1.8.0",
     "@aos/process": "^2.0.0",
-    "@aos/agent-runtime": "^1.0.0"
+    "@aos/agent-runtime": "^1.5.0"
   }
 }

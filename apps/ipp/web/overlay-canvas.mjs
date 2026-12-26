@@ -88,5 +88,11 @@ export function overlayCanvas(host, createOverlay, input, reducedMotion) {
     world = key = undefined;
     surface = undefined;
   }
-  return { render, close, select: input.select };
+  return {
+    render,
+    close,
+    select: input.select,
+    /** Light up the control at `at`, a rectangle on the screen, or none. */
+    touch: (at, pressed) => surface?.touch(at, pressed),
+  };
 }

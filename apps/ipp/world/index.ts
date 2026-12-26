@@ -1,7 +1,7 @@
 import { message, type ObjectValue } from "@aos";
 import { defineWorldActor, storeWorld } from "@ipp";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
-import { createRoom, type Settings } from "./room";
+import { createRoom, type Settings, type Signal } from "./room";
 import { worldActions, type Area } from "./world-manager";
 
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
@@ -21,10 +21,10 @@ export default defineWorldActor<ObjectValue, IppClient>({
         ["outgoing"],
         "Applied placement and spatial attachment",
       ),
-      "world.released": message(["outgoing"], "Retired subgrid"),
+      "world.released": message(["outgoing"], "Closed Area"),
       "screen.active": message(
         ["incoming"],
-        "Apply the Shell selection to shelf chrome",
+        "Apply the Shell selection to the Areas",
       ),
       "screen.snapshot": message(
         ["incoming"],
@@ -33,14 +33,16 @@ export default defineWorldActor<ObjectValue, IppClient>({
       "screen.layout": message(["incoming"], "Size the camera surface"),
       "screen.effects": message(["incoming"], "Set camera bloom"),
       "screen.navigate": message(["incoming"], "Orbit, pan or zoom"),
-      "screen.view": message(
+      "screen.view": message(["incoming"], "Jump once to a view or Area"),
+      "screen.signals": message(
         ["incoming"],
-        "Jump once to a view or allocated shelf",
+        "Show messages between actors as light on the grid",
       ),
-      "screen.drawn": message(
+      "screen.signalled": message(
         ["outgoing"],
-        "Applied camera and current shelves",
+        "For how long lights run, or 0 if nothing has a place",
       ),
+      "screen.drawn": message(["outgoing"], "Applied camera and current Areas"),
     },
   },
   initialState: {},
@@ -76,16 +78,10 @@ export default defineWorldActor<ObjectValue, IppClient>({
       const restore =
         !room && p.restore
           ? (p.restore as {
-              view: "world" | "plan";
-              pose?: number[];
               apps: { name: string; shelves: number[][] }[];
             })
           : undefined;
       if (!room) {
-        if (restore) {
-          grid.view = restore.view;
-          if (restore.pose) grid.pose = restore.pose;
-        }
         grid.bloom = p.bloom !== false;
       }
       if (room) await room.refresh(width, height, grid);
@@ -119,15 +115,26 @@ export default defineWorldActor<ObjectValue, IppClient>({
       await active.refresh(width, height, grid, "fly");
     };
     if (Object.hasOwn(worldActions, type)) {
-      const change = type === "shelf.reposition" ? "reposition" : "edit";
+      const change =
+        type === "area.reposition"
+          ? "reposition"
+          : type === "area.configure" &&
+              Object.keys(p).every((key) => key === "state")
+            ? "state"
+            : "edit";
       const result = await active.manager.apply(request, s.ctx, (areas) =>
         active.refresh(width, height, grid, change, areas),
       );
       await s.ctx.reply(
         request,
-        type === "shelf.release" ? "world.released" : "world.allocated",
+        type === "area.release" ? "world.released" : "world.allocated",
         result,
       );
+      return;
+    }
+    if (type === "screen.signals") {
+      const seconds = active.signal(p.signals as Signal[]);
+      await s.ctx.reply(request, "screen.signalled", { seconds });
       return;
     }
     if (type === "screen.active") {
@@ -137,7 +144,8 @@ export default defineWorldActor<ObjectValue, IppClient>({
         active.manager.areas.some((a) => a.address === p.address)
       )
         grid.active = p.address;
-      else throw Error("Unknown active shelf");
+      else throw Error("Unknown active Area");
+      active.manager.look(grid.active);
       await active.refresh(width, height, grid, "edit");
     } else if (type === "screen.effects") {
       if (typeof p.bloom !== "boolean") throw Error("Invalid camera effects");
@@ -154,20 +162,23 @@ export default defineWorldActor<ObjectValue, IppClient>({
       grid.pose = active.navigate(width, height, grid, delta as number[]);
       await active.refresh(width, height, grid, "gesture");
     } else if (type === "screen.view") {
+      const view =
+        Array.isArray(p.pose) &&
+        p.pose.length === 6 &&
+        p.pose.every((n) => typeof n === "number" && Number.isFinite(n)) &&
+        Number(p.pose[5]) > 0
+          ? (p.pose as number[])
+          : undefined;
       if (p.address) {
         const area = active.manager.areas.find((a) => a.address === p.address);
-        if (!area) throw Error("Unknown shelf");
-        if (
-          Array.isArray(p.pose) &&
-          p.pose.length === 6 &&
-          p.pose.every((n) => typeof n === "number" && Number.isFinite(n)) &&
-          Number(p.pose[5]) > 0
-        ) {
-          grid.pose = p.pose as number[];
+        if (!area) throw Error("Unknown Area");
+        if (view) {
+          grid.pose = view;
           await active.refresh(width, height, grid, "fly");
         } else await focus(area);
       } else {
-        delete grid.pose;
+        if (view) grid.pose = view;
+        else delete grid.pose;
         grid.view = p.view === "plan" ? "plan" : "world";
         await active.refresh(width, height, grid, "fly");
       }
@@ -178,7 +189,7 @@ export default defineWorldActor<ObjectValue, IppClient>({
       controls: frame.hits,
       view: frame.view,
       traces: frame.traces,
-      subgrids: active.manager.describe(),
+      areas: active.manager.describe(),
       grid,
       camera: {
         world: storeWorld(output.world),

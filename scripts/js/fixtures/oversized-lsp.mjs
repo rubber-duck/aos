@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
+
 let buffer = Buffer.alloc(0);
 const send = (id, result) => {
   const text = JSON.stringify({ jsonrpc: "2.0", id, result });

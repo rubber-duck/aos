@@ -4,7 +4,13 @@ export async function present(
   client,
   call,
   fontBytes,
-  { capture = false, layout = () => ({}), compositor, iconBytes } = {},
+  {
+    capture = false,
+    layout = () => ({}),
+    compositor,
+    iconBytes,
+    arriving,
+  } = {},
 ) {
   const { world: ref } = await call("world.info", {});
   const world = { id: BigInt(ref.id), incarnation: BigInt(ref.incarnation) };
@@ -13,10 +19,21 @@ export async function present(
   const font = await assets.createAsset(17, fontBytes);
   const icons = iconBytes && (await assets.createAsset(17, iconBytes)).source;
   let view, sequence, size;
+  // One change to the view at a time. An actor that takes long to answer
+  // holds up its own picture, but not a capture of what is on screen.
+  let changing = Promise.resolve();
+  function inTurn(work) {
+    const next = changing.then(work);
+    changing = next.catch(() => {});
+    return next;
+  }
   async function draw(action, payload, viewport) {
     const start = performance.now();
     const scene = await call(action, payload);
     const applied = performance.now();
+    return inTurn(() => show(scene, action, viewport, start, applied));
+  }
+  async function show(scene, action, viewport, start, applied) {
     const camera = scene.camera && {
       kind: "camera",
       world,
@@ -47,6 +64,8 @@ export async function present(
         )
       : (camera ?? { kind: "canvas", world });
     if (!view) {
+      // The first picture is ready to be shown.
+      if (!sequence) await arriving?.(scene);
       const binding = await client.setRootOutput(output, viewport);
       view = await client.presentation.select(surface, binding);
     } else if (viewport)
@@ -117,15 +136,33 @@ export async function present(
         viewport,
       );
     },
+    /** Only the protected Host operation can serve another actor. */
+    protectedFrame: () =>
+      inTurn(async () => {
+        if (!view) throw Error("No selected view");
+        const frame = await client.presentation.captureProtected(view, {
+          afterOutputs: [view.binding.output],
+          afterSequence: sequence,
+        });
+        if (!frame.drawCalls || frame.failedDrawCalls || !frame.sources.length)
+          throw Error("Incomplete protected frame");
+        sequence = frame.sequence;
+        return { pixels: frame.pixels, viewport: view.binding.viewport };
+      }),
     /** Capture the current picture again. It asks no actor for a scene. */
-    async recapture() {
-      if (!view) return;
-      const frame = await client.presentation.capture(view, {
-        afterOutputs: [view.binding.output],
-        afterSequence: sequence,
-      });
-      sequence = frame.sequence;
-      return { pixels: frame.pixels, viewport: view.binding.viewport };
+    recapture: () =>
+      inTurn(async () => {
+        if (!view) return;
+        const frame = await client.presentation.capture(view, {
+          afterOutputs: [view.binding.output],
+          afterSequence: sequence,
+        });
+        sequence = frame.sequence;
+        return { pixels: frame.pixels, viewport: view.binding.viewport };
+      }),
+    /** Open the next application. The scene says whether more are waiting. */
+    async open() {
+      return draw("screen.open", {});
     },
     async refresh() {
       return draw("screen.snapshot", {});
@@ -144,6 +181,10 @@ export async function present(
     },
     async toggle(group) {
       return draw("screen.toggle", { group });
+    },
+    /** What a button of the Shell does, from a key. */
+    async act(action) {
+      return draw("screen.act", { action });
     },
     async effects(settings) {
       return draw("screen.effects", settings);

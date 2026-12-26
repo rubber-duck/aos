@@ -22,7 +22,7 @@ export async function sdkPackage(directory) {
     manifest: {
       manifestVersion: 1,
       name: "@ipp/sdk",
-      version: "1.0.0",
+      version: "1.1.0",
       description: `Target-matched official IPP SDK; source SHA-256 ${hash}`,
       exports: { ".": "./index.ts" },
       dependencies: {},

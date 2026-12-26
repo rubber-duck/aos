@@ -1,4 +1,4 @@
-import { role } from "./instances.mjs";
+import { role } from "./areas.mjs";
 import { packageInstaller } from "./runtime/browser/packages.mjs";
 
 async function fetchArtifact(ticket) {
@@ -48,8 +48,11 @@ export async function connectRegistry(
         },
         grants: [access.requests, access.delegation],
         createWorker: (source) => (worker = createWorker(source, true)),
-        ready(entry) {
+        ready(entry, agent) {
           entry.installedBuild = entry.build.id;
+          // The server knows which agent sent the launch. The package does
+          // not take part in this.
+          entry.opener = agent ?? undefined;
           host.auth.access.restore();
           const { actor } = entry;
           const { messages } = host.core({

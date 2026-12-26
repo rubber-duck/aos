@@ -1,16 +1,17 @@
 import { message, type ObjectValue } from "@aos";
 import { defineWorldActor, type WorldSession } from "@ipp";
 import {
-  IppHostClient,
-  Entity,
   CanvasText,
-  GuiButton,
-  GuiTextInput,
-  GuiLayout,
-  type IppClient,
   type Command,
+  Entity,
+  GuiButton,
   type GuiEffectSubscription,
+  GuiLayout,
+  GuiTextInput,
+  type IppClient,
+  IppHostClient,
 } from "@ipp/sdk";
+
 type Model = ObjectValue & { text: string; clicks: number; agent: string };
 const revision = "v1";
 let effects: GuiEffectSubscription | undefined;

@@ -13,6 +13,8 @@ type Surface = {
   width: number;
   height: number;
   compact: boolean;
+  /** Smaller bars, for a window that is mostly text. */
+  dense?: boolean;
 };
 
 function fit(value: string, size: number, space: number) {
@@ -23,17 +25,17 @@ function fit(value: string, size: number, space: number) {
 
 // A simple title bar for single pages such as a settings form.
 export function windowHeader(
-  { ink, parts, controls, width, height, compact }: Surface,
+  { ink, parts, controls, width, height, compact, dense }: Surface,
   header: { title: string; back?: WindowAction; actions?: WindowAction[] },
 ) {
   const actions = header.actions ?? [];
-  const row = compact ? 62 : 44;
+  const row = compact ? 62 : dense ? 36 : 44;
   const left = header.back ? row + 2 : 16;
   const right = actions.length ? width - actions.length * row - 6 : width - 16;
-  const titleSize = compact ? 23 : 17;
-  const end = compact ? 68 : 54;
+  const titleSize = compact ? 23 : dense ? 13 : 17;
+  const end = compact ? 68 : dense ? 42 : 54;
   const icon = (item: WindowAction, x: number) => {
-    const size = compact ? 30 : 18;
+    const size = compact ? 30 : dense ? 14 : 18;
     parts.push({
       x: x + (row - size) / 2,
       y: (row - size) / 2,
@@ -65,6 +67,16 @@ export function windowHeader(
       bold: true,
       color: ink.text,
       layer: 4,
+    },
+    // Inside the page's border, also where a small view draws it wider.
+    {
+      x: 2,
+      y: 2,
+      width: width - 4,
+      height: end - 7,
+      layer: 1,
+      color: ink.surface,
+      finish: "header",
     },
     { x: 0, y: end - 5, width, height: 0.8, color: ink.line, layer: 2 },
   );
@@ -99,7 +111,7 @@ export type WindowScroll = { id: string; position?: number; delta: number };
 // Use the same dimensions for the kit's sidebar flow and projected targets.
 // On compact surfaces the rail shares the second row with the context action.
 export function windowStack(
-  { width, height, ink, controls, parts, compact }: Surface,
+  { width, height, ink, controls, parts, compact, dense }: Surface,
   options: {
     windows: WindowPanel[];
     front: string;
@@ -136,7 +148,7 @@ export function windowStack(
   let left = 0;
   let y = headerHeight;
   if (actions?.length) {
-    const size = compact ? 56 : 44;
+    const size = compact ? 56 : dense ? 34 : 44;
     left = compact ? size * actions.length : size;
     const h = compact ? size : height - headerHeight;
     stack.sidebar = {
@@ -147,15 +159,18 @@ export function windowStack(
       actions,
     };
     if (!compact)
-      parts.push({
-        x: 0,
-        y,
-        width: size,
-        height: h,
-        color: ink.surface,
-        finish: "rail",
-        layer: 1,
-      });
+      parts.push(
+        {
+          x: 2,
+          y,
+          width: size - 2,
+          height: h - 2,
+          color: ink.surface,
+          finish: "rail",
+          layer: 1,
+        },
+        { x: size, y, width: 0.8, height: h - 2, color: ink.line, layer: 2 },
+      );
     actions.forEach((item, index) => {
       controls.push({
         x: compact ? index * size : 0,
@@ -170,9 +185,9 @@ export function windowStack(
   }
   if (context) {
     const { label, action, expanded } = context;
-    const size = compact ? 18 : 13;
-    const row = compact ? 56 : 32;
-    const x = left + 16;
+    const size = compact ? 18 : dense ? 9.5 : 13;
+    const row = compact ? 56 : dense ? 23 : 32;
+    const x = left + (dense && !compact ? 10 : 16);
     const detail = fit(label, size, width - x - 16 - size * 2);
     const top = headerHeight + (row - size * 1.1) / 2;
     parts.push(
@@ -185,6 +200,9 @@ export function windowStack(
         color: ink.text,
         layer: 4,
         finish: expanded ? "collapseIcon" : "expandIcon",
+        // On a page that lists what can open, its arrow turns over.
+        flow: true,
+        turns: action,
       },
     );
     controls.push({

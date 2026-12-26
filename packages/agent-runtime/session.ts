@@ -2,7 +2,7 @@ import type { Context, ObjectValue } from "@aos";
 import { FramedProcess, JsonRpc } from "@aos/process";
 import type { Review } from "./review";
 
-export type Input = { type: string; text: string };
+export type Input = { type: string; text: string; image?: string };
 export type Driver = {
   start(input: Input[]): Promise<void>;
   interrupt?(): Promise<void>;

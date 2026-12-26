@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use smol::channel::{Sender, bounded};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -139,7 +139,20 @@ impl Drop for PendingRequest<'_> {
         completed.push_back(self.id.clone());
     }
 }
+/// Who sent a message that a host accepted, and to whom. Not what it says.
+pub struct Passage {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub reply: bool,
+    /// The recipient belongs to this peer. The message is on its link.
+    pub peer: Option<String>,
+}
+type Observer = Box<dyn Fn(Passage) + Send + Sync>;
 pub struct Host {
+    /// Told of every accepted message. It runs while a message is delivered,
+    /// so it must neither wait nor send.
+    pub passed: OnceLock<Observer>,
     pub authorization: crate::authorization::Service,
     pub trusted_peers: AtomicBool,
     trusted_subjects: Mutex<std::collections::BTreeSet<String>>,
@@ -166,6 +179,7 @@ impl Host {
             nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
         Arc::new(Self {
+            passed: OnceLock::new(),
             authorization: crate::authorization::Service::new(),
             trusted_peers: AtomicBool::new(false),
             trusted_subjects: Mutex::new(std::collections::BTreeSet::new()),
@@ -314,6 +328,11 @@ impl Host {
         let mut router = self.router.lock().unwrap();
         router.remove(actor)?;
         self.authorization.remove(actor, continuing);
+        drop(router);
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|_, p| p.source != *actor);
         Ok(())
     }
     pub fn choose_alias(&self, preferred: &str) -> Result<String> {
@@ -479,6 +498,7 @@ impl Host {
             };
             // Translation is fallible before enqueue, so one malformed protocol
             // field cannot terminate the shared link's background writer.
+            let passage = self.passage(&envelope, &envelope.to, Some(&alias));
             let envelope = crate::wire::encode(envelope, &mounted, &self.namespace)?;
             if serde_json::to_vec(&envelope)
                 .map_err(|e| e.to_string())?
@@ -494,6 +514,7 @@ impl Host {
                 (None, None)
             };
             self.enqueue(&sender, Outbound { envelope, accepted })?;
+            self.report(passage);
             return Ok(receipt);
         }
         let Selection::Local(recipients) = selection else {
@@ -542,10 +563,12 @@ impl Host {
                     )?;
                 }
                 let request = pending.remove(reply).unwrap();
+                let passage = self.passage(&envelope, &envelope.to, None);
                 request
                     .sender
                     .try_send(Ok(envelope))
                     .map_err(|e| e.to_string())?;
+                self.report(passage);
                 self.delivered.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -562,6 +585,7 @@ impl Host {
             match self.authorization.accept_token(message, &target, token) {
                 Ok(()) => {
                     self.delivered.fetch_add(1, Ordering::Relaxed);
+                    self.report(self.passage(&envelope, &target.address, None));
                 }
                 Err(error) => {
                     self.rejected.fetch_add(1, Ordering::Relaxed);
@@ -580,6 +604,21 @@ impl Host {
             Ok(None)
         } else {
             Err(format!("partial enqueue failure: {}", failures.join(", ")))
+        }
+    }
+    fn passage(&self, envelope: &Envelope, to: &str, peer: Option<&str>) -> Option<Passage> {
+        self.passed.get()?;
+        Some(Passage {
+            from: envelope.from.address.clone(),
+            to: to.to_owned(),
+            kind: envelope.message.kind.clone(),
+            reply: envelope.reply_to.is_some(),
+            peer: peer.map(str::to_owned),
+        })
+    }
+    fn report(&self, passage: Option<Passage>) {
+        if let (Some(passage), Some(observer)) = (passage, self.passed.get()) {
+            observer(passage);
         }
     }
     fn enqueue(&self, sender: &Sender<Outbound>, envelope: Outbound) -> Result<()> {
@@ -868,6 +907,49 @@ impl Context {
         self.host
             .route(self.outgoing(to, kind, payload, cause)?, None)
     }
+    /// Local pinned dispatch with the same one-reply authority as a request.
+    /// No waiting future or caller deadline owns the reply registration.
+    pub(crate) fn dispatch(
+        &self,
+        args: &Value,
+        cause: &Envelope,
+        replies: &Sender<Result<Envelope>>,
+    ) -> Result<String> {
+        let target: ActorRef =
+            serde_json::from_value(args["to"].clone()).map_err(|e| e.to_string())?;
+        let pattern = Pattern::parse(&target.address)?;
+        if !pattern.is_exact() || pattern.host != self.host.namespace {
+            return Err("dispatch requires a local ActorRef".into());
+        }
+        let envelope = self.outgoing(
+            &target,
+            args["type"].as_str().ok_or("missing message type")?,
+            args["payload"].clone(),
+            Some(cause),
+        )?;
+        let id = envelope.id.clone();
+        {
+            let mut pending = self.host.pending.lock().unwrap();
+            // Reserve capacity for every accepted reply, even if the actor stalls.
+            if pending.values().filter(|p| p.source == self.actor).count() + replies.len() >= 256 {
+                return Err("local reply inbox capacity reached".into());
+            }
+            pending.insert(
+                id.clone(),
+                Pending {
+                    source: self.actor.clone(),
+                    target: target.address,
+                    target_identity: Some(target.id),
+                    sender: replies.clone(),
+                },
+            );
+        }
+        if let Err(error) = self.host.route(envelope, None) {
+            self.host.pending.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        Ok(id)
+    }
     /// Address sends retain their dispatch semantics. ActorRef sends wait
     /// for the owning host to confirm the exact recipient.
     pub async fn send_tracked<'a>(
@@ -1097,6 +1179,51 @@ mod tests {
     use super::*;
     use aos_core::{MAILBOX_CAPACITY, schema};
 
+    #[test]
+    fn dispatch_returns_before_reply_and_pins_both_registrations() {
+        let host = Host::new_trusted("/test");
+        let register = |name: &str| {
+            host.register(
+                name,
+                false,
+                schema::description("test", "Dispatch participant", Default::default()),
+                json!({}),
+            )
+            .unwrap()
+        };
+        let (caller, _) = register("/test/sender");
+        let (worker, requests) = register("/test/worker");
+        let (other, _) = register("/test/other");
+        let (send, recv) = bounded(256);
+        let cause = host.envelope(
+            &caller.actor,
+            &caller.actor,
+            "review",
+            json!({}),
+            None,
+            false,
+        );
+        let args = json!({"to":worker.actor,"type":"health","payload":{}});
+        let id = caller.dispatch(&args, &cause, &send).unwrap();
+        assert!(recv.try_recv().is_err());
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.id, id);
+        assert!(other.reply(&request, "healthy", json!({})).is_err());
+        worker.reply(&request, "healthy", json!({})).unwrap();
+        let reply = recv.try_recv().unwrap().unwrap();
+        assert_eq!(reply.reply_to.as_ref(), Some(&id));
+        assert_eq!(reply.from, worker.actor);
+        caller.dispatch(&args, &cause, &send).unwrap();
+        host.remove(&worker.actor).unwrap();
+        let (_, fresh) = register("/test/worker");
+        assert_eq!(
+            caller.dispatch(&args, &cause, &send).unwrap_err(),
+            aos_core::ACTOR_GONE
+        );
+        assert!(fresh.try_recv().is_err());
+        host.remove(&caller.actor).unwrap();
+        assert!(host.pending.lock().unwrap().is_empty());
+    }
     #[test]
     fn cancelling_a_request_cleans_up_and_discards_its_late_reply() {
         smol::block_on(async {

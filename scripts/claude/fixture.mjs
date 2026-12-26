@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { ModelInbox, skillFixture } from "../agents/model-inbox-fixture.mjs";
+import { StopFixture } from "../agents/stop-fixture.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -92,6 +93,19 @@ const inbox = new ModelInbox((text) =>
     usage: {},
   }),
 );
+const stop = new StopFixture({
+  say: (text) =>
+    send({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        delta: { type: "text_delta", text },
+      },
+    }),
+  finish: (text) => inbox.end(text),
+  call: (args) => call("aos_send", args),
+  resumed: () => args.includes("--resume"),
+});
 const projects = "/home/actor/.claude/projects";
 const sessionId = args.includes("--resume") ? option("--resume") : randomUUID();
 async function task(content) {
@@ -125,6 +139,7 @@ async function task(content) {
     ],
     mcp_servers: [{ name: "aos", status: "connected" }],
   });
+  if (await stop.start(prompt, blocks)) return;
   if (
     await inbox.start(prompt, async (args) =>
       value(await call("aos_send", args)),
@@ -377,6 +392,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       type: "control_response",
       response: { subtype: "success", request_id: frame.request_id },
     });
+    if (stop.interrupt()) continue;
     send({
       type: "result",
       subtype: "success",

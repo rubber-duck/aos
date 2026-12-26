@@ -3,17 +3,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Sign in · AOS</title>
-  <link rel="icon" href="data:," />
+  <link rel="icon" href="/logo.svg" />
   <link rel="stylesheet" href="/login.css" />
   <body class="login">
     <main>
       <header>
-        <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
-          <path
-            fill="currentColor"
-            d="M1 28 13 4h6L7 28zm10 0 10-20 10 20h-7l-3-7-3 7z"
-          /></svg
-        >AOS
+        <img src="/logo-name.svg" width="118" height="34" alt="AOS" />
       </header>
       <form>
         <h1>Sign in</h1>
@@ -30,7 +25,13 @@
         </div>
         <p role="alert" id="error"></p>
         <button type="submit">
-          Continue <span aria-hidden="true">→</span>
+          Continue
+          <!-- "send" of icons.mjs, which is not served before signing in. -->
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M4 11L19 11L19 13L4 13ZM13.71 4.79L20.91 12L13.71 19.21L12.29 17.79L18.09 12L12.29 6.21Z"
+            />
+          </svg>
         </button>
       </form>
     </main>

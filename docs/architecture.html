@@ -608,12 +608,12 @@
           <h2>How an application gets a surface</h2>
           <p class="intro">
             IPP is an optional presentation system. A headless actor can work without it. A visual application
-            can ask for a place in the shared world and render into its own subworld.
+            can ask for a place in the shared world, called an Area, and render into it.
           </p>
           <div class="row">
             <h3>1 &nbsp; Allocate</h3>
             <p>
-              An authorized actor asks <code>/world</code> for a shelf. The World Manager controls the camera,
+              An authorized actor asks <code>/world</code> for an Area. The World Manager controls the camera,
               placement, common grid and chrome. Footprints snap to whole cells, elevations to quarter cells.
               The browser’s instance factory creates a control actor such as <code>/world/1</code>.
             </p>
@@ -623,7 +623,7 @@
             <p>
               The application uses AOS messages for configuration and release. It draws directly through its
               private IPP connection. The instance actor keeps ownership and placement separate from
-              rendering. Moving the shelf keeps the attached contents.
+              rendering. Moving the Area keeps the attached contents.
             </p>
           </div>
           <div class="row">
@@ -644,7 +644,7 @@
           </div>
           <div class="note">
             <strong>Closing a view</strong> removes it from the working stack. The conversation remains
-            reachable from Chats. Deleting the conversation ends its AOS session. Releasing a shelf retires
+            reachable from Chats. Deleting the conversation ends its AOS session. Releasing an Area retires
             the allocation and its control grant.
           </div>
           <div class="source">
@@ -710,7 +710,7 @@
               <tr>
                 <td>Shell</td>
                 <td>
-                  Application names or pinned builds, shelves, active instance by owner and index, camera and
+                  Application names or pinned builds, Areas, active instance by owner and index, camera and
                   display settings.
                 </td>
                 <td>New workers, IPP connections and surfaces. A saved empty layout stays empty.</td>
@@ -824,7 +824,7 @@
         },
         {
           label:"Role approval", steps:[
-            ["check","Status tray","/apps/status","Review pending requests","A server agent has asked its own authorization service for a role. The trusted Access UI updates the tray count. The operator opens it to review the request.",web+"status.mjs"],
+            ["check","Waiting","/world/shell","Review pending requests","A server agent has asked its own authorization service for a role. The Shell shows a card that says who asks and what for. The operator opens the trusted prompt from it to review the request.",web+"agents.mjs"],
             ["screen","Access control","/local/access","Inspect the implications","The isolated operator interface separates the actor’s explanation from the actions, scope and effects supplied by the role definition. The operator chooses approve or deny.",web+"access-center.mjs"],
             ["key","Browser authority","/local/_auth","Use the operator bridge","Access addresses the local authorization service. For a server decision the bridge uses the authority delegated to this tab’s trusted actor during sign-in.",browser],
             ["check","Server authority","/local/_auth","Apply current policy","The server checks the operator and policy revision. Approval creates a scoped assignment. A denial leaves the requested actions unavailable.",rust+"authorization/access.rs"],
@@ -837,16 +837,16 @@
             ["agent","Agent session","/local/codex/{id}","Request an exact release","An authorized agent requests packages.launch for a specific package version and entry. The live turn identifies which browser should receive the result.",rust+"app_chat.rs"],
             ["box","Package registry","/local/_packages","Resolve the browser build","The server registry resolves the package and dependencies for the browser. Publication, launch and native spawning have separate permission checks.",rust+"js_host.rs"],
             ["bridge","Launch routing","packages.install","Deliver to the right tab","The server associates the request with its originating controller and calls that peer’s package registry. The selected browser fetches the pinned artifact separately.",rust+"app_launch.rs"],
-            ["box","Browser registry","/local/_packages","Verify and install","The browser accepts installation from the configured server registry. The new actor starts with the ability to ask for roles and has no implicit shelf.",web+"registry.mjs"],
+            ["box","Browser registry","/local/_packages","Verify and install","The browser accepts installation from the configured server registry. The new actor starts with the ability to ask for roles and has no implicit Area.",web+"registry.mjs"],
             ["key","New application","/apps/{name}","Request its own access","The new identity can request world allocation or Shell permissions through /local/access. A headless actor can work without a surface.",web+"access.mjs"],
-            ["layers","World Manager","/world","Attach a subworld","After authorization the app requests a shelf, receives a control actor and opens its own IPP connection. The app supplies content while the manager owns placement.",app+"world/world-manager.ts"]
+            ["layers","World Manager","/world","Open an Area","After authorization the app requests an Area, receives a control actor and opens its own IPP connection. The app supplies content while the manager owns placement.",app+"world/world-manager.ts"]
           ]
         },
         {
           label:"Session restore", steps:[
             ["key","Sign-in","POST /login","Start a new login","The server verifies the operator credential and sets an HttpOnly cookie. A previous actor address or session ID alone confers no authority.",web+"login.mjs"],
             ["screen","Browser controller","/local/controller","Connect and verify builds","The browser mounts the server as /server and checks the world and bundled application build IDs against the server session.",web+"aos-worker.mjs"],
-            ["layers","Shell session","shell.load","Rebuild the workspace","The Shell requests the saved layout. It reopens apps by name or pinned build and restores shelf positions and camera intent. Chat then loads its own view and conversation list.",web+"shell-session.mjs"],
+            ["layers","Shell session","shell.load","Rebuild the workspace","The Shell requests the saved layout. It reopens apps by name or pinned build and restores Area positions and camera intent. Chat then loads its own view and conversation list.",web+"shell-session.mjs"],
             ["server","Session gateway","/local/session","Resolve the operator","The server scopes shell.load, app.restore and chat.list to the authenticated controller. Chat stores its view independently from the Shell layout.",rust+"app_server.rs"],
             ["db","Private checkpoints","Chat store","Find saved conversations","The server loads session IDs for this workspace, matches the provider package and reads native history. Pending work becomes interrupted.",rust+"app_chat/checkpoint.rs"],
             ["agent","Agent actor","/local/{provider}/{id}","Recreate and reauthorize","A fresh actor takes the saved address. Chat reconciles its stack with the authorized list, reads the selected history and waits for a new prompt before continuing.",app+"chat/model.ts"]
@@ -954,16 +954,17 @@
         ["Browser applications and presentation",[
           ["Browser","/local/services","Application service","Validates each requesting app’s address, pinned build, server route and operation. It routes server events to the subscribed app instance and schedules refreshes when actors report a change.","app.call · app.event · app.invalidate",web+"services.mjs"],
           ["Browser","/local/access","Access control","The public actor interface accepts an actor’s own requests and returns status. The operator’s isolated review channel is the only one with administrative operations.","access.roles · access.request · access.status",web+"access.mjs"],
-          ["Browser","/world","World Manager","Owns the camera, empty grid, spatial allocations and shared chrome. Assigns free cells, attaches child worlds and provides the scene snapshot.","world.allocate · screen.snapshot · shelf.configure",app+"world/index.ts"],
-          ["Browser","/local/instances","Instance factory","Only the World Manager may ask this factory to register an allocation’s control endpoint and grant the necessary roles.","instance.create",web+"instances.mjs"],
-          ["Browser","/world/{number}","Shelf control","Created for one live allocation. The owner can configure or release it. Repositioning affects placement without moving rendering through the actor inbox.","world.configure · world.release · screen.reposition",web+"instances.mjs"],
+          ["Browser","/world","World Manager","Owns the camera, empty grid, spatial allocations and shared chrome. Assigns free cells, attaches child worlds and provides the scene snapshot.","world.allocate · screen.snapshot · area.configure",app+"world/index.ts"],
+          ["Browser","/local/areas","Area factory","Only the World Manager may ask this factory to register an allocation’s control endpoint and grant the necessary roles.","area.create",web+"areas.mjs"],
+          ["Browser","/world/{number}","Area","Created for one live allocation. The owner can configure or release it. Repositioning affects placement without moving rendering through the actor inbox.","world.configure · world.release · screen.reposition",web+"areas.mjs"],
           ["Browser","/world/shell","Shell","Composes screen-space contributions and dialogs, controls activation, and validates editor bindings. Persistent contributions and background attention require their own grants.","shell.activate · shell.contribute · shell.persist · shell.attention · dialog.set",web+"shell.mjs"],
-          ["Browser","/apps/status","Status and clock","Supplies the configurable persistent clock, connection state and access-review indicator. It can remain visible when applications are closed.","status.configure · status.toggle · status.refresh",web+"status.mjs"],
+          ["Browser","/local/agents","List of agents","Receives the agents of this sign-in from the server: title, state, current step and whether the result was seen. The Shell draws them with the windows they opened. Also hears which actors exchange messages with them, for the lights on the grid.","agents.changed · agents.messages",web+"agents.mjs"],
           ["Browser","/apps/notifications","Notifications","Posts messages in a persistent stack beneath the status area. A caller needs permission because these messages can appear over other applications.","notifications.post · shell.persist",web+"notifications.mjs"],
           ["Browser","/apps/chat","Agent Chat","Handles session creation and provider selection, prompts, Markdown, inline tool activity, comparison and open views. It uses the service adapter to reach authorized agents.","app.layout · app.press · app.input · app.scroll · app.refresh",app+"chat/index.ts"],
           ["Browser","/local/shell","Screen service","Gives an agent a numbered text view of one screen and lets it highlight elements or move the camera to them. Each of the three needs its own grant.","shell.read · shell.focus · shell.reveal · get-state","architecture/semantic-view.md"],
           ["Browser","/apps/reading","Reading sign","Lights the eye in the top bar and names the assistant while one reads this screen.","reading.changed",web+"reading.mjs"],
-          ["Server","/local/worlds","World service","Lets an agent put a question, form, progress or table on the screens of the workspace that sent its prompt. Each World is an actor that only its agent can change, and it keeps the answer.","world.show · world.update · world.record · world.close · get-state","architecture/world-actors.md"],
+          ["Server","/local/stages","Stage service","Lets agents present things to the user and hear what they do with them, without an application. Each Stage is an actor. Agents change any part of it, and one that would overwrite what it has not seen is refused.","stage.open · stage.update · stage.read · stage.listen · stage.share · stage.close","architecture/stage.md"],
+          ["Browser","/apps/stages","Stage viewer","Draws every Stage on the grid, as a panel with its graphs beside it. It has no permission on the server and gets the elements from the page.","stage.show · stage.rows · stage.said · app.press",app+"stages/index.ts"],
           ["Browser","/apps/{name}","Installed actor","An authorized package launch can produce a bare worker. It starts with the self-service request interface and can ask the operator for any required presentation roles.","Application-defined protocol",web+"registry.mjs"]
         ]],
         ["Agents and conversational work",[

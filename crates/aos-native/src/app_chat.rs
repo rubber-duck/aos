@@ -1,12 +1,16 @@
 //! Server-mounted chat factories and their individually addressable children.
 //! Native chat handlers and the JS provider share one server actor identity.
+mod agents;
 mod checkpoint;
 mod directory;
 mod dreams;
 mod feed;
+mod fixture;
 mod history;
 mod options;
+mod queue;
 mod tools;
+mod traffic;
 use crate::{
     app::{LocalHost, actor_role},
     delivery::{Delivery, Inbox},
@@ -19,12 +23,19 @@ use directory::Directory;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
-pub const ACTIONS: [&str; 3] = ["chat.list", "app.restore", "app.checkpoint"];
+pub const ACTIONS: [&str; 5] = [
+    "chat.list",
+    "app.restore",
+    "app.checkpoint",
+    "agents.open",
+    "agents.seen",
+];
 fn result_schema() -> Value {
     schema::definition(
         &["outgoing"],
@@ -45,6 +56,34 @@ pub fn describe(description: &mut Value) {
             "Restore or save managed application state",
         );
     }
+    for (action, properties, required) in [
+        (
+            "agents.open",
+            json!({"callbackId":{"type":"string","maxLength":256}}),
+            &["callbackId"][..],
+        ),
+        (
+            "agents.seen",
+            json!({"id":{"type":"string","maxLength":64},"ended":{"type":"integer","minimum":0}}),
+            &["id", "ended"],
+        ),
+    ] {
+        description["messages"][action] = schema::definition(
+            &["incoming"],
+            schema::object(properties, required),
+            "Follow this login's agents and what the user has seen of them",
+        );
+    }
+    description["messages"]["agents.changed"] = schema::definition(
+        &["outgoing"],
+        json!({"type":"object"}),
+        "Add, change or remove one agent in the list",
+    );
+    description["messages"]["agents.messages"] = schema::definition(
+        &["outgoing"],
+        json!({"type":"object"}),
+        "Who just exchanged messages with these agents",
+    );
     description["messages"]["chat.result"] = result_schema();
 }
 fn now() -> u64 {
@@ -82,7 +121,8 @@ struct Slot {
 }
 struct Session {
     launches: Arc<crate::app_launch::Launches>,
-    turn: Option<crate::app_launch::Turn>,
+    // Keep correlation for work still in flight after a provider finishes.
+    origins: VecDeque<(String, String, Option<crate::app_launch::Turn>)>,
     agent: ActorRef,
     host: Arc<LocalHost>,
     client: Helper,
@@ -91,6 +131,8 @@ struct Session {
     events: Inbox,
     tools: tools::ToolLog,
     request: Option<String>,
+    /// Whether this agent can end a turn. Nothing offers a stop without it.
+    stoppable: bool,
 }
 
 impl Session {
@@ -162,11 +204,13 @@ impl Session {
             {
                 return None;
             }
-            self.turn = None;
+
             self.request = None;
             let payload = &event.message.payload;
             if payload["status"] == "completed" {
                 outcome = self.completion(&id, payload).await.ok();
+            } else if payload["status"] == "cancelled" && payload["stopped"] == true {
+                outcome = Some(json!({"status":"stopped"}));
             }
             outcome.get_or_insert_with(|| json!({"status":"failed"}));
         }
@@ -176,6 +220,8 @@ impl Session {
         };
         let offset = text.len();
         let mut changed = false;
+        // A stopped turn has no final text. What it said so far is all there is.
+        let open = outcome.as_ref().is_none_or(|o| o["status"] == "stopped");
         while let Some(event) = first.take().or_else(|| self.events.try_recv().ok()) {
             let payload = &event.message.payload;
             if event.from != self.agent
@@ -189,10 +235,7 @@ impl Session {
             if phase.ends_with(".output")
                 && let Some(delta) = payload["data"]["text"].as_str()
             {
-                if outcome.is_none()
-                    && !delta.is_empty()
-                    && text.len() + delta.len() <= 2 * 1024 * 1024
-                {
+                if open && !delta.is_empty() && text.len() + delta.len() <= 2 * 1024 * 1024 {
                     text.push_str(delta);
                     changed = true;
                 }
@@ -200,7 +243,11 @@ impl Session {
                 changed |= self.tools.observe(phase, &payload["data"]);
             }
         }
-        if let Some(result) = outcome {
+        if let Some(mut result) = outcome {
+            if open {
+                result["text"] = Value::String(text);
+                return Some((self.tools.attach(result), offset));
+            }
             let keep = result["text"]
                 .as_str()
                 .is_some_and(|s| s.starts_with(&text));
@@ -216,19 +263,24 @@ impl Session {
         reply["text"] = Value::String(text);
         Some((reply, offset))
     }
-    async fn send(&mut self, prompt: &str, controller: &str) -> Result<Value> {
+    async fn send(&mut self, prompt: &str, controller: &str, input: &Value) -> Result<Value> {
         if self.request.is_some() {
             return Ok(json!({"status":"busy"}));
         }
         let client = &self.client.0;
-        let review = client.host.envelope(
-            &client.actor,
-            &self.agent,
-            "review",
-            json!({"prompt":prompt}),
-            None,
-            false,
-        );
+        let mut payload = json!({"prompt":prompt});
+        // Only this private client can attach the originating tab. The scope
+        // stays in the runtime and is never part of a provider input.
+        if !controller.is_empty() {
+            payload["inboxScope"] = json!(controller);
+        }
+        if !input.is_null() {
+            payload["inbox"] = input.clone();
+        }
+        let review =
+            client
+                .host
+                .envelope(&client.actor, &self.agent, "review", payload, None, false);
         let turn = self.launches.turn(&self.agent.id, &review.id, controller);
         let reply = client.host.request_prepared(review).await?;
         if reply.from != self.agent || reply.message.kind != "review-accepted" {
@@ -237,10 +289,30 @@ impl Session {
         let id = reply.message.payload["request"]
             .as_str()
             .ok_or("Missing request")?;
-        self.turn = turn;
+        if self.origins.len() >= 256 {
+            self.origins.pop_front();
+        }
+        self.origins
+            .push_back((id.to_owned(), controller.to_owned(), turn));
         self.request = Some(id.to_owned());
         self.tools = tools::ToolLog::default();
         Ok(json!({"status":"accepted","request":id}))
+    }
+    /// Ask the agent to end this turn. Its outcome still arrives on its own.
+    async fn stop(&self) -> Result<()> {
+        let request = self.request.as_ref().ok_or("No turn")?;
+        if !self.stoppable {
+            return Err("This agent cannot end a turn".into());
+        }
+        let client = &self.client.0;
+        // The agent answers before it stops. One that does not is stuck, and
+        // the conversation must stay usable for everything else.
+        crate::runtime::deadline(
+            Duration::from_secs(5),
+            client.call(&self.agent, "review.stop", json!({"request":request}), None),
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -270,7 +342,7 @@ pub struct Chat {
     slots: BTreeMap<String, Slot>,
     pub catalog: Vec<Value>,
     directory: Mutex<Directory>,
-    pub worlds: std::sync::OnceLock<Arc<crate::app_worlds::Worlds>>,
+    pub stages: std::sync::OnceLock<Arc<crate::app_stages::Stages>>,
 }
 
 impl Chat {
@@ -353,16 +425,23 @@ impl Chat {
                 actions,
             )
         };
-        let discovery = vec![
+        let mut discovery = vec![
             service_role(
                 "_registry",
-                &["registry.list", "registry.describe", "discover", "describe"],
+                &[
+                    "registry.list",
+                    "registry.search",
+                    "registry.describe",
+                    "discover",
+                    "describe",
+                ],
             )?,
             service_role("_packages", &["packages.list", "discover", "describe"])?,
+            service_role(crate::app_editor::PATH, &["discover", "describe"])?,
             // Finding the screen service allows nothing on it. Reading,
             // highlighting and moving the view are roles a user approves.
             service_role("shell", &["discover", "describe"])?,
-            service_role("worlds", &["discover", "describe"])?,
+            service_role("stages", &["discover", "describe"])?,
             service_role(
                 "_auth",
                 &[
@@ -372,6 +451,9 @@ impl Chat {
                 .concat(),
             )?,
         ];
+        if fixture {
+            discovery.push(fixture::start(host)?);
+        }
         let chat = Arc::new(Self {
             events: Default::default(),
             state,
@@ -384,11 +466,12 @@ impl Chat {
             slots,
             catalog,
             directory: Mutex::new(Directory::default()),
-            worlds: Default::default(),
+            stages: Default::default(),
         });
         for entry in entries {
             chat.factory(host, entry)?;
         }
+        traffic::watch(&chat, host);
         Ok(chat)
     }
     async fn open(
@@ -408,14 +491,30 @@ impl Chat {
             schema::description(
                 "chat-client",
                 "Receive the terminal response for this agent",
-                BTreeMap::from([(
-                    "review-complete".into(),
-                    schema::definition(
-                        &["incoming"],
-                        json!({"type":"object"}),
-                        "Receive a terminal reply",
+                BTreeMap::from([
+                    (
+                        "inbox.ready".into(),
+                        schema::definition(
+                            &["incoming"],
+                            schema::object(
+                                json!({
+                                    "origin":{"type":"string"},
+                                    "kind":{"type":"string","maxLength":160}
+                                }),
+                                &["origin", "kind"],
+                            ),
+                            "A local inbox batch is ready for its originating conversation",
+                        ),
                     ),
-                )]),
+                    (
+                        "review-complete".into(),
+                        schema::definition(
+                            &["incoming"],
+                            json!({"type":"object"}),
+                            "Receive a terminal reply",
+                        ),
+                    ),
+                ]),
             ),
             json!({}),
             false,
@@ -438,7 +537,7 @@ impl Chat {
         let observer = Helper(observer);
         let mut options = json!({
             "processService":host.address("os/process"),
-            "readOnly":true, "toolProfile":"chat","access":host.address("_auth"), "persistent":slot.persistent, "fixture":self.fixture
+            "readOnly":true, "toolProfile":"chat","inboxClient":client.0.actor,"access":host.address("_auth"), "persistent":slot.persistent, "fixture":self.fixture
         });
         // Skill content comes only from the operator catalog. Never forward a
         // chat.create field or expose custom guides in public session metadata.
@@ -467,7 +566,7 @@ impl Chat {
             host,
             &client.0.actor,
             "completion",
-            &["review-complete"],
+            &["review-complete", "inbox.ready"],
         )?);
         self.runtime
             .service
@@ -481,6 +580,8 @@ impl Chat {
             )
             .await?;
         let agent = self.runtime.service.context(address)?.actor.clone();
+        let described = host.record(address)?.description;
+        let stoppable = described["messages"]["review.stop"].is_object();
         let subscribe = async {
             if private {
                 checkpoint.bind(&self.runtime.service.processes, &agent)?;
@@ -495,7 +596,16 @@ impl Chat {
             assign(
                 host,
                 &client.0.actor,
-                actor_role(host, &agent, "chat-input", &["review"])?,
+                actor_role(
+                    host,
+                    &agent,
+                    "chat-input",
+                    if stoppable {
+                        &["review", "review.stop"]
+                    } else {
+                        &["review"]
+                    },
+                )?,
             )?;
             let feed = host.record(&format!("{address}/_events"))?.actor;
             assign(
@@ -512,7 +622,7 @@ impl Chat {
         }
         Ok(Session {
             launches: self.launches.clone(),
-            turn: None,
+            origins: Default::default(),
             agent,
             host: self.runtime.clone(),
             client,
@@ -521,6 +631,7 @@ impl Chat {
             events,
             tools: tools::ToolLog::default(),
             request: None,
+            stoppable,
         })
     }
 }
@@ -537,8 +648,14 @@ impl Drop for Helper {
 // provider on first use, so creating an empty conversation is inexpensive.
 struct Conversation {
     dirty: bool,
-    /// Answers to Worlds, each with the browser it came from.
-    answers: std::collections::VecDeque<(String, String)>,
+    /// Something other than a reply differs from what the screens show.
+    changed: bool,
+    queue: queue::Queue,
+    /// The user pressed Stop during this turn.
+    asked: bool,
+    /// Recent sends by the key their screen gave them. Asking again after a
+    /// lost answer must not send twice.
+    sends: VecDeque<(String, Value)>,
     checkpoint: checkpoint::Checkpoint,
     summary: Value,
     messages: Vec<Value>,
@@ -553,6 +670,23 @@ impl Conversation {
         )
     }
     async fn receive(&mut self, event: Delivery) -> Option<usize> {
+        if event.message.kind == "inbox.ready" {
+            if event.from == self.runtime.agent && self.runtime.client.0.validate(&event).is_ok() {
+                let payload = &event.message.payload;
+                let origin = payload["origin"].as_str()?;
+                // No controller fallback on disconnect or history eviction.
+                let controller = self
+                    .runtime
+                    .origins
+                    .iter()
+                    .find(|(id, _, _)| id == origin)
+                    .map(|(_, who, _)| who.clone())
+                    .unwrap_or_default();
+                let prompt = format!("Actor · {}", payload["kind"].as_str()?);
+                self.answered((controller, prompt, json!({"origin":origin})));
+            }
+            return None;
+        }
         if !self.pending() {
             return None;
         }
@@ -560,17 +694,29 @@ impl Conversation {
         let (mut reply, offset) = self.runtime.receive(event, last).await?;
         if reply["status"] != "streaming"
             && let Some(source) = &mut self.source
-            && source.finish(reply["status"] == "completed").await.is_err()
         {
-            reply["status"] = json!("conflict");
+            let result = if reply["status"] == "stopped" {
+                source.rewind().await
+            } else {
+                source.finish(reply["status"] == "completed").await
+            };
+            if result.is_err() {
+                reply["status"] = json!("conflict");
+            }
         }
         reply["timestamp"] = json!(now());
-        self.dirty = reply["status"] != "streaming";
+        let done = reply["status"] != "streaming";
+        // Something else may still wait to be saved.
+        self.dirty |= done;
+        if done {
+            self.summary["ended"] = reply["timestamp"].clone();
+        }
         self.summary["status"] = reply["status"].clone();
+        let status = reply["status"].as_str().unwrap_or_default().to_owned();
         *last = reply;
         // Match the native journal view. Keep the latest complete reply even
         // when older turns must leave the in-memory window.
-        if self.dirty {
+        if done {
             let mut size = 0;
             for i in (0..self.messages.len()).rev() {
                 let row = &self.messages[i];
@@ -590,6 +736,9 @@ impl Conversation {
                     break;
                 }
             }
+        }
+        if done {
+            self.settle(&status);
         }
         Some(offset)
     }
@@ -614,31 +763,42 @@ impl Conversation {
                 if prompt.is_empty() {
                     return json!({"status":"invalid"});
                 }
-                if self.pending() {
-                    return json!({"status":"busy"});
+                let key = payload["key"].as_str();
+                if let Some((_, reply)) = self.sends.iter().find(|(k, _)| Some(k.as_str()) == key) {
+                    return reply.clone();
                 }
-                if self.summary["status"] == "conflict" {
-                    return json!({"status":"conflict"});
-                }
-                if self.save().is_err() {
-                    return json!({"status":"busy"});
-                }
-                if self.summary["mode"] == "original"
-                    && (payload["writeTo"] != self.summary["source"]
-                        || self
-                            .source
-                            .as_ref()
-                            .is_none_or(|s| !s.original() || !s.unchanged()))
+                let reply = self.submit(payload, prompt, &request.from.id).await;
+                if let Some(key) = key
+                    && matches!(reply["status"].as_str(), Some("accepted" | "queued"))
                 {
-                    return json!({"status":"conflict"});
+                    if self.sends.len() >= 32 {
+                        self.sends.pop_front();
+                    }
+                    self.sends.push_back((key.to_owned(), reply.clone()));
                 }
-                self.say(prompt, &request.from.id).await
+                reply
             }
-            _ => json!({"status":"unavailable"}),
+            _ => self.steer(request).await,
         }
     }
-    async fn say(&mut self, prompt: &str, controller: &str) -> Value {
-        let Ok(mut reply) = self.runtime.send(prompt, controller).await else {
+    /// Send at once, or wait behind the turn that runs.
+    async fn submit(&mut self, payload: &Value, prompt: &str, controller: &str) -> Value {
+        if self.summary["status"] == "conflict" {
+            return json!({"status":"conflict"});
+        }
+        if self.pending() || self.queue.flowing() {
+            return self.enqueue(payload, prompt, controller);
+        }
+        if self.save().is_err() {
+            return json!({"status":"busy"});
+        }
+        if !self.may_write(payload["writeTo"].as_str()) {
+            return json!({"status":"conflict"});
+        }
+        self.say(prompt, controller, &Value::Null).await
+    }
+    async fn say(&mut self, prompt: &str, controller: &str, input: &Value) -> Value {
+        let Ok(mut reply) = self.runtime.send(prompt, controller, input).await else {
             return json!({"status":"unknown"});
         };
         if reply["status"] == "accepted" {
@@ -658,8 +818,11 @@ impl Conversation {
             }
             let accepted = now();
             reply["acceptedAt"] = json!(accepted);
-            self.messages
-                .push(json!({"prompt":prompt,"timestamp":accepted}));
+            let mut row = json!({"prompt":prompt,"timestamp":accepted});
+            if !input.is_null() {
+                row["inbox"] = input.clone();
+            }
+            self.messages.push(row);
             self.messages.push(reply.clone());
             self.summary["updated"] = json!(accepted);
             self.summary["count"] = json!(self.messages.len() / 2);
@@ -668,20 +831,6 @@ impl Conversation {
             self.summary["status"] = reply["status"].clone();
         }
         reply
-    }
-    /// Take the oldest waiting answer as the next prompt. A conversation that
-    /// writes to a provider's original file only takes prompts you confirm.
-    async fn answer(&mut self) -> bool {
-        if self.pending() || matches!(self.summary["status"].as_str(), Some("conflict")) {
-            return false;
-        }
-        let Some((controller, prompt)) = self.answers.pop_front() else {
-            return false;
-        };
-        if self.summary["mode"] == "original" || self.save().is_err() {
-            return false;
-        }
-        self.say(&prompt, &controller).await["status"] == "accepted"
     }
     // Page by serialized bytes, even through a pair of very long messages.
     // Always leave room for the AOS envelope and authentication metadata.
@@ -700,7 +849,7 @@ impl Conversation {
                 row["units"] = json!(message["text"].as_str().unwrap().encode_utf16().count());
             }
             bytes += row.to_string().len() + 1;
-            if !rows.is_empty() && bytes > 55 * 1024 {
+            if !rows.is_empty() && bytes > 48 * 1024 {
                 break;
             }
             rows.push(row);
@@ -709,7 +858,7 @@ impl Conversation {
             }
         }
         rows.reverse();
-        json!({"chat":self.summary,"before":end-rows.len(),"messages":rows})
+        json!({"chat":self.summary,"before":end-rows.len(),"messages":rows,"queue":self.queue.view()})
     }
     async fn close(&mut self) {
         let _ = self

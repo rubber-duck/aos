@@ -3,7 +3,7 @@
 mod approvals;
 mod persistence;
 use super::*;
-use aos_core::authorization::Permission;
+use aos_core::authorization::{Binding, Permission};
 use approvals::Approval;
 use serde::Serialize;
 use std::{collections::VecDeque, time::Instant};
@@ -84,6 +84,10 @@ struct Request {
     permissions: Vec<Action>,
     purpose: String,
     reason: String,
+    // With whom and why the actor wants to share this access. Approval can
+    // never make a grant delegable without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sharing: Option<String>,
     requested: u64,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,7 +230,9 @@ impl Manager {
             (
                 "request",
                 schema::object(
-                    json!({"role":string,"purpose":string,"reason":string}),
+                    json!({"role":string,"purpose":string,"reason":string,
+                        "delegable":{"type":"boolean","description":"Ask to share this access with other actors. Leave it out unless you will. It also works for a role you already hold."},
+                        "sharing":{"type":"string","description":"Required with delegable: who gets this access and why."}}),
                     &["role", "purpose", "reason"],
                 ),
                 "Request a role for yourself",
@@ -425,6 +431,15 @@ impl Manager {
         })
     }
 
+    /// Whether both actors work for the same signed-in user right now.
+    pub fn together(&self, one: &ActorRef, other: &ActorRef) -> bool {
+        let spaces = self.workspaces.lock().unwrap();
+        spaces.values().any(|s| {
+            let here = |a: &ActorRef| s.actors.get(&a.id) == Some(a);
+            s.expires > Instant::now() && here(one) && here(other)
+        })
+    }
+
     // Keep approval, membership and grant creation ordered with operator
     // changes. Unmanaged roots use the host's normal recipient checks.
     pub(super) fn delegate(
@@ -544,6 +559,9 @@ impl Manager {
                     && let Some(id) = &r.binding
                 {
                     status["grant"] = json!({"issuer":self.actor,"id":id});
+                    // The operator can approve the role and refuse the sharing.
+                    status["delegable"] =
+                        json!(policy.bindings.get(id).is_some_and(|b| b.delegable));
                 }
                 Ok(status)
             }
@@ -638,11 +656,29 @@ impl Workspace {
         self.policy_version += 1;
     }
 
-    fn assigned(&self, policy: &Authorization, subject: &str, role: &str) -> bool {
+    fn held<'a>(
+        &self,
+        policy: &'a Authorization,
+        subject: &str,
+        role: &str,
+    ) -> Option<&'a Binding> {
         self.managed
             .iter()
             .filter_map(|id| policy.bindings.get(id))
-            .any(|b| !b.retired && b.delegation.is_none() && b.subject == subject && b.role == role)
+            .find(|b| {
+                !b.retired && b.delegation.is_none() && b.subject == subject && b.role == role
+            })
+    }
+    /// An actor can ask to share a role it already holds.
+    fn requestable(
+        &self,
+        policy: &Authorization,
+        subject: &str,
+        role: &str,
+        sharing: bool,
+    ) -> bool {
+        self.held(policy, subject, role)
+            .is_none_or(|b| sharing && !b.delegable)
     }
     fn finish(&mut self, index: usize, status: &'static str, binding: Option<String>) {
         let mut item = self.pending.remove(index);
@@ -699,7 +735,7 @@ impl Workspace {
                 || !policy
                     .check(&r.subject.id, "auth.access.request", &manager.resource.id)
                     .allowed()
-                || self.assigned(policy, &r.subject.id, &r.role.id)
+                || !self.requestable(policy, &r.subject.id, &r.role.id, r.sharing.is_some())
             {
                 self.finish(i, "expired", None);
             }
@@ -733,11 +769,25 @@ impl Workspace {
             .iter()
             .find(|r| r.name == data["role"])
             .ok_or("Unknown role")?;
-        if self.assigned(policy, &from.id, &role.id) {
+        let sharing = match (data["delegable"] == true, data.get("sharing")) {
+            (true, Some(_)) => Some(statement(text(data, "sharing")?)?),
+            (false, None) => None,
+            _ => {
+                return Err(
+                    "To share this access, set delegable and say in sharing who gets it and why"
+                        .into(),
+                );
+            }
+        };
+        if !self.requestable(policy, &from.id, &role.id, sharing.is_some()) {
             return Err("Role already assigned".into());
         }
         let own = self.pending.iter().filter(|r| r.subject == *from);
         if let Some(item) = own.clone().find(|r| r.role.id == role.id) {
+            // A request never changes while an operator reviews it.
+            if item.sharing.is_none() && sharing.is_some() {
+                return Err("This role is already pending without sharing. Ask to share it after the decision".into());
+            }
             return Ok(json!({"id":item.id,"status":"pending","existing":true}));
         }
         if self.pending.len() >= 32 || own.count() >= 4 {
@@ -758,6 +808,7 @@ impl Workspace {
                 .collect(),
             purpose: statement(text(data, "purpose")?)?,
             reason: statement(text(data, "reason")?)?,
+            sharing,
             requested: now(),
             status: "pending",
             decided: None,
@@ -834,8 +885,10 @@ impl Workspace {
         subject: &str,
         role: &str,
         delegable: bool,
+        replaces: Option<&str>,
     ) -> Result<String> {
-        if !self.actors.contains_key(subject) || self.assigned(policy, subject, role) {
+        let held = self.held(policy, subject, role).map(|b| b.id.as_str());
+        if !self.actors.contains_key(subject) || held != replaces {
             return Err("Actor unavailable or role already assigned".into());
         }
         let role = self
@@ -860,22 +913,46 @@ impl Workspace {
         self.managed.insert(grant.id.clone());
         Ok(grant.id)
     }
+    #[allow(clippy::too_many_arguments)]
     fn issue(
         &mut self,
         manager: &Manager,
+        host: &Host,
         policy: &mut Authorization,
         subject: &str,
         role: &str,
         delegable: bool,
         approval: Option<Approval>,
     ) -> Result<String> {
-        let binding = self.assign(manager, policy, subject, role, delegable)?;
+        // Grants are immutable. Approved sharing issues a new one and then
+        // withdraws the one it replaces, so access never lapses in between.
+        let old = self
+            .held(policy, subject, role)
+            .filter(|b| approval.is_some() && delegable && !b.delegable)
+            .map(|b| b.id.clone());
+        let binding = self.assign(manager, policy, subject, role, delegable, old.as_deref())?;
         // The policy lock spans persistence. On conflict leave the request
         // pending and expose neither a binding nor an approval record.
-        if let Err(e) = self.save_assignment(manager, policy, &binding, approval.as_ref()) {
+        let before = self.saved.clone();
+        let revision = self.revision;
+        let done = self
+            .save_assignment(manager, policy, &binding, approval.as_ref())
+            .and_then(|()| match &old {
+                Some(id) => self.revoke(manager, host, policy, id),
+                None => Ok(()),
+            });
+        if let Err(e) = done {
             policy.withdraw_binding("$host", &binding)?;
             self.managed.remove(&binding);
+            if self.revision != revision {
+                self.save(manager, before)?;
+            }
             return Err(e);
+        }
+        for item in &mut self.history {
+            if old.is_some() && item.binding == old && item.status == "approved" {
+                item.status = "replaced";
+            }
         }
         if let Some(record) = approval {
             self.approvals.insert(binding.clone(), record);

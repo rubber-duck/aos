@@ -16,6 +16,7 @@ export function describeRequest({
   permissions,
   purpose,
   reason,
+  sharing,
 }) {
   return [
     `${plain(subject.address)} asks for access to ${plain(target)}`,
@@ -25,7 +26,22 @@ export function describeRequest({
     ),
     `  Role: ${plain(role.name)}`,
     `  It says: ${plain(purpose)} ${plain(reason)}`,
+    ...(sharing
+      ? [
+          "  It also wants to pass this access on to other actors, without asking you again.",
+          `  With whom, it says: ${plain(sharing)}`,
+        ]
+      : []),
   ].join("\n");
+}
+
+/** What can be answered. Access it holds has nothing left without sharing. */
+export function answers({ sharing, held }) {
+  return {
+    yes: "approve",
+    ...(sharing && !held && { only: "approve-unshared" }),
+    no: "deny",
+  };
 }
 
 /** Ask in the terminal, where nothing in the Shell can draw. */
@@ -38,12 +54,14 @@ export function terminalPrompt() {
         input: process.stdin,
         output: process.stdout,
       });
+      const choices = answers(request);
+      const only = choices.only ? "only for approval without sharing, " : "";
       try {
         const answer = await terminal.question(
-          `\n${describeRequest(request)}\nApprove? Type yes, no, or press Enter to decide later: `,
+          `\n${describeRequest(request)}\nApprove? Type yes, ${only}no, or press Enter to decide later: `,
           { signal: stop.signal },
         );
-        return { yes: "approve", no: "deny" }[answer.trim().toLowerCase()];
+        return choices[answer.trim().toLowerCase()];
       } catch (error) {
         if (error.name !== "AbortError") throw error;
       } finally {
@@ -56,8 +74,8 @@ export function terminalPrompt() {
 
 /**
  * Bring access requests to the operator, one at a time. `ask` returns
- * "approve", "deny", or nothing to leave the request open. The shield in the
- * Shell asks again.
+ * "approve", "approve-unshared", "deny", or nothing to leave the request open.
+ * The shield in the Shell asks again.
  */
 export function approvals(port, ask, notice) {
   const waiting = new Map();
@@ -75,8 +93,15 @@ export function approvals(port, ask, notice) {
       const request = state.pending.find((r) => !skipped.has(r.id));
       if (!request) return;
       notice("An agent asks for access. Answer in the terminal.");
-      const op = await ask(request);
-      if (!op) {
+      const held = state.assignments.some(
+        (b) =>
+          !b.retired &&
+          !b.delegation &&
+          b.subject === request.subject.id &&
+          b.role === request.role.id,
+      );
+      const answer = await ask({ ...request, held });
+      if (!answer) {
         skipped.add(request.id);
         continue;
       }
@@ -86,12 +111,13 @@ export function approvals(port, ask, notice) {
       });
       if (!pending.some((r) => r.id === request.id)) continue;
       await send(scope, {
-        op,
+        op: answer === "deny" ? "deny" : "approve",
         id: request.id,
         policyVersion,
         authority: approvalGrant,
+        delegable: answer === "approve" && !!request.sharing,
       });
-      notice(op === "approve" ? "Access approved." : "Access denied.");
+      notice(answer === "deny" ? "Access denied." : "Access approved.");
     }
   }
   const counts = {};

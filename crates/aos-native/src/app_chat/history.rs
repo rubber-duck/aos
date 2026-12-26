@@ -222,13 +222,33 @@ impl Source {
         self.journal.as_ref().is_none_or(Journal::unchanged)
     }
     pub async fn finish(&mut self, completed: bool) -> Result<()> {
+        self.settle(move |journal| {
+            let result = if completed { journal.commit() } else { Ok(()) };
+            // Never flush an abandoned or partial turn with a later one.
+            journal.blocked = !completed || result.is_err();
+            result
+        })
+        .await
+    }
+    /// Drop what a stopped turn wrote. The agent ends its process before it
+    /// reports a stop, and the next prompt reads this copy again.
+    pub async fn rewind(&mut self) -> Result<()> {
+        self.settle(|journal| {
+            let result = journal.rewind();
+            journal.blocked = result.is_err();
+            result
+        })
+        .await
+    }
+    async fn settle(
+        &mut self,
+        change: impl FnOnce(&mut Journal) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let Some(mut journal) = self.journal.take() else {
             return Ok(());
         };
         let (journal, result) = smol::unblock(move || {
-            let result = if completed { journal.commit() } else { Ok(()) };
-            // Never flush an abandoned or partial turn with a later one.
-            journal.blocked = !completed || result.is_err();
+            let result = change(&mut journal);
             (journal, result)
         })
         .await;
@@ -400,6 +420,21 @@ impl Journal {
         }
         Ok(())
     }
+    fn rewind(&self) -> Result<()> {
+        let base = self.stamp.len();
+        let mut copy = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.mount.source)
+            .map_err(io)?;
+        copy.set_len(base).map_err(io)?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut copy, &mut hash).map_err(io)?;
+        if hash.finalize().as_slice() != self.digest {
+            return Err("Provider rewrote history".into());
+        }
+        Ok(())
+    }
     fn commit(&mut self) -> Result<()> {
         if !self.unchanged() {
             return Err("Original changed".into());
@@ -510,6 +545,31 @@ mod tests {
         );
         let long = context(&[json!({"text":"\u{1}".repeat(8000),"status":"completed"})]);
         assert!(long[0]["text"].is_string() && long.to_string().len() <= 32 * 1024);
+    }
+    #[test]
+    fn a_stopped_turn_leaves_no_trace_in_the_copy_or_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let initial = format!("{}\n", json!({"type":"session_meta","payload":{"id":ID}}));
+        fs::write(&path, &initial).unwrap();
+        let mut journal = Journal::new(path.clone(), "codex", ID).unwrap();
+        let said = |kind: &str, text: &str| json!({"type":"event_msg","payload":{"type":kind,"message":text}});
+        staged(&journal, &[said("user_message", "stopped")]);
+        journal.rewind().unwrap();
+        assert_eq!(fs::read_to_string(&journal.mount.source).unwrap(), initial);
+        assert!(journal.unchanged());
+        // The next turn is written as if the stopped one had never run.
+        staged(
+            &journal,
+            &[said("user_message", "next"), said("agent_message", "done")],
+        );
+        journal.commit().unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.starts_with(&initial) && written.contains("next"));
+        assert!(!written.contains("stopped"));
+        // A copy whose beginning changed cannot be used again.
+        fs::write(&journal.mount.source, "x".repeat(written.len())).unwrap();
+        assert!(journal.rewind().is_err());
     }
     #[test]
     fn original_requires_an_exclusive_claim_and_an_intact_prefix() {

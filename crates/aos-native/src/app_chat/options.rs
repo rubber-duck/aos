@@ -37,7 +37,8 @@ impl Cache {
             json!({"status":"ready","models":models})
         };
         options["fetchedAt"] = json!(now());
-        let seconds = if options["status"] == "ready" {
+        // A list that only has the provider's default is worth another try.
+        let seconds = if options["status"] == "ready" && options["listed"] != false {
             300
         } else {
             10
@@ -75,7 +76,7 @@ async fn query(chat: &Chat, slot: &Slot, provider: &str) -> Result<Value> {
         .await?;
     let actor = host.service.context(address)?.actor.clone();
     let result = deadline(
-        Duration::from_secs(7),
+        Duration::from_secs(12),
         host.driver
             .call(address, "provider.options", json!({}), None),
     )

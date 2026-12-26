@@ -66,6 +66,7 @@ fn policy(repository: &Path, name: &str, fixture: bool, program: &Path) -> Resul
         "codex" => &[
             "scripts/codex/fixture.mjs",
             "scripts/agents/model-inbox-fixture.mjs",
+            "scripts/agents/stop-fixture.mjs",
             "scripts/codex/voice-fixture.mjs",
             "scripts/codex/policy.mjs",
             "scripts/agent-tools/filesystem.mjs",
@@ -73,10 +74,12 @@ fn policy(repository: &Path, name: &str, fixture: bool, program: &Path) -> Resul
         "claude" => &[
             "scripts/claude/fixture.mjs",
             "scripts/agents/model-inbox-fixture.mjs",
+            "scripts/agents/stop-fixture.mjs",
         ],
         "agy" | "muse" => &[
             "scripts/agents/fixture.mjs",
             "scripts/agents/model-inbox-fixture.mjs",
+            "scripts/agents/stop-fixture.mjs",
         ],
         _ => return Err(format!("Unknown provider profile: {name}")),
     };
@@ -222,7 +225,10 @@ fn muse_release(program: &Path) -> PathBuf {
     program.into()
 }
 
-fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Result<Profile> {
+fn mcp_profile(repository: &Path, root: &Path, profile: &str, fixture: bool) -> Result<Profile> {
+    // Antigravity lists its models only when it is not started for a chat.
+    let listing = profile == "agy-models";
+    let name = if listing { "agy" } else { profile };
     let node = PathBuf::from("node");
     let mut sandbox = policy(repository, name, fixture, &node)?;
     for file in ["bridge.mjs", "mcp.mjs"] {
@@ -257,6 +263,9 @@ fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
                     .to_string(),
             );
             arguments.push(name.into());
+            if listing {
+                arguments.push("models".into());
+            }
         }
     } else {
         let configured = std::env::var_os(format!("AOS_{}_BINARY", name.to_uppercase()))
@@ -285,6 +294,7 @@ fn mcp_profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
         });
         arguments.push(target.display().to_string());
         let flags: &[&str] = match name {
+            "agy" if listing => &["--output-format", "stream-json", "models"],
             "agy" => &[
                 "--input-format",
                 "stream-json",
@@ -340,7 +350,7 @@ pub fn profile(repository: &Path, root: &Path, name: &str, fixture: bool) -> Res
             "scripts/codex/voice-fixture.mjs",
         ),
         "claude" => ("claude", "AOS_CLAUDE_BINARY", "scripts/claude/fixture.mjs"),
-        "agy" | "muse" => return mcp_profile(repository, root, name, fixture),
+        "agy" | "agy-models" | "muse" => return mcp_profile(repository, root, name, fixture),
         "claude-stream" => return mcp_profile(repository, root, "claude", fixture),
         _ => return Err(format!("Unknown provider profile: {name}")),
     };

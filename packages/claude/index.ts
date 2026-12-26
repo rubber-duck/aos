@@ -153,7 +153,21 @@ export default nativeAgent("claude", async (session) => {
         session_id: rawSession,
         message: {
           role: "user",
-          content: input.length === 1 ? input[0].text : input,
+          content:
+            input.length === 1
+              ? input[0].text
+              : input.map((b) =>
+                  b.image
+                    ? {
+                        type: "image",
+                        source: {
+                          type: "base64",
+                          media_type: "image/png",
+                          data: b.image.split(",")[1],
+                        },
+                      }
+                    : b,
+                ),
         },
         parent_tool_use_id: null,
       });

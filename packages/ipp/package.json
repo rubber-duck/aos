@@ -1,12 +1,12 @@
 {
   "manifestVersion": 1,
   "name": "@ipp",
-  "version": "1.0.0",
+  "version": "2.2.0",
   "description": "Retained IPP world actors, explicit package reload and ordered SDK transports",
   "exports": {
     ".": "./index.ts",
     "./shell": "./shell.ts",
-    "./subgrid": "./subgrid.ts",
+    "./area": "./area.ts",
     "./window": "./window.ts",
     "./transport": "./transport.ts"
   },

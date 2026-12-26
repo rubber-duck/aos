@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
-  mkdtemp,
-  readFile,
-  readdir,
   mkdir,
-  writeFile,
+  mkdtemp,
+  readdir,
+  readFile,
   rm,
+  writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { chromium } from "@playwright/test";
-import { host, connect } from "./semantic-transport.mjs";
 import { upload } from "../../runtime/browser/streams.mjs";
 import { sdkPackage } from "../ipp-sdk.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 const ipp = resolve(process.env.IPP_ROOT ?? "../ipp");
 async function sourcePackage(directory) {

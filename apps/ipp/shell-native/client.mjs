@@ -6,10 +6,13 @@ import { runInThisContext } from "node:vm";
 import { Worker } from "node:worker_threads";
 import { IppHostClient } from "../ipp/generated.js";
 import { webSocketTransport } from "../ipp/transport.js";
+import { sendScreen } from "../screen-image.mjs";
 import { attachShell } from "../shell-client.mjs";
+import { drawerMark } from "../logo.mjs";
 import { actorThreads, rendererPort } from "./actors.mjs";
 import { approvals } from "./approvals.mjs";
 import { NativeCanvas, nativeInput } from "./input.mjs";
+import { nativeLoading } from "./loading.mjs";
 
 const root = join(import.meta.dirname, "..");
 const read = (name) => readFile(join(root, name));
@@ -83,6 +86,10 @@ export async function openShell({
   onFrame = () => {},
 }) {
   const { origin, host } = new URL(server);
+  const client = await IppHostClient.connectTransport(
+    webSocketTransport(renderer.url),
+  );
+  const loading = nativeLoading(client, display);
   const [grid, binary, world, apps, native] = await Promise.all([
     read("grid.js"),
     buffer("grid.wasm"),
@@ -104,7 +111,6 @@ export async function openShell({
     pixelRatio = 1,
     resized = () => {},
     stopped = false,
-    client,
     shell;
   const actors = actorThreads({
     library,
@@ -125,7 +131,8 @@ export async function openShell({
     actors.close();
     requests.close();
     for (const { reject } of pending.values()) reject(Error("Closed"));
-    void Promise.allSettled([aos.terminate(), client?.close()]).then(() => {
+    loading.close();
+    void Promise.allSettled([aos.terminate(), client.close()]).then(() => {
       display.close();
       finish(error);
     });
@@ -142,9 +149,14 @@ export async function openShell({
   // Fades and slides need a few more pictures after the last change. IPP's
   // own window draws them itself.
   let until = 0,
-    following = false;
-  async function follow() {
-    until = performance.now() + 400;
+    following = false,
+    scene;
+  async function follow(least = 600) {
+    const { opening, areas } = scene;
+    // An application's floor builds up, and then its panels fade in.
+    const built = Math.max(0, ...areas.map((area) => area.builtAt));
+    const left = opening ? Number.POSITIVE_INFINITY : built - Date.now();
+    until = Math.max(until, performance.now() + Math.max(0, left) + least);
     if (following) return;
     following = true;
     while (!stopped && performance.now() < until) {
@@ -156,9 +168,6 @@ export async function openShell({
   }
 
   async function attach(shortcuts) {
-    client = await IppHostClient.connectTransport(
-      webSocketTransport(renderer.url),
-    );
     shell = await attachShell({
       client,
       canvas,
@@ -185,35 +194,50 @@ export async function openShell({
       capture: display.capture,
       shortcuts,
       openAccess: () => requests.open(),
-      presented(frame) {
+      // IPP shows one view at a time. The mark flies before the Shell appears.
+      arriving: ({ overlay }) => loading.land(drawerMark(overlay)),
+      presented(frame, first) {
+        if (first) loading.close();
         if (display.capture) {
           display.show(frame);
+          scene = frame.scene;
           if (shell) void follow();
         }
         onFrame(frame);
       },
+      moved: () => {
+        if (display.capture && shell && scene) void follow();
+      },
       failed: close,
     });
+    loading.reach(3);
   }
 
   aos.on("error", close);
   aos.on("message", (data) => {
     if (stopped) return;
     switch (data.type) {
+      case "screen-image":
+        void sendScreen(data.port, shell, () => stopped);
+        break;
       case "connected":
-        aos.postMessage(
-          { op: "start", preferences: null, access: access.port2 },
-          [access.port2],
-        );
+        loading.reach(1);
+        aos.postMessage({ op: "start", access: access.port2 }, [access.port2]);
         break;
       case "isolate":
         actors.start(data);
         break;
       case "started":
+        loading.reach(2);
         attach(data.shortcuts).catch(close);
         break;
       case "overlays":
         void shell?.refresh();
+        break;
+      case "lights":
+        // The floor that got a message lights up a little longer.
+        if (display.capture && shell && scene)
+          void follow(1000 * data.seconds + 1000);
         break;
       case "open-access":
         requests.open();
@@ -237,10 +261,18 @@ export async function openShell({
         canvas.clientWidth = event.width;
         canvas.clientHeight = event.height;
         pixelRatio = event.dpr ?? 1;
+        if (!shell) loading.resize({ ...event, dpr: pixelRatio });
         resized();
       } else input.handle(event).catch(close);
     }
     close();
   })().catch(close);
-  return { call, closed, close: () => (close(), closed) };
+  return {
+    call,
+    closed,
+    close() {
+      close();
+      return closed;
+    },
+  };
 }

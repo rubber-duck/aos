@@ -185,6 +185,8 @@
       state: active.inspect?.(active.initialState) ?? active.initialState,
     };
   };
+  // Authenticated one-reply return path. Never interpret reply types as commands.
+  globalThis.__aosReply = (message) => active.receiveReply?.(message);
   globalThis.__aosReceive = (message) => {
     queue = queue.then(async () => {
       try {

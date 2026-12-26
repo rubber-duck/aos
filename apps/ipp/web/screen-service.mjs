@@ -4,11 +4,37 @@ const integer = (minimum) => ({ type: "integer", minimum });
 // The host adds who asked. Only its own gateway is believed.
 const reader = { type: "string", maxLength: 512 };
 const messages = {
+  "shell.screen": {
+    ...incoming("Supply a protected image to the host Shell"),
+    schema: {
+      type: "object",
+      properties: {
+        reader,
+        ticket: { type: "string", pattern: "^[0-9a-f]{48}$" },
+      },
+      required: ["reader", "ticket"],
+      additionalProperties: false,
+    },
+  },
   "shell.read": {
     ...incoming("Read what is on screen as text, with a number per element"),
     schema: {
       type: "object",
-      properties: { element: integer(1), since: integer(1), reader },
+      properties: {
+        element: integer(1),
+        since: integer(1),
+        reader,
+        searchOwner: reader,
+        search: {
+          type: "object",
+          properties: {
+            text: { type: "string", maxLength: 160 },
+            cursor: { type: "string", maxLength: 160 },
+            limit: { type: "integer", minimum: 1, maximum: 20 },
+          },
+          additionalProperties: false,
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -44,7 +70,7 @@ export async function startScreenService(
   host,
   view,
   repaint,
-  { gateway, reading } = {},
+  { gateway, reading, uploadScreen } = {},
 ) {
   const address = `${host.namespace}/shell`;
   const feed = "_state-changes";
@@ -60,10 +86,19 @@ export async function startScreenService(
     async (request) => {
       const { type, payload } = request.message;
       let result;
-      if (type === "shell.read") {
+      if (type === "shell.screen") {
+        if (!gateway || request.from.id !== gateway || !uploadScreen)
+          throw Error("Only the host Shell can request a protected image");
+        reading?.read(payload.reader);
+        await uploadScreen(payload.ticket);
+        result = { captured: true };
+      } else if (type === "shell.read") {
         const { from } = request;
         reading?.read((from.id === gateway && payload.reader) || from.address);
-        result = view.read(payload);
+        result = view.read(
+          payload,
+          from.id === gateway ? payload.searchOwner : from.id,
+        );
       } else if (type === "shell.focus") {
         const { elements, note } = payload;
         const text = note?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();

@@ -1,0 +1,78 @@
+# Base Shell
+
+**Step 1 of the [order of work](#order-of-work) was approved on 24 December 2026 and is built:** the list of agents with their windows, and Waiting. The rest is a proposal. The [semantic view](semantic-view.md) and [Stages](stage.md) are described separately. This describes the parts of the Shell that are always there.
+
+Before step 1 the Shell was a launcher. Its menu listed window titles, so two windows called "SysDiagram" looked the same, and nothing said who opened them or what they were for. In AOS you mostly deal with agents. **The base Shell should answer three questions at any moment: who is working on what, what needs me, and how do I tell them something.**
+
+![The World with the list of agents open on the left, what is waiting on the right and the message line below](shell-overview.jpg)
+
+A sketch of the whole design, drawn over a photo of the running World. The names, the second machine, the signs on the floors and the line that is always there are examples.
+
+## What you do most
+
+The order is an estimate. Nothing has been measured yet.
+
+| You want to | In the Shell | By voice | Before step 1 |
+| --- | --- | --- | --- |
+| **Ask** an agent about what you see | Type in the line. It names who gets the message and what you point at | Hold the microphone and talk | Only while Chat is in front |
+| **Answer** a question or a permission request | Open **Waiting** | Say the answer. Permissions always need your own press | Spread over cards, the shield, Chat's dot and notices |
+| **Check** how the work is going | Zoom out, or open the list of agents | "What is everyone doing?" | The color of a floor |
+| **Go** to an agent, a window or a thing in it | Press its sign or row, or find it by name | "Show me events-db" | A menu of titles, three at a time |
+| **Steer** an agent that is working | Type while it works, or press Stop | "Stop Codex" | Not possible |
+| **Start** new work | New agent. Pick who and on which machine | "Have Claude on studio do this" | Inside Chat, on this server only |
+| **Catch up** after a break | Finished work stays in the list until you have looked | "What did I miss?" | Chat's unread dot |
+| **Tidy up** | Close a window, or all of an agent's windows, from its row | "Close that" | Not in the Shell |
+
+## Three parts
+
+**Agents, top left.** One row per agent: its task, what it is doing right now and since when, with its windows below. The tile has the same color as the agent's floor: white while it works, amber when it needs you, red when it failed, green when it has finished. The rows are grouped by machine as soon as there is more than one.
+
+**The World shows the same list in space.** Zoom out and every floor carries a sign with its agent and current step. Press a sign or a row and the camera flies there. This is the normal way to switch, and the list is for when you want text.
+
+**Waiting, top right.** Everything that needs a decision is in one place, the longest wait first. You answer a question right there. A permission request opens the trusted prompt, because [only that one can approve](../../apps/ipp/ACCESS.md#authorization-routing). With nothing waiting, the button is gone.
+
+**The line, bottom.** It is always there, whatever is in front. It names the agent that gets the message, which is the one whose floor you are on until you pick another. The thing you point at goes along as a reference that you can remove. Enter always sends.
+
+![The same line in Find mode with matches for the word events](shell-find.jpg)
+
+**⌘K turns the line into Find.** It searches agents, windows and the [elements inside them](semantic-view.md#naming-elements), and offers what you can do with them. Esc goes back to the message you were writing. Chat uses ⌘K for its own search today, which Find replaces.
+
+## What goes away
+
+- **The application menu and "More apps".** The list of agents replaces them. Windows you opened yourself get a group of their own.
+- **The Views menu.** Until Find exists, the viewpoints of the application in front are in the list of agents. Then they are found by name.
+- **Online, the clock and the "…" menu.** The Shell speaks up only when the connection is lost. Access control is at the end of the list of agents.
+- **The shield and Chat's unread dot.** Waiting and the list show the same without a permission of their own.
+- **Notices about things that need you.** They go to Waiting. A notice remains for news that needs no answer.
+
+The eye that shows an assistant is reading your screen stays visible at all times.
+
+## What it needs
+
+| Piece | Change |
+| --- | --- |
+| A feed of agents | **Built.** The [server](../../crates/aos-native/src/app_chat/agents.rs) sends each screen every agent once and then the ones that change, with title, state, current step and times. It sends no prompts or arguments |
+| Who opened a window | **Built.** The host records it when it launches a window, from the verified sender. An application cannot set it |
+| Messages to a working agent | **Built.** They wait in a [queue on the server](../../apps/ipp/README.md#stop-wait-and-send-now) that every screen of the login sees, and go out one after the other when the turn ends. Each can be edited, removed or sent now |
+| Stop | **Built.** It [ends only the current turn](../../packages/agent-runtime/README.md#stop-a-turn), for each provider. What waits then stays until you let it go. Work that the agent gave to another actor goes on |
+| Signs on floors | Drawn by the Shell from the feed. Applications supply nothing |
+| Other machines | Waits for [pairing](routing-discovery.md#peer-enrollment-and-removal), which is designed and not built. Until then there is one machine and no group headings |
+
+**An assistant can do the same, with its own permissions.** Each operation is a Shell message, so voice needs no second design. Listing agents gets a role of its own, because it reveals what all of them work on. An assistant that tells another agent something sends it under its own name and never under yours.
+
+## Order of work
+
+1. **Agents and Waiting**, with the feed and who opened each window. This replaces both menus. Built.
+2. **The line** that is always there, then Find. Queued messages and Stop are built, in the conversation in front.
+3. **Signs in the World**, and the same operations by voice.
+4. **More machines**, once pairing exists.
+
+Each step is usable by itself. It works when you can leave three agents running, come back later, and tell in a few seconds which one needs you and why.
+
+## Decisions
+
+The first was approved with step 1. The second belongs to step 2 and is open. The user asked for the third.
+
+1. **Do agents come first, with windows below them?** Yes. A window without its agent says little, as the two "SysDiagram" entries show.
+2. **Does Enter always send, with Find on ⌘K?** Recommended: yes. One line that guesses between the two would sooner or later send a search to an agent.
+3. **Does a message to a working agent wait?** Yes, until its turn ends, with Stop as a separate button. Interrupting on every message would throw away work. **Send now** interrupts for one message. A message does not reach the agent between two steps of a turn, because Antigravity cannot take one there.

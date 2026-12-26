@@ -3,7 +3,7 @@
 use crate::{
     app::{LocalHost, actor_role},
     app_launch::{Call, Launches},
-    app_worlds::Worlds,
+    app_stages::Stages,
     authorization::access::{Membership, REQUESTS},
     packages::Build,
     runtime::{Context, Result},
@@ -87,7 +87,7 @@ struct Agent {
     owner: Option<ActorRef>,
     observation: Option<Observation>,
     launches: Arc<Launches>,
-    worlds: Option<Arc<Worlds>>,
+    stages: Option<Arc<Stages>>,
     /// For the length of a conversation, the agent belongs to the caller's
     /// login and its messages reach the caller's browser. Neither outlives it.
     presence: Option<(Call, Membership)>,
@@ -117,8 +117,8 @@ impl Agent {
             .launches
             .call(&agent.id, controller)
             .ok_or("Disconnected")?;
-        if let Some(worlds) = &self.worlds {
-            worlds.adopt(&self.launches.workspace(controller)?, &agent)?;
+        if let Some(stages) = &self.stages {
+            stages.adopt(&self.launches.workspace(controller)?, &agent)?;
         }
         self.presence = Some((call, membership));
         Ok(())
@@ -126,10 +126,10 @@ impl Agent {
     async fn stop(&mut self) {
         // Leave the login first. The next caller can be somebody else.
         self.presence = None;
-        if let Some(worlds) = &self.worlds
+        if let Some(stages) = &self.stages
             && let Ok(agent) = self.host.service.context(AGENT)
         {
-            worlds.release(&agent.actor);
+            stages.release(&agent.actor);
         }
         if let Some(watch) = self.observation.take() {
             let _ = watch
@@ -172,7 +172,7 @@ impl Agent {
                     for (path, actions) in [
                         ("_registry", &["registry.describe"][..]),
                         ("shell", &[][..]),
-                        ("worlds", &[][..]),
+                        ("stages", &[][..]),
                         ("_auth", &REQUESTS[..]),
                     ] {
                         let service = host.record(&host.address(path))?.actor;
@@ -180,7 +180,7 @@ impl Agent {
                         grants.push(actor_role(host, &service, "voice-agent", &actions)?);
                     }
                     options["voice"]["screen"] = json!({
-                        "shell":host.address("shell"),"worlds":host.address("worlds"),"access":host.address("_auth")
+                        "shell":host.address("shell"),"stages":host.address("stages"),"access":host.address("_auth")
                     });
                 }
                 self.host
@@ -264,12 +264,12 @@ impl Voice {
             owner: None,
             observation: None,
             launches,
-            worlds: None,
+            stages: None,
             presence: None,
         }))))
     }
-    pub async fn show(&self, worlds: Arc<Worlds>) {
-        self.0.lock().await.worlds = Some(worlds);
+    pub async fn show(&self, stages: Arc<Stages>) {
+        self.0.lock().await.stages = Some(stages);
     }
     pub async fn disconnect(&self, subject: &str) {
         let mut agent = self.0.lock().await;

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { host, connect } from "./semantic-transport.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 const fixtures = [
   {

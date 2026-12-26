@@ -1,17 +1,6 @@
-import {
-  type Context,
-  type ResourceRef,
-  defineActor,
-  message,
-  type ObjectValue,
-} from "@aos";
-import {
-  contribute,
-  setAttention,
-  type Widget,
-  type InputField,
-} from "@ipp/shell";
-import { openSubgrid } from "@ipp/subgrid";
+import { defineActor, message, type ObjectValue } from "@aos";
+import { contribute, type Widget, type InputField } from "@ipp/shell";
+import { openArea } from "@ipp/area";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
 import * as contract from "@ipp/sdk";
 import { stackSize, chatLayout, type Scroll } from "./layout";
@@ -34,58 +23,18 @@ declare const ippGrid: {
       layout: ReturnType<typeof chatLayout>,
       beside?: ReturnType<typeof chatLayout>,
     ): Promise<{ planes: ObjectValue[]; position: number }>;
+    touch(at: ObjectValue): void;
     close(): Promise<void>;
   }>;
 };
 let host: IppHostClient;
-let area: Awaited<ReturnType<typeof openSubgrid<IppClient>>>;
+let area: Awaited<ReturnType<typeof openArea<IppClient>>>;
 let pane: Awaited<ReturnType<typeof ippGrid.createWindow>> | undefined;
 let height = 6;
 let state: ChatModel;
 
 let session: ReturnType<typeof sessions>;
-let signaled = false;
 let compact = false;
-let requestId: string | undefined;
-
-// Only the permission check determines whether we can signal. A previous
-// operator decision is useful for explaining the current state to the user.
-async function indicator(ctx: Context, ask: boolean) {
-  const resource = ctx.options.shellResource as unknown as ResourceRef;
-  if (!resource || !ctx.options.access) return;
-  const access = String(ctx.options.access);
-  try {
-    if (await ctx.auth.self.can("shell.attention", resource)) {
-      state.indicator = "allowed";
-      requestId = undefined;
-      return;
-    }
-    signaled = false;
-    if (requestId) {
-      const result = await ctx.call(access, "access.status", { id: requestId });
-      state.indicator = String(result.status);
-      if (result.status === "pending") return;
-      requestId = undefined;
-    } else if (state.indicator === "allowed") state.indicator = "local";
-    if (ask) {
-      const request = await ctx.call(access, "access.request", {
-        role: "shell-attention",
-        purpose:
-          "Show one dot on Chat in the application menu when a reply or failure is unread.",
-        reason:
-          "You can work in another application and still notice a reply. Only the on/off flag is shared with the Shell.",
-      });
-      requestId = String(request.id);
-      state.indicator = "pending";
-    }
-  } catch {
-    requestId = undefined;
-    state.indicator = "local";
-    if (ask)
-      state.notice =
-        "Could not request access. Check Access in the status bar.";
-  }
-}
 
 function editor(thread?: Chat): InputField | undefined {
   if (state.view === "library")
@@ -111,21 +60,53 @@ function editor(thread?: Chat): InputField | undefined {
     thread.title && thread.title !== "New chat"
       ? thread.title
       : state.agent(thread).label;
+  const running = pending(thread.status);
+  const { editing } = state;
+  // The server decides whether this turn can end. Only then offer it.
+  const stop: InputField["stop"] =
+    running && thread.stop && thread.request
+      ? {
+          action: "stop:" + state.turn,
+          label: thread.stopping ? "Stopping" : "Stop",
+          busy: !state.stoppable,
+        }
+      : undefined;
+  if (editing)
+    return {
+      key: "waiting-" + editing.id,
+      sensitive: true,
+      placeholder: "Edit the waiting message",
+      initial: editing.prompt,
+      maxLength: 8192,
+      submit: editing.gone ? "send" : "save",
+      label: editing.gone ? "Send message" : "Save message",
+      attach: true,
+      mode: "send",
+      stop,
+    };
   return {
     key: state.binding(thread),
+    sensitive: true,
     placeholder:
       thread.status === "conflict"
         ? thread.mode === "original"
           ? "Original unavailable. Check provider history."
           : "Read-only. Native session unavailable."
-        : (thread.mode === "original" ? "Write to original · " : "Message ") +
-          title.replace(/\p{Cc}/gu, " ").slice(0, 110),
+        : running
+          ? thread.mode === "original"
+            ? "Next message, written to the original"
+            : "Next message, sent when this turn ends"
+          : (thread.mode === "original" ? "Write to original · " : "Message ") +
+            title.replace(/\p{Cc}/gu, " ").slice(0, 110),
     maxLength: 8192,
     submit: "send",
-    label: "Send message",
+    label: running ? "Add to the queue" : "Send message",
     attach: true,
     mode: "send",
-    disabled: pending(thread.status) || thread.status === "conflict",
+    disabled: thread.status === "conflict",
+    // Also when nothing runs here: the server can be ahead of this screen.
+    ...(thread.stop && { now: "now" }),
+    stop,
   };
 }
 
@@ -139,9 +120,17 @@ export default defineActor<ObjectValue>({
         ["incoming"],
         "Choose a conversation or configure a new session",
       ),
+      "app.open": message(
+        ["incoming"],
+        "Show one conversation, the list or the page for a new one",
+      ),
       "app.input": message(
         ["incoming"],
         "Submit a prompt for the selected agent",
+      ),
+      "app.overlay": message(
+        ["incoming"],
+        "Stop the turn that runs, from the input line",
       ),
       "app.scroll": message(
         ["incoming"],
@@ -151,15 +140,15 @@ export default defineActor<ObjectValue>({
         ["incoming"],
         "Reveal the time on one visible message",
       ),
+      "app.touch": message(
+        ["incoming"],
+        "Light up the control under the pointer",
+      ),
       "app.event": message(
         ["incoming"],
         "Apply an ordered conversation update",
       ),
       "app.received": message(["outgoing"], "Subscription update accepted"),
-      "access.changed": message(
-        ["incoming"],
-        "Recheck the unread indicator permission",
-      ),
       "app.refresh": message(
         ["incoming"],
         "Apply an agent acknowledgement or result",
@@ -184,7 +173,7 @@ export default defineActor<ObjectValue>({
     host = await IppHostClient.connectTransport(
       new PortTransport(ippEndpoint.port, ippEndpoint.connection),
     );
-    area = await openSubgrid(ctx, host, String(ctx.options.manager), {
+    area = await openArea(ctx, host, String(ctx.options.manager), {
       x: -5,
       z: 3,
       allowFallback: true,
@@ -198,14 +187,9 @@ export default defineActor<ObjectValue>({
   async receive(request, ctx) {
     const { type, payload } = request.message;
 
-    if (type === "access.changed") {
-      if (
-        request.from.address !==
-        String(ctx.options.access).replace(/\/access$/, "/controller")
-      )
-        throw Error("Invalid authorization notification");
-      await indicator(ctx, false);
-      await ctx.reply(request, "app.received", {});
+    if (type === "app.touch") {
+      pane?.touch(payload);
+      await ctx.reply(request, "app.drawn", {});
       return;
     }
     if (type === "app.event") {
@@ -253,7 +237,7 @@ export default defineActor<ObjectValue>({
         field &&
         !field.disabled &&
         payload.key === field.key &&
-        payload.action === field.submit &&
+        (payload.action === field.submit || payload.action === field.now) &&
         typeof payload.text === "string" &&
         payload.text.trim() &&
         payload.text.length <= field.maxLength
@@ -269,16 +253,34 @@ export default defineActor<ObjectValue>({
           if (state.matches.length === 1)
             command = state.press("open:" + state.matches[0].id);
         } else if (state.active) {
-          command = state.prompt({
-            address: state.active.address,
-            prompt: payload.text,
-          });
+          command =
+            field.submit === "save"
+              ? state.save(payload.text)
+              : state.prompt({
+                  address: state.active.address,
+                  prompt: payload.text,
+                  now: payload.action === field.now,
+                });
           submitted = !!command;
+          // Wait for the server here. A message that it refuses has to stay
+          // in the line.
+          if (command && command.action !== "send") {
+            const result =
+              command.action === "queue"
+                ? await session.queue(command)
+                : await session.steer(command);
+            command = null;
+            state.result(result);
+            submitted = ["queued", "accepted", "changed"].includes(
+              String(result.outcome),
+            );
+            if (submitted && state.editing?.gone) state.editing = undefined;
+          }
         }
       }
       // Reject a late submit without republishing controls. That would
       // invalidate the current field while the user is already typing.
-      if (!submitted) {
+      if (!submitted && !state.notice) {
         await ctx.reply(request, "app.drawn", { submitted: false });
         return;
       }
@@ -289,16 +291,31 @@ export default defineActor<ObjectValue>({
           typeof payload.position === "number" ? payload.position : undefined,
         delta: typeof payload.delta === "number" ? payload.delta : 0,
       };
+    } else if (type === "app.overlay") {
+      if (payload.instance !== area.address) throw Error("Not this window");
+      const action = String(payload.action);
+      if (action.startsWith("stop:")) command = state.press(action);
     } else if (type === "app.press") {
       const action = String(payload.action);
-      if (action === "attention" && state.panel === "details")
-        await indicator(ctx, true);
-      else if (action.startsWith("other:"))
-        state.companion?.press(action.slice(6));
+      if (action.startsWith("other:")) state.companion?.press(action.slice(6));
       else command = state.press(action);
+    } else if (type === "app.open") {
+      const id = String(payload.agent ?? "");
+      if (!id) command = state.press(payload.view === "new" ? "new" : "chats");
+      else {
+        // Another screen may have started it.
+        if (!state.chats.some((chat) => chat.id === id))
+          await session.execute({ action: "list" }, (update) =>
+            state.result(update),
+          );
+        if (state.active?.id === id && state.view === "thread")
+          state.press("latest");
+        else command = state.press("open:" + id);
+      }
     } else throw Error("Unknown chat input");
     if (!pane) throw Error("No canvas");
     if (command?.action === "send") session.run(command);
+    else if (command?.action === "steer") session.act(command);
     else if (command)
       await session.execute(command, (update) => state.result(update));
     const current = state.active;
@@ -307,11 +324,8 @@ export default defineActor<ObjectValue>({
       state.companion
     )
       state.alternate = compact;
-    const requested = state.indicator === "allowed" && state.unread.size > 0;
-    if (requested !== signaled) {
-      if (await setAttention(ctx, area.address, requested))
-        signaled = requested;
-    }
+    if (area.allocation.state !== state.floor)
+      await area.configure(ctx, { state: state.floor });
     const width = state.companion && !compact ? 19 : 10;
     if (area.allocation.width !== width) {
       try {
@@ -362,8 +376,8 @@ export default defineActor<ObjectValue>({
             height: extent + 2.25,
           },
           {
-            id: "shelf",
-            label: "Shelf",
+            id: "area",
+            label: "Area",
             target: [5, extent / 2, 2],
             yaw: 21,
             pitch: 18,
@@ -391,7 +405,17 @@ export default defineActor<ObjectValue>({
               arrowup: "previous",
               enter: "choose",
             }
-          : { "mod+k": "chats" },
+          : {
+              "mod+k": "chats",
+              ...(field?.stop &&
+                !field.stop.busy && { "mod+.": field.stop.action }),
+              ...(state.queue[0] && {
+                "mod+enter": "now:" + state.queue[0].id,
+              }),
+            },
+        current && !state.alternate
+          ? `${current.provider}/${current.id}`
+          : undefined,
       );
     }
     if (type !== "app.hover") {
@@ -423,6 +447,7 @@ export default defineActor<ObjectValue>({
         z: 2,
         width: 8,
         height: extent,
+        touch: true,
         verticalMargin: height > 6 ? 234 : 150,
         planes,
       },

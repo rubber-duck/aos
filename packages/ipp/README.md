@@ -19,7 +19,7 @@ The default adapter opens `os/websocket` with `options.url` and optional `option
 
 Full managed state is available through `get-state`; changes use the ordinary `_state-changes` outbox and activity uses `_events`. Stored world references are decimal strings for lossless u64 values. State persistence does not checkpoint an external IPP host, reverse partial SDK mutations or replay in-flight messages.
 
-For the bundled IPP application, [`@ipp/subgrid`](subgrid.ts) opens an actor-authored spatial child allocated by the [world manager](../../apps/ipp/README.md#actor-subgrids). Each allocation gets a separate AOS instance address for decoration and release. The manager owns the shelf and temporary world. The application opens its own IPP session for each child and renders directly into it. Close each handle on release or actor stop.
+For the bundled IPP application, [`@ipp/area`](area.ts) opens an Area: a place on the grid with a spatial child world, allocated by the [world manager](../../apps/ipp/README.md#areas). Each Area has an AOS address of its own for decoration and release. The manager owns the floor and the temporary world. The application opens its own IPP session for each child and renders directly into it. Close each handle on release or actor stop.
 
 Use [`@ipp/shell`](shell.ts) to offer contextual widgets, keyed text input, shortcuts, camera viewpoints and modal dialogs or to post notifications. `setAttention` requests or clears a per-instance indicator with its own grant. The [Shell integration](../../apps/ipp/README.md#activation-and-shell) describes the separate AOS grants and activation rules.
 

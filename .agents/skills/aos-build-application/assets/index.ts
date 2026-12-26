@@ -8,7 +8,7 @@ import {
 import * as contract from "@ipp/sdk";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
 import { contribute } from "@ipp/shell";
-import { openSubgrid } from "@ipp/subgrid";
+import { openArea } from "@ipp/area";
 
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
 declare const ippGrid: {
@@ -25,7 +25,7 @@ declare const ippGrid: {
 };
 
 let host: IppHostClient;
-let area: Awaited<ReturnType<typeof openSubgrid<IppClient>>>;
+let area: Awaited<ReturnType<typeof openArea<IppClient>>>;
 let scene: Awaited<ReturnType<typeof ippGrid.createScene>>;
 
 async function draw(ctx: Context) {
@@ -85,7 +85,7 @@ async function mount(ctx: Context) {
   host = await IppHostClient.connectTransport(
     new PortTransport(ippEndpoint.port, ippEndpoint.connection),
   );
-  area = await openSubgrid(ctx, host, String(ctx.options.manager), {
+  area = await openArea(ctx, host, String(ctx.options.manager), {
     title: "Beacon",
     width: 8,
     depth: 5,
@@ -103,7 +103,7 @@ async function mount(ctx: Context) {
 export default defineActor<{ high: boolean }>({
   description: {
     actorType: "beacon",
-    description: "Change the signal height from the active shelf",
+    description: "Change the signal height from the active Area",
     messages: {
       "access.changed": message(
         ["incoming"],
@@ -119,7 +119,7 @@ export default defineActor<{ high: boolean }>({
     if (ctx.options.managerResource) {
       await ctx.call(String(ctx.options.access), "access.request", {
         role: "allocate-world",
-        purpose: "Show the Beacon signal on a new shelf.",
+        purpose: "Show the Beacon signal in a new Area.",
         reason: "Render the signal in a private child world.",
       });
       await ctx.call(String(ctx.options.access), "access.request", {

@@ -11,6 +11,8 @@ pub(super) struct Saved {
     #[serde(default)] // Read-only compatibility with v1 rooms.
     pub messages: Vec<Value>,
     pub journal: Option<String>,
+    #[serde(default)]
+    pub queue: Vec<queue::Item>,
 }
 pub(super) struct Checkpoint {
     pub record: ManagedRecord,
@@ -52,12 +54,13 @@ impl Conversation {
         let record = &mut self.checkpoint;
         let mut summary = self.summary.clone();
         // Auto-titles contain a literal prefix of the first prompt.
-        summary
-            .as_object_mut()
-            .ok_or("Invalid summary")?
-            .remove("title");
+        let fields = summary.as_object_mut().ok_or("Invalid summary")?;
+        for name in ["title", "stop", "stopping", "queued", "held"] {
+            fields.remove(name);
+        }
         let data = json!({"format":2,"package":record.package,"summary":summary,
-            "journal":self.source.as_ref().and_then(history::Source::digest)});
+            "journal":self.source.as_ref().and_then(history::Source::digest),
+            "queue":self.queue.items()});
         dreams::enqueue(
             &record
                 .state
@@ -116,6 +119,13 @@ impl Chat {
             self.resume(subject, &login, &workspace).await?;
             return Ok(self.list(subject));
         }
+        if request.message.kind == "agents.open" {
+            self.resume(subject, &login, &workspace).await?;
+            return self.watch_agents(request);
+        }
+        if request.message.kind == "agents.seen" {
+            return self.see_agent(request, &login, &workspace).await;
+        }
         let p = &request.message.payload;
         if p["app"] != "chat" {
             return Err("Unconfigured application checkpoint".into());
@@ -124,11 +134,20 @@ impl Chat {
             db: self.db.clone(),
             key: format!("view-{workspace}"),
         };
-        let update = (request.message.kind == "app.checkpoint").then_some(p);
+        if request.message.kind != "app.checkpoint" {
+            return slot.record(None);
+        }
         if p["value"].to_string().len() > 16384 {
             return Err("View checkpoint is too large".into());
         }
-        slot.record(update)
+        // Every screen of a login keeps its open conversations here, and the
+        // next one starts with the last change. So no screen is out of date,
+        // and a second try is only for two that save at the same moment.
+        let save = || {
+            let version = self.db.load(&slot.key)?["version"].take();
+            slot.record(Some(&json!({"expectedVersion":version,"value":p["value"]})))
+        };
+        save().or_else(|_| save())
     }
     // Reserve the workspace only after authentication. Serialize list and
     // create so a reconnect cannot duplicate an actor or a journal claim.
@@ -142,6 +161,7 @@ impl Chat {
         if self.directory.lock().unwrap().loaded.contains(login) {
             return Ok(());
         }
+        self.recall_seen(workspace)?;
         let prefix = format!("room-{workspace}-");
         for key in self.db.keys(&prefix)? {
             let id = key.strip_prefix(&prefix).ok_or("Invalid chat key")?;
@@ -236,7 +256,7 @@ impl Chat {
                     || (!interrupted
                         && !matches!(
                             saved.summary["status"].as_str(),
-                            Some("interrupted" | "failed")
+                            Some("interrupted" | "failed" | "stopped")
                         )))
             {
                 // Older ephemeral providers have no native ID. Keep their
@@ -245,17 +265,21 @@ impl Chat {
             }
             if interrupted && saved.summary["status"] != "conflict" {
                 saved.summary["status"] = json!("interrupted");
+                saved.summary["ended"] = saved.summary["updated"].clone();
                 checkpoint.interrupted = true;
             }
-            if saved.summary["status"] == "interrupted" {
+            if let status @ ("interrupted" | "stopped") =
+                saved.summary["status"].as_str().unwrap_or_default()
+            {
                 // The CLI might not have received or journalled the input.
                 // Its absence is not a reason to submit it again.
+                let status = status.to_owned();
                 if saved.messages.len() == 128 {
                     saved.messages.remove(0);
                 }
                 saved
                     .messages
-                    .push(json!({"status":"interrupted","timestamp":saved.summary["updated"]}));
+                    .push(json!({"status":status,"timestamp":saved.summary["updated"]}));
             }
             self.install(
                 login,
@@ -264,6 +288,7 @@ impl Chat {
                 saved.messages,
                 source,
                 checkpoint,
+                queue::Queue::restore(saved.queue),
             )
             .await?;
         }

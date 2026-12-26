@@ -24,6 +24,7 @@ use std::{
 enum Input {
     Message(crate::delivery::Delivery),
     Result(Value),
+    Reply(Box<Result<Envelope>>),
     Stop,
     Timer,
 }
@@ -31,6 +32,7 @@ enum Input {
 async fn next_input(
     inbox: &crate::delivery::Inbox,
     results: &Receiver<Value>,
+    replies: &Receiver<Result<Envelope>>,
     stopping: &Receiver<()>,
     stopping_at: Option<Instant>,
     delay: Option<u64>,
@@ -58,7 +60,12 @@ async fn next_input(
         crate::runtime::wait_until(wake).await;
         Input::Timer
     };
-    race(race(message, result), race(lifecycle, timer)).await
+    let reply = async {
+        Input::Reply(Box::new(
+            replies.recv().await.expect("actor holds reply sender"),
+        ))
+    };
+    race(race(message, race(result, reply)), race(lifecycle, timer)).await
 }
 
 struct Running {
@@ -285,6 +292,17 @@ impl JavaScript {
         ))?)
         .map_err(|e| e.to_string())?;
         let mut description = description(&metadata["description"])?;
+        if options["toolProfile"] == "chat"
+            && matches!(
+                build.package.as_str(),
+                "@aos/codex" | "@aos/claude" | "@aos/muse" | "@aos/agy"
+            )
+        {
+            // Keep the host schemas when a chat session receives task watches.
+            for kind in ["activity", "state-changed"] {
+                description["messages"][kind]["directions"] = json!(["incoming", "outgoing"]);
+            }
+        }
         if let Some(native) = &authority.native {
             for (name, definition) in &native.messages {
                 if !description["messages"][name].is_null() {
@@ -377,6 +395,7 @@ impl JavaScript {
         let mut references = BTreeMap::new();
         references.insert(init.id.clone(), 1usize);
         let (completed, results) = bounded::<Value>(128);
+        let (return_path, replies) = bounded(256);
         let mut jobs = Vec::<smol::Task<()>>::new();
         let mut restart: Option<Build> = None;
         let mut stopping_at = None;
@@ -395,6 +414,13 @@ impl JavaScript {
                         vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"error":"DeliveryCancelled: accepted work was cancelled"})))?;continue;
                     }
                     match op {
+                        "dispatch" => {
+                            let result = match ctx.dispatch(&operation["args"], &cause, &return_path) {
+                                Ok(value) => json!({"id":id,"value":value}),
+                                Err(error) => json!({"id":id,"error":error}),
+                            };
+                            vm.eval(&format!("__aosComplete({result});'ok'"))?;
+                        },
                         "stop-self" => {vm.eval(&format!("__aosComplete({});__aosStop();'ok'",json!({"id":id,"value":null})))?;stopping_at=Some(std::time::Instant::now());},
                         "retain-cause"=>{if cause.id!=init.id {*references.entry(cause.id.clone()).or_default()+=1;}vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"value":null})))?;},
                         "release-cause"|"complete-message"=>{
@@ -446,8 +472,12 @@ impl JavaScript {
                 jobs.retain(|job|!job.is_finished());
                 if stopping_at.is_some_and(|at|at.elapsed()>=Duration::from_secs(5)){return Err("actor shutdown deadline expired".into());}
                 let delay = serde_json::from_str(&vm.eval("__aosDelay()")?).map_err(|e| e.to_string())?;
-                match next_input(&inbox, &results, &stopping, stopping_at, delay).await {
+                match next_input(&inbox, &results, &replies, &stopping, stopping_at, delay).await {
                     Input::Stop => {vm.eval("__aosStop();'ok'")?;stopping_at=Some(Instant::now());},
+                    Input::Reply(reply)=>{
+                        let message=serde_json::to_string(&(*reply)?).map_err(|e|e.to_string())?;
+                        vm.eval(&format!("__aosReply({message});'ok'"))?;
+                    },
                     Input::Result(reply)=>{vm.eval(&format!("__aosComplete({reply});'ok'"))?;},
                     Input::Message(message)=>{
                         let handled=ctx.validate(&message).and_then(|()|{
@@ -916,20 +946,19 @@ impl JavaScript {
         launches: Option<Arc<crate::app_launch::Launches>>,
     ) -> Result<Arc<Context>> {
         let mut messages = BTreeMap::new();
-        for kind in [
-            "packages.list",
-            "packages.publish",
-            "packages.build",
-            "packages.artifact",
-            "packages.spawn",
+        for (kind, description) in [
+            (
+                "packages.list",
+                "List published packages. Pass search with text, prefix, limit or cursor for a page of package exports.",
+            ),
+            ("packages.publish", "Publish a package"),
+            ("packages.build", "Build a package"),
+            ("packages.artifact", "Send a built package"),
+            ("packages.spawn", "Start an actor from a package"),
         ] {
             messages.insert(
                 kind.into(),
-                schema::definition(
-                    &["incoming"],
-                    json!({"type":"object"}),
-                    "AOS package operation",
-                ),
+                schema::definition(&["incoming"], json!({"type":"object"}), description),
             );
         }
         if launches.is_some() {
@@ -959,6 +988,7 @@ impl JavaScript {
         )?;
         outbox::start(&self.host, &ctx)?;
         let registry = ctx.clone();
+        let pages = Arc::new(Mutex::new(crate::registry::search::Pages::default()));
         let service = self.clone();
         smol::spawn(async move {
             while let Ok(message) = inbox.recv().await {
@@ -968,6 +998,7 @@ impl JavaScript {
                 let service = service.clone();
                 let actor = ctx.clone();
                 let launches = launches.clone();
+                let pages = pages.clone();
                 smol::spawn(async move {
                     let result: Result<Value> = async {
                         actor.validate(&message)?;
@@ -975,10 +1006,11 @@ impl JavaScript {
                         match message.message.kind.as_str() {
                             "packages.list" => {
                                 let service = service.clone();
-                                Ok(
-                                    smol::unblock(move || json!({"packages":service.packages.lock().unwrap().list()}))
-                                        .await,
-                                )
+                                let list=smol::unblock(move || service.packages.lock().unwrap().list()).await;
+                                match p.get("search") {
+                                    Some(query)=>pages.lock().unwrap().packages(&message.from.id,query,&list),
+                                    None=>Ok(json!({"packages":list})),
+                                }
                             }
                             "packages.publish" => {
                                 let source = if let Some(name) = p["stream"]["name"].as_str() {

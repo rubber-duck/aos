@@ -51,6 +51,9 @@ struct Status {
 struct Application {
     name: String,
     build: Option<String>,
+    /// The agent that opened it. The host recorded that at launch.
+    #[serde(default)]
+    agent: Option<String>,
     shelves: Vec<[i32; 2]>,
 }
 
@@ -97,6 +100,7 @@ impl Shell {
                     || layout.apps.iter().any(|a| {
                         !names.insert(&a.name)
                             || a.shelves.len() > 24
+                            || a.agent.as_ref().is_some_and(|s| s.len() > 256)
                             || a.shelves.iter().flatten().any(|n| !(-32..32).contains(n))
                             || match &a.build {
                                 Some(id) => !self.launches.delivered(subject, id, &a.name),
@@ -117,15 +121,18 @@ impl Shell {
                 let saved = self.documents.load(&key)?;
                 let layout: Layout =
                     serde_json::from_value(saved["data"].clone()).map_err(|e| e.to_string())?;
-                if saved["version"] != p["version"]
-                    || !layout.apps.iter().any(|a| a.build.as_deref() == Some(id))
-                {
-                    return Err("No such saved launch".into());
-                }
+                let app = layout
+                    .apps
+                    .into_iter()
+                    .find(|a| a.build.as_deref() == Some(id))
+                    .filter(|_| saved["version"] == p["version"])
+                    .ok_or("No such saved launch")?;
                 let service = self.service.as_ref().ok_or("No registry")?;
                 let registry = self.registry.as_ref().ok_or("Registry unavailable")?;
                 let build = service.packages.lock().unwrap().artifact(id)?;
-                self.launches.restore(registry, subject, build).await
+                self.launches
+                    .restore(registry, subject, build, app.agent)
+                    .await
             }
             _ => Err("Unknown session operation".into()),
         }

@@ -31,7 +31,7 @@
     "benchmark:file-tools": "cargo build -p aos-native --locked && node scripts/benchmark-file-tools.mjs",
     "benchmark:lsp": "cargo build -p aos-native --locked && node scripts/benchmark-lsp.mjs",
     "demo:codex:native": "cargo build -p aos-native --locked && node scripts/codex-demo.mjs",
-    "test:js": "cargo build -p aos-native --locked && node --test --test-concurrency=4 scripts/js/agent.test.mjs scripts/js/agent-inbox.test.mjs scripts/js/agent-inbox-queue.test.mjs scripts/js/agent-skills.test.mjs scripts/js/work.test.mjs scripts/js/work-actors.test.mjs scripts/js/claude.test.mjs scripts/js/language-only.test.mjs scripts/js/authorization.test.mjs scripts/js/role-review.test.mjs scripts/js/runtime.test.mjs scripts/js/os.test.mjs scripts/js/rust-semantic.test.mjs scripts/js/language-projects.test.mjs scripts/js/typescript-workspace.test.mjs scripts/js/typescript-recovery.test.mjs scripts/js/benchmark-session.test.mjs scripts/js/voice.test.mjs scripts/js/media.test.mjs scripts/js/platform.test.mjs",
+    "test:js": "cargo build -p aos-native --locked && node --test --test-concurrency=4 scripts/js/agent.test.mjs scripts/js/agent-inbox.test.mjs scripts/js/agent-inbox-queue.test.mjs scripts/js/chat-inbox.test.mjs scripts/js/agent-skills.test.mjs scripts/js/agent-steps.test.mjs scripts/js/agent-stop.test.mjs scripts/js/work.test.mjs scripts/js/work-actors.test.mjs scripts/js/claude.test.mjs scripts/js/language-only.test.mjs scripts/js/authorization.test.mjs scripts/js/role-review.test.mjs scripts/js/runtime.test.mjs scripts/js/os.test.mjs scripts/js/rust-semantic.test.mjs scripts/js/language-projects.test.mjs scripts/js/typescript-workspace.test.mjs scripts/js/typescript-recovery.test.mjs scripts/js/benchmark-session.test.mjs scripts/js/voice.test.mjs scripts/js/media.test.mjs scripts/js/platform.test.mjs",
     "test:browser": "cargo build -p aos-native --locked && npm run build:browser && npm run build:tsgo-editor && node --test scripts/js/tsgo-editor.test.mjs scripts/js/browser.test.mjs scripts/js/browser-host.test.mjs scripts/js/reconnect.test.mjs scripts/js/token-auth.test.mjs",
     "test:authorization": "cargo build -p aos-native --locked && node --test scripts/js/authorization.test.mjs",
     "demo:claude": "cargo build -p aos-native --locked && node scripts/claude-demo.mjs",
@@ -45,7 +45,7 @@
     "test:self": "cargo build --locked -p aos-native --features window && node --test scripts/js/self-dev.test.mjs",
     "app:native": "node work/ipp-app/native/native.mjs",
     "app:shell": "node work/ipp-app/native/shell/native/main.mjs",
-    "test:app": "npm run build:app && node --test scripts/js/ipp-graph.test.mjs scripts/js/ipp-semantics.test.mjs scripts/js/ipp-markdown.test.mjs scripts/js/shell-native.test.mjs scripts/js/ipp-app.test.mjs",
+    "test:app": "npm run build:app && node --test scripts/js/ipp-graph.test.mjs scripts/js/ipp-semantics.test.mjs scripts/js/stage.test.mjs scripts/js/ipp-markdown.test.mjs scripts/js/ipp-icons.test.mjs scripts/js/ipp-unfold.test.mjs scripts/js/signals.test.mjs scripts/js/access-desk.test.mjs scripts/js/ipp-access-panel.test.mjs scripts/js/shell-native.test.mjs scripts/js/ipp-app.test.mjs",
     "test:ipp": "cargo build -p aos-native --locked && npm run build:browser && node --test scripts/js/ipp.test.mjs",
     "build:tsgo-editor": "node scripts/build-tsgo-editor.mjs"
   },

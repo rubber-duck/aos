@@ -104,7 +104,7 @@ export function nativeInput(canvas, keys) {
       get state() {
         return live && !context.isClosed ? context.nativeText : undefined;
       },
-      settled: () => queue,
+      settled: () => queue.then(() => options.moving?.()),
       text: (text) => edit({ kind: "text", text }),
       key({ key, shiftKey, ctrlKey, metaKey }) {
         if ((ctrlKey || metaKey) && key.toLowerCase() === "a")
@@ -161,8 +161,8 @@ export function nativeInput(canvas, keys) {
     return free && !field;
   }
 
-  // A press can move the keyboard to a text field, and IPP says so a moment
-  // later. Keys typed meanwhile wait for it, or they would act as shortcuts.
+  // A press or Enter can move the keyboard to a text field, and IPP says so a
+  // moment later. Keys typed meanwhile wait for it, or they would act as shortcuts.
   let turn = Promise.resolve();
   function handle(event) {
     turn = turn.then(async () => {

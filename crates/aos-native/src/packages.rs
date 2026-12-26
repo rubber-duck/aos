@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
     pub manifest_version: u32,
@@ -41,6 +41,14 @@ struct Catalog {
     packages: BTreeMap<String, Package>,
     builds: BTreeMap<String, Build>,
 }
+/// The exact source and builds approved by a dry run. The editor cannot change
+/// them between checking the draft and requesting publication.
+pub(crate) struct CheckedRevision {
+    source: Package,
+    builds: Vec<Build>,
+    sources: usize,
+}
+
 pub struct Packages {
     catalog: Catalog,
     root: PathBuf,
@@ -413,31 +421,191 @@ impl Packages {
         }
         let mut candidate = self.catalog.clone();
         candidate.packages.insert(id.clone(), package);
+        let builds = self.promote(candidate, std::slice::from_ref(&id))?;
+        Ok(json!({"package":id,"builds":builds}))
+    }
+    /// Copy an exact source version. Keep its identity, exports and dependency
+    /// requirements. An edit never acquires the ability to replace host code.
+    pub(crate) fn revision(&self, name: &str, base: &str, version: &str) -> Result<Package> {
+        if name == "@aos" {
+            return Err("@aos is supplied by the host".into());
+        }
+        let exact = |text| semver::Version::parse(text).map_err(|_| "Exact version required");
+        let next = exact(version)?;
+        if !next.cmp_precedence(&exact(base)?).is_gt() {
+            return Err("Choose a newer version than the base".into());
+        }
+        if self.catalog.packages.contains_key(&key(name, version)) {
+            return Err("Version already published".into());
+        }
+        let mut draft = self
+            .catalog
+            .packages
+            .get(&key(name, base))
+            .ok_or("Unknown base version")?
+            .clone();
+        draft.manifest.version = version.into();
+        Ok(draft)
+    }
+
+    /// Snapshot just the sources while holding the registry lock. Run the
+    /// compiler on the snapshot after unlocking so other users can still build,
+    /// publish or launch while this check runs.
+    pub(crate) fn prepare_revision(
+        &self,
+        base: &str,
+        source: Package,
+    ) -> Result<impl FnOnce() -> Result<CheckedRevision> + use<>> {
+        let original = self.revision(&source.manifest.name, base, &source.manifest.version)?;
+        if original.manifest != source.manifest
+            || !original.modules.keys().eq(source.modules.keys())
+        {
+            return Err("The editor can only change existing module text".into());
+        }
+        let changed: Vec<_> = original
+            .modules
+            .keys()
+            .filter(|name| source.modules[*name] != original.modules[*name])
+            .cloned()
+            .collect();
+        if changed.is_empty() {
+            return Err("Draft has no changes from its base".into());
+        }
+        let id = key(&source.manifest.name, &source.manifest.version);
+        let mut candidate = Self {
+            catalog: Catalog {
+                packages: self.catalog.packages.clone(),
+                builds: BTreeMap::new(),
+            },
+            root: self.root.clone(),
+            compiler: self.compiler.clone(),
+            bridge: self.bridge.clone(),
+            offline_build: self.offline_build,
+        };
+        let sources = candidate.catalog.packages.len();
+        candidate.catalog.packages.insert(id.clone(), source);
+        Ok(move || {
+            let builds = candidate.check_affected(&candidate.catalog, std::slice::from_ref(&id))?;
+            // TypeScript checks the selected export graphs. Changes to a file
+            // outside every graph would otherwise skip the compiler entirely.
+            for member in changed {
+                let output = module_path(
+                    &id,
+                    &format!(
+                        "{}.js",
+                        member
+                            .strip_suffix(".ts")
+                            .ok_or("Expected TypeScript member")?
+                    ),
+                );
+                if !builds.iter().any(|b| b.files.contains_key(&output)) {
+                    return Err(format!("{member} is not emitted by any export"));
+                }
+            }
+            Ok(CheckedRevision {
+                source: candidate.catalog.packages.remove(&id).unwrap(),
+                builds,
+                sources,
+            })
+        })
+    }
+
+    pub(crate) fn publish_revision(&mut self, revision: CheckedRevision) -> Result<Value> {
+        // This local catalog is append-only. A new source can change which
+        // dependencies resolve or add a new consumer since the dry run.
+        let id = key(
+            &revision.source.manifest.name,
+            &revision.source.manifest.version,
+        );
+        if self.catalog.packages.contains_key(&id) {
+            return Err("Version already published".into());
+        }
+        if self.catalog.packages.len() != revision.sources {
+            return Err("Catalog changed, check the revision again".into());
+        }
+        let mut candidate = self.catalog.clone();
+        candidate.packages.insert(id.clone(), revision.source);
+        let builds = self.install(candidate, revision.builds)?;
+        Ok(json!({"package":id,"builds":builds}))
+    }
+
+    fn promote(&mut self, candidate: Catalog, added: &[String]) -> Result<Vec<String>> {
+        let checked = self.check_affected(&candidate, added)?;
+        self.install(candidate, checked)
+    }
+
+    fn check_affected(&self, candidate: &Catalog, added: &[String]) -> Result<Vec<Build>> {
         let mut checked = Vec::new();
-        for p in candidate.packages.values() {
+        for (root, p) in &candidate.packages {
             // All retained source versions are consumers; every selected platform
             // export is checked before a coherent catalog promotion.
             let mut graph = BTreeMap::new();
-            Self::graph(&candidate, p, &mut graph, &mut Vec::new())?;
-            if !graph.contains_key(&id) {
+            Self::graph(candidate, p, &mut graph, &mut Vec::new())?;
+            if !added.iter().any(|id| graph.contains_key(id)) {
                 continue;
             }
             for (export, value) in &p.manifest.exports {
                 for platform in ["native", "browser"] {
-                    if selected_export(value, platform).is_err() {
+                    let Ok(member) = selected_export(value, platform) else {
+                        continue;
+                    };
+                    let entry = module_path(root, &member);
+                    if candidate.builds.values().any(|build| {
+                        build.platform == platform && build.entry == entry && build.graph == graph
+                    }) {
                         continue;
                     }
-                    let build = self.compile(&candidate, p, export, platform)?;
-                    checked.push(build);
+                    checked.push(self.compile(candidate, p, export, platform)?);
                 }
             }
         }
-        for build in &checked {
-            candidate.builds.insert(build.id.clone(), build.clone());
+        Ok(checked)
+    }
+
+    fn install(&mut self, mut candidate: Catalog, checked: Vec<Build>) -> Result<Vec<String>> {
+        let ids = checked.iter().map(|b| b.id.clone()).collect();
+        for build in checked {
+            candidate.builds.insert(build.id.clone(), build);
         }
         self.save(&candidate)?;
         self.catalog = candidate;
-        Ok(json!({"package":id,"builds":checked.iter().map(|b| &b.id).collect::<Vec<_>>()}))
+        Ok(ids)
+    }
+    /// Offer the versions that a newer bundle brings. A saved version never
+    /// changes, so applications keep building against the ones they name.
+    pub fn add_bundled(&mut self, path: &Path) -> Result<Vec<String>> {
+        let bundled: Catalog =
+            serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("invalid bundled catalog: {e}"))?;
+        let mut candidate = self.catalog.clone();
+        let mut added = Vec::new();
+        for (id, package) in &bundled.packages {
+            if !candidate.packages.contains_key(id) {
+                candidate.packages.insert(id.clone(), package.clone());
+                added.push(id.clone());
+            }
+        }
+        if added.is_empty() {
+            return Ok(added);
+        }
+        // Bundled builds are checked already. They count here only if all their
+        // sources are the ones this registry has.
+        let known: BTreeMap<_, _> = bundled
+            .packages
+            .iter()
+            .map(|(id, package)| {
+                let same = serde_json::to_value(package).unwrap()
+                    == serde_json::to_value(&candidate.packages[id]).unwrap();
+                (id, same)
+            })
+            .collect();
+        for (id, build) in bundled.builds {
+            if build.graph.keys().all(|id| known.get(id) == Some(&true)) {
+                candidate.builds.entry(id).or_insert(build);
+            }
+        }
+        self.promote(candidate, &added)?;
+        Ok(added)
     }
     fn save(&self, catalog: &Catalog) -> Result<()> {
         crate::persistent_files::atomic_write(
@@ -506,6 +674,95 @@ mod tests {
     fn package(name: &str, version: &str, source: &str, dependencies: Value) -> Package {
         serde_json::from_value(json!({"manifest":{"manifestVersion":1,"name":name,"version":version,"description":"Package test fixture","exports":{".":"./index.ts"},"dependencies":dependencies},"modules":{"./index.ts":source}})).unwrap()
     }
+    #[test]
+    fn revisions_validate_exact_sources_and_commit_only_the_checked_graph() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        let mut original = package("@test/base", "1.0.0", "export const x = 1;", json!({}));
+        original
+            .modules
+            .insert("./unused.ts".into(), "export {};".into());
+        registry.publish(original.clone()).unwrap();
+        let old = registry.published_browser("@test/base", "1.0.0").unwrap();
+        for (name, base, next) in [
+            ("@aos", "1.0.0", "2.0.0"),
+            ("@test/base", "^1.0.0", "2.0.0"),
+            ("@test/base", "1.0.1", "2.0.0"),
+            ("@test/base", "1.0.0", "1.0.0"),
+            ("@test/base", "1.0.0", "1.0.0+build"),
+            ("@test/base", "1.0.0", "0.1.0"),
+            ("@test/base", "1.0.0", "^2.0.0"),
+        ] {
+            assert!(registry.revision(name, base, next).is_err());
+        }
+        let mut draft = registry.revision("@test/base", "1.0.0", "1.0.1").unwrap();
+        assert!(registry.prepare_revision("1.0.0", draft.clone()).is_err());
+        let mut changed = draft.clone();
+        changed
+            .modules
+            .insert("./unused.ts".into(), "invalid source!".into());
+        assert!(registry.prepare_revision("1.0.0", changed).unwrap()().is_err());
+        let mut changed = draft.clone();
+        changed
+            .manifest
+            .dependencies
+            .insert("@extra".into(), "*".into());
+        assert!(registry.prepare_revision("1.0.0", changed).is_err());
+        draft
+            .modules
+            .insert("./index.ts".into(), "export const x = 2;".into());
+        let run = registry.prepare_revision("1.0.0", draft.clone()).unwrap();
+        assert_eq!(registry.list().as_array().unwrap().len(), 1);
+        assert!(registry.published_browser("@test/base", "1.0.1").is_err());
+        // A consumer published after the snapshot must still be checked.
+        registry
+            .publish(package(
+                "@test/consumer",
+                "1.0.0",
+                "import {x} from '@test/base'; export const y: number = x;",
+                json!({"@test/base":"^1.0.0"}),
+            ))
+            .unwrap();
+        let stale = run().unwrap();
+        assert!(
+            registry
+                .publish_revision(stale)
+                .unwrap_err()
+                .contains("Catalog changed")
+        );
+        let mut breaking = draft.clone();
+        breaking
+            .modules
+            .insert("./index.ts".into(), "export const x = 'bad';".into());
+        let Err(error) = registry.prepare_revision("1.0.0", breaking).unwrap()() else {
+            panic!("missed consumer")
+        };
+        assert!(error.contains("@test/consumer"), "{error}");
+        let checked = registry.prepare_revision("1.0.0", draft.clone()).unwrap()().unwrap();
+        let concurrent = registry.prepare_revision("1.0.0", draft).unwrap()().unwrap();
+        assert!(registry.published_browser("@test/base", "1.0.1").is_err());
+        registry.publish_revision(checked).unwrap();
+        assert!(registry.publish_revision(concurrent).is_err());
+        let restored = Packages::new(root.path(), &repository).unwrap();
+        assert_eq!(
+            restored
+                .published_browser("@test/base", "1.0.0")
+                .unwrap()
+                .id,
+            old.id
+        );
+        assert_eq!(restored.artifact(&old.id).unwrap().files, old.files);
+        assert_eq!(
+            restored.catalog.packages["@test/base@1.0.0"].modules,
+            original.modules
+        );
+        assert_eq!(
+            restored.catalog.packages["@test/base@1.0.1"].modules["./index.ts"],
+            "export const x = 2;"
+        );
+    }
+
     #[test]
     fn checks_downstream_graphs_and_preserves_immutable_pins() {
         let root = tempfile::tempdir().unwrap();
@@ -605,6 +862,68 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_newer_bundle_adds_versions_and_leaves_saved_ones_alone() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let registry = |packages: &[Package]| {
+            let root = tempfile::tempdir().unwrap();
+            let mut registry = Packages::new(root.path(), &repository).unwrap();
+            for package in packages {
+                registry.publish(package.clone()).unwrap();
+            }
+            (root, registry)
+        };
+        let base = |version, source| package("@test/base", version, source, json!({}));
+        let pinned = package(
+            "@test/pinned",
+            "1.0.0",
+            "import {old} from '@test/base'; export const output: number = old;",
+            json!({"@test/base":"1.0.0"}),
+        );
+        let ranged = package(
+            "@test/ranged",
+            "1.0.0",
+            "import {old} from '@test/base'; export const output: number = old;",
+            json!({"@test/base":"^1.0.0"}),
+        );
+        let first = base("1.0.0", "export const old: number = 1;");
+        let renamed = base("2.0.0", "export const area: number = 1;");
+        // The bundle has other sources for a version that is saved already.
+        let (bundle, _) = registry(&[base("1.0.0", "export const old: number = 7;"), renamed]);
+        let bundle = bundle.path().join("catalog.json");
+
+        // A new registry takes everything as it is.
+        let (_fresh, mut fresh) = registry(&[]);
+        assert_eq!(fresh.add_bundled(&bundle).unwrap().len(), 2);
+        fresh.published_browser("@test/base", "2.0.0").unwrap();
+
+        let (saved, mut server) = registry(&[first, pinned, ranged]);
+        let app = server.published_browser("@test/pinned", "1.0.0").unwrap();
+        assert_eq!(server.add_bundled(&bundle).unwrap(), ["@test/base@2.0.0"]);
+        assert!(server.add_bundled(&bundle).unwrap().is_empty());
+        for name in ["@test/pinned", "@test/ranged"] {
+            let build = server.published_browser(name, "1.0.0").unwrap();
+            assert_eq!(
+                build.graph[&format!("{name}@1.0.0")]["@test/base"],
+                "@test/base@1.0.0"
+            );
+        }
+        server.published_browser("@test/base", "2.0.0").unwrap();
+        let old = server.published_browser("@test/base", "1.0.0").unwrap();
+        assert!(!old.files.values().any(|text| text.contains("= 7")));
+
+        // It would break an application that accepts it, so nothing changes.
+        let (next, _) = registry(&[base("1.1.0", "export const other: number = 1;")]);
+        let next = next.path().join("catalog.json");
+        let failure = server.add_bundled(&next).unwrap_err();
+        assert!(failure.contains("@test/ranged"), "{failure}");
+        drop(server);
+        let restored = Packages::new(saved.path(), &repository).unwrap();
+        assert_eq!(restored.list().as_array().unwrap().len(), 4);
+        restored.artifact(&app.id).unwrap();
+        restored.published_browser("@test/ranged", "1.0.0").unwrap();
     }
 
     #[test]

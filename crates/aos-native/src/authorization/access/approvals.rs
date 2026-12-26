@@ -76,6 +76,7 @@ impl Workspace {
     pub(super) fn decide(
         &mut self,
         manager: &Manager,
+        host: &Host,
         policy: &mut Authorization,
         from: &ActorRef,
         data: &Value,
@@ -97,6 +98,10 @@ impl Workspace {
         if data["op"] == "deny" {
             self.finish(i, "denied", None);
         } else {
+            let delegable = data["delegable"] == true;
+            if delegable && item.sharing.is_none() {
+                return Err("PermissionDenied: the actor did not ask to share this access".into());
+            }
             let approval = Approval {
                 id: nonce()?,
                 authority: grant.clone(),
@@ -110,17 +115,18 @@ impl Workspace {
                 target: item.target.clone(),
                 role: item.role.name.clone(),
                 permissions: json!(item.permissions),
-                delegable: data["delegable"] == true,
+                delegable,
                 issued_at: now(),
             };
             let role = item.role.id.clone();
             let subject = approval.subject.id.clone();
             let binding = self.issue(
                 manager,
+                host,
                 policy,
                 &subject,
                 &role,
-                approval.delegable,
+                delegable,
                 Some(approval),
             )?;
             self.finish(i, "approved", Some(binding));
@@ -235,7 +241,8 @@ fn withdrawal_is_independent_of_approval_authority_and_request_history() -> Resu
             &host,
             actor(i),
             "request",
-            &json!({"role":"monitor","purpose":"Observe","reason":"Check health"}),
+            &json!({"role":"monitor","purpose":"Observe","reason":"Check health",
+                "delegable":true,"sharing":"A worker, to check it too"}),
         )
     };
     let state = read()?;
@@ -334,5 +341,138 @@ fn withdrawal_is_independent_of_approval_authority_and_request_history() -> Resu
     assert_eq!(read()?["pending"][0]["id"], id);
     assert_eq!(read()?["issued"], json!([]));
     drop(connection);
+    Ok(())
+}
+
+#[test]
+fn only_a_request_to_share_can_make_a_grant_delegable() -> Result<()> {
+    let host = Host::new("/test");
+    let desc = || schema::description("test", "Sharing test", BTreeMap::new());
+    let (operator, _inbox) = host.register("/test/_auth", true, desc(), json!({}))?;
+    let _target = host.register("/test/service", false, desc(), json!({}))?;
+    let target = Target::new(
+        &host,
+        "service",
+        vec![Action {
+            action: "health",
+            title: "Health",
+            effect: "Check health",
+        }],
+    )?;
+    let resource = target.resource.id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    Manager::install(
+        &host,
+        smol::block_on(crate::app_state::Documents::open(dir.path(), "auth"))?,
+        vec![target],
+        &[("monitor", "Health", "service", "health")],
+    )?;
+    let manager = host.authorization.access.get().unwrap();
+    let expires = Instant::now() + std::time::Duration::from_secs(60);
+    let _connection = manager.connect(&host, "login", &operator.actor.id, expires, "profile")?;
+    let (agent, _mail) =
+        host.register_with_authority("/test/agent", false, desc(), json!({}), false)?;
+    let ask_role = {
+        let mut policy = host.authorization.policy.lock().unwrap();
+        publish(
+            &mut policy,
+            &manager.actor.id,
+            "ask",
+            vec![Permission {
+                action: "auth.access.request".into(),
+                resource_type: manager.resource.resource_type.clone(),
+            }],
+        )?
+    };
+    host.authorization.policy.lock().unwrap().assign(
+        &manager.actor.id,
+        &agent.actor.id,
+        &ask_role,
+        Scope::Resource {
+            id: manager.resource.id.clone(),
+            descendants: false,
+        },
+    )?;
+    let _member = manager.enroll(&host, "login", &agent.actor, Some("agent".into()))?;
+    let read = || manager.handle(&host, &operator.actor, "read", &json!({}));
+    let decide = |id: &Value, delegable: bool| {
+        let state = read()?;
+        manager.handle(
+            &host,
+            &operator.actor,
+            "change",
+            &json!({"op":"approve","id":id,"delegable":delegable,
+                "authority":state["approvalGrant"],"policyVersion":state["policyVersion"]}),
+        )
+    };
+    let request = |more: Value| {
+        let mut data = json!({"role":"monitor","purpose":"Observe","reason":"Check health"});
+        for (key, value) in more.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        manager.handle(&host, &agent.actor, "request", &data)
+    };
+    let status = |id: &Value| manager.handle(&host, &agent.actor, "status", &json!({"id":id}));
+    let allowed = || {
+        host.authorization
+            .check(&agent.actor.id, "health", &resource)
+            .allowed()
+    };
+    let sharing = json!({"delegable":true,"sharing":"The reviewer, to check it too"});
+
+    // Both halves are needed, and the explanation follows the usual rules.
+    for half in [
+        json!({"delegable":true}),
+        json!({"sharing":"A reviewer"}),
+        json!({"delegable":true,"sharing":"two\nlines"}),
+    ] {
+        assert!(request(half).is_err());
+    }
+    let plain = request(json!({}))?["id"].clone();
+    assert!(read()?["pending"][0].get("sharing").is_none());
+    assert!(
+        request(sharing.clone())
+            .unwrap_err()
+            .contains("without sharing")
+    );
+    assert!(decide(&plain, true).unwrap_err().contains("did not ask"));
+    assert!(!allowed());
+    decide(&plain, false)?;
+    assert!(allowed());
+    assert_eq!(status(&plain)?["delegable"], false);
+    assert!(request(json!({})).unwrap_err().contains("already assigned"));
+
+    // The role is held, so only the sharing is left to decide.
+    let more = request(sharing.clone())?["id"].clone();
+    assert_eq!(read()?["pending"][0]["sharing"], sharing["sharing"]);
+    assert!(decide(&more, false).is_err());
+    assert_eq!(status(&more)?["status"], "pending");
+    decide(&more, true)?;
+    assert!(allowed());
+    let state = read()?;
+    let granted = status(&more)?;
+    assert_eq!(granted["delegable"], true);
+    // One grant takes the place of the other, here and in the saved policy.
+    assert_eq!(state["assignments"].as_array().unwrap().len(), 1);
+    assert_eq!(state["assignments"][0]["id"], granted["grant"]["id"]);
+    assert_eq!(state["issued"].as_array().unwrap().len(), 1);
+    assert_eq!(state["issued"][0]["request"], more);
+    let replaced = status(&plain)?;
+    assert_eq!(replaced["status"], "replaced");
+    assert!(replaced.get("grant").is_none());
+    let saved = manager.store.load("profile")?;
+    assert_eq!(
+        saved["data"]["grants"]["agent"].as_array().unwrap().len(),
+        1
+    );
+    assert!(request(sharing).unwrap_err().contains("already assigned"));
+    // Revoking it leaves nothing of the first grant behind.
+    manager.handle(
+        &host,
+        &operator.actor,
+        "change",
+        &json!({"op":"revoke","binding":granted["grant"]["id"],"policyVersion":state["policyVersion"]}),
+    )?;
+    assert!(!allowed());
     Ok(())
 }

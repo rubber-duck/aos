@@ -98,6 +98,7 @@ test("provider skill selection preserves the Chat and language-only tool boundar
     const names = chat.menu.map((t) => t.name);
     const expected = [
       "aos_discover",
+      "aos_find",
       "aos_describe",
       "aos_send",
       "aos_list_roles",

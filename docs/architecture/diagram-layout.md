@@ -10,9 +10,20 @@ Part of [Collaborative diagrams in AOS](collaborative-diagrams.md). The [documen
 
 The [TypeScript graph library](../../packages/ipp-graph/README.md#automatic-depth) parses, lays out and draws graphs for any AOS Web application. It can read the original [AOS map](../../scripts/js/fixtures/graphs/aos.mmd) without coordinates or new syntax. Closely connected subgraphs share a platform. Individual modules retain their names and occupy trays. Ordinary Mermaid nesting can supply the platform boundaries explicitly.
 
-In the spatial overview one orthogonal connector between two platform rims can represent several directed links. A focused node, its neighbors and relevant bundles are highlighted. Stepping through the links shows a single directed or undirected route with its actual endpoints. Selection stays local to the viewer and carries no claim about live traffic or collaborator presence.
+In the spatial overview one orthogonal connector between two platforms can represent several directed links. A focused node, its neighbors and relevant bundles are highlighted. Stepping through the links shows a single directed or undirected route with its actual endpoints. Selection stays local to the viewer and carries no claim about live traffic or collaborator presence.
 
-**Flat** recomputes an unfolded drawing so that stacked nodes become individually visible. **Top** changes only the camera and can hide lower levels. These are exploratory views in a session-local actor. The document protocol, persistent edits and scored candidate search below remain proposals.
+**Flat** recomputes the drawing with everything on the floor. **Top** changes only the camera and can hide lower levels. These are exploratory views in a session-local actor. The document protocol, persistent edits and scored candidate search below remain proposals.
+
+## On the grid of the World
+
+**A graph is a flight of steps made of the World's own tiles.** Platforms are raised steps with their name on the front. Nodes are blocks with their name on the front. Links lie on the tiles and climb the steps. We compared this on film with flat plates, upright racks and a city of tall blocks. Steps won because nothing in front has to cover a name, and titles need no signs of their own.
+
+- **Whole cells.** The library lays out in cells instead of shrinking a finished drawing. Its unit is a cell, a half, a quarter and so on, and it uses the lattice of the floor for any `origin`. Two graphs in one Area therefore line up with each other and with the floor.
+- **A fixed order when space is short.** Gaps close first, then long rows continue in a new line, then the steps get lower. Only then is the unit halved. Nothing overlaps or leaves its space without a word. The [README](../../packages/ipp-graph/README.md#on-the-grid) has the exact rules.
+- **Data here, looks there.** `@ipp/graph` says what stands where and imports nothing from the application. The World [draws it](../../apps/ipp/grid/diagram.jsx) with the shader parts, light and arrival of its floors. A new look for the World therefore changes graphs too, without a new version of the package.
+- **Names decide the layout.** Blocks are as wide as their names, steps rise until the names behind are free, and links walk around names. The opening view of the desktop and the phone are both checked. A camera turned far to the side can still hide a name.
+
+Colors keep their meaning in the World: cyan is what you chose, and links that have nothing to do with it step back.
 
 ## Layout annotations
 
@@ -74,7 +85,7 @@ Plan drops the height only for display. Switching cameras neither lays out the g
 
 ## TypeScript application modules
 
-The [`@ipp/graph` package](../../packages/ipp-graph/README.md) accepts application data directly or parses Mermaid flowcharts through `parseMermaid`. Both paths share the same graph model, layout, routing, meshes, labels and node selection. Its browser bridge binds to an existing IPP world. An application owns its data, camera choices and focus, and can place several independent graph views beside ordinary windows. No graph library owns a shelf, Shell activation or document lifetime.
+The [`@ipp/graph` package](../../packages/ipp-graph/README.md) accepts application data directly or parses Mermaid flowcharts through `parseMermaid`. Both paths share the same graph model, layout, routing, labels and node selection. Its bridge binds to an existing IPP world and hands the result to the World's renderer. An application owns its data, camera choices and focus, and can place several independent graph views beside ordinary windows. No graph library owns an Area, Shell activation or document lifetime.
 
 The following module split describes the proposed collaborative layout service. Candidate scoring, pins and document revisions remain separate from the current local renderer.
 

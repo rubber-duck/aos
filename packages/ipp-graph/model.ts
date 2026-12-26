@@ -1,7 +1,11 @@
 export type Direction = "LR" | "RL" | "TD" | "TB" | "BT";
 export type Shape = "box" | "round" | "diamond" | "cylinder" | "circle";
 export type GraphGroup = { id: string; label?: string; group?: string };
-export type GraphNode = GraphGroup & { kind?: Shape };
+export type GraphNode = GraphGroup & {
+  kind?: Shape;
+  size?: "small" | "medium" | "large";
+  emphasis?: "high" | "low";
+};
 export type GraphEdge = {
   source: string;
   target: string;
@@ -39,7 +43,18 @@ export type Graph = {
   layout?: GraphLayout;
 };
 
-export type Node = Required<GraphNode>;
+export type Node = Required<GraphGroup> & GraphNode & { kind: Shape };
+
+export function nodeSize(value: string) {
+  if (value === "small" || value === "medium" || value === "large")
+    return value;
+  throw Error("Use small, medium or large for size");
+}
+
+export function nodeEmphasis(value: string) {
+  if (value === "high" || value === "low") return value;
+  throw Error("Use high or low for emphasis");
+}
 export type Edge = Required<GraphEdge>;
 export type Topology = {
   direction: Direction;
@@ -134,14 +149,23 @@ export function normalize(input: Graph): Topology {
       label,
       group,
     })),
-    nodes: nodes.map(({ id, label = id, kind = "box", group = "" }) => {
-      check(id);
-      if (group && !parents.has(group)) throw Error("Unknown node group");
-      if (!["box", "round", "diamond", "cylinder", "circle"].includes(kind))
-        throw Error("Invalid node shape");
-      ids.add(id);
-      return { id, label, kind, group };
-    }),
+    nodes: nodes.map(
+      ({ id, label = id, kind = "box", group = "", size, emphasis }) => {
+        check(id);
+        if (group && !parents.has(group)) throw Error("Unknown node group");
+        if (!["box", "round", "diamond", "cylinder", "circle"].includes(kind))
+          throw Error("Invalid node shape");
+        ids.add(id);
+        return {
+          id,
+          label,
+          kind,
+          group,
+          ...(size !== undefined && { size: nodeSize(size) }),
+          ...(emphasis !== undefined && { emphasis: nodeEmphasis(emphasis) }),
+        };
+      },
+    ),
     edges: edges.map(
       ({ source, target, arrow = "forward", dotted = false, label = "" }) => {
         if (!ids.has(source) || !ids.has(target))

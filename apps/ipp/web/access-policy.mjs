@@ -14,7 +14,7 @@ function statement(value, field) {
 }
 
 // Only expose single-provider message roles. Host administration, wildcard
-// permissions, factory operations and private shelf management stay internal.
+// permissions, factory operations and private Area management stay internal.
 function actionsFor({ actor, description }) {
   const effects = new Map();
   function add(action, title, effect) {
@@ -31,7 +31,7 @@ function actionsFor({ actor, description }) {
     add(
       "shell.attention",
       "Show an attention dot",
-      "Show or clear an attention indicator on one of the actor’s own shelves.",
+      "Show or clear an attention indicator on one of the actor’s own Areas.",
     );
     add(
       "shell.persist",
@@ -41,12 +41,12 @@ function actionsFor({ actor, description }) {
     add(
       "shell.contribute",
       "Show Shell controls",
-      "Show controls and camera shortcuts on the actor’s own active shelf.",
+      "Show controls and camera shortcuts on the actor’s own active Area.",
     );
     add(
       "dialog.set",
       "Open a modal dialog",
-      "Display a modal that captures input on the actor’s active shelf. Requires a Shell contribution.",
+      "Display a modal that captures input on the actor’s active Area. Requires a Shell contribution.",
     );
   } else if (actor.address === "/local/shell") {
     add(
@@ -67,8 +67,8 @@ function actionsFor({ actor, description }) {
   } else if (actor.address === "/world") {
     add(
       "world.allocate",
-      "Create a shelf",
-      "Open a connection to the shared IPP renderer and create shelves. Only approve trusted code. Drawing can extend beyond the shelf. Revocation leaves existing connections and shelves open.",
+      "Open an Area",
+      "Open a connection to the shared IPP renderer and open Areas, each a floor of its own in the World. Only approve trusted code. Drawing can extend beyond the Area. Revocation leaves existing connections and Areas open.",
     );
   } else if (actor.address === "/apps/notifications") {
     add(
@@ -76,7 +76,7 @@ function actionsFor({ actor, description }) {
       "Post notifications",
       "Post messages visible across the room, including over other applications.",
     );
-  } else if (!["/apps/status", "/apps/voice"].includes(actor.address)) {
+  } else if (actor.address !== "/apps/voice") {
     for (const [action, message] of Object.entries(description.messages)) {
       if (
         message.directions.includes("incoming") &&
@@ -293,7 +293,12 @@ export function localAccessPolicy(
       state.roles.some(
         (r) => r.id === request.role.id && r.revision === request.role.revision,
       ) &&
-      !assigned(state, request.subject.id, request.role.id) &&
+      requestable(
+        state,
+        request.subject.id,
+        request.role.id,
+        request.sharing,
+      ) &&
       auth("check", {
         subject: request.subject.id,
         resource: requests.scope.id,
@@ -302,11 +307,17 @@ export function localAccessPolicy(
     );
   }
 
-  function assigned(state, subject, role) {
-    return state.assignments.some(
+  function held(state, subject, role) {
+    return state.assignments.filter(
       (b) =>
         !b.delegation && !b.retired && b.subject === subject && b.role === role,
     );
+  }
+
+  /** An actor can ask to share a role it already holds. */
+  function requestable(state, subject, role, sharing) {
+    const grants = held(state, subject, role);
+    return !grants.length || (!!sharing && !grants.some((b) => b.delegable));
   }
 
   function finish(request, status, binding) {
@@ -350,23 +361,38 @@ export function localAccessPolicy(
         id: request.id,
         role: request.role.name,
         status: request.status,
+        // The operator can approve the role and refuse the sharing.
         ...(request.status === "approved" && {
           grant: { issuer: host.auth.actor, id: request.binding },
+          delegable: !!state.assignments.find((b) => b.id === request.binding)
+            ?.delegable,
         }),
       };
     }
     if (
       type !== "access.request" ||
       Object.keys(payload).some(
-        (k) => !["role", "purpose", "reason"].includes(k),
+        (k) =>
+          !["role", "purpose", "reason", "delegable", "sharing"].includes(k),
       )
     )
       throw Error("Expected role, purpose and reason");
+    const { delegable = false, sharing } = payload;
+    if (typeof delegable !== "boolean" || delegable !== (sharing !== undefined))
+      throw Error(
+        "To share this access, set delegable and say in sharing who gets it and why",
+      );
     const role = state.roles.find((r) => r.name === payload.role);
     if (!role) throw Error("Unknown or unavailable role");
     const own = state.pending.filter((r) => r.subject.id === from.id);
-    if (own.some((r) => r.role.id === role.id))
-      throw Error("Request already pending");
+    // A request never changes while an operator reviews it.
+    const open = own.find((r) => r.role.id === role.id);
+    if (open)
+      throw Error(
+        sharing && !open.sharing
+          ? "This role is already pending without sharing. Ask to share it after the decision"
+          : "Request already pending",
+      );
     if (own.length >= 4 || pending.size >= 32)
       throw Error("Too many pending requests");
     const target = state.targets.find((t) => t.id === role.target);
@@ -390,6 +416,8 @@ export function localAccessPolicy(
       ),
       purpose: statement(payload.purpose, "purpose"),
       reason: statement(payload.reason, "reason"),
+      // Approval can never make a grant delegable without this.
+      ...(delegable && { sharing: statement(sharing, "sharing") }),
       requested: Date.now(),
       status: "pending",
     };
@@ -412,9 +440,10 @@ export function localAccessPolicy(
     const r = state.roles.find((role) => role.id === id);
     if (!r || !state.actors.some((a) => a.id === subject))
       throw Error("Actor or role unavailable");
-    if (assigned(state, subject, id)) throw Error("Role already assigned");
     if (typeof delegable !== "boolean")
       throw Error("delegable must be boolean");
+    if (!requestable(state, subject, id, approval && delegable))
+      throw Error("Role already assigned");
     if (preview) return { subject, role: id, approval };
     const target = state.targets.find((t) => t.id === r.target);
     const binding = auth("roles.assign", {
@@ -426,15 +455,23 @@ export function localAccessPolicy(
     });
     const actor = state.actors.find((a) => a.id === subject);
     managed.set(binding.id, { actor, revision: r.revision, approval });
+    // Grants are immutable. Approved sharing issues a new one and then
+    // withdraws the one it replaces, so access never lapses in between.
+    for (const old of held(state, subject, id).filter((b) => b.managed)) {
+      revoke(old, state, false);
+      for (const item of history)
+        if (item.binding === old.id && item.status === "approved")
+          item.status = "replaced";
+    }
     if (notify) invalidate(actor);
     return binding.id;
   }
 
-  function revoke(assignment, state) {
+  function revoke(assignment, state, notify = true) {
     auth("roles.revoke", { binding: assignment.id, mode: "future" });
     managed.delete(assignment.id);
     const actor = state.actors.find((a) => a.id === assignment.subject);
-    if (actor) invalidate(actor);
+    if (actor && notify) invalidate(actor);
   }
 
   function update(data, preview = false, from, prepared) {
@@ -548,6 +585,10 @@ export function localAccessPolicy(
           if (!preview) finish(item, "denied");
           return;
         }
+        if (data.delegable && !item.sharing)
+          throw Error(
+            "PermissionDenied: the actor did not ask to share this access",
+          );
         const approval = prepared?.approval ?? {
           id: crypto.randomUUID(),
           authority: approvalGrant,
@@ -620,8 +661,13 @@ export function localAccessPolicy(
           false,
           approval,
         );
+        // Saved access never includes sharing, so that stays to be decided.
         for (const request of pending.values())
-          if (request.subject.id === subject && request.role.id === role)
+          if (
+            request.subject.id === subject &&
+            request.role.id === role &&
+            !request.sharing
+          )
             finish(request, "approved", binding);
       });
     },

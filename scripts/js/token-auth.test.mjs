@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createServer } from "node:http";
 import { test } from "node:test";
 import { chromium } from "@playwright/test";
-import { host, connect } from "./semantic-transport.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 const source = `
 import {defineActor,message,type ActorRef,type ResourceRef,type LaunchGrant} from "@aos";
@@ -292,6 +292,14 @@ test("JWT permissions and queued/running revocation across native and browser ho
           assert.equal(held.revocation.mode, mode);
           assert.equal(typeof held.revocation.revokedAt, "number");
         }
+        // Wait for direct replies first. Each inspection of the native delivery
+        // history adds another entry, which can exhaust the control frame while
+        // the actor is still deliberately holding the first request.
+        if (!remote) {
+          const result = await Promise.all(outcomes);
+          if (mode === "future") assert.equal(result[0].value.accepted, true);
+          else assert.match(result[1].error, /DeliveryCancelled/);
+        }
         await until(
           () => admin(`${prefix}/_auth`, "auth.deliveries", { all: true }),
           (v) =>
@@ -299,11 +307,6 @@ test("JWT permissions and queued/running revocation across native and browser ho
               (d) => d.recipient.address === target && d.sender.id === subject,
             ),
         );
-        if (!remote) {
-          const result = await Promise.all(outcomes);
-          if (mode === "future") assert.equal(result[0].value.accepted, true);
-          else assert.match(result[1].error, /DeliveryCancelled/);
-        }
         const status = await admin(target, "status");
         assert.equal(
           status.count,

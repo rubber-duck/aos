@@ -218,9 +218,7 @@ test("Browser edits both projects, rotates the IPP SDK and world, and retains th
     document.addEventListener(
       "presented",
       (event) => {
-        window.drawnApps = event.detail.scene.subgrids.map(
-          (area) => area.owner,
-        );
+        window.drawnApps = event.detail.scene.areas.map((area) => area.owner);
       },
       true,
     ),

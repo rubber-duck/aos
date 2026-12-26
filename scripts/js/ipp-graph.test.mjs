@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { boxProjection } from "../../apps/ipp/web/projection.mjs";
-import { pickControl } from "../../apps/ipp/web/navigation.mjs";
 import { build } from "esbuild";
+import {
+  blockMesh,
+  faces,
+  linkMeshes,
+  longest,
+  stepMesh,
+  symbolMesh,
+} from "../../apps/ipp/grid/diagram-mesh.js";
+import { pickControl } from "../../apps/ipp/web/navigation.mjs";
+import { homeView, tileSize } from "../../apps/ipp/web/ground.mjs";
+import { boxProjection } from "../../apps/ipp/web/projection.mjs";
 
 const { outputFiles } = await build({
   stdin: {
@@ -31,6 +40,8 @@ const {
 } = await import(
   `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
 );
+
+const systems = await readFile("scripts/js/fixtures/graphs/aos.mmd", "utf8");
 
 const frame = { id: "board", size: [22, 10, 16] };
 const center = graphCenter(frame);
@@ -74,16 +85,18 @@ test("graph scenes publish picks only after a successful render and retire remov
   // Exercise the package boundary with a failing renderer. The real IPP host
   // and pointer path are exercised in ipp-app.test.mjs.
   let reject = false;
+  const drawn = [];
   const previous = globalThis.ippGrid;
   t.after(() => {
     if (previous === undefined) delete globalThis.ippGrid;
     else globalThis.ippGrid = previous;
   });
   globalThis.ippGrid = {
-    createSpatialScene() {
+    createDiagramScene() {
       return {
-        async render() {
+        async render(data) {
           if (reject) throw Error("Render failed");
+          drawn.push(data);
         },
         async close() {},
       };
@@ -111,6 +124,22 @@ test("graph scenes publish picks only after a successful render and retire remov
   await scene.render("font", [b]);
   assert.equal(scene.pick(first.action), undefined);
   assert.equal(scene.pick(second.action)?.viewId, b.id);
+
+  // Only what is under the pointer lights up, and only when that changes.
+  await scene.render("font", [a, b]);
+  const lit = () =>
+    drawn.at(-1).views.flatMap((v) => v.blocks.map((n) => n.lit));
+  const count = drawn.length;
+  await scene.touch({ action: second.action, pressed: false });
+  assert.deepEqual(lit(), [0, 0.5]);
+  await scene.touch({ action: second.action, pressed: true });
+  assert.equal(drawn.length, count + 1);
+  await scene.render("font", [a, b]);
+  assert.deepEqual(lit(), [0, 0.5]);
+  await scene.touch({ action: "compare" });
+  assert.deepEqual(lit(), [0, 0]);
+  await scene.touch({});
+  assert.equal(drawn.length, count + 3);
   await scene.close();
   assert.equal(scene.volumes.length, 0);
 });
@@ -225,25 +254,26 @@ test("Flowchart axes reverse, flat mode unfolds groups and cycles terminate", ()
     ["BT", 2, -1],
   ]) {
     const graph = parseMermaid(`flowchart ${direction}\nA-->B-->C`);
-    const [a, b, c] = arrange(graph, true).nodes;
-    const flat = arrange(graph, false).nodes;
-    assert.equal(Math.sign(flat[2].at[axis] - flat[0].at[axis]), sign);
-    assert.deepEqual([a.at[2], b.at[2], c.at[2]], [0, 0, 0]);
-    const vertical = axis === 2;
-    const k = vertical ? 1 : 0;
-    assert.equal(Math.sign(c.at[k] - a.at[k]), vertical ? -sign : sign);
-    assert.ok(arrange(graph, false).nodes.every((n) => n.at[1] === 0));
+    for (const spatial of [true, false]) {
+      const [a, b, c] = arrange(graph, spatial).nodes;
+      assert.equal(Math.sign(c.at[axis] - a.at[axis]), sign);
+      assert.equal(Math.sign(b.at[axis] - a.at[axis]), sign);
+      // Along a row they stand on one step. Towards the viewer they go down.
+      const down = spatial && axis === 2 ? -sign : 0;
+      assert.equal(Math.sign(c.at[1] - a.at[1]), down);
+    }
+    assert.ok(arrange(graph, false).nodes.every((n) => n.at[1] === 0.5));
   }
   const graph = parseMermaid(sample);
   const scene = arrange(graph, true);
   assert.deepEqual(
     scene.trays.map((box) => box.label),
-    ["Ingress", "Compute Cluster", "Ungrouped", "Storage"],
+    ["Ungrouped", "Ingress", "Compute Cluster", "Storage"],
   );
   const flat = arrange(graph, false);
   assert.equal(flat.boxes.length, 0);
+  assert.equal(flat.steps.length, 0);
   assert.ok(flat.paths.every((route) => route.path.every((p) => p[1] === 0)));
-  assert.equal(new Set(flat.nodes.map((n) => n.at[1])).size, 1);
   assert.equal(
     new Set(flat.nodes.map((n) => n.at.join(","))).size,
     flat.nodes.length,
@@ -265,76 +295,176 @@ test("Flowchart axes reverse, flat mode unfolds groups and cycles terminate", ()
   );
 });
 
-test("IPP geometry keeps mesh batches finite and within 16-bit index bounds", () => {
-  const source =
+// Every mesh that the World builds from a view.
+function meshes(view) {
+  return [
+    ...stepMesh(view),
+    ...view.blocks.map((b) => blockMesh(b.shape, ...b.size)),
+    ...view.blocks.flatMap(({ symbol }) =>
+      symbol ? [symbolMesh(symbol.strokes, symbol.size)] : [],
+    ),
+    ...Array.from(linkMeshes(view).values(), (l) => l.data),
+  ];
+}
+
+test("Meshes of a graph stay finite, inside 16-bit indices and in the range of IPP's lanes", async () => {
+  const long =
     "graph TD\n" +
     Array.from({ length: 60 }, (_, i) => `n${i}`).join("-->") +
-    "; n59 -.-> n59;" +
-    "n0 -.->|skip| n59;".repeat(60);
-  const { meshes, labels } = graphView(parseMermaid(source), frame);
-  assert.equal(labels.length, 120);
-  assert.ok(meshes.length > 1);
-  for (const bytes of meshes) {
-    const view = new DataView(bytes.buffer);
-    assert.equal(view.getUint32(0), 0x4950504d);
-    const vertices = view.getUint32(8, true),
-      indices = view.getUint32(12, true);
-    assert.ok(vertices <= 65535);
-    assert.equal(bytes.length, 16 + vertices * 24 + indices * 2);
-    assert.ok(
-      new Float32Array(bytes.buffer, 16, vertices * 6).every(Number.isFinite),
-    );
-    assert.ok(
-      new Uint16Array(bytes.buffer, 16 + vertices * 24).every(
-        (n) => n < vertices,
-      ),
-    );
+    "; n59 -.-> n59; n0{Start} <--> n59((End));" +
+    "n0 -.->|skip| n59;".repeat(20);
+  for (const [source, options] of [
+    [long, frame],
+    [sample, frame],
+    [systems, { ...frame, size: [32, 16, 32] }],
+  ]) {
+    const all = meshes(graphView(parseMermaid(source), options));
+    assert.ok(all.length > 20);
+    for (const bytes of all) {
+      const view = new DataView(bytes.buffer);
+      assert.equal(view.getUint32(0), 0x4950504d);
+      const vertices = view.getUint32(8, true),
+        indices = view.getUint32(12, true);
+      assert.ok(vertices > 0 && vertices <= 65535);
+      assert.equal(bytes.length, 16 + vertices * 24 + indices * 2);
+      const numbers = new Float32Array(bytes.buffer, 16, vertices * 6);
+      assert.ok(numbers.every(Number.isFinite));
+      assert.ok(numbers.every((n, i) => i % 6 < 3 || (n >= 0 && n <= 1)));
+      assert.ok(
+        new Uint16Array(bytes.buffer, 16 + vertices * 24).every(
+          (n) => n < vertices,
+        ),
+      );
+    }
   }
 });
 
-// The glass shader reads the highlight flag from the local X channel.
-function highlightedVertices(view, form) {
-  let total = 0;
-  for (const mesh of view.glassMeshes) {
-    if (mesh.form !== form) continue;
-    const bytes = new DataView(mesh.data.buffer);
-    const count = bytes.getUint32(8, true);
-    for (let i = 0; i < count; i++) {
-      const x = bytes.getFloat32(16 + i * 24 + 12, true);
-      assert.ok((0 <= x && x <= 0.25) || (0.75 <= x && x <= 1));
-      if (x >= 0.75) total++;
-    }
-  }
-  return total;
+// Decode the triangles sent to the World, independently of routing and outlines.
+function triangles(bytes) {
+  const count = new DataView(bytes.buffer).getUint32(8, true);
+  const vertex = (i) => new Float32Array(bytes.buffer, 16 + i * 24, 6);
+  const indices = new Uint16Array(bytes.buffer, 16 + 24 * count);
+  return Array.from({ length: indices.length / 3 }, (_, i) =>
+    [0, 1, 2].map((j) => vertex(indices[3 * i + j])),
+  );
 }
 
-test("Moving focus between hubs and plaques keeps the same panes in each mesh", async () => {
+function touches(point, [a, b, c]) {
+  const from = (p) => [0, 1, 2].map((i) => p[i] - a[i]);
+  const dot = (p, q) => p.reduce((n, x, i) => n + x * q[i], 0);
+  const [u, v, w] = [b, c, point].map(from);
+  const uu = dot(u, u),
+    uv = dot(u, v),
+    vv = dot(v, v);
+  const det = uu * vv - uv * uv;
+  if (det <= 1e-12) return false;
+  const r = (dot(w, u) * vv - dot(w, v) * uv) / det;
+  const s = (dot(w, v) * uu - dot(w, u) * uv) / det;
+  const tolerance = 0.0001;
+  return (
+    r >= -tolerance &&
+    s >= -tolerance &&
+    r + s <= 1 + tolerance &&
+    Math.hypot(...w.map((x, i) => x - r * u[i] - s * v[i])) < tolerance
+  );
+}
+
+function checkTips(view) {
+  const meshes = linkMeshes(view);
+  for (const link of view.links) {
+    const { data, length } = meshes.get(link.id);
+    const wire = triangles(data);
+    const check = (id, distance) => {
+      // The point of the head comes first on its top face. The shaft ends
+      // earlier, so only the head has this value of the distance lane.
+      const [tip] = wire.find(
+        ([v]) =>
+          v[5] === faces.top / 8 && v[3] === Math.fround(distance / longest),
+      );
+      // The shaft reaches the 0.36-unit head even on dotted links.
+      assert.ok(
+        wire
+          .flat()
+          .some(
+            (v) =>
+              v[3] !== tip[3] &&
+              Math.hypot(v[0] - tip[0], v[1] - tip[1], v[2] - tip[2]) < 0.36,
+          ),
+        `${link.id}: detached head at ${id}`,
+      );
+      const { at, shape, size } = view.blocks.find((block) => block.id === id);
+      const local = at.map((x, i) => tip[i] - x);
+      const solid = triangles(blockMesh(shape, ...size));
+      assert.ok(
+        solid.some((t) => touches(local, t)),
+        `${link.id}: tip at ${local} misses ${id} (${shape} ${size})`,
+      );
+    };
+    if (link.arrow !== "none") check(link.nodes[1], length);
+    if (link.arrow === "both") check(link.nodes[0], 0);
+  }
+}
+
+test("Arrow tips touch block triangles on the six-node Stage loop and at both ends of a link", () => {
+  const loop = parseMermaid(`flowchart LR
+  Peers("You + actors")
+  Inbox[("Inbox")]
+  Policy{"Priority"}
+  Context["Context"]
+  Model(("LLM"))
+  Out["Dispatch"]
+  Peers --> Inbox
+  Inbox --> Policy
+  Policy --> Context
+  Context --> Model
+  Model --> Out
+  Out --> Peers
+  %% @layer incoming "Receive": Peers, Inbox, Policy
+  %% @layer outgoing "Respond": Out, Model, Context
+  %% @rows outgoing | incoming
+  %% @order Peers, Inbox, Policy, Out, Model, Context
+  %% @spacing 1.7
+  %% @links all`);
+  const both = parseMermaid(
+    "graph LR; D{Gate} <--> P((End)); P <--> R(Next); R -.-> D; D <--> D",
+  );
+  for (const [i, node] of both.nodes.entries())
+    node.size = ["large", "small", "medium"][i];
+  for (const graph of [loop, both])
+    for (const options of [
+      { size: [14, 6.5, 8] },
+      { size: [20, 9, 11] },
+      { mode: "flat" },
+    ]) {
+      const view = graphView(graph, { ...frame, ...options, links: "all" });
+      assert.equal(view.links.length, graph.edges.length);
+      checkTips(view);
+    }
+});
+
+test("Focus only changes the light of blocks and links", async () => {
   const graph = parseMermaid(
     await readFile("scripts/js/fixtures/graphs/aos.mmd", "utf8"),
   );
+  const dark = ({ blocks, links, connections, ...view }) => ({
+    ...view,
+    blocks: blocks.map(({ lit, ...block }) => block),
+    links: links.map(({ lit, ...link }) => link),
+  });
   const idle = graphView(graph, frame);
-  const batchLayout = (view) =>
-    view.glassMeshes.map(({ form, index, data }) => {
-      const count = new DataView(data.buffer).getUint32(8, true);
-      const vertices = new Float32Array(data.buffer, 16, 6 * count);
-      // Compare every vertex in draw order, excluding its color.
-      return [form, index, vertices.filter((_, i) => i % 6 < 3)];
-    });
-  const expected = batchLayout(idle);
-  for (const [focus, form] of [
-    ["web", "hub"],
-    ["worker", "plaque"],
-    ["agent", "hub"],
-    ["", ""],
-  ]) {
+  assert.ok([...idle.blocks, ...idle.links].every((part) => part.lit === 0));
+  for (const focus of ["web", "worker", "agent"]) {
     const view = graphView(graph, { ...frame, focus });
-    assert.deepEqual(batchLayout(view), expected, focus);
-    for (const kind of ["hub", "plaque"])
-      assert.equal(
-        highlightedVertices(view, kind) > 0,
-        form === kind,
-        focus + " " + kind,
-      );
+    assert.deepEqual(dark(view), dark(idle), focus);
+    const near = new Set(view.connections.flatMap((c) => [c.source, c.target]));
+    for (const { id, lit } of view.blocks) {
+      if (id === focus) assert.equal(lit, 1);
+      else assert.equal(lit > 0, near.has(id), id);
+      assert.ok(id === focus || lit < 0.5);
+    }
+    assert.ok(view.links.some((l) => l.lit === 1));
+    for (const { nodes, lit } of view.links)
+      assert.equal(lit, nodes.includes(focus) ? 1 : -1);
   }
 });
 
@@ -342,7 +472,7 @@ test("A compound graph keeps stages on trays with distinct sockets", () => {
   const graph = parseMermaid(
     "graph LR; X-->A; subgraph g[Build]; A-->B-->C; end; C-->D[(Data)]-->E[(Backup)]; C-->E",
   );
-  const { nodes, trays, paths } = arrange(graph, true);
+  const { step, nodes, trays, paths } = arrange(graph, true);
   const lookup = (id) => nodes.find((n) => n.id === id);
   const box = trays.find((b) => b.label === "Build");
   for (const name of ["A", "B", "C"]) {
@@ -355,32 +485,19 @@ test("A compound graph keeps stages on trays with distinct sockets", () => {
       ),
     );
   }
-  assert.ok(
-    lookup("A").at[1] > lookup("B").at[1] &&
-      lookup("B").at[1] > lookup("C").at[1],
-  );
-  assert.equal(lookup("A").at[2], lookup("B").at[2]);
-  assert.equal(lookup("C").at[2], lookup("B").at[2]);
-  assert.ok(lookup("X").at[2] > lookup("B").at[2]);
-  assert.ok(lookup("C").at[2] > lookup("D").at[2]);
   const d = lookup("D"),
     e = lookup("E");
-  assert.equal(d.at[0], e.at[0]);
-  assert.equal(d.at[2], e.at[2]);
-  assert.ok(d.at[1] - e.at[1] > d.size[1]);
-  const outgoing = paths.filter((p) => p.source === "C");
-  assert.notDeepEqual(outgoing[0].path[0], outgoing[1].path[0]);
+  assert.ok(d.at[1] === e.at[1] || d.at[1] - e.at[1] >= step);
+  // A store is a stack, so it is higher than a block.
+  assert.ok(d.size[1] > lookup("A").size[1]);
+  // Links from one node may share their way, but not links to a different one.
+  const incoming = paths.filter((p) => ["C", "D"].includes(p.source));
+  assert.equal(incoming.length, 3);
   for (const { path } of paths)
     for (const [i, p] of path.entries())
-      if (i)
-        assert.equal(
-          p.filter((x, k) => Math.abs(x - path[i - 1][k]) > 0.0001).length,
-          1,
-        );
+      if (i) assert.equal(p.filter((x, k) => x !== path[i - 1][k]).length, 1);
   const focused = graphView(graph, { ...frame, focus: "C" });
   assert.equal(focused.volumes.length, nodes.length);
-  assert.ok(focused.glassMeshes.some((m) => m.form === "deck"));
-  assert.ok(highlightedVertices(focused, "plaque") > 0);
   assert.ok(focused.labels.some((l) => l.text === "Build"));
 });
 
@@ -409,6 +526,268 @@ test("Stacks leave node centers visible in the opening view for each direction",
   }
 });
 
+const shapes = `flowchart LR
+  In((Start)) --> Check{Valid?}
+  Check -->|yes| Save[(Orders)]
+  Check -->|no| Fix(Repair)
+  Fix --> Check
+  Save --> Out[Report]`;
+const styled = `${shapes}
+  %% @size small: Fix, Save
+  %% @size large: In, Check
+  %% @emphasis high: In, Out
+  %% @emphasis low: Save`;
+test("node styles survive a round trip and name changes", () => {
+  const graph = parseMermaid(styled);
+  assert.equal(graph.layout, undefined);
+  assert.deepEqual(parseMermaid(formatMermaid(graph)), graph);
+  const named = parseMermaid(formatMermaid(graph, { name: (id) => `n${id}` }));
+  assert.equal(named.nodes.find((n) => n.id === "nCheck").size, "large");
+  assert.equal(named.nodes.find((n) => n.id === "nSave").emphasis, "low");
+  for (const [note, error] of [
+    ["@size small: Check", /Duplicate size/],
+    ["@size tiny: Out", /small, medium or large/],
+    ["@emphasis high: Unknown", /Unknown node/],
+    ["@emphasis mid: Fix", /high or low/],
+  ])
+    assert.throws(() => parseMermaid(`${styled}\n%% ${note}`), error);
+});
+const stages =
+  "flowchart LR; A-->B; B-->C & D; C-->E-->C; E & D -.->|joins| F; F<-->G; G-->G";
+const stores = `flowchart LR
+  subgraph services [Services]
+    Gateway --> Parser --> Indexer
+  end
+  Archive[(Archive)]
+  Events[(events-db)]
+  Parser --> Events
+  Indexer --> Archive
+  %% @layer stores "Stores": Archive, Events
+  %% @rows stores | services
+  %% @order Events, Archive`;
+const graphs = { sample, shapes, styled, stages, stores, systems };
+const turned = (source, direction) =>
+  source.replace(/flowchart LR/, `flowchart ${direction}`);
+
+// What a graph fills, in cells of the floor.
+const within = (a, b) =>
+  a.low.every((n, k) => n >= b.low[k] && a.high[k] <= b.high[k]);
+const apart = (a, b) =>
+  [0, 1, 2].some((k) => a.high[k] <= b.low[k] || b.high[k] <= a.low[k]);
+const box = (corner, size) => ({
+  low: corner,
+  high: corner.map((n, k) => n + size[k]),
+});
+const around = ({ at, size }) =>
+  box(
+    at.map((n, k) => n - size[k] / 2),
+    size,
+  );
+
+test("Everything lies on the lattice of the floor, apart from each other and inside its space", () => {
+  const spaces = [
+    [undefined, undefined],
+    [
+      [0, 0, 0],
+      [24, 9, 12],
+    ],
+    [
+      [2, 0.25, 1],
+      [30, 12, 22],
+    ],
+    // Neither the corner nor the size are whole cells.
+    [
+      [-7.3, 0.1, 2.6],
+      [13.9, 7.7, 11.2],
+    ],
+    [
+      [100, 3, -50],
+      [6, 4, 5],
+    ],
+  ];
+  for (const [name, text] of Object.entries(graphs))
+    for (const [origin, size] of spaces)
+      for (const direction of ["LR", "RL", "TD", "BT"])
+        for (const spatial of name === "systems" ? [true] : [true, false]) {
+          const about = [name, origin, direction, spatial].join(" ");
+          const graph = parseMermaid(turned(text, direction));
+          const { step, nodes, boxes, trays, steps, paths, bundles } = arrange(
+            graph,
+            spatial,
+            {},
+            { origin, size },
+          );
+          // A unit is a cell, a half, a quarter and so on.
+          assert.ok(step <= 1 && Number.isInteger(Math.log2(step)), about);
+          const space = box(origin ?? [0, 0, 0], size ?? [32, 32, 32]);
+          const on = (n, part) => Number.isInteger(n / (step * part));
+          const solids = nodes.map(around),
+            slabs = steps.map(around);
+          for (const { low, high } of [...solids, ...slabs]) {
+            assert.ok(within({ low, high }, space), about);
+            for (const k of [0, 2]) assert.ok(on(low[k], 1) && on(high[k], 1));
+            assert.ok(on(low[1], 1 / 4) && on(high[1], 1 / 4), about);
+          }
+          for (const { path } of [...paths, ...bundles]) {
+            assert.ok(path.length > 1, about);
+            for (const p of path) {
+              assert.ok(within({ low: p, high: p }, space), about);
+              assert.ok(on(p[0], 1 / 2) && on(p[2], 1 / 2), about);
+              assert.ok(on(p[1], 1 / 4), about);
+            }
+          }
+          // Only what a tray or a platform holds may touch it.
+          for (const list of [nodes, trays, boxes].map((l) => l.map(around)))
+            for (const [i, a] of list.entries())
+              for (const b of list.slice(i + 1)) {
+                assert.ok(apart(a, b), about);
+                assert.ok(
+                  [0, 2].some(
+                    (k) => a.high[k] <= b.low[k] || b.high[k] <= a.low[k],
+                  ),
+                  about,
+                );
+              }
+          // Every node stands on something, and nothing cuts through it.
+          for (const { low, high } of solids) {
+            const under = slabs.filter(
+              (s) => !apart({ low: [low[0], -99, low[2]], high }, s),
+            );
+            const level = Math.max(
+              (origin?.[1] ?? 0) - step / 4,
+              ...under.map((s) => s.high[1]),
+            );
+            if (under.length) assert.equal(low[1], level, about);
+            for (const s of under)
+              if (s.high[1] === level)
+                for (const k of [0, 2])
+                  assert.ok(low[k] >= s.low[k] && high[k] <= s.high[k], about);
+          }
+        }
+});
+
+test("A graph that does not fit closes its gaps first, then goes on in a new line, and halves its unit at last", () => {
+  const chain = (count) =>
+    parseMermaid(
+      `flowchart LR\n${Array.from({ length: count }, (_, i) => `n${i}`).join("-->")}`,
+    );
+  const measure = (graph, size, spatial = true) => {
+    const { step, nodes } = arrange(graph, spatial, {}, { size });
+    const [a, b] = nodes;
+    return { step, gap: (b.at[0] - a.at[0] - a.size[0]) / step };
+  };
+  assert.deepEqual(measure(chain(4), [16, 4, 4]), { step: 1, gap: 2 });
+  assert.deepEqual(measure(chain(4), [13, 4, 4]), { step: 1, gap: 1 });
+  assert.equal(measure(chain(4), [6, 4, 1.5]).step, 0.5);
+  const lines = arrange(chain(10), true, {}, { size: [22, 10, 16] });
+  assert.equal(lines.step, 1);
+  assert.equal(new Set(lines.nodes.map((n) => n.at[2])).size, 2);
+  // Even a very long graph keeps names that can be read.
+  assert.ok(measure(chain(60), [22, 10, 16]).step >= 0.5);
+  assert.ok(measure(chain(60), [22, 10, 16], false).step >= 0.5);
+});
+
+// Names have to be readable where the World opens, whatever stands around them.
+test("Nothing hides or crosses a name in the opening view of a desktop and a phone", () => {
+  const inset = (1 - tileSize) / 2;
+  const nearest = (at, ray, { low, high }) => {
+    let [from, to] = [-Infinity, Infinity];
+    for (let k = 0; k < 3; k++) {
+      const a = (low[k] - at[k]) / ray[k];
+      const b = (high[k] - at[k]) / ray[k];
+      from = Math.max(from, Math.min(a, b));
+      to = Math.min(to, Math.max(a, b));
+      // The bounds of a flat triangle have zero depth along one axis.
+      if (from > to) return -Infinity;
+    }
+    return to;
+  };
+  for (const [name, text] of Object.entries(graphs))
+    for (const [width, height] of [
+      [1440, 900],
+      [390, 844],
+    ])
+      for (const options of [
+        { size: [24, 9, 12] },
+        { size: [30, 12, 22] },
+        { size: [13, 6.5, 8] },
+        { size: [24, 9, 12], mode: "flat" },
+      ]) {
+        if (name === "systems" && options.size[0] !== 30) continue;
+        const [, , , yaw, pitch, cells] = homeView(width, height);
+        const [y, p] = [yaw, pitch].map((n) => (n * Math.PI) / 180);
+        const ray = [
+          Math.sin(y) * Math.cos(p),
+          Math.sin(p),
+          Math.cos(y) * Math.cos(p),
+        ];
+        const graph = parseMermaid(text);
+        const view = graphView(graph, {
+          id: name,
+          ...options,
+        });
+        const { step, blocks, slabs, labels } = view;
+        const about = [name, width, options.size, options.mode].join(" ");
+        const solids = [
+          ...blocks.map(({ at, size: [w, h] }) =>
+            box(
+              [at[0] + inset, at[1], at[2] + inset],
+              [w - 2 * inset, h - 1 / 16, 1 - 2 * inset],
+            ),
+          ),
+          ...slabs.map((s) =>
+            box(
+              [s.x + inset, s.low, s.z + inset],
+              [s.w - 2 * inset, s.high - s.low, s.d - 2 * inset],
+            ),
+          ),
+        ];
+        const wires = [...linkMeshes(view).values()].flatMap(({ data }) =>
+          triangles(data).map(([a, b, c]) => ({
+            low: [0, 1, 2].map((k) => Math.min(a[k], b[k], c[k])),
+            high: [0, 1, 2].map((k) => Math.max(a[k], b[k], c[k])),
+          })),
+        );
+        const names = labels.map(({ text, at: [x, y, z], size }) => {
+          const wide = Array.from(text).length * 0.54 * size;
+          // Where the text is on the screen, with X along the names.
+          const [across, up] = [x, y].map((n, k) => n - (z * ray[k]) / ray[2]);
+          for (let i = 0; i <= 6; i++)
+            for (const v of [-0.36, 0.36]) {
+              const at = [x + (wide * i) / 6, y + v * size, z];
+              const front = (list) =>
+                list.reduce(
+                  (most, part) => Math.max(most, nearest(at, ray, part)),
+                  -Infinity,
+                );
+              const wire = front(wires),
+                solid = front(solids);
+              // From the text to the viewer there is nothing at all.
+              assert.ok(
+                Math.max(wire, solid) <= 1e-6,
+                `${about}: ${text} is hidden`,
+              );
+              // And the next thing behind it is not a link.
+              assert.ok(
+                wire <= Math.max(solid, -99),
+                `${about}: a link runs behind ${text}`,
+              );
+            }
+          return box([across, up - 0.4 * size, 0], [wide, 0.8 * size, 1]);
+        });
+        for (const [i, a] of names.entries())
+          for (const b of names.slice(i + 1)) assert.ok(apart(a, b), about);
+        // Check the height of every node label, including compact text.
+        if (name !== "systems" && options.size[0] === 24)
+          for (const node of graph.nodes) {
+            const label = labels.find((l) => l.text === node.label);
+            const pixels = (height / cells) * step * label.size;
+            const minimum = width > height ? 25 : node.size === "small" ? 7 : 8;
+            assert.ok(pixels > minimum, `${about}: ${node.label} ${pixels}`);
+          }
+      }
+});
+
 test("A camera ray picks the closest solid, including caps and sloping edges", () => {
   const project = boxProjection(800, 600, [0, 0, 0, 0, 90, 12]);
   const near = project([0, 2, 0], [2, 2, 2]);
@@ -430,6 +809,76 @@ test("A camera ray picks the closest solid, including caps and sloping edges", (
   assert.equal(pickControl([near, overlay], 400, 300), overlay);
 });
 
+test("A press hits a node exactly where it is drawn, for every shape", () => {
+  for (const [width, height] of [
+    [1440, 900],
+    [390, 844],
+  ]) {
+    const [, , , yaw, pitch, cells] = homeView(width, height);
+    const project = boxProjection(width, height, [6, 0, 6, yaw, pitch, cells]);
+    const view = graphView(parseMermaid(styled), {
+      id: "shapes",
+      origin: [0.3, 0, 0.7],
+      size: [24, 9, 12],
+    });
+    for (const [i, { shape, at, size }] of view.blocks.entries()) {
+      const { action, ...volume } = view.volumes[i];
+      const control = { ...project(volume.at, volume.size), action };
+      control.volume.shape = volume.shape;
+      // The triangles of the block on the screen.
+      const bytes = new DataView(blockMesh(shape, ...size).buffer);
+      const [count, corners] = [8, 12].map((n) => bytes.getUint32(n, true));
+      const points = Array.from({ length: count }, (_, n) => {
+        const place = [0, 1, 2].map(
+          (k) =>
+            view.corner[k] +
+            view.step * (at[k] + bytes.getFloat32(16 + 24 * n + 4 * k, true)),
+        );
+        const dot = project(place, [1e-6, 1e-6, 1e-6]);
+        return [dot.x + dot.width / 2, dot.y + dot.height / 2];
+      });
+      const index = (n) => bytes.getUint16(16 + 24 * count + 2 * n, true);
+      const drawn = (x, y) => {
+        for (let n = 0; n < corners; n += 3) {
+          const sides = [0, 1, 2].map((k) => {
+            const [a, b] = [k, (k + 1) % 3].map((j) => points[index(n + j)]);
+            return (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+          });
+          if (sides.every((n) => n >= 0) || sides.every((n) => n <= 0))
+            return true;
+        }
+        return false;
+      };
+      let inside = 0,
+        outside = 0;
+      const near = width > height ? 1.5 : 0.8;
+      for (let u = -0.05; u < 1.06; u += 0.025)
+        for (let v = -0.05; v < 1.06; v += 0.05) {
+          const x = control.x + u * control.width;
+          const y =
+            control.y +
+            v * control.height +
+            (control.slope ?? 0) * (u - 0.5) * control.width;
+          const around = [
+            [0, 0],
+            [near, 0],
+            [-near, 0],
+            [0, near],
+            [0, -near],
+          ].map(([dx, dy]) => drawn(x + dx, y + dy));
+          // The very edge may go either way.
+          if (new Set(around).size > 1) continue;
+          const hit = pickControl([control], x, y) === control;
+          assert.equal(hit, around[0], `${shape} at ${u}, ${v}`);
+          if (hit) inside++;
+          else outside++;
+        }
+      assert.ok(inside > 200 && outside > 50, `${shape} ${inside} ${outside}`);
+    }
+    assert.equal(new Set(view.blocks.map((b) => b.shape)).size, 5);
+  }
+});
+
 test("Structural depth splits branches and joins, keeping serial steps and loops together", () => {
   const graph = parseMermaid(
     "graph LR; A-->B; B-->C & D; C-->E-->C; E & D-->F; F-->G",
@@ -443,10 +892,20 @@ test("Structural depth splits branches and joins, keeping serial steps and loops
       ["F", "G"],
     ],
   );
-  const { nodes } = arrange(graph);
-  const z = (id) => nodes.find((n) => n.id === id).at[2];
-  assert.ok(z("A") > z("D") && z("D") > z("F"));
-  for (const { nodeIds } of plan) assert.equal(new Set(nodeIds.map(z)).size, 1);
+  // Each layer has a platform of its own, in the order of the links.
+  const { nodes, boxes } = arrange(graph);
+  assert.equal(boxes.length, plan.length);
+  for (const [i, { nodeIds }] of plan.entries())
+    for (const { id, at, size } of nodes) {
+      const inside = [0, 2].every(
+        (k) =>
+          Math.abs(at[k] - boxes[i].at[k]) + size[k] / 2 <=
+          boxes[i].size[k] / 2,
+      );
+      assert.equal(inside, nodeIds.includes(id), id);
+    }
+  assert.ok(boxes[0].at[0] < boxes[1].at[0]);
+  assert.ok(boxes[1].at[0] < boxes[2].at[0]);
   for (const source of [
     "A-->B-->C-->A",
     "A-->B; A-->B; B---C",
@@ -456,10 +915,7 @@ test("Structural depth splits branches and joins, keeping serial steps and loops
   ]) {
     const scene = arrange(parseMermaid("graph LR; " + source));
     assert.equal(scene.layers.length, 1, source);
-    assert.ok(
-      scene.nodes.every((n) => n.at[2] === 0),
-      source,
-    );
+    assert.equal(scene.boxes.length, 0, source);
   }
 });
 
@@ -487,10 +943,9 @@ test("Mermaid group ancestry, dependency order and positions survive source reor
     Object.fromEntries(arrange(g).nodes.map((n) => [n.id, n.at]));
   assert.deepEqual(places(graph), places(other));
   const spaced = arrange(graph, true, { spacing: 2 });
-  for (const [i, n] of scene.nodes.entries()) {
-    const [x, y, z] = n.at;
-    assert.deepEqual(spaced.nodes[i].at, [x, y, z * 2]);
-  }
+  const avenue = ([a, b]) => b.at[0] - a.at[0] - (a.size[0] + b.size[0]) / 2;
+  assert.equal(avenue(scene.boxes), 3);
+  assert.equal(avenue(spaced.boxes), 6);
 });
 
 test("Explicit plans work for filtered views and slices remove absent routes and hit targets", () => {
@@ -538,11 +993,11 @@ function assertSharedSurface({ boxes, trays }) {
     const bottom = tray.at[1] - tray.size[1] / 2;
     const supports = boxes.filter(
       (deck) =>
-        Math.abs(bottom - (deck.at[1] + deck.size[1] / 2)) < 1e-8 &&
+        bottom === deck.at[1] + deck.size[1] / 2 &&
         [0, 2].every(
           (k) =>
             Math.abs(tray.at[k] - deck.at[k]) + tray.size[k] / 2 <=
-            deck.size[k] / 2 + 1e-8,
+            deck.size[k] / 2,
         ),
     );
     assert.equal(supports.length, 1, tray.label);
@@ -567,14 +1022,12 @@ test("Nested Mermaid modules share one surface even with three rows of unequal h
   const layout = arrange(graph);
   assert.equal(layout.boxes.length, 1);
   assert.equal(layout.trays.length, 7);
-  assert.equal(new Set(layout.trays.map((t) => t.at[2])).size, 3);
   assertSharedSurface(layout);
   for (const tray of layout.trays) {
     const members = layout.nodes.filter((n) => n.group === tray.label);
     assert.ok(members.length);
     const base = Math.min(...members.map((n) => n.at[1] - n.size[1] / 2));
-    const gap = base - (tray.at[1] + tray.size[1] / 2);
-    assert.ok(gap >= -1e-8 && gap < 0.15, tray.label);
+    assert.equal(base, tray.at[1] + tray.size[1] / 2, tray.label);
   }
 });
 
@@ -582,7 +1035,7 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
   const source = await readFile("scripts/js/fixtures/graphs/aos.mmd", "utf8");
   assert.ok(source.length <= 8192);
   const graph = parseMermaid(source);
-  const { nodes, paths, layers, boxes, trays, bundles } = arrange(graph);
+  const { step, nodes, paths, layers, boxes, trays, bundles } = arrange(graph);
   assert.equal(nodes.length, 96);
   assert.equal(paths.length, 199);
   assert.equal(trays.length, 18);
@@ -605,28 +1058,21 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
       .sort(),
     ["agent", "native", "proc", "web"],
   );
-  for (const id of ["codex", "agy", "claude", "muse"]) {
+  for (const id of ["codex", "agy", "claude", "muse"])
     assert.equal(owner.get(id), owner.get("agent"));
-    assert.equal(byId.get(id).at[2], byId.get("codex").at[2]);
-  }
-  assert.ok(byId.get("agent").at[2] > byId.get("codex").at[2]);
   assert.ok(byId.get("web").at[2] < byId.get("native").at[2]);
   assert.ok(byId.get("native").at[2] < byId.get("proc").at[2]);
   const slice = arrange(graph, true, { slice: owner.get("agent") });
   assert.equal(slice.bundles.length, 0);
   assertSharedSurface(slice);
   const local = (items, id) => items.find((n) => n.id === id);
-  const relative = (items, id) =>
-    local(items, id).at.map((v, k) => v - local(items, "agent").at[k]);
   assert.ok(local(slice.nodes, "agent").hub);
-  for (const n of slice.nodes) {
-    const previous = relative(nodes, n.id);
-    assert.ok(
-      relative(slice.nodes, n.id).every(
-        (v, k) => Math.abs(v - previous[k]) < 1e-8,
-      ),
-    );
-  }
+  // A slice has the whole space for itself.
+  assert.ok(slice.step > step);
+  assert.equal(
+    slice.nodes.length,
+    layers.find((l) => l.id === owner.get("agent")).nodeIds.length,
+  );
   const pairs = new Map();
   for (const [i, e] of graph.edges.entries()) {
     const pair = [owner.get(e.source), owner.get(e.target)].sort();
@@ -647,18 +1093,12 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
       [b.path[0], a],
       [b.path.at(-1), c],
     ]) {
-      assert.equal(end[1], deck.at[1]);
-      assert.ok(
-        [0, 2].some(
-          (k) =>
-            Math.abs(Math.abs(end[k] - deck.at[k]) - deck.size[k] / 2) < 1e-8,
-        ),
+      // On the front of the platform, or on a side.
+      const [x, z] = [0, 2].map(
+        (k) => Math.abs(end[k] - deck.at[k]) - deck.size[k] / 2,
       );
+      assert.ok(x === 0 ? z < 0 : z === 0 && x < 0);
     }
-    for (const [, y] of b.path)
-      assert.ok(
-        y >= Math.min(a.at[1], c.at[1]) && y <= Math.max(a.at[1], c.at[1]),
-      );
   }
   assert.equal(pairs.size, 0);
   for (const route of [...paths, ...bundles]) assertOrthogonal(route);
@@ -677,9 +1117,13 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
 
   const view = graphView(graph, { ...frame, focus: "agent" });
   assert.ok(view.bundled);
-  const materials = new Set(view.glassMeshes.map((m) => m.form));
-  for (const form of ["deck", "tray", "plaque", "heading", "hub"])
-    assert.ok(materials.has(form), form);
+  // Node IDs in a bundle describe membership, not individual terminals.
+  assert.deepEqual(linkMeshes(view), linkMeshes({ ...view, blocks: [] }));
+  assert.deepEqual(
+    new Set(view.blocks.map((b) => b.shape)),
+    new Set(["box", "store"]),
+  );
+  assert.equal(view.blocks.filter((b) => b.symbol).length, 4);
   const incident = graph.edges.filter(
     (e) => e.source === "agent" || e.target === "agent",
   );
@@ -689,6 +1133,7 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
   );
   const inspect = graphView(graph, { ...frame, focus: "agent", connection: 1 });
   assert.equal(inspect.bundled, false);
+  checkTips(inspect);
   assert.deepEqual(inspect.volumes, view.volumes);
   assert.ok(inspect.connections.length > 1);
   assert.throws(
@@ -752,7 +1197,6 @@ const shop = `flowchart LR
 `;
 
 test("Mermaid written from a graph reads back as the same graph", async () => {
-  const systems = await readFile("scripts/js/fixtures/graphs/aos.mmd", "utf8");
   for (const source of [sample, systems, shop]) {
     const graph = parseMermaid(source);
     const text = formatMermaid(graph);
@@ -847,8 +1291,10 @@ test("layout annotations stay comments and choose platforms, rows, order and hub
   assert.equal(graphView(graph, { ...frame, links: "bundled" }).bundled, true);
 
   const near = arrange({ ...graph, layout: { ...graph.layout, spacing: 1 } });
-  const gap = (from) => node("Web", from).at[2] - node("Billing", from).at[2];
-  assert.ok(gap(placed) > gap(near) * 1.2);
+  const street = ({ boxes: [back, front] }) =>
+    front.at[2] - back.at[2] - (front.size[2] + back.size[2]) / 2;
+  assert.equal(street(near), 2);
+  assert.equal(street(placed), 3);
   // Options from the host still win.
   assert.deepEqual(arrange(graph, true, { spacing: 1 }), near);
 

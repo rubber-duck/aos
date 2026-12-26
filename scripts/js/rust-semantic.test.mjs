@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { host, connect } from "./semantic-transport.mjs";
+import { connect, host } from "./semantic-transport.mjs";
+
 const source = `pub trait Answer { fn answer(&self) -> u32; }
 pub struct Thing;
 impl Answer for Thing { fn answer(&self) -> u32 { 42 } }

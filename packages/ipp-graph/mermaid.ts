@@ -1,5 +1,7 @@
 import {
   checkLayout,
+  nodeSize,
+  nodeEmphasis,
   normalize,
   type Direction,
   type Edge,
@@ -217,7 +219,12 @@ export function parseMermaid(source: string): Flowchart {
     }
     if (raw.startsWith("%%") && !raw.startsWith("%%{")) {
       const note = /^%%\s*@([\w-]+)\s*(.*)$/.exec(raw);
-      if (note && Object.hasOwn(annotations, note[1]))
+      if (
+        note &&
+        (note[1] === "size" ||
+          note[1] === "emphasis" ||
+          Object.hasOwn(annotations, note[1]))
+      )
         notes.push({ index, name: note[1], rest: note[2] });
       else if (note) graph.warnings++;
       continue;
@@ -275,6 +282,19 @@ export function parseMermaid(source: string): Flowchart {
   notes.sort((a, b) => Number(a.name === "rows") - Number(b.name === "rows"));
   for (const { index, name, rest } of notes)
     try {
+      if (name === "size" || name === "emphasis") {
+        const parts = /^(\w+)\s*:\s*(.+)$/.exec(rest);
+        if (!parts) throw Error(`Expected @${name} value: nodes`);
+        for (const id of names(parts[2])) {
+          const node = nodes.get(id);
+          if (!node) throw Error(`Unknown node ${id}`);
+          if (node[name] !== undefined)
+            throw Error(`Duplicate ${name} for ${id}`);
+          if (name === "size") node.size = nodeSize(parts[1]);
+          else node.emphasis = nodeEmphasis(parts[1]);
+        }
+        continue;
+      }
       if (
         name !== "layer" &&
         name !== "order" &&
@@ -286,7 +306,7 @@ export function parseMermaid(source: string): Flowchart {
     } catch (error) {
       throw at(index, error);
     }
-  return { ...graph, direction, ...(notes.length && { layout }) };
+  return { ...graph, direction, ...(Object.keys(layout).length && { layout }) };
 }
 
 function key(name: string) {
@@ -375,6 +395,17 @@ export function formatMermaid(
     }[arrow];
     const caption = label && `|${quoted(label)}|`;
     lines.push(`  ${write(source)} ${token}${caption} ${write(target)}`);
+  }
+  for (const field of ["size", "emphasis"] as const) {
+    const groups = new Map<string, string[]>();
+    for (const node of nodes) {
+      const value = node[field];
+      if (!value) continue;
+      if (!groups.has(value)) groups.set(value, []);
+      groups.get(value)?.push(write(node.id));
+    }
+    for (const [value, ids] of groups)
+      lines.push(`%% @${field} ${value}: ${ids.join(", ")}`);
   }
   if (layout) {
     const { layers = [], rows, order, hubs, spacing, links } = layout;

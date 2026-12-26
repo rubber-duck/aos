@@ -2,15 +2,15 @@
   "manifestVersion": 1,
   "name": "@demo/beacon",
   "version": "1.0.0",
-  "description": "Interactive browser shelf with a Shell action and a camera hint",
+  "description": "Interactive browser Area with a Shell action and a camera hint",
   "exports": {
     ".": {
       "browser": "./index.ts"
     }
   },
   "dependencies": {
-    "@aos": "1.9.0",
-    "@ipp": "1.0.0",
-    "@ipp/sdk": "1.0.0"
+    "@aos": "1.10.0",
+    "@ipp": "2.2.0",
+    "@ipp/sdk": "1.1.0"
   }
 }

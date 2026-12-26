@@ -14,14 +14,7 @@ export async function accessStore(host, peer) {
   const identity = ({ address }) => {
     const entry = host.entries.get(address);
     if (!entry) return;
-    if (
-      [
-        "/world",
-        "/world/shell",
-        "/apps/notifications",
-        "/apps/status",
-      ].includes(address)
-    )
+    if (["/world", "/world/shell", "/apps/notifications"].includes(address))
       return address;
     if (entry.build?.id) return address + "@" + entry.build.id;
   };

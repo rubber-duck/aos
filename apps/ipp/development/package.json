@@ -9,7 +9,7 @@
     }
   },
   "dependencies": {
-    "@aos": "1.9.0",
+    "@aos": "1.10.0",
     "@aos/process": "2.1.0"
   }
 }

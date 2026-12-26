@@ -208,7 +208,9 @@ export default nativeAgent("codex", async (session) => {
       const current = rpc.request("turn/start", {
         threadId,
         effort,
-        input,
+        input: input.map((b) =>
+          b.image ? { type: "image", url: b.image } : b,
+        ),
       });
       starting = current;
       const response = await current;

@@ -552,7 +552,7 @@ To disable the phone credential, invalidate its challenges and revoke `W7` and a
 
 ## How an assistant requests access by voice
 
-In this example A is the browser host. The assistant, Shell, Access Control and both authorizers run on A. The assistant owns a shelf and needs the attention dot when a review finishes. The [Shell](../../apps/ipp/web/shell.mjs) already checks shelf ownership. [Chat’s unread indicator](../../apps/ipp/chat/index.ts) uses the current manual approval route. The following TypeScript sketches show a proposed alternative. The approval grant kind, eligibility lookup, request fields, offer messages and subscription are illustrative extensions.
+In this example A is the browser host. The assistant, Shell, Access Control and both authorizers run on A. The assistant owns an Area and needs the attention dot when a review finishes. The [Shell](../../apps/ipp/web/shell.mjs) already checks Area ownership. Any application can [request the role](../../apps/ipp/README.md#activation-and-shell) on the current manual approval route. The following TypeScript sketches show a proposed alternative. The approval grant kind, eligibility lookup, request fields, offer messages and subscription are illustrative extensions.
 
 ### The Administrator delegates approval authority
 
@@ -641,7 +641,7 @@ Adding a child with a project approval grant would make it eligible through the 
 
 Voice authenticates the configured Coordinator endpoint and uses its own private connection to the trusted voice UI. The UI isolates capture and playback from conversation, drains pending audio, prevents microphone samples reaching the provider and signals a distinct confirmation mode. It speaks only the reviewed facts and opens a fresh response window after the prompt finishes.
 
-> **Trusted UI** — Allow Assistant to show or clear a dot on its own shelves while this copy is running? It can do this repeatedly. Say “allow dot” or “deny”.
+> **Trusted UI** — Allow Assistant to show or clear a dot on its own Areas while this copy is running? It can do this repeatedly. Say “allow dot” or “deny”.
 >
 > **User** — Allow dot.
 
@@ -682,7 +682,7 @@ if (review.unread && access.status === "approved") {
 }
 ```
 
-Shell still checks live access and shelf ownership. If approval is denied or unavailable, keep the indicator inside the app. A successful grant permits repeated dot changes. It never performs the operation itself.
+Shell still checks live access and Area ownership. If approval is denied or unavailable, keep the indicator inside the app. A successful grant permits repeated dot changes. It never performs the operation itself.
 
 ### Withdrawing Voice approval authority or the dot grant
 
@@ -696,7 +696,7 @@ If the operator revokes `V7`, Voice can no longer approve through it. The runnin
 
 ### Verification before enabling scoped approval
 
-Exercise the real assistant, Administrator, Coordinator, GUI authorizer, Voice authorizer, trusted UI, resource owner and Shell. Observe requester updates and an actual permitted or denied `shell.attention` operation. Check passive GUI display alongside the voice prompt, a winning denial, concurrent replies, changed effects, role expansion, stale offers after reconnect and the wrong login or host. Confirm at most one assignment, no persistence or onward delegation, no authority on another actor’s shelf and no project details reaching Voice.
+Exercise the real assistant, Administrator, Coordinator, GUI authorizer, Voice authorizer, trusted UI, resource owner and Shell. Observe requester updates and an actual permitted or denied `shell.attention` operation. Check passive GUI display alongside the voice prompt, a winning denial, concurrent replies, changed effects, role expansion, stale offers after reconnect and the wrong login or host. Confirm at most one assignment, no persistence or onward delegation, no authority on another actor’s Area and no project details reaching Voice.
 
 Stop the Administrator after setup and complete a normal request. Verify the Coordinator can discover the eligible grant without holding its parent. Try to enumerate another workspace’s grants, add an unregistered authorizer, delegate to the GUI, assign a use grant directly or commit without an authenticated decision using only the Coordinator’s permissions. Deny each. Restart the Administrator and verify a message from the Coordinator alone cannot change policy. Test a genuine operator change outside the Administrator’s scope and confirm `_auth` rejects it.
 

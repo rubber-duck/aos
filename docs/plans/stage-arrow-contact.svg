@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1080" height="570" viewBox="0 0 1080 570" role="img" aria-labelledby="title description">
+  <title id="title">Where the last segment meets Priority and LLM</title>
+  <desc id="description">Front sections of two right-hand faces at 160 pixels per layout unit. Left, the arrows come from the right along the floor and miss the faces by 0.494 and 0.333 units. Right, an extra step brings the line up to the middle of each face.</desc>
+  <defs>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #ecf4fd }
+      .title { font-size: 24px; font-weight: bold }
+      .note { font-size: 16px; fill: #b6cadd }
+      .label { font-size: 21px; font-weight: bold }
+      .gap { fill: #ffc571; font-size: 19px; font-weight: bold }
+      .face { stroke: #8eb6e2; fill: #1d3b5d; stroke-width: 2; stroke-linejoin: round }
+    </style>
+    <!-- Each front is 0.9375 units high. Only the end receiving the link is shown. -->
+    <g id="priority">
+      <path d="M37 -75H188L263 0 188 75H37" class="face"/>
+      <text x="66" y="7" class="label">Priority</text>
+    </g>
+    <g id="model">
+      <path d="M37 -75H188L207.41 -72.44 225.5 -64.95 241.03 -53.03 252.95 -37.5 260.44 -19.41 263 0 260.44 19.41 252.95 37.5 241.03 53.03 225.5 64.95 207.41 72.44 188 75H37" class="face"/>
+      <text x="66" y="7" class="label">LLM</text>
+    </g>
+    <g id="floor">
+      <path d="M37 76H501" stroke="#688097" stroke-width="2"/>
+      <path d="M263 -75V75" stroke="#688097" stroke-dasharray="4 6"/>
+    </g>
+    <g id="current">
+      <path d="M501 66.2H293" stroke="#ffc571" stroke-width="5"/>
+      <path d="M275.8 66.2l21 -8v16Z" fill="#ffc571"/>
+      <path d="M275.8 59V74" stroke="#ffc571" stroke-width="2"/>
+    </g>
+    <g id="proposed">
+      <path d="M501 66.2H349V0H281" fill="none" stroke="#60e1c4" stroke-width="5" stroke-linejoin="round"/>
+      <path d="M263 0l21 -9v18Z" fill="#60e1c4"/>
+      <circle cx="263" r="4" fill="#f3fffd"/>
+    </g>
+  </defs>
+  <rect width="1080" height="570" rx="14" fill="#0c1b2c"/>
+  <path d="M540 27V516M32 320H1048" stroke="#324960"/>
+  <text class="title" x="37" y="48">Current arrow tips</text>
+  <text class="note" x="37" y="78">The path ends at the grid boundary.</text>
+  <text class="title" x="577" y="48">Proposed contact points</text>
+  <text class="note" x="577" y="78">The last step reaches the visible face.</text>
+  <g transform="translate(0 203)">
+    <use xlink:href="#floor"/>
+    <use xlink:href="#priority"/>
+    <use xlink:href="#current"/>
+    <path d="M196.8 66.2H275.8M236 66.2L312 0H330" fill="none" stroke="#ffc571" stroke-width="1.6" stroke-dasharray="4 3"/>
+    <text class="gap" x="339" y="6">0.494 units</text>
+  </g>
+  <g transform="translate(540 203)">
+    <use xlink:href="#floor"/>
+    <use xlink:href="#priority"/>
+    <use xlink:href="#proposed"/>
+  </g>
+  <g transform="translate(0 425)">
+    <use xlink:href="#floor"/>
+    <use xlink:href="#model"/>
+    <use xlink:href="#current"/>
+    <path d="M222.49 66.2H275.8M249 66.2L312 0H330" fill="none" stroke="#ffc571" stroke-width="1.6" stroke-dasharray="4 3"/>
+    <text class="gap" x="339" y="6">0.333 units</text>
+  </g>
+  <g transform="translate(540 425)">
+    <use xlink:href="#floor"/>
+    <use xlink:href="#model"/>
+    <use xlink:href="#proposed"/>
+  </g>
+  <text class="note" x="37" y="546">Front view of the receiving side only. Gaps follow the arrow centerline. Arrowheads are schematic.</text>
+</svg>

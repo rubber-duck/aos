@@ -1,8 +1,40 @@
+import {
+  cornerRadius,
+  quarterSegments,
+  storeLayers,
+  tileSize,
+} from "./ground.mjs";
+
 function cells(axis, dx, dy) {
   return axis[0] * dx + axis[1] * dy;
 }
 
-// Intersect the viewing ray with a shelf or app volume. The ray is parameterized by
+// The straight lines that cut the corners of a shape, each with its opposite:
+// how much X and the other axis count until they reach 1 on the line.
+function corners(shape, w, h) {
+  let cuts;
+  if (shape === "diamond" || shape === "lozenge") cuts = [[1, 1]];
+  // Its ends are as pointed as a square on its corner.
+  else if (shape === "hexagon") cuts = [[1, h / w]];
+  // Clip against the six chords of each quarter circle in the mesh.
+  else if (shape === "pill" || shape === "round")
+    cuts = Array.from({ length: quarterSegments }, (_, i) => {
+      const step = Math.PI / (2 * quarterSegments);
+      const angle = (i + 0.5) * step;
+      const x = Math.cos(angle),
+        y = Math.sin(angle);
+      const diameter = 2 * cornerRadius(shape, h);
+      const reach =
+        (w - diameter) * x + (h - diameter) * y + diameter * Math.cos(step / 2);
+      return [(w * x) / reach, (h * y) / reach];
+    });
+  return cuts?.flatMap(([x, y]) => [
+    [x, y],
+    [x, -y],
+  ]);
+}
+
+// Intersect the viewing ray with an Area or app volume. The ray is parameterized by
 // height above its midplane, so the highest intersection is nearest the eye.
 function boxHit({ axisX, axisZ, w, h, d, elevation, shape }, dx, dy) {
   let low = -h / 2,
@@ -22,23 +54,27 @@ function boxHit({ axisX, axisZ, w, h, d, elevation, shape }, dx, dy) {
     high = Math.min(high, Math.max(a, b));
   }
   if (high < low) return -Infinity;
-  // Clip the same ray against a cylinder or extruded diamond. Work in
-  // normalized local coordinates so elliptical caps pick correctly too.
-  if (
-    shape === "cylinder" ||
-    shape === "circle" ||
-    shape === "diamond" ||
-    shape === "lozenge"
-  ) {
+  if (shape === "store") {
+    // Its depth spans exactly one tile. Use the same gaps as the mesh.
+    for (const [bottom, top] of storeLayers(h, d / tileSize)) {
+      const hit = Math.min(high, top - h / 2);
+      if (hit >= Math.max(low, bottom - h / 2)) return elevation - h / 2 + hit;
+    }
+    return -Infinity;
+  }
+  // Clip the same ray against a cylinder or an extrusion with cut corners.
+  // Work in normalized local coordinates so elliptical caps pick correctly too.
+  const cuts = corners(shape, w, h);
+  if (cuts || shape === "cylinder" || shape === "circle") {
     const x = (2 * cells(axisX, dx, dy)) / w,
       vx = (2 * axisX[2]) / w;
     const other = shape === "cylinder" || shape === "lozenge";
     const y = other ? (2 * cells(axisZ, dx, dy)) / d : 0,
       vy = other ? (2 * axisZ[2]) / d : 2 / h;
-    if (shape === "diamond" || shape === "lozenge") {
-      for (const sign of [-1, 1]) {
-        const v = vx + sign * vy,
-          p = x + sign * y;
+    if (cuts) {
+      for (const [across, up] of cuts) {
+        const v = across * vx + up * vy,
+          p = across * x + up * y;
         if (Math.abs(v) < 1e-10) {
           if (Math.abs(p) > 1) return -Infinity;
         } else {
@@ -74,7 +110,7 @@ export function pickControl(controls, x, y) {
     const dx = x - c.x - c.width / 2;
     const dy = y - c.y - c.height / 2 - dx * (c.slope ?? 0);
     if (Math.abs(dx) > c.width / 2 || Math.abs(dy) > c.height / 2) continue;
-    const volume = c.volume ?? c.shelf;
+    const volume = c.volume ?? c.area;
     if (!volume) return c;
     const height = boxHit(volume, dx, dy);
     if (height > nearest) {
@@ -87,30 +123,42 @@ export function pickControl(controls, x, y) {
 
 // Pick a gesture owner on pointerdown. A captured pane retains the pointer
 // past its bounds, even if a repaint replaces every projected control.
+// `events` are those of the canvas that nothing above the Shell took.
 export function navigation(
   canvas,
+  events,
   keys,
   { move, activate, controlAt, scroll, reposition },
 ) {
   const pointers = new Map();
-  let dragged, owner, dragScroll, dragShelf, blocked;
+  let dragged, owner, dragScroll, dragArea, blocked;
   canvas.style.touchAction = "none";
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
 
-  function beginShelf({ address, shelf }, start) {
+  function beginDrag({ address, area }, start) {
     // Measure from the original grab, even after a blocked move or a repaint.
-    let { x, z } = shelf;
-    return (event) => {
-      const dx = event.clientX - start.clientX,
-        dy = event.clientY - start.clientY;
-      if (!dragged && Math.hypot(dx, dy) < 5) return;
-      dragged = true;
-      const nextX = shelf.x + Math.round(cells(shelf.axisX, dx, dy));
-      const nextZ = shelf.z + Math.round(cells(shelf.axisZ, dx, dy));
-      if (x === nextX && z === nextZ) return;
-      x = nextX;
-      z = nextZ;
-      reposition({ address, x, z });
+    let { x, z } = area,
+      held = false;
+    return {
+      move(event) {
+        const dx = event.clientX - start.clientX,
+          dy = event.clientY - start.clientY;
+        if (!dragged && Math.hypot(dx, dy) < 5) return;
+        dragged = true;
+        const nextX = area.x + Math.round(cells(area.axisX, dx, dy));
+        const nextZ = area.z + Math.round(cells(area.axisZ, dx, dy));
+        if (held && x === nextX && z === nextZ) return;
+        held = true;
+        x = nextX;
+        z = nextZ;
+        reposition({ address, x, z, held });
+      },
+      // However the drag ends, the Area must not stay in the air.
+      drop() {
+        if (!held) return;
+        held = false;
+        reposition({ address, x, z, held });
+      },
     };
   }
 
@@ -137,7 +185,7 @@ export function navigation(
     if (!inside) update(origin);
     return update;
   }
-  canvas.addEventListener("pointerdown", (event) => {
+  events.addEventListener("pointerdown", (event) => {
     const target = controlAt(event.offsetX, event.offsetY);
     if (target?.editor) return;
     if (!pointers.size) {
@@ -146,19 +194,19 @@ export function navigation(
       dragged = event.button !== 0;
       dragScroll =
         owner?.scroll && !dragged ? beginScroll(owner, event) : undefined;
-      dragShelf =
-        owner?.shelf && !dragged ? beginShelf(owner, event) : undefined;
+      dragArea = owner?.area && !dragged ? beginDrag(owner, event) : undefined;
       if (owner?.scroll?.thumb) dragged = true;
     } else {
       dragged = true;
       blocked ||= !!target && !target.volume;
       dragScroll = undefined;
-      dragShelf = undefined;
+      dragArea?.drop();
+      dragArea = undefined;
     }
     canvas.setPointerCapture(event.pointerId);
     pointers.set(event.pointerId, event);
   });
-  canvas.addEventListener("pointermove", (event) => {
+  events.addEventListener("pointermove", (event) => {
     const before = pointers.get(event.pointerId);
     const target = controlAt(event.offsetX, event.offsetY);
     if (!before) {
@@ -166,7 +214,7 @@ export function navigation(
         ? "text"
         : target?.scroll?.thumb
           ? "ns-resize"
-          : target?.shelf
+          : target?.area
             ? "move"
             : target && (!target.scroll || target.scroll.click)
               ? "pointer"
@@ -183,16 +231,16 @@ export function navigation(
       dragScroll(event.clientY);
       return;
     }
-    if (dragShelf) {
+    if (dragArea) {
       canvas.style.cursor = "grabbing";
-      dragShelf(event);
+      dragArea.move(event);
       return;
     }
     // Never let a GUI drag turn into an orbit. While moving across a GUI
     // from the grid, consume motion there without accumulating a jump.
     if (
       blocked ||
-      (target && !target.volume && !(owner?.volume && target.shelf))
+      (target && !target.volume && !(owner?.volume && target.area))
     )
       return;
     canvas.style.cursor = "grabbing";
@@ -224,7 +272,8 @@ export function navigation(
     if (!pointers.delete(event.pointerId)) return;
     if (!pointers.size) {
       canvas.style.cursor = "grab";
-      if (event.type === "pointerup") dragShelf?.(event);
+      if (event.type === "pointerup") dragArea?.move(event);
+      dragArea?.drop();
       const target = controlAt(event.offsetX, event.offsetY);
       if (
         !dragged &&
@@ -236,12 +285,12 @@ export function navigation(
         activate(event.offsetX, event.offsetY);
       owner = undefined;
       dragScroll = undefined;
-      dragShelf = undefined;
+      dragArea = undefined;
     }
   }
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"])
-    canvas.addEventListener(name, release);
-  canvas.addEventListener(
+    events.addEventListener(name, release);
+  events.addEventListener(
     "wheel",
     (event) => {
       event.preventDefault();

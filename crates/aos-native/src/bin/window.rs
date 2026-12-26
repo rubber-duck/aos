@@ -120,7 +120,10 @@ impl Input {
         if ctrl || meta {
             // Shortcuts use the key, not the control character it types.
             for key in window.get_keys_pressed(KeyRepeat::No) {
-                let name = format!("{key:?}").to_lowercase();
+                let name = match key {
+                    Key::Period => ".".into(),
+                    _ => format!("{key:?}").to_lowercase(),
+                };
                 if name.len() == 1 {
                     events.push(json!({
                         "type":"key","key":name,"shift":shift,"ctrl":ctrl,"alt":alt,"meta":meta

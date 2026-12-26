@@ -14,7 +14,7 @@ export function packageInstaller(
 ) {
   const installed = new Map();
   return async ({ from, message }) => {
-    const { ticket, controller, build, name, version } = message.payload;
+    const { ticket, controller, build, name, version, agent } = message.payload;
     if (
       from.id !== registry ||
       from.address !== peer + "/_packages" ||
@@ -56,7 +56,7 @@ export function packageInstaller(
       createWorker,
     });
     installed.set(build, entry.actor);
-    ready?.(entry);
+    ready?.(entry, agent);
     return receipt(entry.actor, "started");
   };
 }

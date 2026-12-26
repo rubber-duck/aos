@@ -3,9 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connect, host } from "./semantic-transport.mjs";
-
 import { publishWorker } from "./agent-worker-fixture.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 async function until(check) {
   for (let i = 0; i < 500; i++) {

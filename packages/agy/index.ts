@@ -1,15 +1,17 @@
 import { nativeAgent } from "@aos/agent-runtime";
 import type { ObjectValue } from "@aos";
+import { joinModel } from "./model";
 
 // Streaming JSON accepts only user prompts. Priority affects ordering at a
 // turn boundary and never signals or restarts the running CLI.
 export default nativeAgent("agy", async (session) => {
   const resume = session.resumeId;
   session.toolsReady = !resume;
-  const channel = await session.connect(
-    "agy",
-    resume ? ["--conversation", resume] : [],
-  );
+  const { model, effort } = session.review.config;
+  const channel = await session.connect("agy", [
+    ...(resume ? ["--conversation", resume] : []),
+    ...(model ? ["--model", joinModel(model as string, effort)] : []),
+  ]);
   let conversation: string | undefined;
   session.receive = async (frame) => {
     if (frame.event !== "init" && frame.event !== "result") return;

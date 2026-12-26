@@ -1,4 +1,6 @@
 import type { ObjectValue } from "@aos";
+import type { FloorState } from "@ipp/area";
+import { currentStep } from "./tool-log";
 
 export type Provider = {
   id: string;
@@ -15,6 +17,8 @@ type Model = {
 type Options = {
   status: string;
   models?: Model[];
+  /** False when the provider could not list its models. */
+  listed?: boolean;
   account?: string;
   version?: string;
   plan?: string;
@@ -42,6 +46,23 @@ export type Chat = {
   effort: string;
   count: number;
   status: string;
+  /** This agent can end a turn, and is on its way to do so. */
+  stop?: boolean;
+  stopping?: boolean;
+  /** How many messages wait, and whether some of them wait for the user. */
+  queued?: number;
+  held?: boolean;
+};
+/** A message that waits on the server, with the start of its text. */
+export type Waiting = {
+  id: string;
+  text: string;
+  /** It answers something the agent put on the screen. */
+  answer?: boolean;
+  /** Somebody has it open. It keeps its place until they are done. */
+  editing?: boolean;
+  next?: boolean;
+  held?: "stopped" | "failed" | "restarted" | "confirm" | "unsure";
 };
 export function pending(status: string) {
   return ["sending", "accepted", "streaming"].includes(status);
@@ -95,6 +116,10 @@ export class ChatModel {
   active?: Chat;
   panel?: "history" | "details";
   messages: ObjectValue[] = [];
+  queue: Waiting[] = [];
+  queueRow = 0;
+  /** The message in the input line, and whether it still waits. */
+  editing?: { id: string; prompt: string; gone?: boolean };
   // Null follows new messages. An explicit row stays put during streaming.
   private offsets = new Map<string, number>();
   get first() {
@@ -105,7 +130,9 @@ export class ChatModel {
     if (value === null) this.offsets.delete(this.active.id);
     else this.offsets.set(this.active.id, value);
   }
-  expandedTools?: number;
+  expandedTools = new Set<number>();
+  // What the last press opened or closed, until it is drawn.
+  turned = "";
   visibleStart = 0;
   stackPosition = 0;
   memberRow = 0;
@@ -121,7 +148,6 @@ export class ChatModel {
   private known = new Set<string>();
   private bindings = new Map<string, string>();
   readonly unread = new Set<string>();
-  indicator = "local";
   query = "";
   cursor = 0;
   // Fenced code and diffs are read-only snapshots, never remote handles.
@@ -155,6 +181,8 @@ export class ChatModel {
   alternate = false;
   private savedPosition = 0;
   foreground = true;
+  /** A reply has arrived and no other prompt was sent yet. */
+  private finished = false;
   get stack() {
     return this.order.flatMap((id) => {
       const chat = this.chats.find((c) => c.id === id);
@@ -297,10 +325,65 @@ export class ChatModel {
       this.effort = model.defaultEffort;
     this.model = model.id;
   }
+  /**
+   * What the floor shows. Trouble counts in the open chat and where the user has
+   * not seen it yet. Any chat that works makes the floor busy.
+   */
+  get floor(): FloorState | null {
+    const shown = this.chats.filter(
+      (chat) => chat === this.active || this.unread.has(chat.id),
+    );
+    const any = (...statuses: string[]) =>
+      shown.some((chat) => statuses.includes(chat.status));
+    if (any("failed", "unavailable")) return "error";
+    if (any("interrupted", "unknown")) return "attention";
+    // After a stop the user knows. Anything else that holds them back is news.
+    if (shown.some((chat) => chat.held && chat.status === "completed"))
+      return "attention";
+    if (this.chats.some((chat) => pending(chat.status))) return "busy";
+    return this.unread.size || this.finished ? "done" : null;
+  }
   agent(chat: Chat) {
     const provider = this.providers.find((p) => p.id === chat.provider);
     if (!provider) throw Error("Provider missing from the server catalog");
     return provider;
+  }
+  /** What waits, with the message in the input line even if it is gone. */
+  get waiting(): Waiting[] {
+    const { editing, queue } = this;
+    return editing?.gone
+      ? [{ id: editing.id, text: editing.prompt }, ...queue]
+      : queue;
+  }
+  /** Writing to the file of a provider takes the user's word each time. */
+  private agreed(chat: Chat): ObjectValue {
+    return chat.mode === "original" && chat.source
+      ? { writeTo: chat.source }
+      : {};
+  }
+  /** The turn that runs can be ended, and nobody has asked for that yet. */
+  get stoppable() {
+    const chat = this.active;
+    return !!(
+      chat?.stop &&
+      chat.request &&
+      !chat.stopping &&
+      chat.status !== "sending" &&
+      pending(chat.status)
+    );
+  }
+  /** A short name of the turn that runs, for a press that ends it. */
+  get turn() {
+    return (this.active?.request ?? "").replace(/[^\w-]/g, "").slice(-30);
+  }
+  /** What the agent does now, in the same words as the list of agents. */
+  get live() {
+    const chat = this.active;
+    if (!chat || !pending(chat.status)) return "";
+    if (chat.stopping) return "Stopping…";
+    if (chat.status === "sending") return "Sending…";
+    const last = this.messages[this.messages.length - 1] ?? {};
+    return currentStep(last) ?? (last.text ? "Writes" : "Thinks");
   }
   prompt(payload: ObjectValue): ObjectValue | null {
     const chat = this.active;
@@ -308,29 +391,91 @@ export class ChatModel {
     if (
       !chat ||
       chat.address !== payload.address ||
-      pending(chat.status) ||
       !prompt ||
       prompt.length > 8192
     )
       return null;
     this.notice = "";
+    const command: ObjectValue = {
+      address: chat.address,
+      prompt,
+      ...(payload.now === true && { now: true }),
+      ...this.agreed(chat),
+    };
+    // The server keeps the queue. It shows here once the server has it.
+    if (pending(chat.status) || this.queue.some((item) => !item.held)) {
+      this.first = null;
+      return { ...command, action: "queue" };
+    }
     this.panel = undefined;
-    this.expandedTools = undefined;
+    this.editing = undefined;
+    this.expandedTools.clear();
     chat.status = "sending";
+    this.finished = false;
     if (!chat.count)
       chat.title = Array.from(prompt.replace(/\s+/g, " "))
         .slice(0, 64)
         .join("");
     this.messages.push({ prompt }, { status: "sending" });
     this.first = null;
+    return { ...command, action: "send" };
+  }
+  /** This screen has let go of the message. The server says so in a moment. */
+  private closed(id?: string) {
+    this.queue = this.queue.map((item) =>
+      item.id === id ? { ...item, editing: false } : item,
+    );
+  }
+  /** Put the edited message back in its place. */
+  save(text: string): ObjectValue | null {
+    const chat = this.active;
+    if (!chat || !this.editing) return null;
+    this.notice = "";
     return {
-      action: "send",
+      action: "steer",
+      type: "chat.queue.change",
       address: chat.address,
-      prompt,
-      ...(chat.mode === "original" && chat.source
-        ? { writeTo: chat.source }
-        : {}),
+      id: this.editing.id,
+      prompt: text.trim(),
+      ...this.agreed(chat),
     };
+  }
+  /** What came of a press on the queue or on Stop. */
+  private steered({ type, id, address, outcome, prompt }: ObjectValue) {
+    const chat = this.chats.find((c) => c.address === address);
+    if (!chat || chat !== this.active) return;
+    const failed = outcome === "unavailable" || outcome === "unknown";
+    if (type === "chat.stop" || type === "chat.queue.now") {
+      if (outcome !== "stopping" && outcome !== "next") chat.stopping = false;
+      if (failed && pending(chat.status))
+        this.notice = "Could not stop it. Try again.";
+    } else if (type === "chat.send" && outcome === "unknown")
+      this.notice = "No answer. Check if it arrived before you send again.";
+    else if (failed) this.notice = "The server did not answer. Try again.";
+    if (outcome === "conflict")
+      this.notice = "The original changed. Check provider history.";
+    if (outcome === "busy")
+      this.notice =
+        type === "chat.send"
+          ? "The server could not save it. Try again."
+          : "This message is open for editing on another screen.";
+    if (type === "chat.send" && outcome === "queued" && this.editing?.gone)
+      this.editing = undefined;
+    if (type === "chat.queue.open" && outcome === "editing")
+      this.editing = { id: String(id), prompt: String(prompt) };
+    if (type === "chat.queue.change" && outcome === "changed") {
+      this.closed(this.editing?.id);
+      this.editing = undefined;
+    }
+    if (outcome === "gone") {
+      if (type === "chat.queue.change" && prompt && this.editing) {
+        // Nothing the user wrote gets lost. It can go out as a new message.
+        this.editing.gone = true;
+      } else {
+        this.editing = undefined;
+        this.notice = "That message is no longer waiting.";
+      }
+    }
   }
   press(action: string): ObjectValue | null {
     if (action.startsWith("front:")) {
@@ -341,22 +486,70 @@ export class ChatModel {
     this.notice = "";
     const [key, value] = action.split(":");
     const panel = this.panel;
-    this.panel = undefined;
+    if (key !== "tools" || panel !== "details") this.panel = undefined;
     const deletion = this.confirm;
     this.confirm = "";
+    const steer = (type: string, more: ObjectValue = {}) =>
+      this.active
+        ? {
+            action: "steer",
+            type,
+            address: this.active.address,
+            ...more,
+          }
+        : null;
     switch (key) {
+      case "stop": {
+        // The press names the turn that it was drawn for.
+        const chat = this.active;
+        if (!chat || !this.stoppable || value !== this.turn) break;
+        chat.stopping = true;
+        return steer("chat.stop", { request: chat.request ?? "" });
+      }
+      case "edit":
+        // One message is in the line at a time, so give the other one back.
+        if (this.editing?.id === value) break;
+        return steer("chat.queue.open", {
+          id: value,
+          ...(this.editing && !this.editing.gone && { back: this.editing.id }),
+        });
+      case "keep": {
+        const { id, gone } = this.editing ?? {};
+        this.editing = undefined;
+        this.closed(id);
+        return id && !gone ? steer("chat.queue.change", { id }) : null;
+      }
+      case "drop":
+        if (this.editing?.id === value) this.editing = undefined;
+        this.queue = this.queue.filter((item) => item.id !== value);
+        return steer("chat.queue.remove", { id: value });
+      case "now": {
+        const chat = this.active;
+        if (!chat || !value) break;
+        if (this.editing?.id === value) this.editing = undefined;
+        if (this.stoppable) chat.stopping = true;
+        return steer("chat.queue.now", {
+          id: value,
+          ...this.agreed(chat),
+        });
+      }
+      case "continue":
+        return steer("chat.queue.resume");
       case "tools": {
         const i = Number(value);
         if (this.active && this.messages[i]?.tools) {
-          this.expandedTools = this.expandedTools === i ? undefined : i;
-          // Hold the disclosure in place when a long tool list grows below it.
-          if (this.expandedTools !== undefined && this.first === null)
-            this.first = this.visibleStart;
+          if (!this.expandedTools.delete(i)) {
+            this.expandedTools.add(i);
+            // Hold the row in place while a long list opens below it.
+            this.first ??= this.visibleStart;
+          }
+          this.turned = action;
         }
         break;
       }
       case "details":
       case "history":
+        if (key === "details") this.turned = action;
         if (this.active && panel !== key) {
           this.panel = key;
           if (key === "history") return { action: "list" };
@@ -499,6 +692,8 @@ export class ChatModel {
         this.view = "chats";
         this.active = undefined;
         this.messages = [];
+        this.queue = [];
+        this.editing = undefined;
         return { action: "list" };
       case "pick":
         if (this.source && value === "provider") break;
@@ -555,9 +750,17 @@ export class ChatModel {
     return null;
   }
 
+  /** The message in the input line was sent or removed on another screen. */
+  private lost() {
+    const { editing } = this;
+    if (!editing || editing.gone) return;
+    if (this.queue.some((item) => item.id === editing.id)) return;
+    editing.gone = true;
+  }
   result(payload: ObjectValue) {
     const status = String(payload.status);
-    if (status === "library") {
+    if (status === "steered") this.steered(payload);
+    else if (status === "library") {
       if (
         this.view !== "library" ||
         payload.provider !== this.provider.id ||
@@ -617,16 +820,20 @@ export class ChatModel {
         other.active = chat;
         other.view = "thread";
         other.messages = messages;
+        other.queue = (payload.queue as Waiting[]) ?? [];
         this.companion = other;
         this.chats = this.chats.map((c) => (c.id === chat.id ? chat : c));
         return;
       }
       if (this.companion?.active?.id === chat.id) this.restore();
       this.messages = messages;
+      this.queue = (payload.queue as Waiting[]) ?? [];
+      this.queueRow = 0;
+      if (this.active?.id !== chat.id) this.editing = undefined;
       this.source = undefined;
       this.library = [];
       this.active = chat;
-      this.expandedTools = undefined;
+      this.expandedTools.clear();
       if (payload.created) this.stackPosition = 0;
       this.view = "thread";
       this.chats = [
@@ -653,8 +860,14 @@ export class ChatModel {
         this.notice = "Chat unavailable. Refresh the list and try again.";
         return;
       }
-      if (payload.chat) Object.assign(chat, payload.chat);
-      else if (status === "accepted" && chat.status === "sending")
+      if (pending(chat.status) && !pending(status))
+        this.finished = status !== "stopped";
+      if (payload.chat) {
+        // What is no longer true is absent.
+        chat.stop = chat.stopping = chat.held = undefined;
+        chat.queued = undefined;
+        Object.assign(chat, payload.chat);
+      } else if (status === "accepted" && chat.status === "sending")
         chat.count = Math.min(64, chat.count + 1);
       chat.status = status;
       if (this.companion?.active?.address === chat.address) {
@@ -669,6 +882,10 @@ export class ChatModel {
           this.first !== null)
       )
         this.unread.add(chat.id);
+      if (this.active === chat && Array.isArray(payload.queue)) {
+        this.queue = payload.queue as Waiting[];
+        this.lost();
+      }
       if (this.active === chat && Array.isArray(payload.entries))
         this.messages = payload.entries as ObjectValue[];
       else if (this.active === chat && this.messages.length) {

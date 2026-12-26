@@ -1,20 +1,13 @@
+import { homeView } from "../web/ground.mjs";
 // Free orbit. A preset or focus jump writes a single pose.
 const rad = Math.PI / 180;
 const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 
 export function pose(width, height, settings) {
   if (settings.pose) return settings.pose;
-  const portrait = width < height;
   if (settings.view === "plan")
     return [0, 0, 0, 0, 89.99, Math.max(28, (38 * height) / width)];
-  return [
-    portrait ? 0 : 0.75,
-    portrait ? 1 : 0.65,
-    0,
-    portrait ? 14 : 17,
-    portrait ? 39 : 24,
-    Math.max(17, (32 * height) / width),
-  ];
+  return homeView(width, height);
 }
 
 export function navigate(width, height, settings, delta) {

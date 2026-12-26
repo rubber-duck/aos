@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { host, connect } from "./semantic-transport.mjs";
+import { connect, host } from "./semantic-transport.mjs";
 
 test("TypeScript workspace discovery, bounded search, module creation and restart", {
   timeout: 180000,

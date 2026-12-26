@@ -1,14 +1,15 @@
 import { message, type ObjectValue } from "@aos";
 import { defineWorldActor, restoreWorld, type StoredWorld } from "@ipp";
 import {
-  IppHostClient,
+  type Command,
   Entity,
   FlatSurface,
+  type IppClient,
+  IppHostClient,
   Transform,
   WorldAttachment,
-  type IppClient,
-  type Command,
 } from "@ipp/sdk";
+
 function adopt(command: Command): Command {
   if (command.kind !== "insertComponent")
     throw new Error("Expected a component declaration");

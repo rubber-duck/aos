@@ -136,6 +136,9 @@ export class BrowserHost {
     this.peers = new Map();
     this.pending = new Map();
     this.builds = new Map();
+    // Told of each message once this host has accepted it, or passed it on to a
+    // peer. Only the page that owns the host can set it. It must not throw.
+    this.onAccepted = undefined;
     this.serial = 0;
     this.errors = [];
     this.cancelWaiters = new Map();
@@ -619,6 +622,7 @@ export class BrowserHost {
         peer,
         this.core({ op: "encode", alias: peer.alias, envelope }),
       );
+      this.onAccepted?.(envelope);
       return;
     }
     for (const actor of selection.local)
@@ -637,6 +641,7 @@ export class BrowserHost {
       if (!pending.fullReply && envelope.message.type === "error")
         pending.reject(new Error(envelope.message.payload.message));
       else pending.resolve(envelope);
+      this.onAccepted?.(envelope);
       return;
     }
     const selection = this.core({
@@ -653,6 +658,7 @@ export class BrowserHost {
         this.core({ op: "accept", envelope: e, peer, token });
         entry.deliveries.set(e.id, e);
         entry.count++;
+        this.onAccepted?.(e);
         // Recipient verification may await a peer. Keep local revocations
         // responsive and recheck the selected parent when the lookup returns.
         const independent =
