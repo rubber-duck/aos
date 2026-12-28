@@ -93,7 +93,7 @@ try {
         version: "1.0.0",
         description: "Controlled delegation benchmark",
         exports: { ".": "./index.ts" },
-        dependencies: { "@aos": "^1.0.0" },
+        dependencies: { "@aos": "^2.0.0" },
       },
       modules: { "./index.ts": worker },
     },
@@ -116,7 +116,7 @@ try {
         filesystem: "/js/filesystem",
       },
     });
-    await client.call(address + "/_events", "subscribe");
+    await client.call(address, "_observe.activity");
     for (const width of widths) {
       for (let iteration = 0; iteration <= repetitions; iteration++) {
         for (const mode of iteration % 2

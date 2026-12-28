@@ -139,7 +139,7 @@ test("Both benchmark variants expose the same full harness, differing only in la
         .filter(
           (t) =>
             t.kind === "inbox_message" &&
-            t.envelope.sender.address.endsWith("/_events"),
+            t.envelope.sender.address === "/js/filesystem",
         )
         .map((t) => t.envelope);
       assert.ok(actors.length > 0);

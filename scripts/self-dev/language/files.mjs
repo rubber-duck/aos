@@ -1,3 +1,4 @@
+import { requireLF } from "../source-text.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import {
   constants,
@@ -101,6 +102,7 @@ export class Files {
         ignoreBOM: true,
       }).decode(bytes);
       if (source.includes("\0")) throw Error("Expected a text file");
+      requireLF(path, source);
       return { path, language, revision: hash(bytes), source };
     } finally {
       closeSync(fd);
@@ -189,6 +191,7 @@ export class Files {
   // All requests run through a single queue. Check again immediately before
   // rename. Other filesystem writers are outside that queue.
   replace(path, expected, source) {
+    requireLF(path, source);
     if (Buffer.byteLength(source) > maxBytes)
       throw Error("Updated file exceeds 1 MiB");
     const check = () => {

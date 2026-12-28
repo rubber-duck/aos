@@ -10,14 +10,15 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { packageAliases } from "../../scripts/packages.mjs";
 import {
+  compileAgent,
+  compileApplications,
+  compileAuthoringCatalog,
   compileDevelopmentUI,
   compileUI,
-  compileApplications,
-  compileAgent,
-  compileAuthoringCatalog,
-  product,
   ipp,
+  product,
 } from "./compile.mjs";
 import { logoSvg } from "./web/logo.mjs";
 
@@ -41,8 +42,8 @@ export async function bundle(platform, target, development = false, web) {
   const compileApp = development ? compileDevelopmentUI : compileUI;
   const client = product(platform);
   const [build, world, apps] = await Promise.all([
-    compileApp(platform, "apps/ipp/screen"),
-    platform === "browser" && compileApp("browser", "apps/ipp/world"),
+    compileApp(platform, "@app/screen"),
+    platform === "browser" && compileApp("browser", "@app/world"),
     platform === "browser" && compileApplications(compileApp),
   ]);
   await mkdir(join(target, "ipp"), { recursive: true });
@@ -96,11 +97,7 @@ export async function bundle(platform, target, development = false, web) {
       outfile: join(target, "semantics.mjs"),
       format: "esm",
       bundle: true,
-      alias: {
-        "@aos/semantic-ipp": "./packages/semantic-ipp/index.ts",
-        "@aos/semantic-vocabulary": "./packages/semantic-vocabulary/index.ts",
-        "@ipp/graph": "./packages/ipp-graph/index.ts",
-      },
+      alias: await packageAliases("@aos/semantic-ipp"),
     });
     await cp("runtime/browser", join(target, "runtime/browser"), {
       recursive: true,

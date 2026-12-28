@@ -108,7 +108,7 @@ test("AOS package draft in its opaque browser worker matches native tsgo, includ
     const root = pkg(
       "@test/editor",
       { ".": "./nested/main.ts" },
-      { "@aos": "^1.5.0", "@test/values": "1.0.0" },
+      { "@aos": "^2.0.0", "@test/values": "1.0.0" },
       Object.fromEntries(
         Object.entries(modules).map(([m, t]) => [`./${m}`, t]),
       ),
@@ -116,7 +116,7 @@ test("AOS package draft in its opaque browser worker matches native tsgo, includ
     const client = pkg(
       "@test/editor-client",
       { ".": "./index.ts" },
-      { "@aos": "^1.5.0", "@aos/agent-tools": "^1.1.0" },
+      { "@aos": "^2.0.0", "@aos/agent-tools": "^1.1.0" },
       {
         "./index.ts": `import { defineActor, message } from "@aos";
 import { LanguageTools } from "@aos/agent-tools";

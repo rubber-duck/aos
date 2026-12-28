@@ -55,7 +55,7 @@ test(`AGY and Muse complete ${live ? "live" : "fixture"} reviews through the san
           filesystem: "/js/filesystem",
         },
       });
-      await client.call(address + "/_events", "subscribe");
+      await client.call(address, "_observe.activity");
       const requests = [];
       const prompts = live
         ? [
@@ -194,7 +194,7 @@ async function delegatedReview(client, root) {
         version,
         description: "Delegating assistant",
         exports: { ".": "./index.ts" },
-        dependencies: { "@aos": "^1.9.0" },
+        dependencies: { "@aos": "^2.0.0" },
       },
       modules: {
         "./index.ts": await readFile(

@@ -210,13 +210,7 @@ test("another browser takes over the same file-edit child after the submitter lo
     clients,
   );
   await grant(admin, "edit-collaborator", nativeJob, ["edit.lines"], clients);
-  await grant(
-    admin,
-    "edit-changes",
-    `${nativeJob}/_state-changes`,
-    ["subscribe"],
-    clients,
-  );
+  await grant(admin, "edit-changes", nativeJob, ["_observe.state"], clients);
 
   const instance = (
     await first.call("/server/_registry", "registry.describe", { address: job })
@@ -278,7 +272,7 @@ test("another browser takes over the same file-edit child after the submitter lo
     /stale-content/,
   );
 
-  await second.call(`${found.address}/_state-changes`, "subscribe");
+  await second.call({ address: found.address, id: instance }, "_observe.state");
   assert.deepEqual(
     (await second.call(found.address, "get-state")).state,
     saved,
@@ -296,7 +290,8 @@ test("another browser takes over the same file-edit child after the submitter lo
   await second.page.waitForFunction(
     (id) =>
       window.editor.deltas.some(
-        (e) => e.from.id === id && e.message.payload.set.edits === 2,
+        (e) =>
+          e.from.id === id && e.message.payload.record.payload.set.edits === 2,
       ),
     instance,
     { timeout: 5000 },
@@ -308,7 +303,7 @@ test("another browser takes over the same file-edit child after the submitter lo
     (endpoint) => window.editor.aos.connect(endpoint, "/server"),
     native.endpoint,
   );
-  await first.call(`${job}/_state-changes`, "subscribe");
+  await first.call({ address: job, id: instance }, "_observe.state");
   assert.deepEqual((await first.call(job, "get-state")).state, final);
   assert.equal(await second.readOutput(), "second edit\n");
   assert.equal(await readFile(file, "utf8"), "second edit\n");

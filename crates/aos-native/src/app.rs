@@ -52,7 +52,7 @@ pub fn build(platform: &str, export: &str, catalog: bool) -> Result<()> {
     let root = &sources.last().ok_or("Missing application")?.manifest;
     let (name, version) = (root.name.clone(), root.version.clone());
     for package in sources {
-        registry.publish(package)?;
+        registry.publish_bundled(package)?;
     }
     if catalog {
         // Preserve the compiler-validated dependencies for a fresh server.
@@ -250,6 +250,9 @@ pub(super) async fn start_local(
         && let Err(error) = catalog.add_bundled(seed)
     {
         eprintln!("Bundled packages were not added: {error}");
+    }
+    for line in catalog.report() {
+        eprintln!("Package registry: {line}");
     }
     let service = JavaScript::new(
         host.clone(),

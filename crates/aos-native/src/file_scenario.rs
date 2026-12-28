@@ -2,7 +2,7 @@
 use crate::{
     actors,
     file_tools::FilesystemTools,
-    outbox, registry,
+    registry,
     runtime::{Context, Host, Result},
     transport,
 };
@@ -31,7 +31,6 @@ pub async fn run(endpoint: &str, output: &Path, readonly: bool) -> Result<()> {
         )),
         json!({}),
     )?;
-    outbox::start(&host, &driver)?;
     let (_observer, timeline) = actors::start_observer(&host)?;
     let connection = transport::connect(host.clone(), endpoint, "/disk").await?;
     let target = format!("{}/filesystem", connection.alias);

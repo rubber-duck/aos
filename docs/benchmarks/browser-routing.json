@@ -1,0 +1,562 @@
+{
+  "release": "Chromium 156.0.8078.4 / Linux Ryzen 9 5900X / Node 22.22.2 / Rust 1.98.1 / wasm-bindgen 0.2.129",
+  "cpus": "2-4",
+  "worker": {
+    "warm": 1200,
+    "batches": 9,
+    "requestsPerBatch": 100,
+    "auditAfterTiming": 200,
+    "phaseRequests": 3600,
+    "cpuRequests": 5200,
+    "cpuIntervalUs": 150
+  },
+  "variants": {
+    "base": {
+      "wasmSha256": "6a8ed9d02c47cb74672e1ea7ac3d83d0684d31b2cc4a510e37cab8fedf743795",
+      "hostSha256": "c4f4da2ef3e274de091987d18d7d43c19d2236b8e116196645328f8d95f42661",
+      "off": [186.0, 194.0, 192.0, 185.0, 184.0, 193.0, 190.0, 199.0],
+      "offCalls": {
+        "trace.send": 2,
+        "wait": 1,
+        "source": 4,
+        "select": 3,
+        "accept": 1,
+        "begin": 1,
+        "reply.sent": 1,
+        "reply-validate": 1,
+        "complete": 1,
+        "unwait": 1
+      },
+      "on": [479.0, 483.0, 494.0, 480.0, 472.0, 471.0, 499.0, 486.0],
+      "onCalls": {
+        "trace.send": 4,
+        "wait": 1,
+        "source": 8,
+        "select": 7,
+        "accept": 3,
+        "emit": 2,
+        "drain": 2,
+        "begin": 3,
+        "reply.sent": 1,
+        "reply-validate": 1,
+        "complete": 3,
+        "unwait": 1
+      },
+      "extraUsPerNotice": [
+        146.5, 144.5, 151.0, 147.5, 144.0, 139.0, 154.5, 143.5
+      ],
+      "medianPhasesUsPerNotification": {
+        "emit": {
+          "n": 1.0,
+          "encode": 5.125,
+          "wasm": 6.55,
+          "decode": 0.819,
+          "bytesIn": 645.112,
+          "bytesOut": 14.0,
+          "total": 12.494
+        },
+        "drain": {
+          "n": 1.0,
+          "encode": 2.732,
+          "wasm": 12.767,
+          "decode": 5.143,
+          "bytesIn": 189.233,
+          "bytesOut": 905.084,
+          "total": 20.642
+        },
+        "trace.send": {
+          "n": 1.0,
+          "encode": 3.403,
+          "wasm": 3.523,
+          "decode": 1.479,
+          "bytesIn": 221.149,
+          "bytesOut": 94.0,
+          "total": 8.325
+        },
+        "source": {
+          "n": 2.0,
+          "encode": 5.093,
+          "wasm": 4.358,
+          "decode": 1.491,
+          "bytesIn": 336.493,
+          "bytesOut": 28.0,
+          "total": 10.92
+        },
+        "select": {
+          "n": 2.0,
+          "encode": 4.95,
+          "wasm": 5.914,
+          "decode": 2.329,
+          "bytesIn": 326.521,
+          "bytesOut": 210.0,
+          "total": 13.947
+        },
+        "accept": {
+          "n": 1.0,
+          "encode": 6.318,
+          "wasm": 33.968,
+          "decode": 1.467,
+          "bytesIn": 1279.098,
+          "bytesOut": 93.0,
+          "total": 41.754
+        },
+        "begin": {
+          "n": 1.0,
+          "encode": 2.739,
+          "wasm": 1.782,
+          "decode": 0.714,
+          "bytesIn": 184.142,
+          "bytesOut": 15.0,
+          "total": 5.234
+        },
+        "complete": {
+          "n": 1.0,
+          "encode": 2.892,
+          "wasm": 5.506,
+          "decode": 0.844,
+          "bytesIn": 187.119,
+          "bytesOut": 14.0,
+          "total": 9.204
+        },
+        "sum": {
+          "n": 10.0,
+          "encode": 34.003,
+          "wasm": 74.368,
+          "decode": 14.148,
+          "bytesIn": 3368.858,
+          "bytesOut": 1373.084,
+          "total": 122.518
+        }
+      }
+    },
+    "direct": {
+      "wasmSha256": "6a8ed9d02c47cb74672e1ea7ac3d83d0684d31b2cc4a510e37cab8fedf743795",
+      "hostSha256": "fd31f4bcc29731f780f0e5e73a6a3ab14a841b6c81b2e6bdd4fea3ef12be1a8f",
+      "off": [196.0, 193.0, 197.0, 191.0, 190.0, 204.0, 186.0, 187.0],
+      "offCalls": {
+        "trace.send": 2,
+        "wait": 1,
+        "source": 4,
+        "select": 3,
+        "accept": 1,
+        "begin": 1,
+        "reply.sent": 1,
+        "reply-validate": 1,
+        "complete": 1,
+        "unwait": 1
+      },
+      "on": [442.0, 438.0, 446.0, 432.0, 429.0, 438.0, 445.0, 441.0],
+      "onCalls": {
+        "trace.send": 4,
+        "wait": 1,
+        "source": 4,
+        "select": 3,
+        "accept": 3,
+        "emit": 2,
+        "drain": 2,
+        "begin": 3,
+        "reply.sent": 1,
+        "reply-validate": 1,
+        "complete": 3,
+        "unwait": 1
+      },
+      "extraUsPerNotice": [
+        123.0, 122.5, 124.5, 120.5, 119.5, 117.0, 129.5, 127.0
+      ],
+      "medianPhasesUsPerNotification": {
+        "emit": {
+          "n": 1.0,
+          "encode": 4.678,
+          "wasm": 6.406,
+          "decode": 0.791,
+          "bytesIn": 645.153,
+          "bytesOut": 14.0,
+          "total": 11.855
+        },
+        "drain": {
+          "n": 1.0,
+          "encode": 2.412,
+          "wasm": 12.489,
+          "decode": 4.594,
+          "bytesIn": 189.252,
+          "bytesOut": 905.084,
+          "total": 19.429
+        },
+        "trace.send": {
+          "n": 1.0,
+          "encode": 3.408,
+          "wasm": 3.325,
+          "decode": 1.35,
+          "bytesIn": 221.142,
+          "bytesOut": 94.0,
+          "total": 8.03
+        },
+        "accept": {
+          "n": 1.0,
+          "encode": 5.977,
+          "wasm": 33.835,
+          "decode": 1.599,
+          "bytesIn": 1279.139,
+          "bytesOut": 93.0,
+          "total": 41.21
+        },
+        "begin": {
+          "n": 1.0,
+          "encode": 2.809,
+          "wasm": 1.761,
+          "decode": 0.69,
+          "bytesIn": 184.149,
+          "bytesOut": 15.0,
+          "total": 5.211
+        },
+        "complete": {
+          "n": 1.0,
+          "encode": 2.811,
+          "wasm": 5.171,
+          "decode": 1.176,
+          "bytesIn": 187.149,
+          "bytesOut": 14.0,
+          "total": 9.068
+        },
+        "sum": {
+          "n": 6.0,
+          "encode": 21.999,
+          "wasm": 62.785,
+          "decode": 10.276,
+          "bytesIn": 2705.999,
+          "bytesOut": 1135.084,
+          "total": 94.48
+        }
+      }
+    },
+    "fused": {
+      "wasmSha256": "cca65b5a8993562dc195bf301243eaf0efeba42933b20644a823ad17401de290",
+      "hostSha256": "c9a42f1470c917d2324cd875aa5f04c16ba8dd2447dae283dc59e574343db27c",
+      "off": [200.0, 188.0, 187.0, 189.0, 195.0, 186.0, 204.0, 195.0],
+      "offCalls": {
+        "trace.send": 2,
+        "wait": 1,
+        "source": 4,
+        "select": 3,
+        "accept": 1,
+        "begin": 1,
+        "reply.sent": 1,
+        "reply-validate": 1,
+        "complete": 1,
+        "unwait": 1
+      },
+      "on": [390.0, 387.0, 427.0, 386.0, 385.0, 388.0, 400.0, 416.0],
+      "onCalls": {
+        "trace.send": 2,
+        "wait": 1,
+        "source": 4,
+        "select": 3,
+        "accept": 1,
+        "emit": 2,
+        "drain": 2,
+        "begin": 3,
+        "reply.sent": 1,
+        "reply-validate": 1,
+        "complete": 3,
+        "unwait": 1
+      },
+      "extraUsPerNotice": [95.0, 99.5, 120.0, 98.5, 95.0, 101.0, 98.0, 110.5],
+      "medianPhasesUsPerNotification": {
+        "emit": {
+          "n": 1.0,
+          "encode": 4.848,
+          "wasm": 6.255,
+          "decode": 0.868,
+          "bytesIn": 645.173,
+          "bytesOut": 14.0,
+          "total": 12.516
+        },
+        "drain": {
+          "n": 1.0,
+          "encode": 3.179,
+          "wasm": 50.486,
+          "decode": 5.816,
+          "bytesIn": 260.195,
+          "bytesOut": 1279.862,
+          "total": 59.453
+        },
+        "begin": {
+          "n": 1.0,
+          "encode": 2.775,
+          "wasm": 1.678,
+          "decode": 0.73,
+          "bytesIn": 184.157,
+          "bytesOut": 15.0,
+          "total": 5.263
+        },
+        "complete": {
+          "n": 1.0,
+          "encode": 2.974,
+          "wasm": 5.296,
+          "decode": 0.922,
+          "bytesIn": 187.185,
+          "bytesOut": 14.0,
+          "total": 9.13
+        },
+        "sum": {
+          "n": 4.0,
+          "encode": 14.182,
+          "wasm": 63.694,
+          "decode": 9.41,
+          "bytesIn": 1276.704,
+          "bytesOut": 1322.862,
+          "total": 87.358
+        }
+      }
+    },
+    "typed": {
+      "wasmSha256": "8bfa71283fae36fc75beb457dc8f4732e9aa557994751f02f83e9778ef45b3af",
+      "hostSha256": "c9a42f1470c917d2324cd875aa5f04c16ba8dd2447dae283dc59e574343db27c",
+      "off": [186.0, 187.0, 194.0, 192.0, 195.0, 189.0, 184.0, 192.0],
+      "offCalls": {
+        "trace.send": 2,
+        "wait": 1,
+        "source": 4,
+        "select": 3,
+        "accept": 1,
+        "begin": 1,
+        "reply.sent": 1,
+        "reply-validate": 1,
+        "complete": 1,
+        "unwait": 1
+      },
+      "on": [362.0, 409.0, 363.0, 402.0, 382.0, 371.0, 377.0, 366.0],
+      "onCalls": {
+        "trace.send": 2,
+        "wait": 1,
+        "source": 4,
+        "select": 3,
+        "accept": 1,
+        "emit": 2,
+        "drain": 2,
+        "begin": 3,
+        "reply.sent": 1,
+        "reply-validate": 1,
+        "complete": 3,
+        "unwait": 1
+      },
+      "extraUsPerNotice": [88.0, 111.0, 84.5, 105.0, 93.5, 91.0, 96.5, 87.0],
+      "medianPhasesUsPerNotification": {
+        "emit": {
+          "n": 1.0,
+          "encode": 5.324,
+          "wasm": 6.589,
+          "decode": 2.315,
+          "bytesIn": 645.237,
+          "bytesOut": 14.0,
+          "total": 14.618
+        },
+        "drain": {
+          "n": 1.0,
+          "encode": 3.037,
+          "wasm": 40.542,
+          "decode": 6.458,
+          "bytesIn": 260.223,
+          "bytesOut": 1279.862,
+          "total": 50.032
+        },
+        "begin": {
+          "n": 1.0,
+          "encode": 2.77,
+          "wasm": 1.786,
+          "decode": 0.713,
+          "bytesIn": 184.22,
+          "bytesOut": 15.0,
+          "total": 5.285
+        },
+        "complete": {
+          "n": 1.0,
+          "encode": 3.204,
+          "wasm": 5.273,
+          "decode": 0.932,
+          "bytesIn": 187.185,
+          "bytesOut": 14.0,
+          "total": 9.487
+        },
+        "sum": {
+          "n": 4.0,
+          "encode": 14.99,
+          "wasm": 54.183,
+          "decode": 10.581,
+          "bytesIn": 1276.876,
+          "bytesOut": 1322.862,
+          "total": 79.653
+        }
+      }
+    }
+  },
+  "workerSamples": {
+    "baseOff": {
+      "total": 15274,
+      "coreWrapper": 12559,
+      "wasm": 8500,
+      "dlmalloc": 872,
+      "encodeOrDecode": 2273,
+      "sourceOrTarget": 230,
+      "v8GC": 683,
+      "issue": 63,
+      "routingEvent": 4
+    },
+    "baseOn": {
+      "total": 37462,
+      "coreWrapper": 30226,
+      "routingEvent": 2277,
+      "wasm": 19917,
+      "encodeOrDecode": 5131,
+      "drainCallback": 16284,
+      "dlmalloc": 2990,
+      "issue": 1673,
+      "sourceOrTarget": 519,
+      "v8GC": 907
+    },
+    "typedOff": {
+      "total": 15450,
+      "coreWrapper": 12678,
+      "wasm": 8555,
+      "encodeOrDecode": 2313,
+      "dlmalloc": 938,
+      "sourceOrTarget": 217,
+      "v8GC": 702,
+      "issue": 49,
+      "routingEvent": 7
+    },
+    "typedOn": {
+      "total": 30339,
+      "coreWrapper": 25650,
+      "wasm": 17961,
+      "drainCallback": 8304,
+      "encodeOrDecode": 3826,
+      "routingEvent": 2276,
+      "sourceOrTarget": 362,
+      "dlmalloc": 2801,
+      "issue": 1684,
+      "v8GC": 492
+    }
+  },
+  "internalTimerProbe": {
+    "wasmSha256": "bce476f108752ca87f18770d8b2d7ffa56ada1d2c9871dddf6feddc3ca376b00",
+    "medianPhasesUsPerNotification": {
+      "emit": {
+        "n": 1.0,
+        "encode": 5.928,
+        "wasm": 8.159,
+        "decode": 0.916,
+        "bytesIn": 645.075,
+        "bytesOut": 14.0,
+        "parse": 4.815,
+        "handle": 2.928,
+        "respond": 0.458,
+        "total": 15.105
+      },
+      "drain": {
+        "n": 1.0,
+        "encode": 3.37,
+        "wasm": 15.498,
+        "decode": 5.283,
+        "bytesIn": 189.161,
+        "bytesOut": 905.084,
+        "parse": 1.538,
+        "handle": 6.203,
+        "respond": 7.555,
+        "total": 24.05
+      },
+      "trace.send": {
+        "n": 1.0,
+        "encode": 4.333,
+        "wasm": 4.708,
+        "decode": 1.786,
+        "bytesIn": 221.084,
+        "bytesOut": 94.0,
+        "parse": 1.671,
+        "handle": 1.866,
+        "respond": 1.068,
+        "total": 10.69
+      },
+      "source": {
+        "n": 2.0,
+        "encode": 6.01,
+        "wasm": 5.711,
+        "decode": 1.761,
+        "bytesIn": 336.379,
+        "bytesOut": 28.0,
+        "parse": 2.562,
+        "handle": 2.387,
+        "respond": 0.783,
+        "total": 13.572
+      },
+      "select": {
+        "n": 2.0,
+        "encode": 5.08,
+        "wasm": 7.637,
+        "decode": 2.425,
+        "bytesIn": 326.38,
+        "bytesOut": 210.0,
+        "parse": 2.198,
+        "handle": 3.462,
+        "respond": 2.062,
+        "total": 15.097
+      },
+      "accept": {
+        "n": 1.0,
+        "encode": 7.075,
+        "wasm": 41.769,
+        "decode": 1.814,
+        "bytesIn": 1279.058,
+        "bytesOut": 93.0,
+        "enter": 0.347,
+        "envelope": 6.709,
+        "size": 5.616,
+        "sourceTarget": 1.59,
+        "token": 13.404,
+        "verify": 2.976,
+        "delivery": 0.805,
+        "cleanup": 1.986,
+        "parse": 7.296,
+        "handle": 33.626,
+        "respond": 1.015,
+        "total": 50.548
+      },
+      "begin": {
+        "n": 1.0,
+        "encode": 3.65,
+        "wasm": 2.618,
+        "decode": 0.808,
+        "bytesIn": 184.056,
+        "bytesOut": 15.0,
+        "parse": 1.187,
+        "handle": 1.016,
+        "respond": 0.38,
+        "total": 7.098
+      },
+      "complete": {
+        "n": 1.0,
+        "encode": 3.337,
+        "wasm": 7.396,
+        "decode": 0.991,
+        "bytesIn": 187.087,
+        "bytesOut": 14.0,
+        "parse": 1.21,
+        "handle": 5.691,
+        "respond": 0.476,
+        "total": 11.672
+      },
+      "sum": {
+        "n": 10.0,
+        "encode": 40.307,
+        "wasm": 93.442,
+        "decode": 15.75,
+        "bytesIn": 3368.32,
+        "bytesOut": 1373.084,
+        "parse": 22.431,
+        "handle": 57.2,
+        "respond": 13.812,
+        "total": 149.207
+      }
+    }
+  }
+}

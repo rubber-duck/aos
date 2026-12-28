@@ -219,7 +219,7 @@ impl Manager {
     ) -> Result<()> {
         let record = host.record(&host.address("_auth"))?;
         let actor = record.actor;
-        let mut description = record.description;
+        let mut description = record.description.json().clone();
         let string = json!({"type":"string"});
         let shapes = [
             (

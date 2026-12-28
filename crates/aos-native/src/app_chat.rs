@@ -223,9 +223,10 @@ impl Session {
         // A stopped turn has no final text. What it said so far is all there is.
         let open = outcome.as_ref().is_none_or(|o| o["status"] == "stopped");
         while let Some(event) = first.take().or_else(|| self.events.try_recv().ok()) {
-            let payload = &event.message.payload;
+            let payload = &event.message.payload["record"]["payload"];
             if event.from != self.agent
-                || event.message.kind != "activity"
+                || event.message.kind != "_observation"
+                || event.message.payload["record"]["type"] != "activity"
                 || self.observer.0.validate(&event).is_err()
                 || payload["request"] != id
             {
@@ -526,10 +527,7 @@ impl Chat {
             schema::description(
                 "chat-output",
                 "Receive activity from this agent",
-                BTreeMap::from([(
-                    "activity".into(),
-                    schema::definition(&["incoming"], schema::activity_schema(), "Agent activity"),
-                )]),
+                BTreeMap::new(),
             ),
             json!({}),
             false,
@@ -607,13 +605,16 @@ impl Chat {
                     },
                 )?,
             )?;
-            let feed = host.record(&format!("{address}/_events"))?.actor;
+            let feed = agent.clone();
             assign(
                 host,
                 &observer.0.actor,
-                actor_role(host, &feed, "chat-output", &["subscribe"])?,
+                actor_role(host, &feed, "chat-output", &["_observe.activity"])?,
             )?;
-            observer.0.call(&feed, "subscribe", json!({}), None).await
+            observer
+                .0
+                .call(&feed, "_observe.activity", json!({}), None)
+                .await
         }
         .await;
         if let Err(error) = subscribe {

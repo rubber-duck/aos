@@ -1,6 +1,7 @@
 //! Browser adapter for shared routing, RBAC and router-owned JWT credentials.
+use aos_core::observation::{self, Callbacks, Source, Time};
 use aos_core::{
-    ActorRef, Envelope, Peer, Router, Selection,
+    ActorRef, Envelope, Message, Peer, Router, Selection,
     authorization::{Authorization, ResolvedAuthority},
     schema,
     tokens::{Grant, RevokeMode, Selector, Token, TokenStore},
@@ -15,6 +16,7 @@ struct Delivery {
     envelope: Envelope,
     target: ActorRef,
     token: Arc<Token>,
+    failed: bool,
     started: bool,
     cancelled: bool,
     handler_done: bool,
@@ -25,21 +27,28 @@ struct Wait {
     to: String,
     target: Option<String>,
 }
+const HOST_CAPACITY: usize = 4096;
 pub struct BrowserCore {
+    pressure_changes: BTreeMap<String, ActorRef>,
     router: Router,
     namespace: String,
     policy: Authorization,
+    lifetimes: aos_core::lifetime::Lifetimes,
     trusted_peers: bool,
     remote_subjects: BTreeSet<String>,
     tokens: TokenStore,
     host_resource: String,
     deliveries: BTreeMap<String, Delivery>,
+    next_notice: u64,
     guards: BTreeMap<(String, String), (String, String)>,
     waits: BTreeMap<String, Wait>,
     completed: VecDeque<String>,
     cancellations: Vec<Value>,
     history: VecDeque<Value>,
-    observations: BTreeMap<(String, String, String), Option<(String, String)>>,
+    sources: BTreeMap<String, Source>,
+    callbacks: Callbacks,
+    clock: Time,
+    blocked: BTreeMap<String, BTreeMap<String, ActorRef>>,
 }
 impl BrowserCore {
     pub fn new(
@@ -62,20 +71,26 @@ impl BrowserCore {
         )?;
         let resource = policy.register_resource("$host", "host", &ty.id, &ty.version, None)?;
         Ok(Self {
+            pressure_changes: Default::default(),
             router: Router::new(namespace, instance)?,
             namespace: namespace.into(),
             policy,
+            lifetimes: Default::default(),
             trusted_peers,
             remote_subjects: BTreeSet::new(),
             tokens: TokenStore::new(seed, instance.into()),
             host_resource: resource.id,
             deliveries: BTreeMap::new(),
+            next_notice: 0,
             guards: BTreeMap::new(),
             waits: BTreeMap::new(),
             completed: VecDeque::new(),
             cancellations: vec![],
             history: VecDeque::new(),
-            observations: BTreeMap::new(),
+            sources: Default::default(),
+            callbacks: Default::default(),
+            clock: Default::default(),
+            blocked: Default::default(),
         })
     }
     fn source(&self, from: &ActorRef, peer: Option<&str>) -> Result<()> {
@@ -95,7 +110,15 @@ impl BrowserCore {
     }
     fn issue(&mut self, e: &Envelope, target: &ActorRef, now: u64) -> Result<Arc<Token>> {
         self.tokens.sync_policy(self.policy.revision, now)?;
+        let special = matches!(
+            e.message.kind.as_str(),
+            "_observation" | "_unobserve" | "_ready"
+        );
+        if e.message.kind == "_observation" {
+            self.callbacks.verify(e, false)?
+        }
         if e.reply_to.is_none()
+            && !special
             && let Some(token) =
                 self.tokens
                     .cached(&e.from.id, &target.id, self.policy.revision, now)
@@ -104,28 +127,18 @@ impl BrowserCore {
             return Ok(token);
         }
         let mut authority = self.policy.resolve(&e.from.id, &target.id);
-        if let Some(reverse) =
-            self.observations
-                .get(&(e.from.id.clone(), target.id.clone(), e.message.kind.clone()))
-        {
-            let bindings = if let Some((observer, feed)) = reverse {
-                self.policy
-                    .resolve(observer, feed)
-                    .grants
-                    .get(&format!("{feed}::resource::actor"))
-                    .and_then(|a| a.get("subscribe"))
-                    .cloned()
-            } else {
-                Some(BTreeSet::new())
-            };
-            if let Some(mut bindings) = bindings {
-                bindings.insert("@observation".into());
-                authority
-                    .grants
-                    .entry(format!("{}::resource::actor", target.id))
-                    .or_default()
-                    .insert(e.message.kind.clone(), bindings);
-            }
+        if special {
+            let grants = self
+                .sources
+                .get(&e.from.id)
+                .and_then(|s| {
+                    s.watches
+                        .iter()
+                        .find(|w| w.observer == *target && e.message.payload["watch"] == w.id)
+                })
+                .map(|w| w.grants.clone())
+                .unwrap_or_default();
+            observation::narrow(&mut authority, target, e, grants);
         }
         if !authority.administrator {
             authority
@@ -142,15 +155,6 @@ impl BrowserCore {
             .issue(&target.id, authority, e.reply_to.clone(), now)
     }
     fn check_token(&self, t: &Token, e: &Envelope, target: &ActorRef) -> Result<()> {
-        if t.depends_on("@observation")
-            && !self.observations.contains_key(&(
-                e.from.id.clone(),
-                target.id.clone(),
-                e.message.kind.clone(),
-            ))
-        {
-            return Err("PermissionDenied: observation ended".into());
-        }
         if !t.administrator {
             t.check(&e.message.kind, &format!("{}::resource::actor", target.id))
                 .require()?;
@@ -190,9 +194,42 @@ impl BrowserCore {
     }
     fn finish(&mut self, key: &str) -> bool {
         if let Some(d) = self.deliveries.remove(key) {
+            if let Some(s) = self.sources.get_mut(&d.target.id) {
+                s.transition(
+                    &d.target,
+                    &d.envelope,
+                    if d.cancelled {
+                        "cancelled"
+                    } else if d.failed {
+                        "failed"
+                    } else {
+                        "returned"
+                    },
+                    self.clock,
+                );
+                s.transition(&d.target, &d.envelope, "released", self.clock);
+                s.capacity(s.outstanding.saturating_sub(1), false);
+                if self.lifetimes.pressure(&d.target, s.full(), false) {
+                    self.pressure_changes
+                        .insert(d.target.id.clone(), d.target.clone());
+                }
+            }
+            if self.deliveries.len() + 1 == HOST_CAPACITY {
+                for r in self.router.records() {
+                    if let Some(s) = self.sources.get_mut(&r.actor.id) {
+                        s.capacity(s.outstanding, false);
+                        if self.lifetimes.pressure(&r.actor, s.full(), false) {
+                            self.pressure_changes
+                                .insert(r.actor.id.clone(), r.actor.clone());
+                        }
+                    }
+                }
+            }
             let mut value = Self::summary(&d);
             value["status"] = json!(if d.cancelled {
                 "cancelled"
+            } else if d.failed {
+                "failed"
             } else {
                 "completed"
             });
@@ -215,6 +252,9 @@ impl BrowserCore {
                     && !d.cancelled
                 {
                     d.cancelled = true;
+                    if let Some(s) = self.sources.get_mut(&d.target.id) {
+                        s.transition(&d.target, &d.envelope, "cancel.requested", self.clock)
+                    }
                     self.cancellations
                         .push(json!({"key":key,"envelope":d.envelope,"queued":!d.started}));
                     if d.started {
@@ -230,10 +270,314 @@ impl BrowserCore {
         }
         json!({"mode":mode,"dropped":queued.len(),"cancellationRequested":running})
     }
+    fn accept(
+        &mut self,
+        e: Envelope,
+        peer: Option<&str>,
+        signed: Option<&str>,
+        router_watch: bool,
+        now: u64,
+    ) -> Result<Value> {
+        self.source(&e.from, peer)?;
+        self.remote_subject(&e.from.id, peer);
+        if e.to_id.is_some() {
+            self.router.select_target(&e.to, e.to_id.as_deref())?;
+        }
+        let record = self
+            .router
+            .record(&e.to)
+            .ok_or("unknown recipient")?
+            .clone();
+        if let Some(trace) = &e.trace {
+            trace.validate()?
+        }
+        if !matches!(e.message.kind.as_str(), "_observation" | "_ready")
+            && record
+                .description
+                .validate(&e.message.kind, &e.message.payload)
+                .is_err()
+        {
+            return Err("message does not match recipient schema".into());
+        }
+        self.tokens.sync_policy(self.policy.revision, now)?;
+        let token = if let Some(signed) = signed {
+            let issuer = self.tokens.issuer.id.clone();
+            let token = self.tokens.import(
+                signed,
+                &issuer,
+                &e.from.id,
+                &record.actor.id,
+                e.reply_to.as_deref(),
+                now,
+            )?;
+            self.check_token(&token, &e, &record.actor)?;
+            token
+        } else {
+            self.issue(&e, &record.actor, now)?
+        };
+        let actor = &record.actor;
+        let s = self
+            .sources
+            .get_mut(&actor.id)
+            .ok_or("missing registration")?;
+        if observation::control(&e.message.kind) {
+            let current = self.policy.resolve(&e.from.id, &actor.id);
+            if e.message.kind != "_unobserve" {
+                for k in std::iter::once(e.message.kind.as_str())
+                    .chain((e.message.kind == "_observe.state").then_some("get-state"))
+                {
+                    if !current.administrator {
+                        current
+                            .check(k, &format!("{}::resource::actor", actor.id))
+                            .require()?
+                    }
+                    if let Some((a, r)) = self.guards.get(&(actor.id.clone(), k.into())) {
+                        current.check(a, r).require()?
+                    }
+                }
+            }
+            let (kind, payload) = s.control(actor, &e, &token, self.clock)?;
+            let mut result = json!({"control":kind,"payload":payload});
+            if router_watch {
+                result["traceFilters"] = json!(s.trace_filters());
+                result["watchCount"] = json!(s.watches.len());
+            }
+            return Ok(result);
+        }
+        if e.message.kind == "_ready" {
+            if e.to_id.as_ref() != Some(&actor.id) || e.reply_to.is_some() {
+                return Err("invalid readiness notice".into());
+            }
+            if let Some(w) = s.watches.iter_mut().find(|w| {
+                w.observer == e.from && e.message.payload["watch"] == w.id && w.signal == "state"
+            }) {
+                w.dirty = true
+            }
+            return Ok(json!({"ready":true}));
+        }
+        if e.message.kind == "_observation" {
+            self.callbacks.verify(&e, false)?;
+            if let Some(source) = self.sources.get(&e.from.id)
+                && !source.watches.iter().any(|w| {
+                    w.observer == *actor
+                        && e.message.payload["watch"] == w.id
+                        && w.permitted(&self.policy, &e.from, &self.guards)
+                })
+            {
+                return Err("observation ended".into());
+            }
+        }
+        let s = self
+            .sources
+            .get_mut(&actor.id)
+            .ok_or("missing registration")?;
+        let key = format!("{}:{}", record.actor.id, e.id);
+        if self.deliveries.contains_key(&key) {
+            return Err("duplicate active delivery".into());
+        }
+        if s.full() || self.deliveries.len() >= HOST_CAPACITY {
+            if e.message.kind == "_observation"
+                && e.message.payload["signal"] == "state"
+                && let Some(id) = e.message.payload["watch"].as_str()
+            {
+                self.blocked
+                    .entry(actor.id.clone())
+                    .or_default()
+                    .insert(id.into(), e.from);
+            }
+            return Err("Actor inbox full".into());
+        }
+        if e.message.kind == "_observation" {
+            self.callbacks.verify(&e, true)?;
+        }
+        s.transition(actor, &e, "accepted", self.clock);
+        s.capacity(s.outstanding + 1, false);
+        if self.lifetimes.pressure(actor, s.full(), false) {
+            self.pressure_changes
+                .insert(actor.id.clone(), actor.clone());
+        }
+        if self.deliveries.len() + 1 == HOST_CAPACITY {
+            for r in self.router.records() {
+                if let Some(s) = self.sources.get_mut(&r.actor.id) {
+                    s.capacity(s.outstanding, true);
+                    if self.lifetimes.pressure(&r.actor, s.full(), true) {
+                        self.pressure_changes
+                            .insert(r.actor.id.clone(), r.actor.clone());
+                    }
+                }
+            }
+        }
+
+        self.deliveries.insert(
+            key,
+            Delivery {
+                envelope: e,
+                target: record.actor.clone(),
+                token,
+                failed: false,
+                started: false,
+                cancelled: false,
+                handler_done: false,
+                retained: 0,
+            },
+        );
+        Ok(json!(record.actor))
+    }
+
+    fn lost(source: &mut Source, signal: &str, watch: &str, gone: bool) {
+        source.lost(signal, Some(watch));
+        if gone {
+            source.watches.retain(|w| w.id != watch);
+            source.refresh();
+        }
+    }
+
+    /// Keep a single record per event in the adapter response. Local recipients
+    /// get an accepted envelope header. Mounted recipients still need translation
+    /// and admission by their own host.
+    fn drain(&mut self, actor: &ActorRef, router_count: Option<u64>, now: u64) -> Result<Value> {
+        self.source(actor, None)?;
+        let s = self.sources.get_mut(&actor.id).ok_or("source removed")?;
+        s.watches
+            .retain(|w| w.permitted(&self.policy, actor, &self.guards));
+        let ready = if s.full() || s.host_full {
+            None
+        } else {
+            self.blocked.remove(&actor.id)
+        };
+        let notices: Vec<_> = s
+            .drain(self.clock)
+            .into_iter()
+            .map(|p| p.into_parts(actor))
+            .collect();
+        let mut batch = Vec::with_capacity(notices.len());
+        let mut records = Vec::new();
+        let mut retry = false;
+        for group in notices.chunk_by(|a, b| Arc::ptr_eq(&a.1, &b.1)) {
+            let record = &group[0].1;
+            let mut record_bytes = None;
+            let index = records.len();
+            let start = batch.len();
+            for (notice, _) in group {
+                if !self.router.is_local_address(&notice.observer.address) {
+                    batch.push(
+                        json!({"observer":notice.observer,"payload":notice.payload,"record":index}),
+                    );
+                    continue;
+                }
+
+                // Rejection belongs to this watch. Keep previous admissions
+                // and continue with the other recipients of the same event.
+                let bytes =
+                    *record_bytes.get_or_insert_with(|| serde_json::to_vec(record).unwrap().len());
+                match self.accept_notice(actor, notice, record, bytes, now) {
+                    Ok(header) => {
+                        let mut item = json!({"record":index});
+                        item["local"] = header;
+                        batch.push(item);
+                    }
+                    Err(error) => {
+                        let signal = notice.payload["signal"].as_str().unwrap();
+                        let watch = notice.payload["watch"].as_str().unwrap();
+                        let gone = error == aos_core::routing::ACTOR_GONE
+                            || error.contains("observation ended");
+                        let s = self.sources.get_mut(&actor.id).unwrap();
+                        Self::lost(s, signal, watch, gone);
+                        // Full recipients wait for the capacity edge. Other
+                        // state losses need one resync, never a busy loop.
+                        retry |= !gone
+                            && signal == "state"
+                            && record["type"] != "state.resync"
+                            && error != "Actor inbox full";
+                    }
+                }
+            }
+            if batch.len() != start {
+                records.push(Arc::clone(record));
+            }
+        }
+        drop(notices);
+        let s = &self.sources[&actor.id];
+        let mut result = json!({
+            "active": !s.watches.is_empty(),
+            "screen": s.interested("screen"),
+            "ready": ready,
+            "retry": retry,
+        });
+        // Controls return fresh filters synchronously. All other changes
+        // only remove watches, so only a changed count needs a new snapshot.
+        if let Some(known) = router_count
+            && known != s.watches.len() as u64
+        {
+            result["traceFilters"] = json!(s.trace_filters());
+            result["watchCount"] = json!(s.watches.len());
+        }
+        result["batch"] = Value::Array(batch);
+        result["records"] = Value::Array(records.into_iter().map(Arc::unwrap_or_clone).collect());
+        Ok(result)
+    }
+
+    fn accept_notice(
+        &mut self,
+        source: &ActorRef,
+        notice: &observation::Notice,
+        record: &Value,
+        record_bytes: usize,
+        now: u64,
+    ) -> Result<Value> {
+        // A separate ID space keeps JS sends (:m) independent of drain order.
+        self.next_notice += 1;
+        let id = format!("{}:o{}", source.id, self.next_notice);
+        let mut trace = observation::Trace::send(&id, &source.id, None);
+        trace.flags = 0;
+        let mut e = Envelope {
+            correlation: record["correlation"].as_str().unwrap_or(&id).to_owned(),
+            causation: record["causation"].as_str().map(str::to_owned),
+            id,
+            trace: Some(trace),
+            from: source.clone(),
+            to: notice.observer.address.clone(),
+            to_id: Some(notice.observer.id.clone()),
+            reply_to: None,
+            message: Message {
+                kind: "_observation".into(),
+                payload: notice.payload.clone(),
+            },
+        };
+        // The watch header is always a nonempty object. Measure its missing
+        // field separately to avoid encoding the shared record per recipient.
+        if record_bytes + r#","record":"#.len() + serde_json::to_vec(&e).unwrap().len()
+            > aos_core::MAX_CONTROL_BYTES
+        {
+            return Err("control message exceeds 64 KiB".into());
+        }
+        let header = json!(&e);
+        e.message.payload["record"] = record.clone();
+        self.accept(e, None, None, false, now)?;
+        Ok(header)
+    }
+
     pub fn call(&mut self, input: Value) -> Result<Value> {
         let text = |key: &str| input[key].as_str().ok_or_else(|| format!("missing {key}"));
         let now = input["now"].as_u64().unwrap_or(0);
+        self.clock = Time {
+            mono: input["mono"].as_f64().unwrap_or_default(),
+            unix: input["unix"].as_f64().unwrap_or_default(),
+        };
         match text("op")? {
+            "trace.send" => {
+                let parent: Option<observation::Trace> =
+                    serde_json::from_value(input["trace"].clone()).map_err(|e| e.to_string())?;
+                let cause = match input["sender"].as_str() {
+                    Some(sender) => Some((sender, text("message")?, parent.as_ref())),
+                    None => None,
+                };
+                let mut trace = observation::Trace::send(text("id")?, text("source")?, cause);
+                if !observation::automatic(text("kind")?) {
+                    trace.flags = 0;
+                }
+                Ok(json!(trace))
+            }
             "register" => {
                 let d = &input["description"];
                 let description = schema::description(
@@ -241,10 +585,9 @@ impl BrowserCore {
                     d["description"].as_str().ok_or("missing description")?,
                     serde_json::from_value(d["messages"].clone()).map_err(|e| e.to_string())?,
                 );
-                for definition in description["messages"].as_object().unwrap().values() {
-                    jsonschema::validator_for(&definition["schema"]).map_err(|e| e.to_string())?;
-                }
-                let actor = self.router.register(
+                let description =
+                    schema::CompiledDescription::compile(schema::runtime_controls(description)?)?;
+                let actor = self.router.register_compiled(
                     text("address")?,
                     input["system"] == true,
                     description.clone(),
@@ -271,12 +614,16 @@ impl BrowserCore {
                 if input["trusted"] == true {
                     self.policy.bootstrap(&actor.id);
                 }
+                let mut source = Source::default();
+                source.describe(&description);
+                self.sources.insert(actor.id.clone(), source);
                 Ok(json!(actor))
             }
             "remove" => {
                 let actor: ActorRef =
                     serde_json::from_value(input["actor"].clone()).map_err(|e| e.to_string())?;
                 self.router.remove(&actor)?;
+                self.lifetimes.remove(&actor);
                 if input["continuing"] != true {
                     self.policy.remove_subject(&actor.id);
                 }
@@ -287,11 +634,31 @@ impl BrowserCore {
                     .map(|(k, _)| k.clone())
                     .collect();
                 for key in keys {
-                    self.finish(&key);
+                    if let Some(d) = self.deliveries.get(&key)
+                        && !d.handler_done
+                        && let Some(s) = self.sources.get_mut(&actor.id)
+                    {
+                        s.transition(&actor, &d.envelope, "unknown", self.clock)
+                    }
+                    let uncertain = self
+                        .deliveries
+                        .get(&key)
+                        .is_some_and(|d| !d.handler_done && d.started);
+                    if self.finish(&key)
+                        && uncertain
+                        && let Some(last) = self.history.back_mut()
+                    {
+                        last["status"] = json!("unknown");
+                    }
                 }
                 self.guards.retain(|(id, _), _| id != &actor.id);
-                self.observations
-                    .retain(|(s, t, _), _| s != &actor.id && t != &actor.id);
+                self.sources.remove(&actor.id);
+                self.blocked.remove(&actor.id);
+                self.callbacks.forget(|a| *a == actor);
+                for s in self.sources.values_mut() {
+                    s.watches.retain(|w| w.observer != actor);
+                    s.refresh()
+                }
                 Ok(Value::Null)
             }
             "continue-subject" => {
@@ -326,7 +693,46 @@ impl BrowserCore {
                 })?;
                 Ok(Value::Null)
             }
+            "lifetime.report" => {
+                let actor =
+                    serde_json::from_value(input["actor"].clone()).map_err(|e| e.to_string())?;
+                Ok(json!(
+                    self.router.is_local(&actor) && self.lifetimes.report(&actor, text("status")?)
+                ))
+            }
+            "lifetime.release" => {
+                let observer =
+                    serde_json::from_value(input["observer"].clone()).map_err(|e| e.to_string())?;
+                self.lifetimes.release(&observer, text("subscription")?);
+                Ok(Value::Null)
+            }
+            "lifetime.definitions" => Ok(json!(aos_core::lifetime::definitions())),
+            "lifetime.request" | "lifetime.changes" => {
+                let registry = &self
+                    .router
+                    .record(&format!("{}/_registry", self.namespace))
+                    .ok_or("missing registry")?
+                    .actor;
+                if input["op"] == "lifetime.changes" {
+                    return Ok(json!(self.lifetimes.reconcile(
+                        &self.router,
+                        &self.policy,
+                        registry
+                    )));
+                }
+                let message =
+                    serde_json::from_value(input["message"].clone()).map_err(|e| e.to_string())?;
+                self.lifetimes
+                    .request(&self.router, &self.policy, registry, &message)
+            }
             "unmount" => {
+                let prefix = format!("{}/", text("alias")?);
+                self.callbacks.forget(|a| a.address.starts_with(&prefix));
+                for s in self.sources.values_mut() {
+                    s.watches
+                        .retain(|w| !w.observer.address.starts_with(&prefix))
+                }
+                self.lifetimes.disconnect(text("alias")?);
                 self.router.unmount(text("alias")?);
                 if let Some(issuer) = input["issuer"].as_str() {
                     self.tokens.disconnect(issuer);
@@ -384,6 +790,9 @@ impl BrowserCore {
                 self.source(&e.from, input["peer"].as_str())?;
                 self.router.select_target(&e.to, e.to_id.as_deref())?;
                 let target = self.reply_target(&e)?.ok_or("no matching reply waiter")?;
+                if e.message.kind == "_observed" {
+                    self.callbacks.verify(&e, true)?
+                }
                 if let Some(signed) = input["token"].as_str() {
                     let issuer = self.tokens.issuer.id.clone();
                     self.tokens.import(
@@ -410,65 +819,21 @@ impl BrowserCore {
                 if input["envelope"].to_string().len() > aos_core::MAX_CONTROL_BYTES {
                     return Err("control message exceeds 64 KiB".into());
                 }
-                self.source(&e.from, input["peer"].as_str())?;
-                self.remote_subject(&e.from.id, input["peer"].as_str());
-                if e.to_id.is_some() {
-                    self.router.select_target(&e.to, e.to_id.as_deref())?;
-                }
-                let record = self
-                    .router
-                    .record(&e.to)
-                    .ok_or("unknown recipient")?
-                    .clone();
-                let definition = &record.description["messages"][&e.message.kind];
-                if !definition["directions"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|d| d == "incoming"))
-                    || !jsonschema::is_valid(&definition["schema"], &e.message.payload)
-                {
-                    return Err("message does not match recipient schema".into());
-                }
-                self.tokens.sync_policy(self.policy.revision, now)?;
-                let token = if let Some(signed) = input["token"].as_str() {
-                    let issuer = self.tokens.issuer.id.clone();
-                    let token = self.tokens.import(
-                        signed,
-                        &issuer,
-                        &e.from.id,
-                        &record.actor.id,
-                        e.reply_to.as_deref(),
-                        now,
-                    )?;
-                    self.check_token(&token, &e, &record.actor)?;
-                    token
-                } else {
-                    self.issue(&e, &record.actor, now)?
-                };
-                let key = format!("{}:{}", record.actor.id, e.id);
-                if self.deliveries.contains_key(&key) {
-                    return Err("duplicate active delivery".into());
-                }
-                if self.deliveries.len() >= 4096 {
-                    return Err("delivery limit reached".into());
-                }
-                self.deliveries.insert(
-                    key,
-                    Delivery {
-                        envelope: e,
-                        target: record.actor.clone(),
-                        token,
-                        started: false,
-                        cancelled: false,
-                        handler_done: false,
-                        retained: 0,
-                    },
-                );
-                Ok(json!(record.actor))
+                self.accept(
+                    e,
+                    input["peer"].as_str(),
+                    input["token"].as_str(),
+                    input["router"] == true,
+                    now,
+                )
             }
-            "begin" | "ensure" | "retain" | "release" | "complete" | "cancelled" => {
+            "failure" | "reply.sent" | "begin" | "ensure" | "retain" | "release" | "complete"
+            | "cancelled" => {
                 let op = text("op")?;
                 let key = text("key")?;
-                if op == "complete" && !self.deliveries.contains_key(key) {
+                if matches!(op, "complete" | "failure" | "reply.sent")
+                    && !self.deliveries.contains_key(key)
+                {
                     return Ok(json!(true));
                 }
                 let d = self
@@ -480,6 +845,27 @@ impl BrowserCore {
                 }
                 if d.cancelled && !matches!(op, "release" | "complete") {
                     return Err("DeliveryCancelled: work cancelled".into());
+                }
+                let s = self.sources.get_mut(&d.target.id).ok_or("source removed")?;
+                let phase = match op {
+                    "begin" => Some("begin"),
+                    "retain" => Some("retained"),
+                    "reply.sent" => Some("reply"),
+                    "failure" => {
+                        d.failed = true;
+                        None
+                    }
+                    "complete" => Some(if d.cancelled {
+                        "cancelled"
+                    } else if d.failed {
+                        "failed"
+                    } else {
+                        "returned"
+                    }),
+                    _ => None,
+                };
+                if let Some(phase) = phase {
+                    s.transition(&d.target, &d.envelope, phase, self.clock)
                 }
                 match op {
                     "begin" => d.started = true,
@@ -503,27 +889,41 @@ impl BrowserCore {
             }
             "pending" => Ok(json!(self.deliveries.len())),
             "take-cancellations" => Ok(json!(std::mem::take(&mut self.cancellations))),
-            "observe" => {
-                self.observations.insert(
-                    (
-                        text("source")?.into(),
-                        text("target")?.into(),
-                        text("kind")?.into(),
-                    ),
-                    input["observer"]
-                        .as_str()
-                        .map(|o| (o.into(), text("feed").unwrap_or("").into())),
-                );
+            "watch.releases" => {
+                let actor: ActorRef =
+                    serde_json::from_value(input["actor"].clone()).map_err(|e| e.to_string())?;
+                Ok(json!(self.callbacks.releases(&actor)))
+            }
+            "watch.sent" => {
+                let e: Envelope =
+                    serde_json::from_value(input["envelope"].clone()).map_err(|e| e.to_string())?;
+                self.callbacks.sent(&e)?;
                 Ok(Value::Null)
             }
-            "unobserve" => {
-                let observer = text("observer")?;
-                let feed = text("feed")?;
-                self.observations.retain(|_, reverse| {
-                    !reverse
-                        .as_ref()
-                        .is_some_and(|(o, f)| o == observer && f == feed)
-                });
+            "emit" | "drain" | "loss" | "instrument" => {
+                let actor: ActorRef =
+                    serde_json::from_value(input["actor"].clone()).map_err(|e| e.to_string())?;
+                let s = self.sources.get_mut(&actor.id).ok_or("source removed")?;
+                match text("op")? {
+                    "emit" => s.emit(
+                        text("signal")?,
+                        input["record"].clone(),
+                        if input["host"] == true {
+                            "host"
+                        } else {
+                            "actor"
+                        },
+                    ),
+                    "instrument" => {
+                        let e: Envelope = serde_json::from_value(input["cause"].clone())
+                            .map_err(|e| e.to_string())?;
+                        s.instrument(&actor, &e, &input["record"], self.clock)?
+                    }
+                    "loss" => {
+                        Self::lost(s, text("signal")?, text("watch")?, input["gone"] == true);
+                    }
+                    _ => return self.drain(&actor, input["routerWatchCount"].as_u64(), now),
+                }
                 Ok(Value::Null)
             }
             "check" => {
@@ -695,10 +1095,7 @@ impl BrowserCore {
                 return Err("undeclared guard action".into());
             }
             let target = self.router.record(&caller.address).ok_or("unknown actor")?;
-            if !target.description["messages"][message]["directions"]
-                .as_array()
-                .is_some_and(|d| d.iter().any(|v| v == "incoming"))
-            {
+            if !target.description.accepts(message) {
                 return Err("guard needs an incoming message".into());
             }
             self.guards.insert(
@@ -843,12 +1240,24 @@ mod abi {
                 }
             })
         })();
-        let output = serde_json::to_vec(&match result {
-            Ok(value) => json!({"value":value}),
-            Err(error) => json!({"error":error}),
-        })
-        .unwrap()
-        .into_boxed_slice();
+        // Move the result into the response without rebuilding the record
+        // table and every accepted header through serde_json::to_value.
+        let mut response = json!({});
+        match result {
+            Ok(value) => response["value"] = value,
+            Err(error) => response["error"] = Value::String(error),
+        }
+        // Surface actual pressure edges, including revocation and host-wide
+        // changes, without mirroring mailbox limits or counts in JavaScript.
+        CORE.with(|core| {
+            if let Some(host) = core.borrow_mut().as_mut()
+                && !host.pressure_changes.is_empty()
+            {
+                response["pressure"] = json!(host.pressure_changes.values().collect::<Vec<_>>());
+                host.pressure_changes.clear();
+            }
+        });
+        let output = serde_json::to_vec(&response).unwrap().into_boxed_slice();
         let len = output.len() as u64;
         let ptr = Box::into_raw(output) as *mut u8 as u64;
         (len << 32) | ptr
@@ -859,36 +1268,42 @@ mod abi {
 mod tests {
     use super::*;
     #[test]
-    fn unsubscribe_invalidates_cached_observation_authority() {
-        let mut core = BrowserCore::new("/web", "browser", false, [7; 32]).unwrap();
-        let description =
-            json!({"actorType":"test","description":"observation fixture","messages":{}});
-        let mut actors = Vec::new();
-        for (name, trusted) in [("source", false), ("observer", true), ("feed", true)] {
-            actors.push(serde_json::from_value::<ActorRef>(core.call(json!({
-                "op":"register","address":format!("/web/{name}"),"description":description,"trusted":trusted
-            })).unwrap()).unwrap());
-        }
-        let [source, observer, feed] = actors.as_slice() else {
-            unreachable!()
+    fn browser_send_and_native_processing_share_trace_identity() {
+        let mut core = BrowserCore::new("/web", "web", true, [1; 32]).unwrap();
+        let target = ActorRef {
+            id: "web:1".into(),
+            address: "/web/t".into(),
         };
-        core.call(json!({"op":"observe","source":source.id,"target":observer.id,"kind":"health","observer":observer.id,"feed":feed.id})).unwrap();
-        let envelope: Envelope = serde_json::from_value(json!({
-            "id":"event","from":source,"to":observer.address,"correlation":"event",
-            "causation":null,"reply_to":null,"message":{"type":"health","payload":{}}
-        }))
-        .unwrap();
-        let token = core.issue(&envelope, observer, 1).unwrap();
-        assert!(token.depends_on("@observation"));
-        core.check_token(&token, &envelope, observer).unwrap();
-        core.call(json!({"op":"unobserve","observer":observer.id,"feed":feed.id}))
+        let mut e: Envelope = serde_json::from_value(json!({"from":{"id":"remote:2","address":"/remote/s"},"to":target.address,"id":"m","correlation":"m","message":{"type":"work","payload":{}}})).unwrap();
+        for traced in [false, true] {
+            if traced {
+                e.trace = Some(observation::Trace::send("m", &e.from.id, None));
+            }
+            let processing = observation::process(&e, &target);
+            let outgoing = core.call(json!({"op":"trace.send","source":target.id,"sender":e.from.id,"message":e.id,"trace":e.trace,"id":"reply","kind":"done"})).unwrap();
+            assert_eq!(outgoing["traceId"], processing.trace_id);
+            assert_eq!(outgoing["parentSpanId"], processing.span_id);
+        }
+        let notice = core
+            .call(json!({"op":"trace.send","source":target.id,"id":"n","kind":"_observation"}))
             .unwrap();
+        assert_eq!(notice["flags"], 0);
+    }
+
+    #[test]
+    fn rejects_callback_even_with_ambient_authority() {
+        let mut core = BrowserCore::new("/web", "web", true, [1; 32]).unwrap();
+        let d = json!({"actorType":"test","description":"fixture","messages":{}});
+        for name in ["s", "o"] {
+            core.call(json!({"op":"register","address":format!("/web/{name}"),"description":d,"trusted":true})).unwrap();
+        }
+        let from = core.router.record("/web/s").unwrap().actor.clone();
+        let e = json!({"id":"e","correlation":"e","to":"/web/o","from":from,"message":{"type":"_observation","payload":{}}});
         assert!(
-            core.check_token(&token, &envelope, observer)
+            core.call(json!({"op":"accept","envelope":e}))
                 .unwrap_err()
                 .contains("observation ended")
         );
-        assert!(core.issue(&envelope, observer, 1).is_err());
     }
     #[test]
     fn authorization_and_identity_are_host_owned_and_retained_until_completion() {

@@ -40,7 +40,9 @@ pub const ROLE: (&str, &str, &str, &str) = (
     PATH,
     "stage.open",
 );
-const READ: [&str; 5] = [
+const READ: [&str; 7] = [
+    "_observe.state",
+    "_observe.activity",
     "stage.read",
     "stage.listen",
     "get-state",
@@ -96,11 +98,9 @@ struct Member {
 }
 struct Stage {
     actor: Arc<Context>,
-    feeds: Vec<Arc<Context>>,
-    /// Permissions of a reader, of an editor, and for each of the feeds.
     read: InitialGrant,
     change: InitialGrant,
-    observe: Vec<InitialGrant>,
+
     members: BTreeMap<String, Member>,
     /// Actors this Stage may already send events to.
     told: BTreeSet<String>,
@@ -242,9 +242,9 @@ fn stage_description() -> Value {
     messages.insert(
         "state-changed".into(),
         schema::definition(
-            &["incoming", "outgoing"],
+            &["outgoing"],
             schema::state_delta_schema(),
-            "Changed elements, each in full. Also new data at the source of a table",
+            "Changed elements, each in full",
         ),
     );
     for (kind, note) in [
@@ -494,23 +494,17 @@ impl Stages {
             json!({}),
             false,
         )?;
-        let mut feeds = Vec::new();
+
         let setup = (|| {
             let role = |name, actions: &[&str]| actor_role(&self.host, &actor.actor, name, actions);
             let read = role("stage-reader", &READ)?;
             let change = role("stage-editor", &[&READ[..], &CHANGE].concat())?;
-            feeds = crate::outbox::start(&self.host, &actor)?;
-            let actions = ["subscribe", "unsubscribe", "discover", "describe"];
-            let observe = |f: &Arc<Context>| actor_role(&self.host, &f.actor, "observer", &actions);
-            let observe = feeds.iter().map(observe).collect::<Result<_>>()?;
-            Ok((read, change, observe))
+            Ok((read, change))
         })();
-        let (read, change, observe) = match setup {
+        let (read, change) = match setup {
             Ok(setup) => setup,
             Err(error) => {
-                for actor in feeds.iter().chain([&actor]) {
-                    let _ = self.host.remove(&actor.actor);
-                }
+                let _ = self.host.remove(&actor.actor);
                 return Err(error);
             }
         };
@@ -537,10 +531,10 @@ impl Stages {
         .detach();
         Ok(Stage {
             actor,
-            feeds,
+
             read,
             change,
-            observe,
+
             members: BTreeMap::new(),
             told: BTreeSet::new(),
             near: None,
@@ -552,9 +546,7 @@ impl Stages {
         })
     }
     fn retire(&self, stage: &Stage) {
-        for actor in stage.feeds.iter().chain([&stage.actor]) {
-            let _ = self.host.remove(&actor.actor);
-        }
+        let _ = self.host.remove(&stage.actor.actor);
     }
     fn with<T>(
         &self,
@@ -580,7 +572,7 @@ impl Stages {
         let role = if change { &stage.change } else { &stage.read };
         let grants = {
             let mut policy = self.host.authorization.policy.lock().unwrap();
-            let all = stage.observe.iter().chain([role]);
+            let all = std::iter::once(role);
             all.map(|role| Ok(role.install(&mut policy, &agent.id)?.id))
                 .collect::<Result<_>>()?
         };
@@ -797,7 +789,7 @@ impl Stages {
             return Ok(None);
         }
         let reply = match kind {
-            "state-changed" => {
+            "_observation" if payload["signal"] == "state" => {
                 self.source_changed(workspace, id, &from.address);
                 return Ok(None);
             }
@@ -880,9 +872,6 @@ impl Stages {
         let stage = self.spaces.lock().unwrap().get_mut(workspace)?.remove(id)?;
         if let Err(error) = self.documents.remove(&format!("{workspace}.{id}")) {
             eprintln!("Could not remove a Stage: {error}");
-        }
-        for feed in &stage.feeds {
-            let _ = self.host.remove(&feed.actor);
         }
         Some(stage)
     }
@@ -1074,25 +1063,15 @@ impl Stages {
             return;
         };
         for source in sources {
-            // Without a feed the table still shows rows, but not updates.
-            let feed = self
-                .host
-                .record(&format!("{}/_state-changes", source.address))
-                .ok()
-                .map(|record| record.actor);
             let grants = (|| {
                 let mut sources = self.sources.lock().unwrap();
                 if !sources.contains_key(&source.id) {
-                    let mut roles = vec![actor_role(
+                    let roles = vec![actor_role(
                         &self.host,
                         &source,
                         "stage-table",
-                        &["table.read"],
+                        &["table.read", "_observe.state", "get-state"],
                     )?];
-                    if let Some(feed) = &feed {
-                        let actions = ["subscribe", "unsubscribe"];
-                        roles.push(actor_role(&self.host, feed, "stage-table", &actions)?);
-                    }
                     sources.insert(source.id.clone(), roles);
                 }
                 let mut policy = self.host.authorization.policy.lock().unwrap();
@@ -1105,12 +1084,9 @@ impl Stages {
                 eprintln!("A Stage cannot follow {}: {error}", source.address);
                 continue;
             }
-            let Some(feed) = feed else {
-                continue;
-            };
             let actor = actor.clone();
             smol::spawn(async move {
-                let _ = actor.call(&feed, "subscribe", json!({}), None).await;
+                let _ = actor.call(&source, "_observe.state", json!({}), None).await;
             })
             .detach();
         }

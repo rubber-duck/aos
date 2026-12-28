@@ -3245,7 +3245,7 @@ async function fixtureTurn(desk, address, prompt) {
       let origin = ack.request;
       for (let i = 0; i + 1 < messages.length; i++) {
         if (messages[i].inbox?.origin === origin) {
-          reply = messages[i + 1];
+          reply = messages.slice(i + 1).find((m) => m.status) ?? reply;
           origin = reply.request;
         }
       }
@@ -3361,22 +3361,53 @@ test("Chat edits a package in a private draft and publishes only a checked revis
       id: (await fixtureTurn(desk, address, "request role " + role)).id,
     });
 
-  const { name, version } = JSON.parse(
+  // A package that comes with AOS can be read and not changed.
+  const graph = JSON.parse(
     await readFile("packages/ipp-graph/package.json", "utf8"),
   );
-  const [major, minor, patch] = version.split(".").map(Number);
-  const nextVersion = [major, minor, patch + 1].join(".");
-  const open = { op: "open", name, version, nextVersion };
-  assert.equal((await edit(open)).denied, true);
+  const bundled = {
+    op: "open",
+    name: graph.name,
+    version: graph.version,
+    nextVersion: "99.0.0",
+  };
+  assert.equal((await edit(bundled)).denied, true);
   await approve(first, "typescript-editor");
+  const fixed = await edit(bundled);
+  assert.match(fixed.readOnly, /@ipp\/graph comes with AOS/);
+  const find = "export const example = 1;";
+  const { text } = await edit({
+    op: "read",
+    draft: fixed.draft,
+    module: "./index.ts",
+  });
+  assert.match(text, /GraphVolume/);
+  const refused = await edit({
+    op: "edit",
+    draft: fixed.draft,
+    revision: 0,
+    changes: [{ module: "./index.ts", find: text, replace: find }],
+  });
+  assert.equal(refused.type, "error", JSON.stringify(refused));
+  await edit({ op: "close", draft: fixed.draft, revision: 0 });
+
+  await approve(first, "registry-publisher");
+  assert.equal(
+    (await fixtureTurn(desk, first, "publish")).published,
+    "@chat-fixture@1.0.0",
+  );
+  const name = "@chat-fixture";
+  const version = "1.0.0";
+  const nextVersion = "1.0.1";
+  const open = { op: "open", name, version, nextVersion };
   const started = await edit(open);
+  assert.equal(started.readOnly, undefined);
   assert.equal(started.type, "typescript.result", JSON.stringify(started));
   assert.ok(started.modules.includes("./index.ts"));
   const { draft } = started;
   const read = { op: "read", draft, module: "./index.ts" };
   const source = await edit(read);
   assert.equal(source.revision, 0);
-  const find = 'import type { GraphVolume, graphView } from "./draw";';
   assert.ok(source.text.includes(find));
   const change = {
     op: "edit",
@@ -3428,7 +3459,7 @@ test("Chat edits a package in a private draft and publishes only a checked revis
     const { draft } = await edit({
       ...open,
       version: base,
-      nextVersion: [major, minor, patch + 2].join("."),
+      nextVersion: "1.0.2",
     });
     const result = await edit({ ...read, draft });
     await edit({ op: "close", draft, revision: 0 });
@@ -3436,6 +3467,105 @@ test("Chat edits a package in a private draft and publishes only a checked revis
   };
   assert.equal(await copy(version), source.text);
   assert.match(await copy(nextVersion), /revisionTest = 42/);
+  assert.deepEqual(desk.failures, []);
+});
+
+test("Chat publishes a package that is kept in git as a commit with its note", {
+  timeout: 180000,
+}, async (t) => {
+  const state = await mkdtemp(join(tmpdir(), "aos-chat-git-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  let server;
+  t.after(async () => server?.close());
+  const start = async (code) => {
+    server = await startAppServer(undefined, {
+      state,
+      code,
+      chatFixture: true,
+    });
+    const desk = await room(t, "#chat", { server });
+    await desk.page.emulateMedia({ reducedMotion: "reduce" });
+    await desk.login();
+    const chat = await startChat(desk);
+    return {
+      desk,
+      turn: (text) => fixtureTurn(desk, chat, text),
+      approve: async (role) =>
+        operatorChange(desk, "/server", {
+          op: "approve",
+          id: (await fixtureTurn(desk, chat, "request role " + role)).id,
+        }),
+    };
+  };
+  const first = await start();
+  await first.approve("registry-publisher");
+  const name = "@chat-fixture";
+  assert.equal((await first.turn("publish")).published, name + "@1.0.0");
+
+  // The operator links the package while the server is stopped.
+  const { code } = server;
+  const packages = (...args) =>
+    execFileSync("work/ipp-app/native/aos-native", ["packages", ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  const link = [
+    ...["link", "--state", state, "--repository", "apps"],
+    ...["--author-name", "Test", "--author-email", "test@example.invalid"],
+    ...["--package", name + "=fixture"],
+  ];
+  assert.throws(() => packages(...link), /Cannot exclusively open/);
+  await server.close();
+  packages(...link);
+  assert.throws(
+    () => packages(...link.slice(0, -1), "@ipp=ipp"),
+    /@ipp comes with AOS/,
+  );
+
+  const { desk, turn, approve } = await start(code);
+  await approve("typescript-editor");
+  await approve("typescript-publisher");
+  const send = (type, payload) =>
+    turn(`send /local/typescript ${type} ${JSON.stringify(payload)}`);
+  const { draft } = await send("typescript.draft", {
+    op: "open",
+    name,
+    version: "1.0.0",
+    nextVersion: "1.1.0",
+  });
+  const find = "export const example = 1;";
+  const replace = "export const example = 2;";
+  await send("typescript.draft", {
+    op: "edit",
+    draft,
+    revision: 0,
+    changes: [{ module: "./index.ts", find, replace }],
+  });
+  const current = { draft, revision: 1 };
+  let checked;
+  for (let n = 0; n < 12; n++) {
+    checked = await send("typescript.draft", { op: "check", ...current });
+    if (checked.status !== "checking") break;
+  }
+  assert.equal(checked.status, "checked", JSON.stringify(checked));
+  const published = await send("typescript.publish", {
+    ...current,
+    note: "Count to two.",
+  });
+  assert.equal(published.package, name + "@1.1.0", JSON.stringify(published));
+
+  const git = (...args) =>
+    execFileSync(
+      "git",
+      ["-C", join(state, "packages/repositories/apps.git"), ...args],
+      { encoding: "utf8" },
+    ).trim();
+  assert.equal(
+    git("log", "--format=%an: %B", "main"),
+    `Test: Publish ${name} 1.1.0\n\nCount to two.\n\nTest: Add ${name} 1.0.0`,
+  );
+  assert.ok(git("show", `${name}@1.1.0:fixture/index.ts`).includes(replace));
+  assert.ok(git("show", `${name}@1.0.0:fixture/index.ts`).includes(find));
   assert.deepEqual(desk.failures, []);
 });
 
@@ -6771,31 +6901,24 @@ test("an observer of the screen text gets it once, then only when it changes", {
         },
       },
       async ({ message }) => {
-        globalThis.screenUpdates.push(message.payload.set);
+        globalThis.screenUpdates.push(message.payload.record.payload);
       },
       false,
     );
     const { role } = await import("/areas.mjs");
-    const outbox = `${address}/_state-changes`;
-    const record = host.core({ op: "description", address: outbox });
-    const grant = await role(host, "watch-screen", record, [
-      "subscribe",
-      "unsubscribe",
-    ]);
+    const record = host.core({ op: "description", address });
+    const grant = await role(host, "watch-screen", record, ["shell.follow"]);
     await host.call(`${host.namespace}/_auth`, "auth.roles.assign", {
       ...grant,
       subject: watcher.actor.id,
     });
-    await host.rpc(watcher, outbox, "subscribe", {});
+    await host.rpc(watcher, record.actor, "shell.follow", {});
   }, shellView);
   await desk.page.waitForTimeout(700);
   const initial = await updates();
   assert.ok(initial.length >= 1);
   assert.match(initial[0], /events-db/);
-  assert.equal(
-    (await desk.call(shellView, "get-state")).state.text,
-    initial.at(-1),
-  );
+  assert.equal((await desk.call(shellView, "get-state")).state.text, undefined);
   await desk.page.waitForTimeout(700);
   assert.equal((await updates()).length, initial.length, "quiet while idle");
   await desk.press("clean");

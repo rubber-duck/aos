@@ -896,7 +896,8 @@ fn serve_session(
                 })
                 .detach();
             } else if let Some(voice) = &voice
-                && kind == "state-changed"
+                && kind == "_observation"
+                && request.message.payload["signal"] == "state"
             {
                 voice.changed(&actor, &request).await;
             } else if let Some(voice) = &voice

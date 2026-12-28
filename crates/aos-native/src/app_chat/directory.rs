@@ -609,7 +609,14 @@ impl Chat {
                     }
                     continue;
                 }
-                if let Err(e) = child.validate(&request) {
+                // The JS host validated this delivery before handing it to
+                // NativeProtocol. Cancellation can still race the second queue.
+                if let Err(e) = child
+                    .host
+                    .authorization
+                    .deliveries
+                    .ensure(&child.actor, &request)
+                {
                     child.error(&request, "invalid-message", e);
                     continue;
                 }

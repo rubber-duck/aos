@@ -1,14 +1,14 @@
 {
   "manifestVersion": 1,
   "name": "@app/world",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "description": "Spatial IPP grid and world manager",
   "exports": {
     ".": "./index.ts"
   },
   "dependencies": {
-    "@aos": "1.10.0",
-    "@ipp": "2.2.0",
+    "@aos": "2.0.0",
+    "@ipp": "2.2.1",
     "@ipp/sdk": "1.1.0"
   }
 }

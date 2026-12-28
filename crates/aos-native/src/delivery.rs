@@ -1,5 +1,6 @@
 //! In-memory accepted deliveries. A queue entry and a handler lease refer to
 //! the same host-owned record; the final lease release records completion.
+use crate::observation::Probe;
 use crate::runtime::Result;
 use aos_core::{ActorRef, Envelope, MAILBOX_CAPACITY, tokens::Token};
 use serde::Serialize;
@@ -14,6 +15,7 @@ use std::{
     },
 };
 
+const HOST_CAPACITY: usize = 16_384;
 type Key = (String, String);
 pub use aos_core::tokens::RevokeMode;
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -27,6 +29,7 @@ enum Status {
     Cancelled,
 }
 struct Record {
+    probe: Arc<Probe>,
     envelope: Envelope,
     target: ActorRef,
     authority: Arc<Token>,
@@ -43,11 +46,15 @@ impl Record {
         json!({"id":self.envelope.id,"sender":self.envelope.from,"recipient":self.target,"type":self.envelope.message.kind,"status":*self.status.lock().unwrap(),"policyVersion":self.authority.policy_version,"token":self.authority.claims.jti})
     }
     fn cancel(&self) {
+        self.probe
+            .record(&self.target, &self.envelope, "cancel.requested");
         self.cancelled.store(true, Ordering::Release);
         self.cancel_tx.close();
     }
 }
 struct Queue {
+    probe: Arc<Probe>,
+    count: usize,
     actor: ActorRef,
     keys: VecDeque<Key>,
     wake: Sender<()>,
@@ -69,6 +76,8 @@ impl Deliveries {
         self.state.lock().unwrap().queues.insert(
             actor.id.clone(),
             Queue {
+                probe: Probe::new(),
+                count: 0,
                 actor: actor.clone(),
                 keys: VecDeque::new(),
                 wake: tx,
@@ -78,6 +87,43 @@ impl Deliveries {
             store: self.clone(),
             actor,
             wake: rx,
+        }
+    }
+    pub fn probe(&self, a: &ActorRef) -> Result<Arc<Probe>> {
+        self.state
+            .lock()
+            .unwrap()
+            .queues
+            .get(&a.id)
+            .filter(|q| q.actor == *a)
+            .map(|q| q.probe.clone())
+            .ok_or_else(|| aos_core::ACTOR_GONE.into())
+    }
+    pub fn mark(&self, a: &ActorRef, e: &Envelope, phase: &str) {
+        if let Ok(r) = self.record(a, e) {
+            r.probe.record(a, e, phase)
+        }
+    }
+    fn release(state: &mut State, r: &Record) {
+        let status = *r.status.lock().unwrap();
+        r.probe.record(
+            &r.target,
+            &r.envelope,
+            match status {
+                Status::Cancelled => "cancelled",
+                Status::Failed => "failed",
+                _ => "returned",
+            },
+        );
+        r.probe.record(&r.target, &r.envelope, "released");
+        if let Some(q) = state.queues.get_mut(&r.target.id) {
+            q.count -= 1;
+            q.probe.capacity(q.count, false)
+        }
+        if state.records.len() + 1 == HOST_CAPACITY {
+            for q in state.queues.values() {
+                q.probe.capacity(q.count, false)
+            }
         }
     }
     pub fn accept(
@@ -92,14 +138,24 @@ impl Deliveries {
             return Err("delivery is already outstanding".into());
         }
         // Bound all outstanding work, including JS's scheduled and retained work.
-        if state.records.len() >= 16384
+        let host_full = state.records.len() >= HOST_CAPACITY;
+        if host_full
             || state
-                .records
-                .keys()
-                .filter(|(id, _)| id == &target.id)
-                .count()
-                >= MAILBOX_CAPACITY
+                .queues
+                .get(&target.id)
+                .is_some_and(|q| q.count >= MAILBOX_CAPACITY)
         {
+            if message.message.kind == "_observation"
+                && message.message.payload["signal"] == "state"
+                && let Some(q) = state.queues.get(&target.id)
+                && let Some(id) = message.message.payload["watch"].as_str()
+            {
+                q.probe
+                    .blocked
+                    .lock()
+                    .unwrap()
+                    .insert(id.into(), message.from.clone());
+            }
             return Err("mailbox full (queued and processing deliveries)".into());
         }
         let queue = state
@@ -111,11 +167,16 @@ impl Deliveries {
             return Err("inbox receiver closed".into());
         }
         queue.keys.push_back(key.clone());
+        queue.count += 1;
+        let probe = queue.probe.clone();
+        probe.capacity(queue.count, false);
+        probe.record(target, &message, "accepted");
         let wake = queue.wake.clone();
         let (cancel_tx, cancel_rx) = bounded(1);
         state.records.insert(
             key,
             Arc::new(Record {
+                probe,
                 envelope: message,
                 target: target.clone(),
                 authority,
@@ -125,6 +186,11 @@ impl Deliveries {
                 cancel_rx,
             }),
         );
+        if state.records.len() == HOST_CAPACITY {
+            for q in state.queues.values() {
+                q.probe.capacity(q.count, true)
+            }
+        }
         let _ = wake.try_send(());
         Ok(())
     }
@@ -142,11 +208,17 @@ impl Deliveries {
         let record = state.records[&key].clone();
         if begin {
             *record.status.lock().unwrap() = Status::Processing;
+            record
+                .probe
+                .record(&record.target, &record.envelope, "begin");
         }
-        Ok(Some(Delivery(Arc::new(Lease {
-            record,
-            store: Arc::downgrade(self),
-        }))))
+        Ok(Some(Delivery(
+            Arc::new(Lease {
+                record,
+                store: Arc::downgrade(self),
+            }),
+            begin,
+        )))
     }
     fn record(&self, actor: &ActorRef, message: &Envelope) -> Result<Arc<Record>> {
         self.state
@@ -159,11 +231,14 @@ impl Deliveries {
             .ok_or_else(|| "DeliveryUnavailable: no accepted delivery context".into())
     }
     pub fn ensure(&self, actor: &ActorRef, message: &Envelope) -> Result<()> {
+        self.active_record(actor, message).map(drop)
+    }
+    fn active_record(&self, actor: &ActorRef, message: &Envelope) -> Result<Arc<Record>> {
         let record = self.record(actor, message)?;
         if record.cancelled.load(Ordering::Acquire) {
             Err("DeliveryCancelled: accepted work was cancelled".into())
         } else {
-            Ok(())
+            Ok(record)
         }
     }
     pub fn begin(&self, actor: &ActorRef, message: &Envelope) -> Result<()> {
@@ -177,11 +252,13 @@ impl Deliveries {
             return Err("DeliveryCancelled: accepted work was cancelled".into());
         }
         *record.status.lock().unwrap() = Status::Processing;
+        record
+            .probe
+            .record(&record.target, &record.envelope, "begin");
         Ok(())
     }
     pub fn authority(&self, actor: &ActorRef, message: &Envelope) -> Result<Arc<Token>> {
-        self.ensure(actor, message)?;
-        Ok(self.record(actor, message)?.authority.clone())
+        Ok(self.active_record(actor, message)?.authority.clone())
     }
     pub fn failed(&self, actor: &ActorRef, message: &Envelope) {
         if let Ok(record) = self.record(actor, message) {
@@ -232,6 +309,7 @@ impl Deliveries {
             Status::Completed
         };
         drop(status);
+        Self::release(&mut state, record);
         Self::remember(&mut state, record);
     }
     /// Called while the policy lock is held, serializing revocation with acceptance.
@@ -265,6 +343,7 @@ impl Deliveries {
                     queue.keys.retain(|k| k != key);
                 }
                 if let Some(record) = state.records.remove(key) {
+                    Self::release(&mut state, &record);
                     Self::remember(&mut state, &record);
                 }
             }
@@ -288,6 +367,7 @@ impl Deliveries {
                     *status = Status::Cancelled;
                     drop(status);
                     state.records.remove(&key);
+                    Self::release(&mut state, &record);
                     Self::remember(&mut state, &record);
                 } else {
                     *status = Status::CancellationRequested;
@@ -312,8 +392,25 @@ impl Drop for Lease {
     }
 }
 /// Clones retain work responsibility. Dropping the final lease acknowledges completion.
-#[derive(Clone)]
-pub struct Delivery(Arc<Lease>);
+pub struct Delivery(Arc<Lease>, bool);
+impl Clone for Delivery {
+    fn clone(&self) -> Self {
+        // A native handler owns the original lease. Clones may keep work
+        // alive after it returns. Worker handoff has explicit retain/complete.
+        if self.1 {
+            let r = &self.0.record;
+            r.probe.record(&r.target, self, "retained")
+        }
+        Self(self.0.clone(), false)
+    }
+}
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if self.1 && Arc::strong_count(&self.0) > 1 {
+            self.handler_returned()
+        }
+    }
+}
 impl Deref for Delivery {
     type Target = Envelope;
     fn deref(&self) -> &Envelope {
@@ -334,6 +431,22 @@ impl Serialize for Delivery {
     }
 }
 impl Delivery {
+    pub fn handler_returned(&self) {
+        let r = &self.0.record;
+        r.probe.record(
+            &r.target,
+            self,
+            if self.is_cancelled() {
+                "cancelled"
+            } else if std::thread::panicking()
+                || matches!(*r.status.lock().unwrap(), Status::Failed)
+            {
+                "failed"
+            } else {
+                "returned"
+            },
+        );
+    }
     pub fn envelope(&self) -> Envelope {
         self.deref().clone()
     }

@@ -24,6 +24,43 @@ pub fn encode(mut envelope: Envelope, peer: &Peer, local: &str) -> Result<Envelo
     let sender = suffix(&envelope.from.address);
     let destination = suffix(&envelope.to);
     match envelope.message.kind.as_str() {
+        "_observed" | "_observation" => {
+            let p = &mut envelope.message.payload;
+            address(field(field(p, "source")?, "address")?, peer, local)?;
+            if p["signal"] == "traces" && p["provenance"] == "host" {
+                for name in ["from", "to", "requested"] {
+                    if let Some(a) = p["record"].get_mut(name)
+                        && address(a, peer, local).is_err()
+                    {
+                        *a = Value::Null;
+                    }
+                }
+                for name in ["sender", "target"] {
+                    if let Some(a) = p["record"].get_mut(name).and_then(|v| v.get_mut("address"))
+                        && address(a, peer, local).is_err()
+                    {
+                        p["record"][name] = Value::Null
+                    }
+                }
+            }
+            if p["signal"] == "activity"
+                && p["record"]["type"] == "activity"
+                && (matches!(
+                    sender,
+                    "/filesystem" | "/codex" | "/rust" | "/python" | "/typescript"
+                ) || language_project(sender)
+                    || sender.starts_with("/filesystem/"))
+                && let Some(a) = p.pointer_mut("/record/payload/requester/address")
+                && address(a, peer, local).is_err()
+            {
+                // A third host may observe this operation without a route to
+                // its requester. Never send that host's private mount alias.
+                p["record"]["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("requester");
+            }
+        }
         "graph.snapshot.ready" if sender.starts_with("/graphs/") => {
             address(
                 field(field(&mut envelope.message.payload, "stream")?, "name")?,
@@ -116,6 +153,20 @@ pub fn encode(mut envelope: Envelope, peer: &Peer, local: &str) -> Result<Envelo
                 local,
             )?;
         }
+        "registry.lifetime.subscribe" | "registry.lifetime.get" if destination == "/_registry" => {
+            address(
+                field(field(&mut envelope.message.payload, "target")?, "address")?,
+                peer,
+                local,
+            )?
+        }
+        "registry.lifetime.snapshot" | "registry.lifetime.changed" if sender == "/_registry" => {
+            address(
+                field(field(&mut envelope.message.payload, "target")?, "address")?,
+                peer,
+                local,
+            )?
+        }
         "registry.describe" if destination == "/_registry" => address(
             field(&mut envelope.message.payload, "address")?,
             peer,
@@ -192,4 +243,26 @@ pub fn encode(mut envelope: Envelope, peer: &Peer, local: &str) -> Result<Envelo
     envelope.from.address = peer.translate(local, &envelope.from.address)?;
     envelope.to = peer.translate(local, &envelope.to)?;
     Ok(envelope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn observation_redacts_a_requester_unreachable_from_the_observer() {
+        let peer = Peer {
+            alias: "/observer".into(),
+            namespace: "/web".into(),
+            instance: "web".into(),
+            remote_alias: "/mounted".into(),
+        };
+        let from = json!({"id":"source:1","address":"/local/filesystem"});
+        let e:Envelope=serde_json::from_value(json!({"from":from,"to":"/observer/driver","id":"n","correlation":"m","message":{"type":"_observation","payload":{"signal":"activity","source":from,"record":{"type":"activity","payload":{"phase":"list.requested","requester":{"address":"/third/client","id":"third:2"},"data":"/third/opaque"}}}}})).unwrap();
+        let p = encode(e, &peer, "/local").unwrap().message.payload;
+        assert_eq!(p["source"]["address"], "/mounted/filesystem");
+        assert_eq!(
+            p["record"]["payload"],
+            json!({"phase":"list.requested","data":"/third/opaque"})
+        );
+    }
 }

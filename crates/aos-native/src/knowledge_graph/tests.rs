@@ -691,12 +691,6 @@ async fn atlas(case: AtlasCase) -> Result<()> {
     check_changes(&observed, &[&rw, &rw, &ew, &rw, &ew, &ew]);
     // Restart the actual actor against the same private state directory.
     // No old grant or watch follows an address into a new incarnation.
-    for suffix in [
-        aos_core::FeedKind::State.suffix(),
-        aos_core::FeedKind::Events.suffix(),
-    ] {
-        host.remove(&host.record(&format!("{ATLAS}/{suffix}"))?.actor)?;
-    }
     host.remove(&source.actor)?;
     let (replacement, _) = deadline(Duration::from_secs(3), async {
         loop {

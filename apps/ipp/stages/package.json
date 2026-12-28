@@ -1,16 +1,16 @@
 {
   "manifestVersion": 1,
   "name": "@app/stages",
-  "version": "1.1.0",
+  "version": "1.1.2",
   "description": "Draws the Stages of this workspace in the World",
   "exports": {
     ".": "./index.ts"
   },
   "dependencies": {
-    "@aos": "1.10.0",
+    "@aos": "2.0.0",
     "@aos/semantic-ipp": "^2.2.0",
     "@aos/stage": "1.1.0",
-    "@ipp": "2.2.0",
+    "@ipp": "2.2.1",
     "@ipp/graph": "^3.2.0",
     "@ipp/sdk": "1.1.0"
   }

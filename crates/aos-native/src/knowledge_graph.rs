@@ -3,7 +3,6 @@
 use crate::{
     filesystem::Streams,
     js_scenario::SetupPackage,
-    outbox,
     runtime::{Context, Host, Receipts, Result},
 };
 use aos_core::{ActorRef, Pattern, schema};
@@ -217,6 +216,7 @@ struct Traversal {
     limit: usize,
 }
 struct Watch {
+    _owner_watch: Option<Arc<crate::registry::owners::Interest>>,
     owner: ActorRef,
     target: Option<String>,
     selection: Option<Scopes>,
@@ -461,6 +461,7 @@ impl Actor {
                 self.watches.insert(
                     id.clone(),
                     Watch {
+                        _owner_watch: self.ctx.host.watch_owner(&m.from),
                         owner: m.from.clone(),
                         target: target.map(String::from),
                         selection,
@@ -624,7 +625,6 @@ fn start(
             resources.insert(key, r.id);
         }
         drop(policy);
-        outbox::start(host, &ctx)?;
         Ok(resources)
     })();
     let resources = match setup {

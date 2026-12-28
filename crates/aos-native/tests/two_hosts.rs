@@ -282,7 +282,7 @@ fn filesystem_reader_observer_across_two_real_hosts() {
         let report = fixture.report();
         assert_eq!(report["subscriptionReady"], true);
         assert_eq!(report["cleanup"], true);
-        assert_eq!(report["outbox"]["observers"], 0);
+        assert_eq!(report["filesystem"]["observers"], 0);
         assert_eq!(report["filesystem"]["feedActive"], false);
         assert_eq!(report["reader"]["completed"], 2);
         assert_eq!(report["filesystem"]["sourcesFinished"], 2);
@@ -323,13 +323,22 @@ fn filesystem_reader_observer_across_two_real_hosts() {
             }
         }
         let descriptions = report["descriptions"].as_object().unwrap();
-        assert_eq!(descriptions.len(), 14);
+        assert_eq!(descriptions.len(), 7);
         for description in descriptions.values() {
             assert!(jsonschema::is_valid(
                 &aos_core::schema::description_schema(),
                 description
             ));
-            for kind in ["get-state", "health", "subscribe", "unsubscribe"] {
+            for kind in [
+                "get-state",
+                "health",
+                "_observe.state",
+                "_observe.activity",
+                "_observe.traces",
+                "_observe.logs",
+                "_observe.metrics",
+                "_unobserve",
+            ] {
                 assert!(
                     description["messages"][kind]["directions"]
                         .as_array()

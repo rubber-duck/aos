@@ -9,6 +9,7 @@ publish.workspace = true
 arc-swap = "1"
 base64 = "0.22"
 ed25519-dalek = "2.2"
-serde = { version = "1", features = ["derive"] }
+jsonschema = { version = "0.46", default-features = false }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"

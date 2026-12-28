@@ -3,7 +3,6 @@
 use crate::{
     filesystem::Streams,
     media::queue::{End, Queue},
-    outbox,
     runtime::{Context, Host, Result},
 };
 use aos_core::{
@@ -87,14 +86,6 @@ impl Drop for Opening<'_> {
             self.streams.media.remove(name, End::Closed);
         }
         if let Some(actor) = &self.actor {
-            for suffix in ["_state-changes", "_events"] {
-                if let Ok(record) = actor
-                    .host
-                    .record(&format!("{}/{}", actor.actor.address, suffix))
-                {
-                    let _ = actor.host.remove(&record.actor);
-                }
-            }
             let _ = actor.host.remove(&actor.actor);
         }
     }
@@ -124,7 +115,6 @@ impl Audio {
             let address = host.address(&format!("os/audio/{name}"));
             let capabilities = capabilities(&device);
             let (actor,inbox)=host.register(&address,false,description(&[("audio.capabilities","Supported physical channel/rate/sample configurations and PCM/Opus conversion"),("audio.open","Open capture and/or playback; explicit physical channel indices and negotiated format")]),capabilities.clone())?;
-            outbox::start(host, &actor)?;
             listing.push(json!({"address":address,"name":name,"capabilities":capabilities}));
             let streams = streams.clone();
             let retained = service.clone();
@@ -178,7 +168,6 @@ impl Audio {
             )]),
             json!({"devices":listing}),
         )?;
-        outbox::start(host, &factory)?;
         smol::spawn(async move {
             while let Ok(request) = inbox.recv().await {
                 let result = (|| -> Result<()> {
@@ -345,7 +334,6 @@ impl Audio {
             .host
             .authorization
             .grant_instance(&actor.actor, &request.from.id)?;
-        outbox::start(&device_actor.host, &actor)?;
         let result = json!({"address":address,"capture":capture_name.as_ref().map(|name|json!({"name":name})),"playback":playback_name.as_ref().map(|name|json!({"name":name})),"captureContract":capture.as_ref().map(|q|&q.contract),"playbackContract":playback.as_ref().map(|q|&q.contract)});
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -358,6 +346,7 @@ impl Audio {
         let factory = device_actor.actor.clone();
         let cause = request.clone();
         smol::spawn(async move {
+            let _owner_watch=actor.host.watch_owner(&owner);
             loop {
                 let policy = actor.host.authorization.policy.listen();
                 let message = if !actor.host.owner_present(&owner)
@@ -394,7 +383,6 @@ impl Audio {
             }
             let _=session.done.recv().await;
             for name in [capture_name,playback_name].into_iter().flatten(){streams.media.remove(&name,End::Closed);}
-            for suffix in ["_state-changes", "_events"] { if let Ok(record)=actor.host.record(&format!("{}/{}",actor.actor.address,suffix)){let _=actor.host.remove(&record.actor);} }
             let _=actor.host.remove(&actor.actor);
         }).detach();
         Ok(result)

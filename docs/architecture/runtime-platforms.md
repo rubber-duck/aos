@@ -30,7 +30,7 @@ The schema describes representation. A companion protocol contract still owns me
 
 ## Accepted initial scope
 
-The [observable filesystem MVP](filesystem-mvp.md) selects two native host processes on one machine for the first slice. Browser execution, checkpointing and suspension are excluded. The core retains its native/WebAssembly compilation boundary. JSON control messages reference named byte streams, including finite files. The common actor protocol and ordinary outboxes are specified in that topic.
+The [observable filesystem MVP](filesystem-mvp.md) selects two native host processes on one machine for the first slice. Browser execution, checkpointing and suspension are excluded. The core retains its native/WebAssembly compilation boundary. JSON control messages reference named byte streams, including finite files. The common actor protocol and observation controls are specified in that topic.
 
 ## Earlier proposed scope — deferred
 

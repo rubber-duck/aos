@@ -93,6 +93,8 @@ export class Documents {
       if (!page.lines) throw new Error("File read made no progress");
       offset += page.lines as number;
     }
+    if (text.includes("\r"))
+      throw new Error(`${file}: source requires LF line endings`);
     return { text, hash };
   }
   async hash(file: string): Promise<string> {
@@ -332,7 +334,7 @@ export class Documents {
       line < 1 ||
       column < 1 ||
       text === undefined ||
-      column > text.replace(/\r$/, "").length + 1
+      column > text.length + 1
     )
       throw new Error(
         "Position is outside document (one-based UTF-16 line/column)",

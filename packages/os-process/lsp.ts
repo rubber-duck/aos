@@ -160,7 +160,12 @@ async function pump(ctx: Context): Promise<void> {
         ctx.options.owner as string,
         "lsp.message",
         text.length > 6144
-          ? { stream: await source.publishText(text), bytes: utf8Bytes(text) }
+          ? {
+              stream: await source.publishText(text, {
+                chunked: ctx.options.streamLsp === true,
+              }),
+              bytes: utf8Bytes(text),
+            }
           : { message: frame },
       );
       await source.update((state) => {
@@ -217,7 +222,7 @@ export default defineActor({
       ctx.options.profile as string,
       [],
       ctx.options.project as string,
-      "lsp",
+      ctx.options.streamLsp ? "lsp-stream" : "lsp",
     );
     const state = (await ctx.call(process.address, "get-state"))
       .state as ObjectValue;

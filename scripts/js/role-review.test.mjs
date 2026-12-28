@@ -222,7 +222,7 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
         fixture: true,
       },
     });
-    await client.call(address + "/_events", "subscribe");
+    await client.call(address, "_observe.activity");
     async function attempt(prompt = "chat-fixture: publish") {
       const { request } = await client.call(address, "review", {
         prompt,
@@ -287,7 +287,7 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
     // A named watch can wake the same standalone session after its original
     // review has completed. Grant only the source and its one event feed.
     const counter = "/js/watch-counter";
-    const feed = counter + "/_events";
+    const feed = counter;
     const { actor: source } = await client.call(
       "/js/_packages",
       "packages.spawn",
@@ -300,8 +300,7 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
       },
     );
     for (const [target, actions] of [
-      [counter, ["describe"]],
-      [feed, ["describe", "subscribe", "unsubscribe"]],
+      [counter, ["describe", "_observe.activity"]],
     ]) {
       const owner = await resource(target);
       await auth("roles.assign", {
@@ -320,7 +319,7 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
           "aos_send",
           {
             to: feed,
-            type: "subscribe",
+            type: "_observe.activity",
             payload: {},
             expectReply: true,
             watch: {
@@ -332,7 +331,7 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
           },
         ]),
     );
-    assert.equal(watch.type, "subscribed");
+    assert.equal(watch.type, "_observed");
     const since = client.events.length;
     await client.call(counter, "increment");
     const completed = await client.waitForEvent(
@@ -346,7 +345,10 @@ test("chat rechecks the server's publish grant inside a read-only provider sandb
       id: completed.message.payload.data.request,
     });
     assert.equal(work.summary, "Counter incremented by " + source.id);
-    assert.equal((await client.call(feed, "get-state")).state.observers, 0);
+    assert.equal(
+      (await client.call(feed, "get-state")).observation.observers,
+      0,
+    );
   } finally {
     client?.close();
     if (runtime) await runtime.close();

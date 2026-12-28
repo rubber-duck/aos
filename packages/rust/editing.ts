@@ -9,7 +9,7 @@ import {
   range,
 } from "./documents";
 
-type Node = { kind: string; start: number; end: number; children: Node[] };
+type Node = { kind: string; start: number; end: number; body?: Node };
 type Selection = { file: string; hash: string; node: Node };
 type Plan = {
   file: string;
@@ -56,6 +56,7 @@ export class RustEditing {
   constructor(
     readonly client: LspClient,
     readonly docs: Documents,
+    readonly incomplete: () => boolean,
   ) {}
   private put<T>(
     map: Map<string, T>,
@@ -68,19 +69,70 @@ export class RustEditing {
     map.set(key, value);
     return key;
   }
-  private async tree(doc: Document, text = doc.text): Promise<Node> {
-    const result = await this.client.request("rust-analyzer/viewSyntaxTree", {
-      textDocument: { uri: doc.uri },
+  private async change(doc: Document, text: string) {
+    doc.version = this.docs.nextVersion(doc.version);
+    await this.client.notify("textDocument/didChange", {
+      textDocument: { uri: doc.uri, version: doc.version },
+      contentChanges: [{ text }],
     });
+  }
+  private async restore(doc: Document, text: string) {
+    try {
+      await this.change(doc, text);
+    } catch (error) {
+      doc.hash = "";
+      throw error;
+    }
+  }
+  // viewSyntaxTree ignores ranges and serializes every token. Use the
+  // server's item boundaries to parse just the containing declaration.
+  // Diagnostics always run against the full file in the project.
+  private async ancestors(
+    doc: Document,
+    at: Position,
+    text = doc.text,
+  ): Promise<Node[]> {
+    const textDocument = { uri: doc.uri };
+    const symbols = array(
+      await this.client.request("textDocument/documentSymbol", {
+        textDocument,
+      }),
+    );
+    const before = (p: Position, q: Position) =>
+      p.line < q.line || (p.line === q.line && p.character < q.character);
+    const containing = (items: ObjectValue[]): Range | undefined => {
+      for (const item of items) {
+        const extent = range(item.range);
+        if (before(at, extent.start) || !before(at, extent.end)) continue;
+        // Nested locals cannot be parsed as standalone Rust items.
+        if (item.kind === 12 || item.kind === 6) return extent; // function or method
+        const nested = containing(array(item.children));
+        if (nested) return nested;
+        if (item.kind === 14 || item.kind === 13) return extent; // const or static
+      }
+    };
+    const extent = containing(symbols);
+    const base = extent ? offset(text, extent.start) : 0;
+    const source = extent ? text.slice(base, offset(text, extent.end)) : text;
+    let result: Json;
+    try {
+      if (source !== text) await this.change(doc, source);
+      result = await this.client.request("rust-analyzer/viewSyntaxTree", {
+        textDocument,
+      });
+    } finally {
+      if (source !== text) await this.restore(doc, text);
+    }
     if (typeof result !== "string")
       throw new Error("unsupported: rust-analyzer syntax tree format");
-    const offsets = index(text);
-    let count = 0;
-    const read = (value: ObjectValue, depth: number): Node => {
-      if (++count > 100000 || depth > 256)
-        throw new Error("Syntax tree exceeds inspection limits");
-      const start = offsets.get(Number((value.start as Json[])?.[0])),
-        end = offsets.get(Number((value.end as Json[])?.[0]));
+    const offsets = index(source);
+    // Keep only the path containing the requested position. Deep syntax
+    // and unrelated siblings need neither a second tree nor recursive visits.
+    const point = offset(text, at);
+    const path: Node[] = [];
+    const spanOf = (value: ObjectValue): Node => {
+      const start = offsets.get(Number((value.start as Json[])?.[0]));
+      const end = offsets.get(Number((value.end as Json[])?.[0]));
       if (
         start === undefined ||
         end === undefined ||
@@ -88,31 +140,35 @@ export class RustEditing {
         value.type !== "Node"
       )
         throw new Error("unsupported: rust-analyzer syntax span format");
-      return {
-        kind: String(value.kind),
-        start,
-        end,
-        children: array(value.children)
-          .filter((c) => c.type === "Node")
-          .map((c) => read(c, depth + 1)),
-      };
+      return { kind: String(value.kind), start: base + start, end: base + end };
     };
-    return read(object(JSON.parse(result)), 0);
-  }
-  private ancestors(tree: Node, at: number): Node[] {
-    if (at < tree.start || at >= tree.end) return [];
-    const child = tree.children.find((n) => at >= n.start && at < n.end);
-    return [...(child ? this.ancestors(child, at) : []), tree];
+    let current: ObjectValue | undefined = object(JSON.parse(result));
+    while (current) {
+      const node = spanOf(current);
+      if (point < node.start || point >= node.end) break;
+      path.push(node);
+      const children = array(current.children);
+      current = undefined;
+      for (const child of children) {
+        if (child.type !== "Node") continue;
+        const extent = spanOf(child);
+        if (node.kind === "FN" && extent.kind === "BLOCK_EXPR")
+          node.body = extent;
+        if (extent.start <= point && point < extent.end) current = child;
+        if (current && (node.kind !== "FN" || node.body)) break;
+      }
+    }
+    return path.reverse();
   }
   async select(
     doc: Document,
     at: Position,
     kind?: string,
   ): Promise<ObjectValue> {
-    const tree = await this.tree(doc);
+    const nodes = await this.ancestors(doc, at);
     if ((await this.docs.hash(doc.file)) !== doc.hash)
       throw new Error("stale: file changed while selecting syntax");
-    const candidates = this.ancestors(tree, offset(doc.text, at)).filter((n) =>
+    const candidates = nodes.filter((n) =>
       kind ? n.kind === kind : expression(n.kind) || n.kind === "FN",
     );
     return {
@@ -120,7 +176,7 @@ export class RustEditing {
         node: this.put(
           this.nodes,
           "node",
-          { file: doc.file, hash: doc.hash, node: { ...n, children: [] } },
+          { file: doc.file, hash: doc.hash, node: n },
           512,
         ),
         kind: n.kind,
@@ -149,29 +205,26 @@ export class RustEditing {
     const before = await this.diagnostics(doc);
     const text =
       doc.text.slice(0, plan.start) + plan.code + doc.text.slice(plan.end);
-    const changed = async (value: string) => {
-      doc.version++;
-      await this.client.notify("textDocument/didChange", {
-        textDocument: { uri: doc.uri, version: doc.version },
-        contentChanges: [{ text: value }],
-      });
-    };
     let result: ObjectValue = {};
     let failure: { error: unknown } | undefined;
     try {
-      await changed(text);
-      const tree = await this.tree(doc, text);
+      await this.change(doc, text);
       const trimmedStart =
         plan.start + plan.code.length - plan.code.trimStart().length;
+      const nodes = await this.ancestors(
+        doc,
+        position(text, trimmedStart),
+        text,
+      );
       const trimmedEnd = plan.start + plan.code.trimEnd().length;
-      const matching = (node: Node): boolean =>
-        (node.start === trimmedStart &&
+      const shapeValid = nodes.some(
+        (node) =>
+          node.start === trimmedStart &&
           node.end === trimmedEnd &&
           (plan.shape === "expression"
             ? expression(node.kind)
-            : node.kind === plan.shape)) ||
-        node.children.some(matching);
-      const shapeValid = matching(tree);
+            : node.kind === plan.shape),
+      );
       const after = await this.diagnostics(doc);
       const key = (d: ObjectValue, start: number) =>
         JSON.stringify([d.code ?? null, d.message, d.severity, start]);
@@ -218,11 +271,10 @@ export class RustEditing {
     // Restoration also advances the protocol version. The managed source cache
     // stays on disk content throughout; no preview writes the filesystem.
     try {
-      await changed(doc.text);
+      await this.restore(doc, doc.text);
     } catch (error) {
       // Force a full source resynchronization on the next operation even if
       // the file on disk did not change. Never reuse a possibly live overlay.
-      doc.hash = "";
       throw new Error(
         `Failed to restore preview overlay: ${String(error)}` +
           (failure ? `; validation also failed: ${String(failure.error)}` : ""),
@@ -249,9 +301,13 @@ export class RustEditing {
       kind: node.kind,
       shape,
     };
+    if (this.incomplete())
+      return { status: "incomplete", edit: null, applied: false };
     const validation = await this.validate(doc, plan);
     if ((await this.docs.hash(doc.file)) !== doc.hash)
       throw new Error("stale: file changed during preview");
+    if (this.incomplete())
+      return { status: "incomplete", edit: null, applied: false };
     const edit = validation.passed
       ? this.put(this.plans, "edit", plan, 16)
       : null;
@@ -287,11 +343,10 @@ export class RustEditing {
     code: string,
     part: string,
   ): Promise<ObjectValue> {
-    const nodes = this.ancestors(await this.tree(doc), offset(doc.text, at));
+    const nodes = await this.ancestors(doc, at);
     const fn = nodes.find((n) => n.kind === "FN");
     if (!fn) throw new Error("No Rust function at this target");
-    const node =
-      part === "body" ? fn.children.find((n) => n.kind === "BLOCK_EXPR") : fn;
+    const node = part === "body" ? fn.body : fn;
     if (!node) throw new Error("Function has no body");
     return this.preview(ctx, doc, node, code);
   }
@@ -317,7 +372,10 @@ export class RustEditing {
     const doc = await this.docs.sync(plan.file);
     if (doc.hash !== plan.hash)
       throw new Error("stale: file changed since preview");
+    if (this.incomplete())
+      return { status: "incomplete", edit: null, applied: false };
     const validation = await this.validate(doc, plan);
+    if (this.incomplete()) return { status: "incomplete", applied: false };
     if (!validation.passed)
       return { status: "rejected", applied: false, validation };
     const text =

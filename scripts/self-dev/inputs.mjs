@@ -12,6 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { verifyGitSource } from "./source-text.mjs";
 import { readOptional } from "./config.mjs";
 
 // Release hashes retain the original file encoding for old installations.
@@ -85,6 +86,8 @@ async function copy(root, entry, dest, name = entry) {
 export async function snapshot(config, bundle, dir) {
   const { workspace, ippRoot } = config;
   const revisions = { aos: revision(workspace), ipp: revision(ippRoot) };
+  if (revisions.aos) await verifyGitSource(workspace, revisions.aos);
+  if (revisions.ipp) await verifyGitSource(ippRoot, revisions.ipp);
   // An installed host brings the input list compiled into its sandbox.
   // Read checkout metadata only for bootstrap and pre-manifest releases.
   const inputs =

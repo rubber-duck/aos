@@ -8,7 +8,10 @@ export async function browserServer() {
     if (
       path.startsWith(`${process.cwd()}/runtime/browser/`) ||
       path.startsWith(`${process.cwd()}/work/browser/`) ||
-      path === resolve("runtime/typescript-editor/protocol.mjs")
+      path === resolve("runtime/typescript-editor/protocol.mjs") ||
+      ["screen-service", "shell", "areas", "traffic"].some(
+        (name) => path === resolve(`apps/ipp/web/${name}.mjs`),
+      )
     ) {
       try {
         res.setHeader(

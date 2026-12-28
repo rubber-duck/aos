@@ -2,7 +2,6 @@
 //! See ../RUST_LSP.md for session ownership, asynchronous replies and size bounds.
 use crate::{
     filesystem::Streams,
-    outbox,
     runtime::{Context, Host, Result, deadline},
 };
 use aos_core::{ActorRef, Envelope, schema};
@@ -135,13 +134,10 @@ fn activity(ctx: &Context, cause: &Envelope, phase: &str, detail: &str, data: Va
 fn frame_summary(value: &Value) -> Value {
     json!({"method":value.get("method"),"id":value.get("id"),"errorCode":value.get("error").and_then(|e| e.get("code")),"bytes":serde_json::to_vec(value).map_or(0,|v|v.len())})
 }
-fn cleanup(ctx: &Context, feeds: &[Arc<Context>]) {
-    for feed in feeds {
-        let _ = ctx.host.remove(&feed.actor);
-    }
+fn cleanup(ctx: &Context) {
     let _ = ctx.host.remove(&ctx.actor);
 }
-type Registered = (Arc<Context>, crate::delivery::Inbox, Vec<Arc<Context>>);
+type Registered = (Arc<Context>, crate::delivery::Inbox);
 fn register(
     host: &Arc<Host>,
     address: &str,
@@ -149,14 +145,7 @@ fn register(
     state: Value,
 ) -> Result<Registered> {
     let (ctx, inbox) = host.register(address, false, description, state)?;
-    match outbox::start(host, &ctx) {
-        Ok(feeds) => Ok((ctx, inbox, feeds)),
-        Err(error) => {
-            // outbox::start rolls back only its own partial registrations.
-            let _ = host.remove(&ctx.actor);
-            Err(error)
-        }
-    }
+    Ok((ctx, inbox))
 }
 fn project_root(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = Path::new(relative);
@@ -213,7 +202,7 @@ pub fn start(
     } else {
         server.to_path_buf()
     };
-    let (ctx, inbox, feeds) = register(
+    let (ctx, inbox) = register(
         host,
         &host.address("rust/lsp"),
         description(),
@@ -269,6 +258,13 @@ pub fn start(
                         false,
                     );
                     ctx.mutate_state(&cause, |s| s["children"] = json!(children.len()));
+                    let _ = ctx.measure(
+                        &cause,
+                        "gauge",
+                        "rust.lsp.sessions",
+                        children.len() as f64,
+                        "{session}",
+                    );
                 }
                 Input::Message(message) => {
                     match ctx.validate(&message).and_then(|()| ctx.common(&message)) {
@@ -279,74 +275,86 @@ pub fn start(
                         }
                         Ok(false) => {}
                     }
-                    let result: Result<()> = (|| {
-                        let name = message.message.payload["name"]
-                            .as_str()
-                            .ok_or("missing name")?;
-                        if !aos_core::routing::valid_segment(name) || name.starts_with('_') {
-                            return Err("child name must be one nonreserved actor segment".into());
-                        }
-                        children.retain(|_, child| {
-                            ctx.host
-                                .record(&child.actor.address)
-                                .is_ok_and(|r| r.actor == child.actor)
-                        });
-                        if children.len() >= CHILD_LIMIT {
-                            return Err("LSP child limit reached".into());
-                        }
-                        if children.contains_key(name) {
-                            return Err("child name is already open".into());
-                        }
-                        let project = project_root(
-                            &root,
-                            message.message.payload["project"]
+                    let result: Result<()> = ctx
+                        .span(&message, "rust.lsp.open", async {
+                            let name = message.message.payload["name"]
                                 .as_str()
-                                .ok_or("missing project")?,
-                        )?;
-                        let root_uri = url::Url::from_directory_path(&project)
-                            .map_err(|_| "project path cannot become a file URI")?
-                            .to_string();
-                        let address = format!("{}/{name}", ctx.actor.address);
-                        let (session, pid) = start_session(
-                            &ctx.host,
-                            &address,
-                            &project,
-                            &server,
-                            streams.clone(),
-                            message.envelope(),
-                        )?;
-                        if let Err(error) = ctx.reply(
-                            &message,
-                            "lsp.opened",
-                            json!({"address":address,"rootUri":root_uri,"pid":pid}),
-                        ) {
-                            let _ = session.stop.try_send(());
-                            return Err(error);
-                        }
-                        let waiting = session.done.clone();
-                        let completed = completed.clone();
-                        let name_owned = name.to_owned();
-                        let actor_id = session.actor.id.clone();
-                        smol::spawn(async move {
-                            let _ = waiting.recv().await;
-                            let _ = completed.send((name_owned, actor_id)).await;
+                                .ok_or("missing name")?;
+                            if !aos_core::routing::valid_segment(name) || name.starts_with('_') {
+                                return Err(
+                                    "child name must be one nonreserved actor segment".into()
+                                );
+                            }
+                            children.retain(|_, child| {
+                                ctx.host
+                                    .record(&child.actor.address)
+                                    .is_ok_and(|r| r.actor == child.actor)
+                            });
+                            if children.len() >= CHILD_LIMIT {
+                                return Err("LSP child limit reached".into());
+                            }
+                            if children.contains_key(name) {
+                                return Err("child name is already open".into());
+                            }
+                            let project = project_root(
+                                &root,
+                                message.message.payload["project"]
+                                    .as_str()
+                                    .ok_or("missing project")?,
+                            )?;
+                            let root_uri = url::Url::from_directory_path(&project)
+                                .map_err(|_| "project path cannot become a file URI")?
+                                .to_string();
+                            let address = format!("{}/{name}", ctx.actor.address);
+                            let (session, pid) = start_session(
+                                &ctx.host,
+                                &address,
+                                &project,
+                                &server,
+                                streams.clone(),
+                                message.envelope(),
+                            )?;
+                            if let Err(error) = ctx.reply(
+                                &message,
+                                "lsp.opened",
+                                json!({"address":address,"rootUri":root_uri,"pid":pid}),
+                            ) {
+                                let _ = session.stop.try_send(());
+                                return Err(error);
+                            }
+                            let waiting = session.done.clone();
+                            let completed = completed.clone();
+                            let name_owned = name.to_owned();
+                            let actor_id = session.actor.id.clone();
+                            smol::spawn(async move {
+                                let _ = waiting.recv().await;
+                                let _ = completed.send((name_owned, actor_id)).await;
+                            })
+                            .detach();
+                            children.insert(name.into(), session);
+                            ctx.mutate_state(&message, |s| {
+                                s["children"] = json!(children.len());
+                                s["opened"] = json!(s["opened"].as_u64().unwrap() + 1);
+                            });
+                            activity(
+                                &ctx,
+                                &message,
+                                "lsp.opened",
+                                "Rust language-server child started",
+                                json!({"address":address,"pid":pid}),
+                            );
+                            Ok(())
                         })
-                        .detach();
-                        children.insert(name.into(), session);
-                        ctx.mutate_state(&message, |s| {
-                            s["children"] = json!(children.len());
-                            s["opened"] = json!(s["opened"].as_u64().unwrap() + 1);
-                        });
-                        activity(
-                            &ctx,
-                            &message,
-                            "lsp.opened",
-                            "Rust language-server child started",
-                            json!({"address":address,"pid":pid}),
-                        );
-                        Ok(())
-                    })();
+                        .await;
+                    let _ = ctx.measure(
+                        &message,
+                        "gauge",
+                        "rust.lsp.sessions",
+                        children.len() as f64,
+                        "{session}",
+                    );
                     if let Err(error) = result {
+                        let _ = ctx.log(&message, "rust.lsp.open.failed", 17, json!({}));
                         ctx.error(&message, "lsp-open-failed", error);
                     }
                 }
@@ -360,7 +368,7 @@ pub fn start(
         for (_, child) in children {
             let _ = child.done.recv().await;
         }
-        cleanup(&ctx, &feeds);
+        cleanup(&ctx);
         let _ = done.send(()).await;
     })
     .detach();
@@ -740,7 +748,7 @@ fn start_session(
     streams: Arc<Streams>,
     opening: Envelope,
 ) -> Result<(Session, u32)> {
-    let (ctx, inbox, feeds) = register(
+    let (ctx, inbox) = register(
         host,
         address,
         child_description(),
@@ -749,7 +757,7 @@ fn start_session(
     let backend = match backend(server, project) {
         Ok(b) => b,
         Err(e) => {
-            cleanup(&ctx, &feeds);
+            cleanup(&ctx);
             return Err(e);
         }
     };
@@ -766,13 +774,14 @@ fn start_session(
         let mut forced=false;
         let mut terminal=None;
         let mut reason="LSP process exited".to_owned();
+        let mut owner_gone=std::pin::pin!(ctx.host.owner_gone(&opening.from));
         loop {
             if state.closing.as_ref().is_some_and(|(_,started)|started.elapsed()>=CLOSE_GRACE) || state.exit_started.is_some_and(|started|started.elapsed()>=CLOSE_GRACE) {forced=true;reason="LSP close grace period expired".into();break;}
             enum Input {Actor(crate::delivery::Delivery), Backend(BackendEvent), Exit(Result<bool>), Stop, OwnerGone, Expired}
             let expires = state.closing.as_ref().map(|(_,started)|*started)
                 .into_iter().chain(state.exit_started).min().map(|at|at+CLOSE_GRACE);
             let lifecycle = smol::future::race(
-                async {ctx.host.owner_gone(&state.owner).await;Input::OwnerGone},
+                async {owner_gone.as_mut().await;Input::OwnerGone},
                 async {crate::runtime::wait_until(expires).await;Input::Expired},
             );
             let input=smol::future::race(async {match inbox.recv().await {Ok(m)=>Input::Actor(m),Err(_)=>Input::Stop}},smol::future::race(async {match backend.events.recv().await {Ok(m)=>Input::Backend(m),Err(_)=>std::future::pending().await}},smol::future::race(async {Input::Exit(backend.done.recv().await.unwrap_or_else(|e|Err(e.to_string())))},smol::future::race(async {let _=stopping.recv().await;Input::Stop},lifecycle)))).await;
@@ -809,13 +818,6 @@ fn start_session(
         }
         activity(&ctx,&opening,"lsp.terminated","Language-server session ended",json!({"success":success,"forced":forced,"pendingFailed":state.pending.len(),"reason":reason}));
 
-        // Let already-queued observation records reach the outboxes before
-        // unregistering. This remains best effort under the bounded runtime.
-        for feed in &feeds {
-            let _=deadline(Duration::from_millis(300),async {ctx.call(&feed.actor.address,"health",json!({}),Some(&opening)).await.map(|_|())}).await;
-        }
-        // Remove registry records before acknowledging close completion.
-        for feed in &feeds {let _=ctx.host.remove(&feed.actor);}
         let _=ctx.send(&state.owner.address,"lsp.terminated",json!({"success":success,"forced":forced,"reason":reason}),Some(&opening));
         if let Some((request,_))=state.closing {let _=ctx.reply(&request,"lsp.closed",json!({"success":success,"forced":forced}));}
         let _=ctx.host.remove(&ctx.actor);
@@ -839,7 +841,7 @@ mod tests {
         let host = Host::new_trusted("/test");
         let (existing, _) = host
             .register(
-                "/test/rust/lsp/collision/_events",
+                "/test/rust/lsp/collision",
                 true,
                 schema::description("existing", "Owned elsewhere", BTreeMap::new()),
                 json!({}),
@@ -857,11 +859,6 @@ mod tests {
         assert_eq!(
             host.record(&existing.actor.address).unwrap().actor,
             existing.actor
-        );
-        assert!(host.record("/test/rust/lsp/collision").is_err());
-        assert!(
-            host.record("/test/rust/lsp/collision/_state-changes")
-                .is_err()
         );
         let root = tempfile::tempdir().unwrap();
         let streams =

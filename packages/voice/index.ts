@@ -1,5 +1,4 @@
 import {
-  type ActorRef,
   type Context,
   defineActor,
   type Json,
@@ -19,7 +18,7 @@ type Worker = {
   stale: boolean;
 };
 const workers = new Map<string, Worker>();
-const feeds = new Map<string, ActorRef>();
+const watches = new Map<string, import("@aos").Watch>();
 let root: Context;
 let voice: ReturnType<typeof realtime>;
 const object = (properties: ObjectValue = {}, required: string[] = []) => ({
@@ -97,7 +96,14 @@ async function discover(): Promise<void> {
         if (!["codex", "claude", "agy", "muse"].includes(provider)) continue;
         found.add(address);
         const existing = workers.get(address);
-        if (existing?.id === actor.id) {
+        if (
+          existing?.id === actor.id &&
+          !existing.stale &&
+          ["state", "activity"].every(
+            (signal) =>
+              watches.get(address + ":" + signal)?.source.id === actor.id,
+          )
+        ) {
           await snapshot(existing);
           continue;
         }
@@ -112,12 +118,9 @@ async function discover(): Promise<void> {
           stale: true,
         };
         workers.set(address, worker);
-        for (const suffix of ["_state-changes", "_events"]) {
-          const endpoint = `${address}/${suffix}`;
-          const reply = await root.request(endpoint, "subscribe");
-          if (reply.type !== "subscribed")
-            throw new Error("Worker subscription failed");
-          feeds.set(endpoint, reply.from);
+        for (const signal of ["state", "activity"] as const) {
+          const watch = await root.observe({ address, id: worker.id }, signal);
+          watches.set(address + ":" + signal, watch);
         }
         await snapshot(worker);
       }
@@ -245,11 +248,8 @@ export default defineActor({
         ["incoming"],
         "Worker completion signal; query persisted work for detail",
       ),
-      activity: message(["incoming", "outgoing"], "Worker/voice activity"),
-      "state-changed": message(
-        ["incoming", "outgoing"],
-        "Revisioned state deltas",
-      ),
+      activity: message(["outgoing"], "Voice activity"),
+      "state-changed": message(["outgoing"], "Revisioned state deltas"),
     },
   },
   initialState: {
@@ -273,6 +273,26 @@ export default defineActor({
     });
     await discover();
   },
+  async receiveObservation(request, ctx) {
+    const { signal, watch, record } = request.message.payload;
+    if (watches.get(request.from.address + ":" + signal)?.watch !== watch)
+      return;
+    if (record.type === "state.resync") {
+      const worker = workers.get(request.from.address);
+      if (worker) {
+        await snapshot(worker);
+        await publish();
+      }
+      return;
+    }
+    if (record.type !== "activity" && record.type !== "state-changed") return;
+    await workerUpdate(
+      request,
+      ctx,
+      record.type,
+      record.payload as ObjectValue,
+    );
+  },
   async receive(request: Message, ctx: Context) {
     const type = request.message.type;
     const args = request.message.payload;
@@ -280,35 +300,8 @@ export default defineActor({
       await voice.mediaChanged(request.from, args);
       return;
     }
-    if (["state-changed", "activity", "review-complete"].includes(type)) {
-      const worker = workers.get(request.from.address);
-      if (!worker || worker.id !== request.from.id) return;
-      if (type === "state-changed") {
-        if ((args.revision as number) <= worker.revision) return;
-        if (args.baseRevision !== worker.revision) await snapshot(worker);
-        else {
-          const changes = args.set as ObjectValue;
-          if ("work" in changes)
-            worker.work = changes.work as ObjectValue | null;
-          if ((args.remove as string[]).includes("work")) worker.work = null;
-          worker.revision = args.revision as number;
-          worker.updatedAt = Date.now();
-          worker.stale = false;
-        }
-        await publish();
-        void voice.contextualize();
-      } else if (type === "review-complete") {
-        await snapshot(worker);
-        await publish();
-        void voice.contextualize();
-      } else if (String(args.phase).startsWith("work."))
-        await ctx.emit("voice.worker-activity", "Worker reported progress", {
-          address: worker.address,
-          phase: args.phase,
-          data: args.data ?? null,
-        });
-      return;
-    }
+    if (type === "review-complete")
+      return workerUpdate(request, ctx, type, args);
     let result: Json = { accepted: true };
     switch (type) {
       case "voice.discover":
@@ -334,8 +327,44 @@ export default defineActor({
   },
   async stop() {
     await voice.stop();
-    for (const feed of feeds.values())
-      await root.call(feed, "unsubscribe").catch(() => {});
-    feeds.clear();
+    for (const watch of watches.values())
+      await root.unobserve(watch).catch(() => {});
+    watches.clear();
   },
 });
+
+async function workerUpdate(
+  request: Message,
+  ctx: Context,
+  type: string,
+  args: ObjectValue,
+) {
+  if (["state-changed", "activity", "review-complete"].includes(type)) {
+    const worker = workers.get(request.from.address);
+    if (!worker || worker.id !== request.from.id) return;
+    if (type === "state-changed") {
+      if ((args.revision as number) <= worker.revision) return;
+      if (args.baseRevision !== worker.revision) await snapshot(worker);
+      else {
+        const changes = args.set as ObjectValue;
+        if ("work" in changes) worker.work = changes.work as ObjectValue | null;
+        if ((args.remove as string[]).includes("work")) worker.work = null;
+        worker.revision = args.revision as number;
+        worker.updatedAt = Date.now();
+        worker.stale = false;
+      }
+      await publish();
+      void voice.contextualize();
+    } else if (type === "review-complete") {
+      await snapshot(worker);
+      await publish();
+      void voice.contextualize();
+    } else if (String(args.phase).startsWith("work."))
+      await ctx.emit("voice.worker-activity", "Worker reported progress", {
+        address: worker.address,
+        phase: args.phase,
+        data: args.data ?? null,
+      });
+    return;
+  }
+}

@@ -1,10 +1,17 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile, readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { sdkPackage } from "../../scripts/ipp-sdk.mjs";
+import {
+  ipp,
+  origin,
+  packageDirectory,
+  readPackage,
+  withDependencies,
+} from "../../scripts/packages.mjs";
 
-export const ipp = resolve(process.env.IPP_ROOT ?? "../ipp");
+export { ipp };
 
 export function product(platform) {
   return join(
@@ -14,76 +21,67 @@ export function product(platform) {
   );
 }
 
-async function source(dir) {
-  const modules = {};
-  for (const name of await readdir(dir))
-    if (name.endsWith(".ts"))
-      modules[`./${name}`] = await readFile(join(dir, name), "utf8");
-  return {
-    manifest: JSON.parse(await readFile(join(dir, "package.json"), "utf8")),
-    modules,
-  };
-}
-
 export async function compileScreen(platform, draft) {
-  return compileUI(platform, "apps/ipp/screen", draft);
+  return compileUI(platform, "@app/screen", draft);
 }
 
 export async function compileApplications(compileApp = compileUI) {
   const builds = await Promise.all(
     ["chat", "stages"].map(async (name) => [
       name,
-      JSON.parse(await compileApp("browser", `apps/ipp/${name}`)),
+      JSON.parse(await compileApp("browser", `@app/${name}`)),
     ]),
   );
   return JSON.stringify(Object.fromEntries(builds));
 }
 
-async function uiDependencies(platform, development = false, app) {
-  const client = product(platform);
-  const sdk = await sdkPackage(client);
+// The SDK comes from the IPP build it has to match, not from a directory.
+async function rendererSdk(platform, development = false) {
+  const sdk = await sdkPackage(product(platform));
   sdk.modules["./index.ts"] += 'export { PortTransport } from "./transport";\n';
   if (development) sdk.manifest.version = pin(platform, sdk.modules);
-  // The authoring catalog has everything. An app gets what it asks for.
-  const wanted = Object.keys(app?.manifest.dependencies ?? {});
-  const stage = wanted.includes("@aos/stage");
-  const drawn = stage || wanted.includes("@aos/semantic-ipp");
-  const packages = ["aos", "ipp"];
-  if (!app || drawn || wanted.includes("@aos/semantic-vocabulary"))
-    packages.push("semantic-vocabulary");
-  if (!app || drawn || wanted.includes("@ipp/graph"))
-    packages.push("ipp-graph");
-  if (!app || drawn) packages.push("semantic-ipp");
-  if (!app || stage) packages.push("stage");
-  return [
-    ...(await Promise.all(packages.map((name) => source(`packages/${name}`)))),
-    sdk,
-  ];
+  return sdk;
+}
+
+// Take a package name, or a directory for a test fixture.
+async function application(target) {
+  return readPackage(
+    target.startsWith("@") ? await packageDirectory(target) : target,
+  );
 }
 
 export async function compileAuthoringCatalog(development = false) {
-  return compile(
-    "browser",
-    await uiDependencies("browser", development),
-    ".",
-    true,
+  const sdk = await rendererSdk("browser", development);
+  const packages = await withDependencies(["@ipp", "@aos/stage", sdk]);
+  const catalog = await compile("browser", packages, ".", true);
+  if (development) return catalog;
+  // Say where each source comes from, so that a server can report a version
+  // that was built from uncommitted source.
+  const { source } = JSON.parse(
+    await readFile(join(product("browser"), "build-identity.json"), "utf8"),
   );
+  const origins = {};
+  for (const { manifest } of packages) {
+    const id = `${manifest.name}@${manifest.version}`;
+    origins[id] =
+      manifest.name === "@ipp/sdk"
+        ? { repository: "ipp", commit: source.revision }
+        : await origin(manifest.name);
+    if (origins[id]?.modified)
+      console.warn(`${id} is built from uncommitted source`);
+  }
+  return JSON.stringify({ ...JSON.parse(catalog), origins });
 }
 
-export async function compileUI(platform, directory, draft) {
-  const app = await source(directory);
+export async function compileUI(platform, target, draft) {
+  const app = await application(target);
   if (draft !== undefined) app.modules["./screen.ts"] = draft;
-  return compile(platform, [
-    ...(await uiDependencies(platform, false, app)),
-    app,
-  ]);
+  const sdk = await rendererSdk(platform);
+  return compile(platform, await withDependencies([app], [sdk]));
 }
 
 export async function compileBuilder() {
-  const sources = await Promise.all(
-    ["packages/aos", "packages/os-process", "apps/ipp/development"].map(source),
-  );
-  return compile("native", sources);
+  return compile("native", await withDependencies(["@app/native-builder"]));
 }
 
 // A development release gets its own catalog. Never rewrite a published pin.
@@ -94,26 +92,16 @@ function pin(platform, source) {
   );
 }
 
-export async function compileDevelopmentUI(platform, directory) {
-  const app = await source(directory);
-  const packages = await uiDependencies(platform, true, app);
-  app.manifest.dependencies["@ipp/sdk"] = packages.at(-1).manifest.version;
+export async function compileDevelopmentUI(platform, target) {
+  const app = await application(target);
+  const sdk = await rendererSdk(platform, true);
+  app.manifest.dependencies["@ipp/sdk"] = sdk.manifest.version;
   app.manifest.version = pin(platform, app);
-  return compile(platform, [...packages, app]);
+  return compile(platform, await withDependencies([app], [sdk]));
 }
 
 export async function compileAgent(agent, entry = ".") {
-  const packages = await Promise.all(
-    [
-      "aos",
-      "filesystem",
-      "os-process",
-      "agent-tools",
-      "agent-runtime",
-      agent,
-    ].map((name) => source(`packages/${name}`)),
-  );
-  return compile("native", packages, entry);
+  return compile("native", await withDependencies([`@aos/${agent}`]), entry);
 }
 
 function compile(platform, packages, entry = ".", catalog = false) {

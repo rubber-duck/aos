@@ -4,6 +4,7 @@ const integer = (minimum) => ({ type: "integer", minimum });
 // The host adds who asked. Only its own gateway is believed.
 const reader = { type: "string", maxLength: 512 };
 const messages = {
+  "shell.follow": incoming("Follow protected screen changes"),
   "shell.screen": {
     ...incoming("Supply a protected image to the host Shell"),
     schema: {
@@ -73,7 +74,7 @@ export async function startScreenService(
   { gateway, reading, uploadScreen } = {},
 ) {
   const address = `${host.namespace}/shell`;
-  const feed = "_state-changes";
+
   let queued;
   const service = host.register(
     address,
@@ -131,45 +132,24 @@ export async function startScreenService(
     },
     false,
   );
-  const observers = new Map();
-  service.observers.set(feed, observers);
-  // The same outbox as any other actor: subscribe, read the state once, then
-  // apply changes. Movement is settled into at most four updates a second.
-  const publish = () => host.view(service, view.read());
-  const watch = () => reading?.follow(observers.size > 0);
-  const outbox = host.register(
-    `${address}/${feed}`,
-    {
-      actorType: "outbox",
-      description: "Changes to this screen's text view",
-      messages: {
-        subscribe: incoming("Receive changes to the screen text"),
-        unsubscribe: incoming("Stop receiving changes"),
-      },
-    },
-    async (request) => {
-      const adding = request.message.type === "subscribe";
-      if (adding) {
-        observers.set(request.from.id, request.from);
-        await publish();
-      } else host.forgetObserver(service, feed, request.from);
-      watch();
-      await host.reply(
-        outbox,
-        request,
-        adding ? "subscribed" : "unsubscribed",
-        { active: observers.size > 0 },
-      );
-    },
-    true,
-    true,
-  );
+  let following = false;
+  const publish = () =>
+    host.publish(service, "screen", "shell.screen.changed", view.read());
+  service.onFollow = (active) => {
+    if (following === active) return;
+    following = active;
+    reading?.follow(active);
+    if (active) void publish();
+    else {
+      clearTimeout(queued);
+      queued = undefined;
+    }
+  };
   return {
     actor: service.actor,
     address,
     changed() {
-      watch();
-      if (queued || !observers.size) return;
+      if (queued || !following) return;
       queued = setTimeout(() => {
         queued = undefined;
         publish().catch((error) => host.errors.push(String(error)));

@@ -1,4 +1,11 @@
-import type { Context, Description, Json, Message, ObjectValue } from "@aos";
+import type {
+  ActorRef,
+  Context,
+  Description,
+  Json,
+  Message,
+  ObjectValue,
+} from "@aos";
 import { encodeText } from "@aos/process";
 const object = (properties: ObjectValue, required: string[] = []) => ({
   type: "object",
@@ -93,7 +100,7 @@ export const actorTools = [
     type: "function",
     name: "aos_accept_messages",
     description:
-      "Accept outgoing message types advertised by another actor into this actor's inbox. Call before subscribing to an outbox or requesting unsolicited messages, then use aos_receive. This updates the host-owned description; it does not subscribe by itself.",
+      "Accept outgoing message types advertised by another actor into this actor's inbox. Call before requesting application messages, then use aos_receive. This updates the host-owned description; it does not subscribe by itself.",
     inputSchema: object({ address: text }, ["address"]),
   },
 ];
@@ -118,6 +125,17 @@ export class ActorTools {
       case "aos_describe":
         return ctx.describe(args.address as string);
       case "aos_send":
+        if (
+          typeof args.type === "string" &&
+          (args.type.startsWith("_observe.") || args.type === "_unobserve")
+        ) {
+          const { actor } = await ctx.describe(args.to as string);
+          return ctx.request(
+            actor as ActorRef,
+            args.type,
+            (args.payload ?? {}) as ObjectValue,
+          );
+        }
         if (args.expectReply)
           return ctx.request(
             args.to as string,
@@ -163,15 +181,9 @@ export class ActorTools {
             .description as unknown as Description;
           for (const [kind, entry] of Object.entries(source.messages)) {
             if (
+              kind.startsWith("_") ||
               !entry.directions.includes("outgoing") ||
-              [
-                "review",
-                "session-report",
-                "get-state",
-                "health",
-                "subscribe",
-                "unsubscribe",
-              ].includes(kind)
+              ["review", "session-report", "get-state", "health"].includes(kind)
             )
               continue;
             // Existing incoming contracts cannot be replaced by a source's schema.

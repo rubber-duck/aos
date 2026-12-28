@@ -1,4 +1,4 @@
-import type { Context, Json, Message, ObjectValue } from "@aos";
+import type { ActorRef, Context, Json, Message, ObjectValue } from "@aos";
 import { ActorTools, actorTools } from "@aos/agent-tools";
 
 export function inboxTools(interruptible: boolean) {
@@ -50,7 +50,9 @@ function matches(
   jobs: Map<string, Job> | undefined,
   terminalOnly = true,
 ): string | undefined {
-  if (!jobs?.size) return;
+  // An observation carries the opening request and may name the command
+  // that caused it. Neither relationship makes it a terminal reply.
+  if (!jobs?.size || m.message.type === "_observation") return;
   for (const id of [m.reply_to, m.causation, m.message.payload.request]) {
     if (typeof id !== "string") continue;
     const job = jobs.get(id);
@@ -251,8 +253,15 @@ export class ReplyInbox {
     const job: Job = { to, terminal, urgent: args.priority === "urgent" };
     work.sending.add(job);
     try {
-      if (type !== "review") await this.register(work, to);
-      const id = await ctx.sendTracked(to, type, args.payload as ObjectValue);
+      const control = type.startsWith("_observe.") || type === "_unobserve";
+      if (type !== "review" && !control) await this.register(work, to);
+      const id = control
+        ? await ctx.dispatch(
+            (await ctx.describe(to)).actor as ActorRef,
+            type,
+            args.payload as ObjectValue,
+          )
+        : await ctx.sendTracked(to, type, args.payload as ObjectValue);
       if (this.work === work) {
         work.pending.set(id, job);
         // Correlation becomes possible only now for replies that beat the receipt.

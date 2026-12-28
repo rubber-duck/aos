@@ -2,7 +2,7 @@
 
 The [job as a child actor pattern](../architecture.md#jobs-as-child-actors) applies across AOS. This page describes an optional progress and history interface used by the Codex, Claude, Antigravity and Muse adapters. Their current records live inside the provider actor. Each job actor chooses its own messages and can use these helpers when the work view fits.
 
-Accepted November 10, 2026. Agent actors expose a shared, compact work view through the existing `get-state` and `_state-changes` interfaces. A voice orchestrator can cache that view and answer status questions without asking the working model to generate another response. `_events` remains the independent activity feed; there is no third outbox or change to the core observation protocol.
+Accepted November 10, 2026. Agent actors expose a shared, compact work view through the existing `get-state` and `_observe.state` interfaces. A voice orchestrator can cache that view and answer status questions without asking the working model to generate another response. `_observe.activity` remains the independent activity feed; work uses the same runtime contract.
 
 The optional top-level `@aos` work helper owns task IDs, objectives, lifecycle status, current activity, a rolling summary, next steps, requests for user input, timestamps and bounded operation evidence. Model-written summaries are explicitly attributed; a successful tool call does not establish that the overall task succeeded. Provider completion and failure remain distinct from verified external effects. Hidden reasoning and credentials are excluded.
 

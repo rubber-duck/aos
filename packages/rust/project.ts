@@ -3,6 +3,7 @@ import { LspClient, array, object } from "./client";
 import {
   Documents,
   type Document,
+  type Snapshot,
   type Position,
   type Range,
   range,
@@ -33,10 +34,7 @@ let closed = false;
 let serverFailure: string | undefined;
 const handles = new Map<string, Handle>();
 const pages = new Map<string, Page>();
-const actions = new Map<
-  string,
-  { value: ObjectValue; snapshot: Map<string, Document> }
->();
+const actions = new Map<string, { value: ObjectValue; snapshot: Snapshot }>();
 const diagnostics = new Map<
   string,
   { items: ObjectValue[]; version: Json; hash: string | null }
@@ -58,6 +56,15 @@ const supported = (capability: string) => {
 };
 const incomplete = () =>
   analysis.health !== "ok" || analysis.quiescent !== true;
+const pendingAnalysis = () =>
+  response({
+    status: "incomplete",
+    applied: false,
+    edit: null,
+    items: [],
+    reason:
+      "Rust analysis is not ready. Retry after healthy, quiescent server status.",
+  });
 const response = (value: ObjectValue): ObjectValue => ({
   status: incomplete() ? "incomplete" : "ok",
   analysis: { ...analysis },
@@ -141,7 +148,9 @@ async function paginate(
   let used = 0,
     budget = 6000;
   while (used < remaining.length && selected.length < limit) {
-    const item = { ...remaining[used] };
+    const { pendingLocation, ...item } = remaining[used];
+    if (pendingLocation)
+      Object.assign(item, await location(object(pendingLocation)));
     if (args.includeSource && typeof item.symbol === "string") {
       const h = handles.get(item.symbol),
         doc = h && docs.files.get(h.file);
@@ -181,19 +190,7 @@ async function paginate(
     nextCursor,
   });
 }
-async function locations(values: Json): Promise<ObjectValue[]> {
-  const list = Array.isArray(values) ? values : values ? [values] : [];
-  if (list.length > 2000)
-    throw new Error("Result exceeds 2000 locations; narrow the query");
-  const result: ObjectValue[] = [];
-  for (const value of list) result.push(await location(object(value)));
-  return result;
-}
-async function proposal(
-  ctx: Context,
-  edit: ObjectValue,
-  snapshot: Map<string, Document>,
-): Promise<ObjectValue> {
+function editGroups(edit: ObjectValue) {
   const groups: { uri: string; edits: ObjectValue[]; version?: Json }[] = [];
   for (const [uri, edits] of Object.entries(object(edit.changes)))
     groups.push({ uri, edits: array(edits) });
@@ -209,18 +206,24 @@ async function proposal(
       version: doc.version,
     });
   }
+  return groups;
+}
+async function proposal(
+  ctx: Context,
+  edit: ObjectValue,
+  snapshot: Snapshot,
+): Promise<ObjectValue> {
   const files: ObjectValue[] = [];
-  for (const group of groups) {
-    const file = docs.path(group.uri),
-      doc = file ? snapshot.get(file) : undefined;
-    if (!doc)
-      throw new Error(
-        "unsupported: edit targets a file outside the synchronized Rust snapshot",
-      );
+  for (const group of editGroups(edit)) {
+    const file = await docs.capture(snapshot, group.uri);
+    const doc = snapshot.get(file);
+    if (!doc) throw new Error("Missing source precondition");
     if (group.version != null && group.version !== doc.version)
       throw new Error("stale: edit version differs from synchronized document");
+    if (group.edits.some((edit) => String(edit.newText ?? "").includes("\r")))
+      throw new Error("Server edit requires LF line endings");
     files.push({
-      file: doc.file,
+      file,
       expectedSha256: doc.hash,
       edits: group.edits.map((e) => ({
         range: publicRange(range(e.range)),
@@ -229,6 +232,7 @@ async function proposal(
     });
   }
   await docs.assertCurrent(snapshot);
+  if (incomplete()) return pendingAnalysis();
   const value = {
     format: "aos.text-edits/1",
     coordinates: "one-based-utf16",
@@ -242,7 +246,7 @@ async function proposal(
       expectedSha256: f.expectedSha256,
       edits: (f.edits as Json[]).length,
     })),
-    stream: await ctx.publishText(JSON.stringify(value)),
+    stream: await ctx.publishText(JSON.stringify(value), { chunked: true }),
   });
 }
 async function perform(
@@ -251,10 +255,24 @@ async function perform(
   ctx: Context,
 ): Promise<ObjectValue> {
   if (closed) throw new Error("Language server session is closed");
+  if (typeof args.code === "string" && args.code.includes("\r"))
+    throw new Error("Replacement source requires LF line endings");
   if (serverFailure)
     throw new Error(`Language server failed: ${serverFailure}`);
   if (operation !== "lsp.request" && operation !== "lsp.notify")
     await docs.refresh();
+  if (
+    incomplete() &&
+    !args.action &&
+    [
+      "rename",
+      "code-actions",
+      "replace-expression",
+      "replace-function",
+      "find-references",
+    ].includes(operation)
+  )
+    return pendingAnalysis();
   if (args.cursor) return paginate(operation, args);
   if (operation === "sync") {
     for (const file of args.files as string[]) await docs.sync(file);
@@ -275,9 +293,10 @@ async function perform(
       return response({ sent: true });
     }
     const result = await client.request(method, args.params ?? {});
-    return JSON.stringify(result).length > 16000
+    const text = JSON.stringify(result);
+    return text.length > 16000
       ? response({
-          stream: await ctx.publishText(JSON.stringify(result)),
+          stream: await ctx.publishText(text, { chunked: true }),
           raw: true,
         })
       : response({ result });
@@ -332,17 +351,11 @@ async function perform(
       await client.request("workspace/symbol", { query: args.query ?? "" }),
     );
     const filtered = found.filter((s) => !args.kind || s.kind === args.kind);
-    if (filtered.length > 2000)
-      throw new Error("More than 2000 symbols; narrow the query");
     const items: ObjectValue[] = [];
     for (const s of filtered) {
       if (!object(s.location).range) continue;
       items.push({
-        ...(await location({
-          ...object(s.location),
-          name: s.name,
-          kind: s.kind,
-        })),
+        pendingLocation: { ...object(s.location), name: s.name, kind: s.kind },
         container: s.containerName ?? null,
       });
     }
@@ -400,6 +413,7 @@ async function perform(
     const saved = actions.get(String(args.action));
     if (!saved) throw new Error("stale: unknown action; query again");
     await docs.assertCurrent(saved.snapshot);
+    if (incomplete()) return pendingAnalysis();
     let action = saved.value;
     if (
       !action.edit &&
@@ -483,7 +497,12 @@ async function perform(
     if (operation === "find-references")
       params.context = { includeDeclaration: args.includeDeclaration === true };
     const result = await client.request(method, params);
-    return paginate(operation, args, await locations(result));
+    const list = Array.isArray(result) ? result : result ? [result] : [];
+    return paginate(
+      operation,
+      args,
+      list.map((pendingLocation) => ({ pendingLocation })),
+    );
   }
   if (operation === "find-calls") {
     supported("callHierarchyProvider");
@@ -503,7 +522,7 @@ async function perform(
       );
       for (const call of calls)
         items.push({
-          ...(await location(object(call[outgoing ? "to" : "from"]))),
+          pendingLocation: call[outgoing ? "to" : "from"],
           callRanges: array(call.fromRanges).map((r) => publicRange(range(r))),
         });
     }
@@ -519,25 +538,45 @@ async function perform(
       status: incomplete() ? "incomplete" : text ? "ok" : "empty",
       expansion: text.slice(0, 8000),
       truncated: text.length > 8000,
-      ...(text.length > 8000 ? { stream: await ctx.publishText(text) } : {}),
+      ...(text.length > 8000
+        ? { stream: await ctx.publishText(text, { chunked: true }) }
+        : {}),
     });
   }
   if (operation === "rename" || operation === "code-actions") {
     supported(operation === "rename" ? "renameProvider" : "codeActionProvider");
-    const snapshot = await docs.snapshot();
-    if (snapshot.get(t.doc.file)?.hash !== t.doc.hash)
-      throw new Error("stale: target changed before edit request");
-    if (operation === "rename")
-      return proposal(
-        ctx,
+    const snapshot: Snapshot = new Map();
+    await docs.capture(snapshot, t.doc.uri);
+    if (operation === "rename") {
+      const rename = async () =>
         object(
           await client.request("textDocument/rename", {
             ...params,
             newName: args.newName,
           }),
-        ),
-        snapshot,
-      );
+        );
+      const edit = await rename();
+      // For unversioned targets, discover the affected set first and
+      // repeat the operation with their source hashes already bound.
+      for (const group of editGroups(edit))
+        await docs.capture(snapshot, group.uri);
+      if ([...snapshot.values()].some((doc) => doc.version === undefined)) {
+        const confirmed = await rename();
+        // The server can return groups in a different order each time.
+        const targets = (value: ObjectValue) =>
+          editGroups(value)
+            .map((group) => group.uri)
+            .sort();
+        if (
+          JSON.stringify(targets(confirmed)) !== JSON.stringify(targets(edit))
+        )
+          throw new Error(
+            "stale: rename targets changed during preview; retry",
+          );
+        return proposal(ctx, confirmed, snapshot);
+      }
+      return proposal(ctx, edit, snapshot);
+    }
     const results = array(
       await client.request("textDocument/codeAction", {
         textDocument: params.textDocument,
@@ -545,19 +584,35 @@ async function perform(
         context: { diagnostics: diagnostics.get(t.doc.uri)?.items ?? [] },
       }),
     );
+    if (incomplete()) return pendingAnalysis();
+    const items = [];
+    for (const value of results) {
+      // Bind eager edits now. Deferred edits are produced at resolve time.
+      const sources = new Map(snapshot);
+      if (value.edit && !value.command) {
+        const edit = object(value.edit);
+        if (!array(edit.documentChanges).some((c) => c.kind))
+          for (const group of editGroups(edit)) {
+            // One unsupported action must not hide the rest of the menu.
+            // proposal() checks the full target set on resolution.
+            if (docs.path(group.uri)?.endsWith(".rs"))
+              await docs.capture(sources, group.uri);
+          }
+      }
+      items.push({
+        action: boundedPut(
+          actions,
+          `action:${session}:${++serial}`,
+          { value, snapshot: sources },
+          128,
+        ),
+        title: value.title,
+        kind: value.kind ?? null,
+        disabled: value.disabled ?? null,
+        requiresCommand: !!value.command,
+      });
+    }
     await docs.assertCurrent(snapshot);
-    const items = results.map((value) => ({
-      action: boundedPut(
-        actions,
-        `action:${session}:${++serial}`,
-        { value, snapshot },
-        128,
-      ),
-      title: value.title,
-      kind: value.kind ?? null,
-      disabled: value.disabled ?? null,
-      requiresCommand: !!value.command,
-    }));
     return paginate(operation, args, items);
   }
   throw new Error(`unsupported: ${operation}`);
@@ -581,8 +636,8 @@ export default defineActor({
         "Rust semantic actor needs a filesystem binding matching its process root",
       );
     client = await LspClient.open(ctx);
-    docs = new Documents(ctx, client);
-    editing = new RustEditing(client, docs);
+    docs = new Documents(ctx, client, (uri) => diagnostics.delete(uri));
+    editing = new RustEditing(client, docs, incomplete);
     client.rpc.receive = async (frame) => {
       const params = object(frame.params);
       if (frame.id !== undefined && frame.method) {
@@ -621,6 +676,7 @@ export default defineActor({
       } else if (frame.method === "textDocument/publishDiagnostics") {
         const file = docs.path(String(params.uri)),
           doc = file ? docs.files.get(file) : undefined;
+        if (!doc) return;
         diagnostics.set(String(params.uri), {
           items: array(params.diagnostics),
           version: params.version ?? null,
@@ -735,11 +791,12 @@ export default defineActor({
       status: result.status,
       items: Array.isArray(result.items) ? result.items.length : null,
     });
-    if (JSON.stringify(result).length > 20000)
+    const text = JSON.stringify(result);
+    if (text.length > 20000)
       result = {
         status: result.status,
         analysis: result.analysis,
-        stream: await ctx.publishText(JSON.stringify(result)),
+        stream: await ctx.publishText(text, { chunked: true }),
       };
     await ctx.reply(request, "code.result", result);
   },

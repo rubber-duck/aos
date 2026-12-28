@@ -1,10 +1,26 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { connect, host } from "./semantic-transport.mjs";
+
+// Compile only the Rust factory, its SDK and the OS clients in this host.
+const rustPackages = [
+  "@python",
+  "@typescript",
+  "@ipp",
+  "@aos/voice",
+  "@aos/agy",
+  "@aos/muse",
+  "@aos/codex",
+  "@aos/claude",
+  "@aos/agent-runtime",
+  "@aos/agent-tools",
+  "@aos/counter",
+].flatMap((n) => ["--exclude-package", n]);
 
 const source = `pub trait Answer { fn answer(&self) -> u32; }
 pub struct Thing;
@@ -17,6 +33,7 @@ pub fn expanded() -> u32 { answer!() }
 pub fn broken() -> u32 { "wrong" }
 #[path = "café file.rs"] pub mod other;
 pub fn unicode() -> usize { "α🙂".len() + 1 }
+pub fn exported() -> u32 { 11 }
 `;
 test("Rust semantic actor through the host transport: navigation, edits, freshness, raw access and observation", {
   timeout: 180000,
@@ -31,7 +48,7 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
     await mkdir(join(root, "src"));
     await writeFile(
       join(root, "Cargo.toml"),
-      '[package]\nname="semantic_fixture"\nversion="0.1.0"\nedition="2024"\n',
+      '[package]\nname="semantic_fixture"\nversion="0.1.0"\nedition="2024"\n[workspace]\nmembers=["consumer"]\n',
     );
     await writeFile(
       join(root, "rust-toolchain.toml"),
@@ -43,6 +60,27 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
       join(root, "src/café file.rs"),
       "pub fn extra() -> u32 { crate::add_one(1) }\n",
     );
+    // More than 128 indexed modules. A rename must also reach a caller in
+    // another crate without opening all the unrelated files.
+    await mkdir(join(root, "consumer/src"), { recursive: true });
+    await writeFile(
+      join(root, "consumer/Cargo.toml"),
+      '[package]\nname="consumer"\nversion="0.1.0"\nedition="2024"\n[dependencies]\nsemantic_fixture={path=".."}\n',
+    );
+    const modules = Array.from({ length: 130 }, (_, i) => `extra${i}`);
+    const consumer =
+      modules.map((name) => `mod ${name};\n`).join("") +
+      "pub fn consume() -> u32 { semantic_fixture::exported() }\n";
+    await writeFile(join(root, "consumer/src/lib.rs"), consumer);
+    for (const name of modules)
+      await writeFile(join(root, `consumer/src/${name}.rs`), "// module\n");
+    const large = "// source text αβ\n".repeat(2000);
+    await writeFile(join(root, "consumer/src/extra1.rs"), large);
+    const big = Array.from(
+      { length: 1200 },
+      (_, i) => `pub fn f${i}(value:u32) -> u32 { value + ${i} }\n`,
+    ).join("");
+    await writeFile(join(root, "consumer/src/extra0.rs"), big);
     runtime = await host([
       "js",
       "--root",
@@ -51,6 +89,7 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
       state,
       "--mode",
       "serve",
+      ...rustPackages,
       "--writable",
     ]);
     client = await connect(runtime.endpoint);
@@ -70,6 +109,20 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
     });
     address = opened.address;
     assert.equal(address, "/remote/rust/fixture");
+    // A cold server cannot grant an edit ticket for an invalid replacement.
+    const early = await call(address, "replace-function", {
+      file: "src/lib.rs",
+      line: 5,
+      column: 9,
+      part: "body",
+      code: '{ "not a u32" }',
+    });
+    assert.ok(
+      ["incomplete", "rejected"].includes(early.status),
+      JSON.stringify(early),
+    );
+    assert.equal(early.edit, null);
+    assert.equal(early.applied, false);
     const describe = await call("/js/_registry", "registry.describe", {
       address: address.replace(/^\/remote/, "/js"),
     });
@@ -87,8 +140,8 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
       "lsp.request",
     ])
       assert.ok(describe.description.messages[message]);
-    for (const suffix of ["_state-changes", "_events"])
-      await call(`${address}/${suffix}`, "subscribe");
+    for (const signal of ["activity", "state"])
+      await call(address, "_observe." + signal);
     let result;
     for (let n = 0; n < 100; n++) {
       result = await call(address, "find-symbol", { query: "add_one" });
@@ -101,6 +154,24 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
       JSON.stringify(result),
     );
     const symbol = result.items.find((x) => x.name === "add_one").symbol;
+    const cross = await call(address, "rename", {
+      file: "src/lib.rs",
+      line: 12,
+      column: 9,
+      newName: "public_value",
+    });
+    assert.equal(cross.status, "ok", JSON.stringify(cross));
+    const crossEdit = JSON.parse(await stream(cross.stream));
+    assert.equal(crossEdit.files.length, 2);
+    const caller = crossEdit.files.find(
+      (f) => f.file === "consumer/src/lib.rs",
+    );
+    assert.equal(
+      caller.expectedSha256,
+      createHash("sha256").update(consumer).digest("hex"),
+    );
+    assert.equal(caller.edits[0].text, "public_value");
+    assert.equal((await call(address, "get-state")).state.documents, 1);
     const scoped = await call(address, "find-symbol", {
       file: "src/lib.rs",
       query: "ADD_ONE",
@@ -203,12 +274,12 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
       params: { uri: `${opened.rootUri.replace(/\/$/, "")}/src/lib.rs` },
     });
     assert.equal(raw.result, source);
-    const large = "// source text αβ\n".repeat(2000);
-    await writeFile(join(root, "src/large.rs"), large);
     const rawLarge = await call(address, "lsp.request", {
       method: "rust-analyzer/viewFileText",
-      files: ["src/large.rs"],
-      params: { uri: `${opened.rootUri.replace(/\/$/, "")}/src/large.rs` },
+      files: ["consumer/src/extra1.rs"],
+      params: {
+        uri: `${opened.rootUri.replace(/\/$/, "")}/consumer/src/extra1.rs`,
+      },
     });
     assert.ok(rawLarge.stream);
     assert.equal(JSON.parse(await stream(rawLarge.stream)), large);
@@ -402,6 +473,53 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
     assert.ok(
       client.events.some((x) => x.message.payload?.phase === "code.completed"),
     );
+    const largeFile = "consumer/src/extra0.rs";
+    const last = { file: largeFile, line: 1200, column: 36 };
+    const syntax = await call(address, "select-node", last);
+    assert.ok(
+      syntax.items?.some((n) => n.source === "value + 1199"),
+      JSON.stringify(syntax),
+    );
+    const bigPreview = await call(address, "replace-function", {
+      ...last,
+      part: "body",
+      code: "{value + 1200}",
+    });
+    assert.ok(bigPreview.validation?.passed, JSON.stringify(bigPreview));
+    const afterPreview = await call(address, "lsp.request", {
+      method: "rust-analyzer/viewFileText",
+      params: { uri: `${opened.rootUri.replace(/\/$/, "")}/${largeFile}` },
+    });
+    assert.equal(JSON.parse(await stream(afterPreview.stream)), big);
+    const bad = "src/invalid.rs";
+    for (const ending of ["\r\n", "\r"]) {
+      await writeFile(join(root, bad), `fn main() {}${ending}`);
+      assert.match(
+        (await call(address, "outline", { file: bad })).error,
+        /LF line endings/,
+      );
+    }
+    await writeFile(join(root, bad), "fn main() {}\n");
+    assert.equal(
+      (await call(address, "outline", { file: bad })).items[0].name,
+      "main",
+    );
+    await rm(join(root, bad));
+    const windows = await call(address, "replace-function", {
+      symbol,
+      part: "body",
+      code: "{\r\nvalue + 1\r\n}",
+    });
+    assert.match(windows.error, /LF line endings/);
+    const afterDelete = await call(address, "outline", { file: "src/lib.rs" });
+    assert.ok(
+      afterDelete.items.some((item) => item.name === "add_one"),
+      JSON.stringify(afterDelete),
+    );
+    const synced = await call(address, "sync", {
+      files: modules.map((name) => `consumer/src/${name}.rs`),
+    });
+    assert.ok(synced.documents >= modules.length, JSON.stringify(synced));
     const closed = await call(address, "project.close");
     address = null;
     assert.equal(closed.forced, false);
@@ -416,6 +534,7 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
       state,
       "--mode",
       "serve",
+      ...rustPackages,
     ]);
     client = await connect(runtime.endpoint);
     await client.call("/js/_packages", "packages.spawn", {
@@ -475,4 +594,212 @@ test("Rust semantic actor through the host transport: navigation, edits, freshne
       await rm(state, { recursive: true, force: true });
     } else console.error(`Failure evidence retained: ${root}, ${state}`);
   }
+});
+
+test("Rust streams a single oversized declaration and retires sessions with their opener", {
+  timeout: 180000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "aos-rust-session-"));
+  const root = join(dir, "root");
+  await mkdir(join(root, "src"), { recursive: true });
+  await writeFile(
+    join(root, "Cargo.toml"),
+    '[package]\nname="large_function"\nversion="0.1.0"\nedition="2024"\n',
+  );
+  await writeFile(
+    join(root, "rust-toolchain.toml"),
+    await readFile("rust-toolchain.toml"),
+  );
+  const file = "src/lib.rs";
+  const expression = 'value + "α🙂".len()';
+  const big = [
+    "pub fn oversized(value: usize) -> usize {",
+    ...Array(2700).fill("    let _ = 1u32;"),
+    `    ${expression}`,
+    "}",
+    "",
+  ].join("\n");
+  await writeFile(join(root, file), big);
+  const runtime = await host([
+    "js",
+    "--root",
+    root,
+    "--state",
+    join(dir, "state"),
+    "--mode",
+    "serve",
+    "--writable",
+    ...rustPackages,
+  ]);
+  let client = await connect(runtime.endpoint);
+  t.after(async () => {
+    client.close();
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const factory = "/js/rust";
+  const { call, stream } = client;
+  await call("/js/_packages", "packages.spawn", {
+    name: "@rust",
+    version: "^1.0.2",
+    address: factory,
+    options: { processService: "/js/os/process", filesystem: "/js/filesystem" },
+  });
+  const opened = await call(factory, "project.open", { name: "session" });
+  const address = opened.address;
+  await call(address, "_observe.state");
+  for (;;) {
+    const since = client.events.length;
+    const { state } = await call(address, "get-state");
+    if (state.analysis.quiescent) break;
+    await client.waitForEvent(
+      (event) => event.message.type === "state-changed",
+      { since, timeoutMs: 15000 },
+    );
+  }
+  const uri = opened.rootUri.replace(/\/$/, "") + "/" + file;
+  const raw = await call(address, "lsp.request", {
+    method: "rust-analyzer/viewSyntaxTree",
+    files: [file],
+    params: { textDocument: { uri } },
+  });
+  assert.ok(raw.stream, JSON.stringify(raw));
+  const result = await stream(raw.stream);
+  assert.ok(
+    Buffer.byteLength(result) > 2 * 1024 * 1024,
+    `syntax reply was ${Buffer.byteLength(result)} bytes`,
+  );
+  assert.equal(JSON.parse(JSON.parse(result)).kind, "SOURCE_FILE");
+  const selection = await call(address, "select-node", {
+    file,
+    line: 2702,
+    column: 5,
+    kind: "BIN_EXPR",
+  });
+  assert.equal(
+    selection.items?.[0]?.source,
+    expression,
+    JSON.stringify(selection),
+  );
+  const preview = await call(address, "replace-expression", {
+    node: selection.items[0].node,
+    code: "value + 1",
+  });
+  assert.ok(preview.edit, JSON.stringify(preview));
+  const applied = await call(address, "apply-edit", { edit: preview.edit });
+  assert.equal(applied.applied, true, JSON.stringify(applied));
+  assert.equal(
+    await readFile(join(root, file), "utf8"),
+    big.replace(expression, "value + 1"),
+  );
+  assert.equal(
+    (await call(address, "outline", { file })).items[0].name,
+    "oversized",
+  );
+
+  const listed = async () =>
+    (await client.call("/js/_registry", "registry.list")).actors;
+  const sessions = async () =>
+    (await listed()).filter((a) =>
+      /\/rust\/session($|\/)|\/os\/process\/p\d+($|\/)/.test(a.address),
+    );
+  const old = await sessions();
+  assert.ok(old.some((a) => a.address.endsWith("/rust/session")));
+  assert.ok(old.some((a) => a.address.includes("/os/process/p")));
+  client.close();
+  client = await connect(runtime.endpoint);
+  // Subscribe to each old identity, including process actors. Some
+  // resources may already be gone by the time the new connection is ready.
+  async function waitForRemoval(previous) {
+    await Promise.all(
+      previous.map(async (target) => {
+        const since = client.events.length;
+        const snapshot = await client.call(
+          "/js/_registry",
+          "registry.lifetime.subscribe",
+          { target },
+        );
+        assert.deepEqual(snapshot.target, target);
+        if (snapshot.status === "retired") return;
+        assert.equal(snapshot.status, "registered");
+        await client.waitForEvent(
+          (event) =>
+            event.from.address === "/remote/_registry" &&
+            event.message.type === "registry.lifetime.changed" &&
+            event.message.payload.subscription === snapshot.subscription &&
+            event.message.payload.target.id === target.id &&
+            event.message.payload.status === "retired",
+          { since, timeoutMs: 10000 },
+        );
+      }),
+    );
+  }
+  await waitForRemoval(old);
+
+  // The second opener is local. It exits without sending project.close
+  // while another session and the driver's control connection stay live.
+  const packages = "/js/_packages";
+  const opener = "/js/opener";
+  const name = "@test/session-opener";
+  await client.call(packages, "packages.publish", {
+    package: {
+      manifest: {
+        manifestVersion: 1,
+        name,
+        version: "1.0.0",
+        description: "Local Rust session opener",
+        exports: { ".": "./index.ts" },
+        dependencies: { "@aos": "^2.0.0" },
+      },
+      modules: {
+        "./index.ts": `import { defineActor, message } from "@aos";
+export default defineActor({
+  description: {
+    actorType: "session-opener",
+    description: "Own one session until shutdown",
+    messages: {
+      open: message(["incoming"], "Open a local Rust session"),
+      leave: message(["incoming"], "Retire this actor"),
+      done: message(["outgoing"], "Result"),
+    },
+  },
+  initialState: {},
+  async receive(request, ctx) {
+    if (request.message.type === "open") {
+      const opened = await ctx.call("/js/rust", "project.open", { name: "session", mode: "raw" });
+      await ctx.reply(request, "done", opened);
+    } else {
+      await ctx.reply(request, "done", {});
+      await ctx.stop();
+    }
+  },
+});`,
+      },
+    },
+  });
+  await client.call(packages, "packages.spawn", {
+    name,
+    version: "1.0.0",
+    address: opener,
+  });
+  const local = await client.call(opener, "open");
+  assert.equal(local.address, `${factory}/session`);
+  const localRefs = await sessions();
+  assert.ok(localRefs.some((a) => a.address.includes("/os/process/p")));
+  await assert.rejects(client.call(address, "project.close"), /opener|denied/i);
+  const other = await client.call(factory, "project.open", { name: "other" });
+  await client.call(opener, "leave");
+  await waitForRemoval(localRefs);
+  assert.equal(
+    (await client.call(other.address, "project.close")).forced,
+    false,
+  );
+  const next = await client.call(factory, "project.open", { name: "session" });
+  assert.equal(next.address, address);
+  const live = await sessions();
+  assert.ok(live.every((a) => !old.some((prev) => prev.id === a.id)));
+  assert.equal(
+    (await client.call(next.address, "project.close")).forced,
+    false,
+  );
 });

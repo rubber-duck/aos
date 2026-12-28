@@ -66,7 +66,7 @@ export async function openNativeProject(client, modules) {
     "@bench/editor",
     "./index.ts",
     { "./index.ts": actor },
-    { "@aos": "^1.5.0", "@aos/process": "^2.0.0" },
+    { "@aos": "^2.0.0", "@aos/process": "^2.0.0" },
   );
   await client.call("/js/_packages", "packages.spawn", {
     name: "@bench/editor",

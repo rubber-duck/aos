@@ -1,17 +1,20 @@
 //! An ordinary system actor reading records owned by the host, never target inboxes.
+pub(crate) mod owners;
 pub(crate) mod search;
-use crate::{
-    outbox,
-    runtime::{Context, Host, Result},
-};
-use aos_core::{Pattern, schema};
+#[cfg(test)]
+mod tests_lifetime;
+use crate::runtime::{Context, Host, Receipts, Result};
+use aos_core::{Pattern, lifetime, schema};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub fn description() -> Value {
+    let mut messages = lifetime::definitions();
+    messages.get_mut(lifetime::CHANGED).unwrap()["directions"] = json!(["incoming", "outgoing"]);
     schema::description(
         "registry",
-        "Lists this host's actors and retrieves their current host-owned descriptions without contacting their inboxes.",
+        "Discovers actors, describes them and observes their registrations without contacting their inboxes.",
         BTreeMap::from([
             (
                 "registry.search".into(),
@@ -70,28 +73,100 @@ pub fn description() -> Value {
                     "Latest accepted description and unchanged actor identity",
                 ),
             ),
-        ]),
+        ]).into_iter().chain(messages).collect(),
     )
 }
+type Notices = Receipts<(aos_core::ActorRef, String)>;
+
+fn publish_changes(actor: &Context, receipts: &Notices) {
+    let host = &actor.host;
+    let notices = host.registration_view(|watches, router, policy| {
+        watches.reconcile(router, policy, &actor.actor)
+    });
+    for (to, payload) in notices {
+        let subscription = payload["subscription"].as_str().unwrap().to_string();
+        let event = host.envelope(&actor.actor, &to, lifetime::CHANGED, payload, None, false);
+        match host.begin_delivery(event) {
+            Ok(Some(receipt)) => receipts.track((to, subscription), receipt),
+            Err(error) if error == aos_core::ACTOR_GONE => {
+                host.registration_view(|watches, _, _| watches.release(&to, &subscription));
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
     crate::authorization::start(host)?;
+    let (router, inbox) = host.register(
+        &host.address("_router"),
+        true,
+        schema::description("router", "Host routing observations", Default::default()),
+        json!({}),
+    )?;
+    let _ = host
+        .routing
+        .set(host.authorization.deliveries.probe(&router.actor)?);
+    crate::runtime::start_standard(router, inbox);
     let (context, inbox) = host.register(
         &host.address("_registry"),
         true,
         description(),
         json!({"ownership":"host"}),
     )?;
-    outbox::start(host, &context)?;
+    let _ = host.owner_watches.registry.set(Arc::downgrade(&context));
     let actor = context.clone();
     smol::spawn(async move {
-        let mut pages=search::Pages::default();
-        while let Ok(message) = inbox.recv().await {
+        let mut pages = search::Pages::default();
+        let mut receipts = Notices::new();
+        // Keep the listener armed through inbox handling and receipt delivery.
+        // Health changes only need to wake the registry, not every service.
+        let listen = || smol::future::or(
+            actor.host.authorization.policy.listen(),
+            actor.host.health_changed.listen(),
+        );
+        let mut changed = listen();
+        loop {
+            let result = futures_util::select! {
+                message = inbox.recv().fuse() => message,
+                _ = (&mut changed).fuse() => {
+                    changed = listen();
+                    publish_changes(&actor, &receipts);
+                    continue;
+                },
+                ((observer, subscription), outcome) = receipts.next().fuse() => {
+                    if matches!(outcome, Err(error) if error == aos_core::ACTOR_GONE) {
+                        actor.host.registration_view(|watches, _, _| {
+                            watches.release(&observer, &subscription);
+                        });
+                    }
+                    continue;
+                },
+            };
+            let Ok(message) = result else { break };
             let result = (|| -> Result<()> {
                 actor.validate(&message)?;
                 if actor.common(&message)? {
                     return Ok(());
                 }
                 match message.message.kind.as_str() {
+                    lifetime::CHANGED => {
+                        if actor.host.owner_watches.changed(&message)? {
+                            actor.host.authorization.policy.invalidate();
+                        }
+                        Ok(())
+                    }
+                    lifetime::GET | lifetime::SUBSCRIBE | lifetime::UNSUBSCRIBE => {
+                        let value = actor.host.registration_view(|watches, router, policy|
+                            watches.request(router, policy, &actor.actor, &message))?;
+                        if message.message.kind != lifetime::UNSUBSCRIBE {
+                            actor.reply(&message, lifetime::SNAPSHOT, value)
+                        } else if message.message.payload["all"] == true {
+                            Ok(())
+                        } else {
+                            actor.reply(&message, lifetime::RELEASED, value)
+                        }
+                    }
                     "registry.search" => {
                         let page=pages.actors(&actor.host,&message.from.id,&message.message.payload)?;
                         actor.reply(&message,"registry.matches",page)
@@ -111,20 +186,25 @@ pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
                                 "registry lookup needs an exact actor on its own host".into()
                             );
                         }
-                        let mut record = actor.host.record(address)?;
+                        let record = actor.host.record(address)?;
                         let resource = actor.host.authorization.resource(&record.actor);
                         actor.host.authorization.check(&message.from.id, "describe", &resource.id).require()?;
-                        if let Some(action) = message.message.payload["action"].as_str() {
-                            let messages = record.description["messages"].as_object_mut().ok_or("Missing description")?;
-                            messages.retain(|name,definition| name == action && definition["directions"].as_array().is_some_and(|directions| directions.iter().any(|d| d == "incoming")));
-                            if messages.is_empty() {
+                        let d = &record.description;
+                        let selected;
+                        let description = if let Some(action) = message.message.payload["action"].as_str() {
+                            if !d.accepts(action) {
                                 return Err("Unknown incoming action".into());
                             }
-                        }
+                            selected = json!({"actorType":d["actorType"],"description":d["description"],
+                                   "protocolVersion":d["protocolVersion"],"messages":{(action): d["messages"][action]}});
+                            &selected
+                        } else {
+                            d.json()
+                        };
                         actor.reply(
                             &message,
                             "registry.description",
-                            json!({"actor":record.actor,"description":record.description,"authorization":{"resource":resource}}),
+                            json!({"actor":record.actor,"description":description,"authorization":{"resource":resource}}),
                         )
                     }
                     _ => Err("unsupported registry message".into()),

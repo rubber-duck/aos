@@ -1,5 +1,4 @@
 use crate::{
-    outbox,
     runtime::{Context, Host, Result},
     transport::{self, ReadOptions},
 };
@@ -12,17 +11,7 @@ pub type Outputs = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 pub type Timeline = Arc<Mutex<Vec<Envelope>>>;
 
 pub fn with_client_protocol(mut description: Value) -> Value {
-    for kind in [
-        "get-state",
-        "health",
-        "subscribe",
-        "unsubscribe",
-        "state",
-        "healthy",
-        "subscribed",
-        "unsubscribed",
-        "error",
-    ] {
+    for kind in ["get-state", "health", "state", "healthy", "error"] {
         description["messages"][kind]["directions"] = json!(["incoming", "outgoing"]);
     }
     description
@@ -96,7 +85,6 @@ pub fn start_reader(
         reader_description(),
         json!({"phase":"idle","bytes":0,"completed":0,"lastError":null}),
     )?;
-    outbox::start(host, &context)?;
     let outputs: Outputs = Arc::new(Mutex::new(BTreeMap::new()));
     let streams = format!("{}/_streams", aos_core::Pattern::parse(&filesystem)?.host);
     let stored = outputs.clone();
@@ -158,17 +146,17 @@ pub fn start_reader(
 pub fn observer_description() -> Value {
     with_client_protocol(schema::description(
         "observer",
-        "Independent actor that subscribes through a source outbox and records causal activity. It does not read file bytes.",
+        "Independent actor that subscribes to a registration and records causal activity. It does not read file bytes.",
         BTreeMap::from([
             (
                 "watch".into(),
                 schema::definition(
                     &["incoming"],
                     schema::object(
-                        json!({"source":{"type":"string"},"feeds":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["state","events"]}}}),
+                        json!({"source":{"type":"string"},"signals":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["state","activity","metrics","logs","traces"]}}}),
                         &["source"],
                     ),
-                    "Subscribe through the source outbox and await readiness",
+                    "Subscribe to the source and await readiness",
                 ),
             ),
             (
@@ -231,22 +219,6 @@ pub fn observer_description() -> Value {
                     "Observable readiness barrier",
                 ),
             ),
-            (
-                "activity".into(),
-                schema::definition(
-                    &["incoming"],
-                    schema::activity_schema(),
-                    "Actor-reported filesystem activity forwarded by its outbox",
-                ),
-            ),
-            (
-                "state-changed".into(),
-                schema::definition(
-                    &["incoming", "outgoing"],
-                    schema::state_delta_schema(),
-                    "Inspectable source state delta",
-                ),
-            ),
         ]),
     ))
 }
@@ -289,12 +261,11 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
         observer_description(),
         json!({"watching":false,"messages":0,"activityCounts":{}}),
     )?;
-    outbox::start(host, &context)?;
     let timeline: Timeline = Arc::new(Mutex::new(Vec::new()));
     let recorded = timeline.clone();
     let actor = context.clone();
     smol::spawn(async move {
-        let mut sources = BTreeMap::<String, Vec<aos_core::ActorRef>>::new();
+        let mut sources = BTreeMap::<String, Vec<(aos_core::ActorRef,Value)>>::new();
         let mut counts = BTreeMap::<String, u64>::new();
         let mut revisions=BTreeMap::<String,u64>::new();
         let mut waiters = Vec::new();
@@ -306,12 +277,25 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
                     "watch" => {
                         let target = message.message.payload["source"].as_str().unwrap().to_owned();
                         if sources.contains_key(&target) { return Err("already watching this source".into()); }
-                        let feeds: Vec<String> = message.message.payload["feeds"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap().to_owned()).collect()).unwrap_or_else(|| vec!["state".into(),"events".into()]);
-                        let mut subscriptions = Vec::new();
-                        for feed in &feeds {
-                            let suffix=if feed=="state" { "_state-changes" } else { "_events" };
-                            let subscribed = actor.call(&format!("{target}/{suffix}"), "subscribe", json!({}), Some(&message)).await?;
-                            subscriptions.push(subscribed.from);
+                        let signals:Vec<String>=message.message.payload["signals"].as_array()
+                            .map(|a|a.iter().filter_map(|v|v.as_str().map(str::to_owned)).collect())
+                            .unwrap_or_else(||vec!["state".into(),"activity".into()]);
+                        let mut subscriptions:Vec<(aos_core::ActorRef,Value)>=Vec::new();
+                        for signal in &signals {
+                            let result=if let Some((source,_))=subscriptions.first(){
+                                actor.call(source,&format!("_observe.{signal}"),json!({}),Some(&message)).await
+                            }else{
+                                actor.observe(&target,signal,Some(&message)).await
+                            };
+                            match result {
+                                Ok(opened)=>subscriptions.push((opened.from,opened.message.payload["watch"].clone())),
+                                Err(error)=>{
+                                    for (source,watch) in subscriptions{
+                                        let _=actor.call(&source,"_unobserve",json!({"watch":watch}),Some(&message)).await;
+                                    }
+                                    return Err(error)
+                                }
+                            }
                         }
                         sources.insert(target, subscriptions);
                         actor.mutate_state(&message, |s| s["watching"] = json!(true));
@@ -321,8 +305,8 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
                         let targets: Vec<String> = message.message.payload["source"].as_str().map(|s| vec![s.into()]).unwrap_or_else(|| sources.keys().cloned().collect());
                         for target in targets {
                             if let Some(feeds)=sources.get(&target) {
-                                for feed in feeds {
-                                    if let Err(error) = actor.call(feed, "unsubscribe", json!({}), Some(&message)).await
+                                for (feed,watch) in feeds {
+                                    if let Err(error) = actor.call(feed, "_unobserve", json!({"watch":watch}), Some(&message)).await
                                         && error != aos_core::ACTOR_GONE {return Err(error);}
                                 }
                             }
@@ -336,20 +320,37 @@ pub fn start_observer(host: &Arc<Host>) -> Result<(Arc<Context>, Timeline)> {
                         waiters.push(message.clone());
                         satisfy_waiters(&actor, &counts, &revisions, &mut waiters);
                     }
-                    "activity" | "state-changed" => {
-                        if !sources.contains_key(&message.from.address) { return Err("publication is not from the observed source".into()); }
-                        if message.message.kind == "activity" {
-                            let phase = message.message.payload["phase"].as_str().unwrap().to_owned();
-                            *counts.entry(phase.clone()).or_default() += 1;
-                            println!("OBSERVE {phase}: {} | requester={} correlation={} cause={}", message.message.payload["detail"].as_str().unwrap(), message.message.payload["requester"]["address"].as_str().unwrap(), message.correlation, message.causation.as_deref().unwrap_or("none"));
-                        } else {
-                            revisions.insert(message.from.address.clone(),message.message.payload["revision"].as_u64().unwrap());
-                            println!("OBSERVE state-changed: {} | source={} correlation={} cause={}", message.message.payload, message.from.address, message.correlation, message.causation.as_deref().unwrap_or("none"));
+                    "_observation" => {
+                        let p=&message.message.payload;
+                        let current=sources.get(&message.from.address).is_some_and(|targets|
+                            targets.iter().any(|(a,w)|*a==message.from&&*w==p["watch"]));
+                        if !current {return Ok(())}
+                        let r=&p["record"];
+                        let mut event=message.envelope();
+                        match (p["signal"].as_str(),r["type"].as_str()){
+                            (Some("activity"),Some("activity"))=>{
+                                let data=&r["payload"];
+                                let phase=data["phase"].as_str().unwrap_or_default();
+                                *counts.entry(phase.to_owned()).or_default()+=1;
+                                println!("OBSERVE {phase}: {} | requester={} correlation={} cause={}",data["detail"].as_str().unwrap_or_default(),data["requester"]["address"].as_str().unwrap_or("unavailable"),message.correlation,message.causation.as_deref().unwrap_or("none"));
+                                event.message=aos_core::Message{kind:"activity".into(),payload:data.clone()};
+                            }
+                            (Some("state"),Some("state-changed"))=>{
+                                let data=&r["payload"];
+                                revisions.insert(message.from.address.clone(),data["revision"].as_u64().unwrap_or_default());
+                                println!("OBSERVE state-changed: {} | source={} correlation={} cause={}",data,message.from.address,message.correlation,message.causation.as_deref().unwrap_or("none"));
+                                event.message=aos_core::Message{kind:"state-changed".into(),payload:data.clone()};
+                            }
+                            (Some("state"),Some("state.resync"))=>{
+                                let snapshot=actor.call(&message.from,"get-state",json!({}),Some(&message)).await?;
+                                revisions.insert(message.from.address.clone(),snapshot.message.payload["revision"].as_u64().ok_or("missing snapshot revision")?);
+                            }
+                            _=>println!("OBSERVE {} {} #{} {}",message.from.address,p["signal"],p["sequence"],r)
                         }
                         {
                             let mut timeline = recorded.lock().unwrap();
                             if timeline.len() == 4096 { timeline.remove(0); }
-                            timeline.push(message.envelope());
+                            timeline.push(event);
                             actor.change_state(json!({"watching":!sources.is_empty(),"messages":timeline.len(),"activityCounts":counts}), &message);
                         }
                         satisfy_waiters(&actor, &counts, &revisions, &mut waiters);

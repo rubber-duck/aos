@@ -22,7 +22,7 @@ Each host chooses its own persistence and retention lifetimes. A remote referenc
 
 The reference format, repository identity and collision/provenance rules remain open. Routing aliases are local names, and current runtime IDs/signing identities are regenerated when a host starts. They do not yet provide repository identity that survives restart. [Durable hosts](routing-discovery.md#host-identity-and-durability) are a required option; temporary hosts remain possible. Any persistent identity design must distinguish a repository's identity, the host's current runtime instance and the local routing alias; persistence is a host choice rather than a requirement imposed on every browser or temporary host. This boundary does not select identity persistence, key rotation or external peer enrollment mechanisms.
 
-**Accepted December 26, 2026, not built yet:** the registry can keep a package's source in a local git repository, which a separate actor can push to GitHub. Each package name has one store for new versions, and the registry's checks still decide what is a version. Hosts still do not push packages to each other. See [Git as a package store](package-sharing.md).
+**Accepted December 26, 2026:** the registry can keep a package's source in a local git repository. A separate actor that pushes it to GitHub is not built yet. Each package name has one store for new versions, and the registry's checks still decide what is a version. Hosts still do not push packages to each other. See [Git as a package store](package-sharing.md).
 
 ## Framework state and observation
 
@@ -32,13 +32,13 @@ Managed state uses the persistent filesystem facilities described in [OS service
 
 The top-level `@aos` package includes the actor framework and its state helpers. It provides defaults for durable state management so actors can persist managed state and restore it across lifecycle restarts. Actors using those helpers should not have to implement their own persistence and observation plumbing. The host still owns lifecycle execution; `_packages` owns package resolution and builds, not live actor state.
 
-Managed state changes automatically produce the existing revisioned `state-changed` deltas through the actor's `_state-changes` outbox, following the [observation contract](codex-actor.md). Full inspection snapshots remain available through `get-state`; activity records use the independently subscribable `_events` outbox. This follows the existing Rust base actor's automatic delta publication. That Rust helper currently holds state in memory and does not provide persistence.
+Changes to the public view automatically produce revisioned `state-changed` deltas. Open `_observe.state` on an exact registration before reading the initial `get-state` snapshot. Apply consecutive changes and resynchronize on a gap or `state.resync`. Activity, metrics, logs and traces use separate observation actions on the same actor. The [runtime observation contract](../plans/runtime-observation.md) and [SDK guide](../../packages/aos/README.md#observe-a-registration) describe delivery and recovery. The Rust helper keeps its public view in memory.
 
 Persisted state and the exposed inspection view remain distinct. The framework can derive the view from managed state, while actors retain control over what they expose and can keep arbitrary private runtime resources such as sockets. Changes to the exposed view produce deltas; persistence must work even when no observer subscribes. Observation messages are not the persistence store, and emitting a delta does not by itself confirm a durable save.
 
-The native backend uses normal filesystem operations on `/<host>/filesystem/_state`. Files retain their address/package-slot keys and versioned JSON format from the earlier storage backend. `ctx.update` serializes changes, checks the record version and content digest, saves, then updates the exposed view and publishes its delta. A failed save rejects without changing the managed view. Persistence works without subscribers. Reusing the same address for the same package intentionally reuses its record; this is a storage identity choice, not authorization.
+The native backend uses normal filesystem operations on `/<host>/filesystem/_state`. Files retain their address/package-slot keys and versioned JSON format from the earlier storage backend. `ctx.update` serializes changes, checks the record version and content digest, saves, then updates the exposed view and publishes its delta. A failed save rejects without changing the managed view. Both hosts check cancellation before a checkpoint starts. Once admitted, the save returns its outcome so a concurrent cancellation cannot discard the committed version and desynchronize the next update. Persistence works without subscribers. Reusing the same address for the same package intentionally reuses its record; this is a storage identity choice, not authorization.
 
-Managed records carry a state schema version. A mismatch requires an explicit actor migration function; otherwise startup fails. A migration is saved with the next successful update. Restart creates a new actor instance and observation revision sequence, so observers must resubscribe and query its current view. The browser worker test uses a host-owned IndexedDB dispatcher for these operations. Default persistence does not save arbitrary futures, sockets, mailbox contents or external process sessions and does not make messages and external effects transactional.
+Managed records carry a state schema version. A mismatch requires an explicit actor migration function; otherwise startup fails. A migration is saved with the next successful update. Restart creates a new actor instance and observation revision sequence, so observers must acquire the replacement reference, open a fresh watch and query its current view. The browser worker test uses a host-owned IndexedDB dispatcher for these operations. Default persistence does not save arbitrary futures, sockets, mailbox contents or external process sessions and does not make messages and external effects transactional.
 
 ## Initial compiler and transition
 
@@ -63,7 +63,7 @@ The [module editor prototype](../../runtime/typescript-editor/README.md) exercis
 
 Packages bundled with the host are outside this rule. The host loads them at startup without sending a message, and the editor itself starts that way.
 
-Two additions were accepted on December 26, 2026 and are not built yet. A tagged version you accept from a [git repository](package-sharing.md#installing-someone-elses-application) enters without the editor, because the registry reads that source itself. The editor will refuse new versions of bundled packages, which change only in the AOS repository.
+The registry refuses new versions of bundled packages, which change only in the [repository that owns them](package-sharing.md#which-repository-owns-a-package). The editor opens them for reading. One accepted addition is not built yet: a tagged version you accept from a [git repository](package-sharing.md#installing-someone-elses-application) enters without the editor, because the registry reads that source itself.
 
 **Chat can revise a published package today.** The [server editor](../../runtime/typescript-editor/README.md#server-revisions-in-chat) opens a private copy of one exact source version and accepts edits to its existing modules. Only the authenticated owner can use that draft. Each edit starts a TypeScript 6 check against the registry's source snapshot, including affected downstream packages. Publication installs the checked source and builds under a fresh, higher version. A concurrent change to the set of published sources requires a new check. The original source and running actors keep their existing versions.
 
@@ -91,9 +91,36 @@ This gate checks build compatibility within the managed graph. It does not prove
 
 An actor stays pinned to the code and dependency versions it started with until it chooses to restart through a lifecycle event. Pinning covers the complete transitive dependency graph and its selected platform implementations, including modules first imported after a newer version is published. Publication and downstream rebuilds never replace modules inside a running actor.
 
-**Current implementation.** The host carries out the restart. `_packages` supplies resolved code, and the `@aos` framework supplies managed-state persistence and restoration. An actor chooses `ctx.restart(buildId?)`, using an existing immutable build ID or its current build. The replacement artifact is selected before stopping the old instance; the host then invokes its stop hook, releases owned native processes, removes its registration/outboxes and starts the replacement at the same address. Messages received after stopping begins are rejected; pending external effects may remain uncertain. Startup failure leaves the actor unavailable, without automatic rollback or retry. Managed state restoration follows the schema-version rule above. General suspension, crash recovery and supervision remain separate contracts.
+**Current implementation.** The host carries out the restart. `_packages` supplies resolved code, and the `@aos` framework supplies managed-state persistence and restoration. An actor chooses `ctx.restart(buildId?)`, using an existing immutable build ID or its current build. The replacement artifact is selected before stopping the old instance; the host then invokes its stop hook, releases owned native processes, retires its registration and watches and starts the replacement at the same address. Messages received after stopping begins are rejected; pending external effects may remain uncertain. Startup failure leaves the actor unavailable, without automatic rollback or retry. Managed state restoration follows the schema-version rule above. General suspension, crash recovery and supervision remain separate contracts.
 
 Under the [durable identity contract](routing-discovery.md#actor-and-resource-identities), the host separately verifies whether the requested build and execution settings are authorized for the existing `ActorId`. A permitted restart or update gets a new `ActorRef`. Only grants without an execution constraint can follow the identity. Loading managed state by package and address cannot restore permissions.
+
+## Compatibility between `@aos` and the host
+
+**Prototype exception approved December 28, 2026.** The [runtime observation cutover](../plans/runtime-observation.md) advances the wire to `aos/0.4`, bridge to 2 and `@aos` to 2.0.0 together. Rebuild consumers from source. Reject incompatible saved builds before starting the actor. Preserve immutable artifacts and managed data. There is no compatibility layer across this break.
+
+The earlier decision of December 26 to retain compatibility for saved builds applies to future updates outside this prototype exception. A saved build contains the exact framework source it was compiled with. The [bridge](../../runtime/js/actor.js) checks that source's bridge version before evaluating the actor entry. The previous native host ran the package scenarios for `@aos` 1.5.0, 1.8.0 and 1.9.0. That historical result does not imply support for them on bridge 2.
+
+The following versioning policy remains a proposal for future releases.
+
+| What changes | Its version | Who keeps older code working |
+| --- | --- | --- |
+| The API that actor authors use | `@aos`, by SemVer | `@aos`, within one major version. A saved build also keeps the `@aos` it was built with |
+| The host interface beneath `@aos` | A version of its own | The host |
+| Messages of system actors, which packages such as `@aos/process` send | The message name | The system actor |
+| The IPP protocol beneath `@ipp/sdk` | An exact match with the IPP host | Nobody. The package is rebuilt |
+
+Proposed rules:
+
+1. **The host interface gets its own version, and each `@aos` version states the one it needs.** Most `@aos` releases change only its own code and need no newer host.
+2. **Adding an operation or an optional field raises the minor version.** Removing one or changing its meaning raises the major version.
+3. **A host lists the major versions it serves.** The compatibility layer is an adapter in the bridge that turns an older major version into the current one. Dropping a major version is a decision of its own, and the host first names the saved builds that would stop working.
+4. **The check comes before the actor runs.** The bridge refuses a build whose interface the host does not serve and names both versions. The registry makes the same check when it accepts a version. Native and browser hosts state their versions separately.
+5. **System actors follow rule 2 for their messages.** A breaking change gets a new message name, and the old one stays while retained builds use it.
+
+Other `@aos/…` packages have no access to the bridge. They send ordinary messages, so only rule 5 concerns them.
+
+Applications should ask for a compatible range such as `^2.0.0`. A fresh host only has the framework it ships with. The lower bound should match the oldest version on which the package compiles and runs.
 
 ## Initial manifest
 
@@ -113,13 +140,13 @@ The following shape is supported. `manifestVersion` versions the manifest format
     }
   },
   "dependencies": {
-    "@aos": "^1.0.0",
+    "@aos": "^2.0.0",
     "@demo/text": "^2.1.0"
   }
 }
 ```
 
-An export is either a module used on both platforms or a map selecting `native`, `browser` and optionally `default`. Select the exact platform first, then `default`; an unavailable export is an error. The same selection supplies types and runtime code. `@aos` is host-provided: the dependency constraint must match a system interface offered by the host, with matching declarations and bindings. It is not resolved from an external registry.
+An export is either a module used on both platforms or a map selecting `native`, `browser` and optionally `default`. Select the exact platform first, then `default`; an unavailable export is an error. The same selection supplies types and runtime code. `@aos` is host-provided: the dependency constraint must match a system interface offered by the host, with matching declarations and bindings. It is not resolved from an external registry. The registry does not check the system interface yet, see [compatibility](#compatibility-between-aos-and-the-host).
 
 This JSON Schema describes the manifest structure. `_packages` must additionally validate package names, parse versions and supported ranges, check that module members exist and normalize member identifiers within the package. String schemas alone do not perform these checks. The artifact format for compiled JavaScript and generated declarations is separate from the source manifest.
 

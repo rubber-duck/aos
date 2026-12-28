@@ -13,9 +13,8 @@ pub struct State {
 }
 
 impl State {
-    pub fn open(path: Option<String>, kind: &str, bundles: &[&Path]) -> Result<Self> {
-        let dir = path
-            .map(PathBuf::from)
+    fn locate(path: Option<String>, kind: &str) -> Result<PathBuf> {
+        path.map(PathBuf::from)
             .or_else(|| env::var_os("AOS_STATE_DIR").map(PathBuf::from))
             .or_else(|| {
                 env::var_os("XDG_STATE_HOME")
@@ -23,7 +22,16 @@ impl State {
                     .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
                     .map(|home| home.join("aos").join(kind))
             })
-            .ok_or("Set AOS_STATE_DIR or --state to a private directory")?;
+            .ok_or_else(|| "Set AOS_STATE_DIR or --state to a private directory".into())
+    }
+
+    /// Where a server keeps its state, without creating or locking it.
+    pub fn directory(path: Option<String>) -> Result<PathBuf> {
+        Self::locate(path, "server")
+    }
+
+    pub fn open(path: Option<String>, kind: &str, bundles: &[&Path]) -> Result<Self> {
+        let dir = Self::locate(path, kind)?;
         if dir.as_os_str().is_empty() || dir.is_symlink() {
             return Err("Expected private state directory".into());
         }

@@ -240,6 +240,8 @@ async function proposal(
       );
     if (group.version != null && group.version !== doc.version)
       throw new Error("stale: edit version differs from synchronized document");
+    if (group.edits.some((edit) => String(edit.newText ?? "").includes("\r")))
+      throw new Error("Server edit requires LF line endings");
     files.push({
       file: doc.file,
       expectedSha256: doc.hash,
@@ -272,6 +274,8 @@ async function perform(
   ctx: Context,
 ): Promise<ObjectValue> {
   if (closed) throw new Error("Language server session is closed");
+  if (typeof args.code === "string" && args.code.includes("\r"))
+    throw new Error("Replacement source requires LF line endings");
   if (operation === "restart-project") {
     await editing.close();
     await client.close();

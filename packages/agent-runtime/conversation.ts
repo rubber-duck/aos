@@ -24,6 +24,10 @@ type Job = {
 };
 type Entry = { job: Job; envelope: Message; capture?: boolean };
 type Watch = {
+  key: string;
+  id?: string;
+  request?: string;
+  sequence: number;
   job: Job;
   source: ActorRef;
   event: string;
@@ -155,18 +159,42 @@ export class Conversation {
     return { sender: from, message, ...metadata, priority: "normal" };
   }
   receive(m: Message) {
-    const watch = Array.from(this.watches.values()).find(
-      (w) => same(w.source, m.from) && w.event === m.message.type,
-    );
-    if (!watch) return false;
+    if (m.message.type !== "_observation") return false;
+    const p = m.message.payload;
+    const watch = this.watches.get(m.from.id + ":" + p.signal);
+    if (
+      !watch ||
+      !same(watch.source, m.from) ||
+      typeof p.request !== "string" ||
+      typeof p.watch !== "string" ||
+      (watch.id !== undefined && p.watch !== watch.id) ||
+      (watch.request !== undefined && p.request !== watch.request) ||
+      typeof p.sequence !== "number" ||
+      p.sequence <= watch.sequence
+    )
+      return false;
+    const record = p.record as ObjectValue;
+    if (
+      record.type !== watch.event &&
+      !(p.signal === "state" && record.type === "state.resync")
+    )
+      return false;
+    // AOS has already verified the sender, opening request and live watch.
+    // The first update can beat the opening reply, even for one-shot watches.
+    watch.id = p.watch;
+    watch.request = p.request;
+    watch.sequence = p.sequence;
     this.put({ job: watch.job, envelope: m });
     if (watch.once) this.stopWatch(watch);
     return true;
   }
   private stopWatch(watch: Watch) {
-    this.watches.delete(watch.job.target.id);
+    this.watches.delete(watch.key);
     clearTimeout(watch.timer);
-    void this.root.call(watch.job.target, "unsubscribe").catch(() => {});
+    if (watch.id)
+      void this.root
+        .call(watch.source, "_unobserve", { watch: watch.id })
+        .catch(() => {});
   }
   /** This entry point is only called by the host's authenticated reply path.
    * Reply types are data, even if they happen to be agent commands. */
@@ -185,14 +213,33 @@ export class Conversation {
     if (!hostError && !same(job.target, m.from)) return;
     this.jobs.delete(id);
     if (job.timer !== undefined) clearTimeout(job.timer);
-    const watch = this.watches.get(job.target.id);
-    if (
-      watch &&
-      ((job.type === "subscribe" && m.message.type === "error") ||
-        job.type === "unsubscribe")
-    ) {
-      clearTimeout(watch.timer);
-      this.watches.delete(job.target.id);
+    if (job.type.startsWith("_observe.")) {
+      const key = job.target.id + ":" + job.type.slice(9);
+      const w = this.watches.get(key);
+      const p = m.message.payload;
+      if (
+        w?.job === job &&
+        m.message.type === "_observed" &&
+        p.request === id &&
+        p.signal === job.type.slice(9) &&
+        (!w.id || w.id === p.watch) &&
+        typeof p.watch === "string"
+      ) {
+        w.id = p.watch;
+        w.request = id;
+      } else {
+        if (w?.job === job) this.stopWatch(w);
+        if (m.message.type === "_observed")
+          void this.root
+            .call(job.target, "_unobserve", { watch: p.watch })
+            .catch(() => {});
+      }
+    } else if (job.type === "_unobserve") {
+      for (const w of this.watches.values())
+        if (w.id === m.message.payload.watch && same(w.source, m.from)) {
+          clearTimeout(w.timer);
+          this.watches.delete(w.key);
+        }
     }
     this.put({
       job,
@@ -221,19 +268,21 @@ export class Conversation {
     const watch = args.watch as ObjectValue | undefined;
     let subscription: Watch | undefined;
     if (source && watch) {
-      if (this.watches.has(target.id) || this.watches.size >= 16)
-        throw Error("Watch already active or watch limit reached");
+      const key = target.id + ":" + job.type.slice(9);
+      if (this.watches.has(key)) throw Error("Watch already active");
       const timer = setTimeout(() => {
         if (subscription) this.stopWatch(subscription);
       }, duration(watch.duration));
       subscription = {
+        key,
+        sequence: 0,
         job,
         source,
         event: watch.event as string,
         once: watch.once === true,
         timer,
       };
-      this.watches.set(target.id, subscription);
+      this.watches.set(key, subscription);
     }
     this.sending++;
     try {
@@ -244,6 +293,7 @@ export class Conversation {
       );
       if (!this.closed) {
         this.dispatched = true;
+        if (subscription) subscription.request = messageId;
         this.jobs.set(messageId, job);
         if (deadline !== undefined) {
           const dueAt = Date.now() + deadline;
@@ -278,7 +328,7 @@ export class Conversation {
     } catch (error) {
       if (subscription) {
         clearTimeout(subscription.timer);
-        this.watches.delete(target.id);
+        this.watches.delete(subscription.key);
       }
       throw error;
     } finally {

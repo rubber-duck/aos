@@ -1,0 +1,351 @@
+{
+  "host": {
+    "cpu": "AMD Ryzen 9 5900X",
+    "rust": "1.98.1",
+    "node": "22.22.2",
+    "wasmBindgen": "0.2.129",
+    "chromium": "156.0.8078.4"
+  },
+  "sha256": {
+    "before": {
+      "native": "0c78c5b9e0d2306654ac7824dbbdeb1477a9bc90da729a9cc31eddb5661135ec",
+      "wasm": "d7c876773611cf4cd54268973de03d469d9ce37423cbef1d17784991794b43c3",
+      "runtime/browser/host.mjs": "b8bcd6ec30a8c720ebc7336970346c89d6341895939fb0f3a758e526b7754feb",
+      "apps/ipp/web/traffic.mjs": "8c91abe94c50e8c94034e4798dd163c2c9e12db6d3e4c8bdf380cd5c357106cc"
+    },
+    "after": {
+      "native": "931af5ec9fc7e466ea26063b38f1244e56f9d705e158817bd2843f0ba76931b5",
+      "wasm": "6a8ed9d02c47cb74672e1ea7ac3d83d0684d31b2cc4a510e37cab8fedf743795",
+      "runtime/browser/host.mjs": "c4f4da2ef3e274de091987d18d7d43c19d2236b8e116196645328f8d95f42661",
+      "apps/ipp/web/traffic.mjs": "f3327ea5de62061925ef7e776d9e6dafb74fce5d74271835637a031e37c2c86a"
+    }
+  },
+  "worker": {
+    "pairs": 8,
+    "first": "before",
+    "alternating": true,
+    "warmup": 1200,
+    "batches": 9,
+    "requestsPerBatch": 100,
+    "instrumented": 200,
+    "cpus": "2-4"
+  },
+  "browser": {
+    "get-state": {
+      "beforeOff": {
+        "coreCalls": 16,
+        "calls": {
+          "trace.send": 2,
+          "wait": 1,
+          "source": 4,
+          "select": 3,
+          "accept": 1,
+          "begin": 1,
+          "reply.sent": 1,
+          "reply-validate": 1,
+          "complete": 1,
+          "unwait": 1
+        },
+        "notices": {},
+        "displayed": false,
+        "runMediansUs": [186.0, 192.0, 200.0, 189.0, 189.0, 193.0, 195.0, 187.0]
+      },
+      "beforeOn": {
+        "coreCalls": 91,
+        "calls": {
+          "trace.send": 10,
+          "wait": 1,
+          "source": 20,
+          "emit": 8,
+          "select": 19,
+          "accept": 9,
+          "drain": 3,
+          "begin": 9,
+          "reply.sent": 1,
+          "reply-validate": 1,
+          "complete": 9,
+          "unwait": 1
+        },
+        "notices": {
+          "route.attempt": 2,
+          "span.started": 2,
+          "route.accepted": 2,
+          "span.ended": 2
+        },
+        "displayed": false,
+        "runMediansUs": [
+          1243.0, 1219.0, 1234.0, 1233.0, 1216.0, 1202.0, 1243.0, 1230.0
+        ]
+      },
+      "afterOff": {
+        "coreCalls": 16,
+        "calls": {
+          "trace.send": 2,
+          "wait": 1,
+          "source": 4,
+          "select": 3,
+          "accept": 1,
+          "begin": 1,
+          "reply.sent": 1,
+          "reply-validate": 1,
+          "complete": 1,
+          "unwait": 1
+        },
+        "notices": {},
+        "displayed": false,
+        "runMediansUs": [186.0, 196.0, 198.0, 187.0, 186.0, 194.0, 196.0, 194.0]
+      },
+      "afterOn": {
+        "coreCalls": 16,
+        "calls": {
+          "trace.send": 2,
+          "wait": 1,
+          "source": 4,
+          "select": 3,
+          "accept": 1,
+          "begin": 1,
+          "reply.sent": 1,
+          "reply-validate": 1,
+          "complete": 1,
+          "unwait": 1
+        },
+        "notices": {},
+        "displayed": false,
+        "runMediansUs": [184.0, 198.0, 194.0, 192.0, 190.0, 193.0, 186.0, 182.0]
+      }
+    },
+    "echo": {
+      "beforeOff": {
+        "coreCalls": 16,
+        "calls": {
+          "trace.send": 2,
+          "wait": 1,
+          "source": 4,
+          "select": 3,
+          "accept": 1,
+          "begin": 1,
+          "reply.sent": 1,
+          "reply-validate": 1,
+          "complete": 1,
+          "unwait": 1
+        },
+        "notices": {},
+        "displayed": false,
+        "runMediansUs": [185.0, 189.0, 182.0, 202.0, 179.0, 189.0, 192.0, 193.0]
+      },
+      "beforeOn": {
+        "coreCalls": 91,
+        "calls": {
+          "trace.send": 10,
+          "wait": 1,
+          "source": 20,
+          "emit": 8,
+          "select": 19,
+          "accept": 9,
+          "drain": 3,
+          "begin": 9,
+          "reply.sent": 1,
+          "reply-validate": 1,
+          "complete": 9,
+          "unwait": 1
+        },
+        "notices": {
+          "route.attempt": 2,
+          "span.started": 2,
+          "route.accepted": 2,
+          "span.ended": 2
+        },
+        "displayed": true,
+        "runMediansUs": [
+          1190.0, 1204.0, 1192.0, 1203.0, 1276.0, 1247.0, 1201.0, 1255.0
+        ]
+      },
+      "afterOff": {
+        "coreCalls": 16,
+        "calls": {
+          "trace.send": 2,
+          "wait": 1,
+          "source": 4,
+          "select": 3,
+          "accept": 1,
+          "begin": 1,
+          "reply.sent": 1,
+          "reply-validate": 1,
+          "complete": 1,
+          "unwait": 1
+        },
+        "notices": {},
+        "displayed": false,
+        "runMediansUs": [182.0, 190.0, 192.0, 189.0, 189.0, 187.0, 182.0, 182.0]
+      },
+      "afterOn": {
+        "coreCalls": 36,
+        "calls": {
+          "trace.send": 4,
+          "wait": 1,
+          "source": 8,
+          "select": 7,
+          "accept": 3,
+          "emit": 2,
+          "drain": 2,
+          "begin": 3,
+          "reply.sent": 1,
+          "reply-validate": 1,
+          "complete": 3,
+          "unwait": 1
+        },
+        "notices": {
+          "route.accepted": 2
+        },
+        "displayed": true,
+        "runMediansUs": [474.0, 512.0, 510.0, 493.0, 470.0, 499.0, 489.0, 481.0]
+      }
+    }
+  },
+  "pageCpuSamples": {
+    "beforeOff": {
+      "total": 3926,
+      "routingEvent": 3,
+      "drainCallback": 0
+    },
+    "beforeOn": {
+      "total": 4011,
+      "routingEvent": 366,
+      "drainCallback": 2534
+    },
+    "afterOff": {
+      "total": 3892,
+      "routingEvent": 1,
+      "drainCallback": 0
+    },
+    "afterOn": {
+      "total": 3935,
+      "routingEvent": 3,
+      "drainCallback": 0
+    }
+  },
+  "native": {
+    "pairs": 10,
+    "warmup": 350,
+    "requests": 3500,
+    "clientCpu": 1,
+    "hostCpus": "2-4",
+    "list": {
+      "0": {
+        "before": {
+          "roundTripUs": [
+            144.021, 103.402, 102.885, 100.313, 94.349, 94.457, 93.39, 95.032,
+            93.219, 94.796
+          ],
+          "perSecond": [
+            6943.431, 9670.974, 9719.615, 9968.804, 10598.925, 10586.779,
+            10707.773, 10522.802, 10727.434, 10548.916
+          ],
+          "events": 0,
+          "resyncs": 0
+        },
+        "after": {
+          "roundTripUs": [
+            136.038, 102.279, 105.841, 94.812, 96.028, 95.512, 94.418, 101.158,
+            93.602, 93.891
+          ],
+          "perSecond": [
+            7350.886, 9777.212, 9448.099, 10547.225, 10413.613, 10469.838,
+            10591.218, 9885.525, 10683.525, 10650.698
+          ],
+          "events": 0,
+          "resyncs": 0
+        }
+      },
+      "1": {
+        "before": {
+          "roundTripUs": [
+            173.73, 124.048, 127.586, 121.847, 123.336, 125.51, 122.276,
+            117.421, 123.69, 115.973
+          ],
+          "perSecond": [
+            5756.064, 8061.375, 7837.863, 8207.013, 8107.953, 7967.517,
+            8178.225, 8516.368, 8084.732, 8622.695
+          ],
+          "events": 38500,
+          "resyncs": 0
+        },
+        "after": {
+          "roundTripUs": [
+            157.634, 132.368, 122.056, 124.621, 117.759, 120.25, 120.694,
+            120.358, 121.957, 118.007
+          ],
+          "perSecond": [
+            6343.815, 7554.668, 8192.972, 8024.351, 8491.894, 8315.978,
+            8285.419, 8308.54, 8199.632, 8474.068
+          ],
+          "events": 38500,
+          "resyncs": 0
+        }
+      },
+      "3": {
+        "before": {
+          "roundTripUs": [
+            199.857, 159.99, 165.646, 154.634, 152.411, 144.617, 153.421,
+            146.131, 148.22, 184.55
+          ],
+          "perSecond": [
+            5003.582, 6250.396, 6036.976, 6466.887, 6561.206, 6914.793,
+            6517.998, 6843.164, 6746.714, 5418.572
+          ],
+          "events": 115500,
+          "resyncs": 0
+        },
+        "after": {
+          "roundTripUs": [
+            174.0, 156.746, 201.15, 157.09, 152.284, 153.652, 151.264, 145.612,
+            155.556, 153.631
+          ],
+          "perSecond": [
+            5747.138, 6379.747, 4971.42, 6365.787, 6566.675, 6508.221, 6610.974,
+            6867.555, 6428.537, 6509.115
+          ],
+          "events": 115500,
+          "resyncs": 0
+        }
+      }
+    },
+    "releaseMatrixAfter": {
+      "0": {
+        "perSecond": [6817.83, 6611.65, 5603.9, 6724.02, 6487.79],
+        "accepted": 315,
+        "received": [],
+        "spans": 0,
+        "drops": [0, 0, 0, 0, 0]
+      },
+      "1": {
+        "perSecond": [5788.74, 5610.81, 5386.39, 5727.21, 6265.93],
+        "accepted": 315,
+        "received": [315],
+        "spans": 0,
+        "drops": [0, 0, 0, 0, 0]
+      },
+      "3": {
+        "perSecond": [3994.35, 3908.24, 4078.93, 3158.47, 4125.61],
+        "accepted": 315,
+        "received": [315, 315, 315],
+        "spans": 0,
+        "drops": [0, 0, 0, 0, 0]
+      },
+      "rejecting": {
+        "perSecond": [6950.05, 6827.47, 6761.67, 6615.79, 6641.74],
+        "accepted": 315,
+        "received": [0],
+        "spans": 0,
+        "drops": [189, 189, 189, 189, 189]
+      },
+      "trace": {
+        "perSecond": [2513.73, 2444.05, 2252.83, 2181.35, 2366.42],
+        "accepted": 315,
+        "received": [],
+        "spans": 315,
+        "drops": [0, 0, 0, 0, 0]
+      }
+    }
+  }
+}

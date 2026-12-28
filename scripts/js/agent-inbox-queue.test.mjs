@@ -154,3 +154,31 @@ test("Late replies from retired jobs are discarded and bounded queues protect tr
   inbox.begin(ctx);
   assert.equal(inbox.receive(envelope("late", "/h/two", "/h/two")), undefined);
 });
+test("an observation of a completed command survives retirement of its opening reply", async () => {
+  const inbox = new ReplyInbox(),
+    ctx = {
+      address: "/h/agent",
+      describe: async () => ({
+        actor: { id: "actor:/h/worker", address: "/h/worker" },
+      }),
+      dispatch: async () => "open",
+    };
+  inbox.begin(ctx);
+  await inbox.call(ctx, "aos_send", {
+    to: "/h/worker",
+    type: "_observe.activity",
+  });
+  inbox.receive({
+    ...envelope("reply", "/h/worker", "open"),
+    message: { type: "_observed", payload: { watch: "w" } },
+  });
+  assert.equal(inbox.take().length, 1);
+  inbox.receive({
+    ...envelope("n"),
+    message: {
+      type: "_observation",
+      payload: { request: "open", watch: "w", record: { type: "activity" } },
+    },
+  });
+  assert.equal(JSON.parse(inbox.take()[0].text).message.type, "_observation");
+});

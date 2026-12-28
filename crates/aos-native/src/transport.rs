@@ -148,6 +148,13 @@ fn start_control(
     if version != PROTOCOL_VERSION {
         return Err("unsupported protocol version".into());
     }
+    // Consecutive control frames (e.g. a lifetime watch and the first state
+    // delta) must not wait for the peer's delayed TCP acknowledgement. The
+    // delivery writer already waits for an application-level receipt.
+    socket
+        .get_ref()
+        .set_nodelay(true)
+        .map_err(|e| e.to_string())?;
     let (sender, receiver) = bounded::<crate::runtime::Outbound>(MAILBOX_CAPACITY);
     let peer = Peer {
         alias: alias.clone(),
@@ -169,11 +176,14 @@ fn start_control(
         })
         .transpose()
         .inspect_err(|_| host.disconnect(&alias))?;
-    let (wire_tx, wire_rx) = bounded::<Value>(MAILBOX_CAPACITY);
+    let (wire_tx, wire_rx) = bounded::<String>(MAILBOX_CAPACITY);
     let (ready_tx, ready_rx) = bounded(1);
     if issuer.is_some() {
         wire_tx
-            .try_send(json!(aos_core::tokens::Frame::Ready))
+            .try_send(
+                serde_json::to_string(&aos_core::tokens::Frame::Ready)
+                    .map_err(|e| e.to_string())?,
+            )
             .map_err(|e| e.to_string())?;
     } else {
         let _ = ready_tx.try_send(());
@@ -186,8 +196,7 @@ fn start_control(
     smol::spawn(async move {
         use aos_core::tokens::{Frame, Grant};
         let write = async {
-            while let Ok(value) = wire_rx.recv().await {
-                let text = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+            while let Ok(text) = wire_rx.recv().await {
                 if text.len() > aos_core::tokens::MAX_FRAME {
                     return Err("token control frame exceeds bound".into());
                 }
@@ -202,7 +211,7 @@ fn start_control(
         };
         let send = async {
             let mut cache = std::collections::BTreeMap::<_, Grant>::new();
-            let exchange = |frame: Value, key: String| {
+            let exchange = |frame: String, key: String| {
                 let wire = &wire_tx;
                 let waiting = &waiting;
                 async move {
@@ -220,52 +229,48 @@ fn start_control(
                     result
                 }
             };
-            let acquire = |envelope: Envelope| {
-                let exchange = &exchange;
-                let host = &host;
-                let issuer = issuer.as_deref();
-                async move {
-                    let frame = exchange(
-                        json!(Frame::Acquire {
-                            id: envelope.id.clone(),
-                            envelope: envelope.clone(),
-                        }),
-                        envelope.id.clone(),
-                    )
-                    .await?;
-                    let Frame::Granted { grants, error, .. } = frame else {
-                        return Err("invalid acquisition response".into());
-                    };
-                    let mut tokens = host.authorization.tokens.lock().unwrap();
-                    let issuer = issuer.ok_or("missing issuer")?;
-                    if let Some(error) = error {
-                        return Err(error);
-                    }
-                    if let Some(id) = &envelope.to_id
-                        && envelope.reply_to.is_none()
-                        && (grants.len() != 1 || &grants[0].actor.id != id || grants[0].actor.address != envelope.to)
-                    {
-                        return Err("invalid grant for ActorRef".into());
-                    }
-                    for grant in &grants {
-                        tokens.import(
-                            &grant.token,
-                            issuer,
-                            &envelope.from.id,
-                            &grant.actor.id,
-                            envelope.reply_to.as_deref(),
-                            crate::authorization::token_time(),
-                        )?;
-                    }
-                    Ok::<_, String>(grants)
+            let acquire = async |outbound: &crate::wire::OutboundFrame| {
+                let envelope = &outbound.envelope;
+                let frame = exchange(outbound.acquire(), envelope.id.clone()).await?;
+                let Frame::Granted { grants, error, .. } = frame else {
+                    return Err("invalid acquisition response".into());
+                };
+                let mut tokens = host.authorization.tokens.lock().unwrap();
+                let issuer = issuer.as_deref().ok_or("missing issuer")?;
+                if let Some(error) = error {
+                    return Err(error);
                 }
+                if let Some(id) = &envelope.to_id
+                    && envelope.reply_to.is_none()
+                    && (grants.len() != 1 || &grants[0].actor.id != id || grants[0].actor.address != envelope.to)
+                {
+                    return Err("invalid grant for ActorRef".into());
+                }
+                for grant in &grants {
+                    tokens.import(
+                        &grant.token,
+                        issuer,
+                        &envelope.from.id,
+                        &grant.actor.id,
+                        envelope.reply_to.as_deref(),
+                        crate::authorization::token_time(),
+                    )?;
+                }
+                Ok::<_, String>(grants)
             };
-            while let Ok(crate::runtime::Outbound {envelope,accepted}) = receiver.recv().await {
+            while let Ok(crate::runtime::Outbound { frame, accepted }) = receiver.recv().await {
+                let envelope = &frame.envelope;
+                // This is the sole consumer. Only a dequeue from a full
+                // channel can unblock a state producer. Concurrent senders
+                // may already have filled the slot again.
+                if receiver.len() >= MAILBOX_CAPACITY - 1 {
+                    host.link_writable(&alias);
+                }
                 let finish = |result:Result<()>| {
                     if let Some(tx) = &accepted {
                         let _ = tx.try_send(result);
                     } else if let Err(error) = result {
-                        host.transport_error(&envelope, &alias, error);
+                        host.transport_error(envelope, &alias, error);
                     }
                 };
                 let Some(issuer) = issuer.as_deref() else {
@@ -273,7 +278,7 @@ fn start_control(
                     // They still confirm pinned publications by ID and path.
                     if accepted.is_some() {
                         let key = format!("{}|{}",envelope.id,envelope.to);
-                        finish(match exchange(json!(envelope),key).await {
+                        finish(match exchange(frame.text,key).await {
                             Ok(Frame::Accepted {error,..}) => error.map_or(Ok(()),Err),
                             Ok(_) => Err("invalid acceptance response".into()),
                             Err(e) => Err(e),
@@ -281,7 +286,7 @@ fn start_control(
                         continue;
                     }
                     wire_tx
-                        .send(json!(envelope))
+                        .send(frame.text)
                         .await
                         .map_err(|e| e.to_string())?;
                     continue;
@@ -313,7 +318,7 @@ fn start_control(
                 let grants = if let Some(g) = cached {
                     vec![g]
                 } else {
-                    match acquire(envelope.clone()).await {
+                    match acquire(&frame).await {
                         Ok(g) => g,
                         Err(e) => {
                             finish(Err(e));
@@ -323,18 +328,16 @@ fn start_control(
                 };
                 let mut failure = None;
                 for mut grant in grants {
-                    let mut delivery = envelope.clone();
-                    delivery.to = grant.actor.address.clone();
+                    let delivery = match frame.for_target(&grant.actor.address) {
+                        Ok(delivery) => delivery,
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    };
                     for attempt in 0..2 {
-                        let key = format!("{}|{}", delivery.id, delivery.to);
-                        let result = exchange(
-                            json!(Frame::Delivery {
-                                envelope: delivery.clone(),
-                                token: grant.token.clone(),
-                            }),
-                            key,
-                        )
-                        .await;
+                        let key = format!("{}|{}", delivery.envelope.id, delivery.envelope.to);
+                        let result = exchange(delivery.delivery(&grant.token), key).await;
                         match result {
                             Ok(Frame::Accepted { error: None, .. }) => {
                                 if exact {
@@ -351,7 +354,7 @@ fn start_control(
                                 ..
                             }) if attempt == 0 => {
                                 cache.remove(&cache_key);
-                                match acquire(delivery.clone()).await {
+                                match acquire(&delivery).await {
                                     Ok(mut g) if g.len() == 1 && g[0].actor == grant.actor => grant = g.remove(0),
                                     Ok(_) => {
                                         failure = Some("recipient changed during token renewal".into());
@@ -381,9 +384,9 @@ fn start_control(
             }
             loop {
                 wire_tx
-                    .send(json!(Frame::Snapshot {
+                    .send(serde_json::to_string(&Frame::Snapshot {
                         snapshot: host.authorization.token_snapshot()?
-                    }))
+                    }).map_err(|e| e.to_string())?)
                     .await
                     .map_err(|e| e.to_string())?;
                 smol::Timer::after(Duration::from_secs(2)).await;
@@ -417,14 +420,18 @@ fn start_control(
                                         Err(e) => (vec![], Some(e)),
                                     };
                                     let snapshot = host.authorization.token_snapshot()?;
-                                    let mut reply = json!(Frame::Granted {
+                                    let mut reply = serde_json::to_string(&Frame::Granted {
                                         id: id.clone(),
                                         grants,
                                         error,
                                         snapshot: snapshot.clone()
-                                    });
-                                    if reply.to_string().len() > aos_core::tokens::MAX_FRAME {
-                                        reply=json!(Frame::Granted{id,grants:vec![],error:Some("token fanout exceeds response bound; use a narrower pattern".into()),snapshot});
+                                    }).map_err(|e| e.to_string())?;
+                                    if reply.len() > aos_core::tokens::MAX_FRAME {
+                                        reply = serde_json::to_string(&Frame::Granted {
+                                            id, grants: vec![],
+                                            error: Some("token fanout exceeds response bound; use a narrower pattern".into()),
+                                            snapshot,
+                                        }).map_err(|e| e.to_string())?;
                                     }
                                     wire_tx.send(reply).await.map_err(|e| e.to_string())?;
                                 }
@@ -456,12 +463,12 @@ fn start_control(
                                         e.contains("token revoked") || e.contains("token expired")
                                     });
                                     wire_tx
-                                        .send(json!(Frame::Accepted {
+                                        .send(serde_json::to_string(&Frame::Accepted {
                                             id,
                                             target,
                                             error,
                                             retry
-                                        }))
+                                        }).map_err(|e| e.to_string())?)
                                         .await
                                         .map_err(|e| e.to_string())?;
                                 }
@@ -721,7 +728,7 @@ async fn listen(
                         } else {
                             streams.authorize_access(&access)?;
                             match resource.queue.read()? {
-                                Some(frame) => socket.send(Message::Binary(frame.encode().into())).await.map_err(|e|e.to_string())?,
+                                Some(frame) => socket.send(Message::Binary(frame.encode().into())).await.map_err(|e| e.to_string())?,
                                 None => send_json(&mut socket, &json!({"pending":resource.queue.terminal().is_none(),"eof":resource.queue.terminal()==Some(crate::media::queue::End::Finished)})).await?,
                             }
                         }

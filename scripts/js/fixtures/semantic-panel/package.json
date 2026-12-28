@@ -7,9 +7,9 @@
     ".": "./index.ts"
   },
   "dependencies": {
-    "@aos": "1.10.0",
+    "@aos": "2.0.0",
     "@aos/semantic-ipp": "2.2.0",
-    "@ipp": "2.2.0",
+    "@ipp": "2.2.1",
     "@ipp/graph": "3.2.0",
     "@ipp/sdk": "1.1.0"
   }

@@ -122,11 +122,8 @@ try {
         options: { processService: "/js/os/process" },
       });
     }
-    await client.call("/js/" + provider + "/_events", "subscribe");
-    await client.call(
-      "/js/worker-" + provider + "/_state-changes",
-      "subscribe",
-    );
+    await client.call("/js/" + provider, "_observe.activity");
+    await client.call("/js/worker-" + provider, "_observe.state");
     for (const mode of ["active", "idle"]) await check(provider, mode);
   }
 } finally {

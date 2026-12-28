@@ -1,16 +1,12 @@
 //! Small native mailbox workers for the maintained routing/discovery scenario.
-//! They use the same registration, actor context, outboxes and transport as the demo.
-use crate::{
-    outbox,
-    runtime::{Context, Host, Result},
-};
+//! They use the same registration, actor context, observation and transport as the demo.
+use crate::runtime::{Context, Host, Result};
 use aos_core::schema;
 use serde_json::{Value, json};
 use smol::channel::{Sender, bounded};
 use std::{collections::BTreeMap, sync::Arc};
 struct Worker {
     actor: Arc<Context>,
-    outbox: Vec<Arc<Context>>,
     release: Sender<()>,
 }
 pub fn description() -> Value {
@@ -71,13 +67,6 @@ fn spawn(host: &Arc<Host>, name: &str) -> Result<Worker> {
         description(),
         json!({"counts":{},"held":false,"lastPayload":null}),
     )?;
-    let outbox = match outbox::start(host, &actor) {
-        Ok(outbox) => outbox,
-        Err(error) => {
-            let _ = host.remove(&actor.actor);
-            return Err(error);
-        }
-    };
     let (release, gate) = bounded(1);
     let context = actor.clone();
     smol::spawn(async move {
@@ -120,11 +109,7 @@ fn spawn(host: &Arc<Host>, name: &str) -> Result<Worker> {
         }
     })
     .detach();
-    Ok(Worker {
-        actor,
-        outbox,
-        release,
-    })
+    Ok(Worker { actor, release })
 }
 pub fn start(host: &Arc<Host>) -> Result<()> {
     let mut workers = BTreeMap::new();
@@ -160,7 +145,6 @@ pub fn start(host: &Arc<Host>) -> Result<()> {
         ),
         json!({}),
     )?;
-    outbox::start(host, &context)?;
     smol::spawn(async move {
         while let Ok(message) = inbox.recv().await {
             let result = (|| -> Result<()> {
@@ -180,9 +164,6 @@ pub fn start(host: &Arc<Host>) -> Result<()> {
                         let worker = workers.remove(name).ok_or("unknown worker")?;
                         // Explicit ownership, not automatic namespace child lifetime.
                         context.host.remove(&worker.actor.actor)?;
-                        for outbox in worker.outbox {
-                            context.host.remove(&outbox.actor)?;
-                        }
                     }
                     "workers.release" => {
                         workers
@@ -212,14 +193,9 @@ mod tests {
     #[test]
     fn failed_worker_start_removes_only_its_own_registrations() {
         let host = Host::new_trusted("/test");
-        // Failure on the second feed must also roll back the first feed.
+
         let (collision, inbox) = host
-            .register(
-                "/test/jobs/conflict/_events",
-                true,
-                description(),
-                json!({}),
-            )
+            .register("/test/jobs/conflict", true, description(), json!({}))
             .unwrap();
         let before = json!(host.records());
         assert!(spawn(&host, "jobs/conflict").is_err());
@@ -228,10 +204,11 @@ mod tests {
             !inbox.is_closed(),
             "pre-existing actors must survive rollback"
         );
-        // A valid parent address can still be too long for either outbox.
+        // No implicit suffix limits a valid registration.
         let name = format!("jobs/{}", "x".repeat(501));
         assert_eq!(host.address(&name).len(), 512);
-        assert!(spawn(&host, &name).is_err());
+        let longest = spawn(&host, &name).unwrap();
+        host.remove(&longest.actor.actor).unwrap();
         assert_eq!(json!(host.records()), before);
 
         host.remove(&collision.actor).unwrap();
@@ -248,8 +225,5 @@ mod tests {
             host.remove(&caller.actor).unwrap();
         });
         host.remove(&worker.actor.actor).unwrap();
-        for outbox in worker.outbox {
-            host.remove(&outbox.actor).unwrap();
-        }
     }
 }

@@ -108,6 +108,22 @@ for (const f of fixtures)
       );
       const opened = await start(true);
       const { call, stream } = client;
+      await writeFile(join(directory, f.file), f.text.replaceAll("\n", "\r\n"));
+      assert.match(
+        (await call(address, "outline", { file: f.file })).error,
+        /LF line endings/,
+      );
+      await writeFile(join(directory, f.file), f.text);
+      assert.match(
+        (
+          await call(address, "replace-function", {
+            file: f.file,
+            ...f.target,
+            code: `${f.item}\r`,
+          })
+        ).error,
+        /LF line endings/,
+      );
       const description = await call("/js/_registry", "registry.describe", {
         address: address.replace("/remote/", "/js/"),
       });
@@ -130,8 +146,8 @@ for (const f of fixtures)
       ])
         assert.ok(description.description.messages[type], type);
       assert.equal(description.description.messages["expand-macro"], undefined);
-      for (const suffix of ["_state-changes", "_events"])
-        await call(`${address}/${suffix}`, "subscribe");
+      for (const signal of ["activity", "state"])
+        await call(address, "_observe." + signal);
       const outline = await call(address, "outline", {
         file: f.file,
         includeSource: true,

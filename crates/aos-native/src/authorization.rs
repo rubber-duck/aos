@@ -1,9 +1,6 @@
 //! Host-owned action catalog, policy administration and trusted SDK boundary.
 pub(crate) mod access;
-use crate::{
-    outbox,
-    runtime::{Context, Host, Result},
-};
+use crate::runtime::{Context, Host, Result};
 use aos_core::{
     ActorRef,
     authorization::{Authorization, Decision, Resource, Scope},
@@ -71,13 +68,7 @@ pub struct Service {
     pub deliveries: Arc<crate::delivery::Deliveries>,
     guards: Mutex<BTreeMap<(String, String), (String, String)>>,
     pub host_resource: String,
-    observations: Mutex<Vec<Observation>>,
-}
-struct Observation {
-    source: String,
-    target: String,
-    feed: ActorRef,
-    kinds: BTreeSet<String>,
+    pub callbacks: Mutex<aos_core::observation::Callbacks>,
 }
 impl Service {
     fn revoke_binding(
@@ -138,7 +129,7 @@ impl Service {
             deliveries: Arc::default(),
             guards: Mutex::new(BTreeMap::new()),
             host_resource: resource.id,
-            observations: Mutex::new(Vec::new()),
+            callbacks: Mutex::default(),
         }
     }
     pub fn register_actor(
@@ -238,25 +229,29 @@ impl Service {
         target: &ActorRef,
         signed: Option<&str>,
     ) -> Result<()> {
-        let observations = self.observations.lock().unwrap();
         let guards = self.guards.lock().unwrap();
         let policy = self.policy.lock().unwrap();
-        let token = self.prepare(&policy, &observations, &guards, &message, target, signed)?;
+        let token = self.prepare(&policy, &guards, &message, target, signed)?;
+        if message.message.kind == "_observation" {
+            let mut callbacks = self.callbacks.lock().unwrap();
+            callbacks.verify(&message, false)?;
+            self.deliveries.accept(target, message.clone(), token)?;
+            return callbacks.verify(&message, true);
+        }
         self.deliveries.accept(target, message, token)
     }
     pub fn issue(&self, message: &aos_core::Envelope, target: &ActorRef) -> Result<String> {
-        let observations = self.observations.lock().unwrap();
         let guards = self.guards.lock().unwrap();
         let policy = self.policy.lock().unwrap();
         Ok(self
-            .prepare(&policy, &observations, &guards, message, target, None)?
+            .prepare(&policy, &guards, message, target, None)?
             .signed()
             .into())
     }
     fn prepare(
         &self,
         policy: &Authorization,
-        observations: &[Observation],
+
         guards: &BTreeMap<(String, String), (String, String)>,
         message: &aos_core::Envelope,
         target: &ActorRef,
@@ -266,11 +261,13 @@ impl Service {
         let mut tokens = self.tokens.lock().unwrap();
         tokens.sync_policy(policy.revision, now)?;
         let resource = format!("{}::resource::actor", target.id);
-        let observation = observations.iter().find(|o| {
-            o.source == message.from.id
-                && o.target == target.id
-                && o.kinds.contains(&message.message.kind)
-        });
+        let special = matches!(
+            message.message.kind.as_str(),
+            "_observation" | "_unobserve" | "_ready"
+        );
+        if message.message.kind == "_observation" {
+            self.callbacks.lock().unwrap().verify(message, false)?;
+        }
         if let Some(signed) = signed {
             let issuer = tokens.issuer.id.clone();
             let token = tokens.import(
@@ -294,12 +291,9 @@ impl Service {
             {
                 token.check(action, resource).require()?;
             }
-            if token.depends_on("@observation") && observation.is_none() {
-                return Err("PermissionDenied: observation ended".into());
-            }
             return Ok(token);
         }
-        let cached = if message.reply_to.is_none() && observation.is_none() {
+        let cached = if message.reply_to.is_none() && !special {
             tokens.cached(&message.from.id, &target.id, policy.revision, now)
         } else {
             None
@@ -316,28 +310,26 @@ impl Service {
             return Ok(token);
         }
         let mut resolved = policy.resolve(&message.from.id, &target.id);
-        let mut allowed_observation = false;
-        if let Some(o) = observation {
-            if o.target == o.feed.id {
-                allowed_observation = true;
-            } else {
-                let observer = policy.resolve(&target.id, &o.feed.id);
-                let feed_resource = format!("{}::resource::actor", o.feed.id);
-                if let Some(bindings) = observer
-                    .grants
-                    .get(&feed_resource)
-                    .and_then(|a| a.get("subscribe"))
-                {
-                    resolved
-                        .grants
-                        .entry(resource.clone())
-                        .or_default()
-                        .insert(message.message.kind.clone(), bindings.clone());
-                    allowed_observation = true;
+        if special {
+            let mut bindings = BTreeSet::new();
+            if message.message.kind == "_observation"
+                && let Ok(probe) = self.deliveries.probe(&message.from)
+            {
+                let w = probe
+                    .watch(
+                        target,
+                        message.message.payload["watch"]
+                            .as_str()
+                            .ok_or("missing watch")?,
+                    )
+                    .ok_or("observation ended")?;
+                if !w.permitted(policy, &message.from, guards) {
+                    return Err("PermissionDenied: observation ended".into());
                 }
+                bindings = w.grants;
             }
-        }
-        if !allowed_observation && !resolved.administrator {
+            aos_core::observation::narrow(&mut resolved, target, message, bindings);
+        } else if !resolved.administrator {
             resolved.check(&message.message.kind, &resource).require()?;
         }
         if let Some((action, resource)) =
@@ -345,35 +337,13 @@ impl Service {
         {
             resolved.check(action, resource).require()?;
         }
-        if allowed_observation {
-            resolved
-                .grants
-                .entry(resource)
-                .or_default()
-                .entry(message.message.kind.clone())
-                .or_default()
-                .insert("@observation".into());
-        }
         tokens.issue(&target.id, resolved, message.reply_to.clone(), now)
     }
     pub fn require_message(&self, subject: &str, target: &ActorRef, kind: &str) -> Result<()> {
         let resource = format!("{}::resource::actor", target.id);
         // Trusted launcher bindings also permit transport-level error reporting
         // for messages which will subsequently fail schema validation.
-        let observation = self.observations.lock().unwrap().iter().any(|o| {
-            o.source == subject
-                && o.target == target.id
-                && o.kinds.contains(kind)
-                && (o.target == o.feed.id
-                    || self
-                        .check(
-                            &target.id,
-                            "subscribe",
-                            &format!("{}::resource::actor", o.feed.id),
-                        )
-                        .allowed())
-        });
-        if !observation && !self.policy.lock().unwrap().is_admin(subject) {
+        if !self.policy.lock().unwrap().is_admin(subject) {
             self.check(subject, kind, &resource).require()?;
         }
         let guard = self
@@ -387,28 +357,55 @@ impl Service {
         }
         Ok(())
     }
-    pub fn observe(
+    pub fn ready(
         &self,
-        source: &ActorRef,
+        message: &aos_core::Envelope,
         target: &ActorRef,
-        feed: &ActorRef,
-        kinds: BTreeSet<String>,
-    ) {
-        let mut observations = self.observations.lock().unwrap();
-        observations
-            .retain(|o| !(o.source == source.id && o.target == target.id && o.feed.id == feed.id));
-        observations.push(Observation {
-            source: source.id.clone(),
-            target: target.id.clone(),
-            feed: feed.clone(),
-            kinds,
-        });
+        signed: Option<&str>,
+    ) -> Result<()> {
+        if message.to_id.as_ref() != Some(&target.id) || message.reply_to.is_some() {
+            return Err("invalid readiness notice".into());
+        }
+        let guards = self.guards.lock().unwrap();
+        let policy = self.policy.lock().unwrap();
+        self.prepare(&policy, &guards, message, target, signed)?;
+        Ok(())
     }
-    pub fn unobserve(&self, target: &ActorRef, feed: &ActorRef) {
-        self.observations
-            .lock()
-            .unwrap()
-            .retain(|o| !(o.target == target.id && o.feed.id == feed.id));
+    pub fn control(
+        &self,
+        message: &aos_core::Envelope,
+        target: &ActorRef,
+        signed: Option<&str>,
+    ) -> Result<(&'static str, Value)> {
+        let guards = self.guards.lock().unwrap();
+        let policy = self.policy.lock().unwrap();
+        let token = self.prepare(&policy, &guards, message, target, signed)?;
+        let current = policy.resolve(&message.from.id, &target.id);
+        if message.message.kind != "_unobserve" {
+            for k in std::iter::once(message.message.kind.as_str())
+                .chain((message.message.kind == "_observe.state").then_some("get-state"))
+            {
+                if let Some((a, r)) = guards.get(&(target.id.clone(), k.into())) {
+                    current.check(a, r).require()?;
+                }
+                if !current.administrator {
+                    current
+                        .check(k, &format!("{}::resource::actor", target.id))
+                        .require()?;
+                }
+            }
+        }
+        let probe = self.deliveries.probe(target)?;
+        let mut state = probe.source.lock().unwrap();
+        let result = state.control(target, message, &token, crate::observation::now());
+        probe.update_interest(&state);
+        probe.wake();
+        result
+    }
+    pub fn permitted(&self, source: &ActorRef, w: &aos_core::observation::Watch) -> bool {
+        let guards = self.guards.lock().unwrap();
+        let policy = self.policy.lock().unwrap();
+        w.permitted(&policy, source, &guards)
     }
     pub fn remove(&self, actor: &ActorRef, continuing: bool) {
         self.deliveries.remove(actor);
@@ -416,10 +413,7 @@ impl Service {
             .lock()
             .unwrap()
             .retain(|(owner, _), _| owner != &actor.id);
-        self.observations
-            .lock()
-            .unwrap()
-            .retain(|o| o.source != actor.id && o.target != actor.id && o.feed.id != actor.id);
+        self.callbacks.lock().unwrap().forget(|a| a == actor);
         if !continuing {
             self.policy.lock().unwrap().remove_subject(&actor.id);
         } else {
@@ -741,7 +735,6 @@ pub fn start(host: &Arc<Host>) -> Result<Arc<Context>> {
         ),
         json!({}),
     )?;
-    outbox::start(host, &context)?;
     let ctx = context.clone();
     smol::spawn(async move {
         let lookups = Arc::new(smol::lock::Semaphore::new(32));

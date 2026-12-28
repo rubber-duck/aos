@@ -237,7 +237,7 @@ test("named binary channels negotiate, preserve messages, drain explicit EOF and
       [rtc.source.name, audio.playback.name],
     ])
       await client.call("/js/_streams", "stream.connect", { source, sink });
-    await client.call(audio.address + "/_state-changes", "subscribe");
+    await client.call(audio.address, "_observe.state");
     await client.call(audio.address, "audio.start");
     await client.waitForEvent(
       (e) =>

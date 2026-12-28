@@ -1,8 +1,9 @@
 //! Host-scoped selection and host-owned actor records; no transport or executor.
 use crate::{ActorRef, schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub fn valid_segment(segment: &str) -> bool {
     !segment.is_empty()
@@ -79,10 +80,10 @@ impl Pattern {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ActorRecord {
     pub actor: ActorRef,
-    pub description: Value,
+    pub description: Arc<schema::CompiledDescription>,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +138,9 @@ impl Router {
             peers: BTreeMap::new(),
         })
     }
+    pub(crate) fn registration_capacity(&self) -> usize {
+        self.registration_limit
+    }
     /// Launcher capacity for a shared service host with many actor-owned feeds.
     pub fn with_registration_limit(mut self, limit: usize) -> Self {
         self.registration_limit = limit;
@@ -159,19 +163,33 @@ impl Router {
     fn is_local_root(&self, root: &str) -> bool {
         root == self.namespace || self.local_roots.contains(root)
     }
+    /// Whether this host owns the address, even after the registration retires.
+    pub fn is_local_address(&self, address: &str) -> bool {
+        self.local_roots.contains(address)
+            || (valid_address(address)
+                && address[1..]
+                    .find('/')
+                    .is_some_and(|end| self.is_local_root(&address[..=end])))
+    }
     pub fn register(
         &mut self,
         address: &str,
         system: bool,
         description: Value,
     ) -> Result<ActorRef, String> {
-        schema::validate_description(&description)?;
-        let local = self.local_roots.contains(address)
-            || (valid_address(address)
-                && address[1..]
-                    .find('/')
-                    .is_some_and(|end| self.is_local_root(&address[..=end])));
-        if !local
+        self.register_compiled(
+            address,
+            system,
+            schema::CompiledDescription::compile(description)?,
+        )
+    }
+    pub fn register_compiled(
+        &mut self,
+        address: &str,
+        system: bool,
+        description: Arc<schema::CompiledDescription>,
+    ) -> Result<ActorRef, String> {
+        if !self.is_local_address(address)
             || (!system && address[1..].split('/').any(|p| p.starts_with('_')))
             || self.local.contains_key(address)
         {
@@ -201,7 +219,13 @@ impl Router {
         actor: &ActorRef,
         description: Value,
     ) -> Result<(), String> {
-        schema::validate_description(&description)?;
+        self.update_compiled(actor, schema::CompiledDescription::compile(description)?)
+    }
+    pub fn update_compiled(
+        &mut self,
+        actor: &ActorRef,
+        description: Arc<schema::CompiledDescription>,
+    ) -> Result<(), String> {
         let record = self
             .local
             .get_mut(&actor.address)
@@ -440,7 +464,10 @@ mod tests {
         changed["description"] = json!("Updated");
         router.update_description(&actor, changed.clone()).unwrap();
         assert!(router.update_description(&actor, Value::Null).is_err());
-        assert_eq!(router.record(&actor.address).unwrap().description, changed);
+        assert_eq!(
+            router.record(&actor.address).unwrap().description.json(),
+            &changed
+        );
         router.remove(&actor).unwrap();
         assert!(router.record(&actor.address).is_none());
     }

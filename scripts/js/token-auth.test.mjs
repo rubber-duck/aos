@@ -10,10 +10,16 @@ import { connect, host } from "./semantic-transport.mjs";
 const source = `
 import {defineActor,message,type ActorRef,type ResourceRef,type LaunchGrant} from "@aos";
 let resource:ResourceRef, cancelled=false, blocked=false;
-export default defineActor({description:{actorType:"token-probe",description:"Cross-host token integration fixture",messages:Object.fromEntries(["forward","hold","increment","status","try-send","launch"].map(k=>[k,message(["incoming"],k)]).concat([["result",message(["outgoing"],"Result")]]))},initialState:{holding:false as boolean,count:0,accepted:false as boolean,outcomes:[] as string[]},
+export default defineActor({description:{actorType:"token-probe",description:"Cross-host token integration fixture",messages:Object.fromEntries(["forward","hold","increment","status","try-send","launch","watch-state"].map(k=>[k,message(["incoming"],k)]).concat([["result",message(["outgoing"],"Result")]]))},initialState:{holding:false as boolean,count:0,accepted:false as boolean,outcomes:[] as string[]},
 async start(ctx){resource=(await ctx.auth.identity()).resource;},
+async receiveObservation(m,ctx){
+ await ctx.update(s=>{s.outcomes.push(JSON.stringify(m.message.payload));});
+},
 async receive(m,ctx){const p=m.message.payload;
-if(m.message.type==="launch"){
+if(m.message.type==="watch-state"){
+ const {watch}=await ctx.observe(p.source as ActorRef,"state");
+ await ctx.reply(m,"result",{watch});
+}else if(m.message.type==="launch"){
  try {
    const actor=await ctx.spawnScoped({name:"checked",package:"@test/tokens",version:"1.0.0",profiles:p.profiles as string[],grants:p.grants as LaunchGrant[]});
    await ctx.reply(m,"result",{actor});
@@ -40,7 +46,7 @@ const pkg = {
     version: "1.0.0",
     description: "Token acceptance and revocation",
     exports: { ".": "./index.ts" },
-    dependencies: { "@aos": "^1.5.0" },
+    dependencies: { "@aos": "^2.0.0" },
   },
   modules: { "./index.ts": source },
 };
@@ -359,7 +365,7 @@ test("ActorRef routes across a mount and retired subscribers do not follow reuse
       /exact address/,
     );
     const register = () =>
-      page.evaluate(async (subject) => {
+      page.evaluate(() => {
         const h = window.aos;
         const address = "/web/watch";
         const watcher = h.register(
@@ -378,43 +384,21 @@ test("ActorRef routes across a mount and retired subscribers do not follow reuse
           async (notice) => window.notices.push(notice),
           true,
         );
-        const resource = (
-          await h.call("/web/_registry", "registry.describe", { address })
-        ).authorization.resource;
-        const role = await h.call("/web/_auth", "auth.roles.publish", {
-          name: "observe-" + watcher.actor.id.split(":").at(-1),
-          expectedRevision: 0,
-          permissions: [
-            { resourceType: resource.resourceType, action: "state-changed" },
-          ],
-        });
-        await h.call("/web/_auth", "auth.roles.activate", {
-          role: role.id,
-          revision: 1,
-        });
-        await h.call("/web/_auth", "auth.roles.assign", {
-          expectedRevision: 1,
-          subject,
-          role: role.id,
-          scope: { kind: "resource", id: resource.id, descendants: false },
-        });
         return watcher.actor;
-      }, nativeSource.id);
+      });
     const first = await register();
-    await page.evaluate(async () => {
+    await page.evaluate(async (source) => {
       window.notices = [];
       const h = window.aos;
-      await h.rpc(
-        h.entries.get("/web/watch"),
-        "/native/source/_state-changes",
-        "subscribe",
-      );
-    });
+      await h.rpc(h.entries.get("/web/watch"), source, "_observe.state", {});
+    }, source);
     await nativeCall("/js/source", "increment");
     await page.waitForFunction(() => window.notices.length === 1, undefined, {
       timeout: 5000,
     });
     const event = await page.evaluate(() => window.notices[0]);
+    assert.equal(event.message.type, "_observation");
+    assert.equal(event.message.payload.record.type, "state-changed");
     assert.equal(event.to_id, first.id);
     assert.deepEqual(event.from, source);
     await page.evaluate(() => {
@@ -433,16 +417,107 @@ test("ActorRef routes across a mount and retired subscribers do not follow reuse
       });
     await nativeCall("/js/source", "increment");
     const retired = await until(
-      () => nativeCall("/js/source/_state-changes", "get-state"),
-      (view) => view.state.observers === 0,
+      () => nativeCall("/js/source", "get-state"),
+      (view) => view.observation.observers === 0,
     );
-    assert.equal(retired.state.upstreamActive, false);
+    assert.equal(retired.observation.state, false);
     assert.equal(
       (await nativeCall("/js/source", "get-state")).observation.state,
       false,
     );
     assert.equal(await page.evaluate(() => window.notices.length), 1);
     assert.deepEqual(await page.evaluate(() => window.aos.errors), []);
+  });
+});
+
+test("browser state reaches two native watches while a local watch is revoked", async () => {
+  await withTokenHosts(async ({ page, web, nativeCall }) => {
+    const address = "/web/target";
+    const {
+      actor: source,
+      authorization: { resource },
+    } = await web("/web/_registry", "registry.describe", { address });
+    const auth = (op, args) => web("/web/_auth", "auth." + op, args);
+    const role = await auth("roles.publish", {
+      name: "state-viewer",
+      expectedRevision: 0,
+      permissions: ["_observe.state", "get-state"].map((action) => ({
+        resourceType: resource.resourceType,
+        action,
+      })),
+    });
+    await auth("roles.activate", { role: role.id, revision: 1 });
+    const local = await page.evaluate(() => {
+      const h = window.aos;
+      window.localUpdates = [];
+      const observer = h.register(
+        "/web/viewer",
+        { actorType: "viewer", description: "Local viewer", messages: {} },
+        (event) => {
+          const { record, sequence } = event.message.payload;
+          window.localUpdates.push([sequence, record.payload.set.count]);
+          record.payload.set.count = -1;
+        },
+        false,
+      );
+      return observer.actor;
+    });
+    const binding = await auth("roles.assign", {
+      expectedRevision: 1,
+      subject: local.id,
+      role: role.id,
+      scope: { kind: "resource", id: resource.id, descendants: false },
+    });
+    const observe = () =>
+      page.evaluate(
+        ({ local, source }) => {
+          const h = window.aos;
+          return h.rpc(h.entries.get(local.address), source, "_observe.state");
+        },
+        { local, source },
+      );
+    await observe();
+    const watches = new Map();
+    for (const target of ["/js/source", "/js/target"]) {
+      const { actor } = await nativeCall("/js/_registry", "registry.describe", {
+        address: target,
+      });
+      await auth("roles.assign", {
+        expectedRevision: 1,
+        subject: actor.id,
+        role: role.id,
+        scope: { kind: "resource", id: resource.id, descendants: false },
+      });
+      const { watch } = await nativeCall(target, "watch-state", { source });
+      watches.set(target, watch);
+    }
+    assert.equal(new Set(watches.values()).size, 2);
+    for (const count of [1, 2]) {
+      if (count === 2) {
+        await auth("roles.revoke", { binding: binding.id });
+      }
+      await web(address, "increment");
+      let record;
+      for (const [target, watch] of watches) {
+        const { state } = await until(
+          () => nativeCall(target, "get-state"),
+          (v) => v.state.outcomes.length === count,
+        );
+        const p = JSON.parse(state.outcomes.at(-1));
+        assert.deepEqual(p.source, source);
+        assert.equal(p.sequence, count);
+        assert.equal(p.watch, watch);
+        assert.equal(p.record.payload.set.count, count);
+        record ??= p.record;
+        assert.deepEqual(p.record, record);
+      }
+      const updates = await page.evaluate(async (local) => {
+        await window.aos.entries.get(local.address).queue;
+        return window.localUpdates;
+      }, local);
+      assert.deepEqual(updates, [[1, 1]]);
+    }
+    await assert.rejects(observe(), /PermissionDenied/);
   });
 });
 
@@ -842,4 +917,154 @@ test("Browser resource owner delegates to an exact native actor and revokes its 
       );
     },
   );
+});
+
+test("remote observation grants only the requested signal and revocation stops a cached callback", {
+  timeout: 120000,
+}, async () => {
+  await withTokenHosts(async ({ page, nativeCall, nativeSource }) => {
+    const ref = { ...nativeSource, address: "/native/source" };
+    const subject = await page.evaluate(async (ref) => {
+      const h = window.aos;
+      window.notices = [];
+      const w = h.register(
+        "/web/consumer",
+        {
+          actorType: "consumer",
+          description: "Metrics observer",
+          messages: {},
+        },
+        (e) => window.notices.push(e.message.payload),
+        true,
+      );
+      await h.rpc(w, ref, "health");
+      return w.actor.id;
+    }, ref);
+    const auth = (type, payload) =>
+      nativeCall("/js/_auth", "auth." + type, payload);
+    for (const binding of (await auth("catalog", { subject })).bindings)
+      await auth("roles.revoke", { binding: binding.id });
+    const {
+      authorization: { resource },
+    } = await nativeCall("/js/_registry", "registry.describe", {
+      address: "/js/source",
+    });
+    const role = await auth("roles.publish", {
+      name: "observer-metrics",
+      expectedRevision: 0,
+      permissions: [
+        { resourceType: resource.resourceType, action: "_observe.metrics" },
+      ],
+    });
+    await auth("roles.activate", { role: role.id, revision: 1 });
+    const binding = await auth("roles.assign", {
+      role: role.id,
+      expectedRevision: 1,
+      subject,
+      scope: { kind: "resource", id: resource.id, descendants: false },
+    });
+    const call = (type, payload = {}) =>
+      page.evaluate(
+        ({ ref, type, payload }) =>
+          window.aos.rpc(
+            window.aos.entries.get("/web/consumer"),
+            ref,
+            type,
+            payload,
+          ),
+        { ref, type, payload },
+      );
+    for (const type of [
+      "_observe.state",
+      "_observe.traces",
+      "_observe.logs",
+      "_observe.activity",
+      "increment",
+    ])
+      await assert.rejects(call(type), /PermissionDenied/);
+    const { watch } = await call("_observe.metrics");
+    await nativeCall("/js/source", "increment");
+    await page.waitForFunction(
+      () =>
+        window.notices.some(
+          (p) => p.record?.operations?.increment?.returned === 1,
+        ),
+      undefined,
+      { timeout: 5000 },
+    );
+    await auth("roles.revoke", { binding: binding.id });
+    await until(
+      () => nativeCall("/js/source", "get-state"),
+      (view) => view.observation.observers === 0,
+    );
+    await nativeCall("/js/source", "increment");
+    await assert.rejects(call("_observe.metrics"), /PermissionDenied/);
+    await call("_unobserve", { watch });
+    const notices = await page.evaluate(() => window.notices);
+    assert.ok(
+      notices.every(
+        (p) =>
+          p.watch === watch &&
+          p.signal === "metrics" &&
+          !(p.record.operations?.increment?.returned >= 2),
+      ),
+    );
+  });
+});
+
+test("returning capacity repairs the last mounted state change without another publication", {
+  timeout: 120000,
+}, async () => {
+  await withTokenHosts(async ({ page, nativeCall, nativeSource }) => {
+    const source = { ...nativeSource, address: "/native/source" };
+    const result = await page.evaluate(async (ref) => {
+      const h = window.aos;
+      const hold = new Promise((r) => (window.freeInbox = r));
+      window.notices = [];
+      const w = h.register(
+        "/web/slow",
+        {
+          actorType: "consumer",
+          description: "A blocked observer",
+          messages: {
+            pause: {
+              directions: ["incoming"],
+              description: "Hold",
+              schema: { type: "object" },
+            },
+          },
+        },
+        async (e) => {
+          if (e.message.type === "pause") await hold;
+          else window.notices.push(e.message.payload.record);
+        },
+        true,
+      );
+      const opened = await h.rpc(w, ref, "_observe.state");
+      try {
+        for (;;) await h.route(h.envelope(h.driver, w.actor, "pause", {}));
+      } catch (error) {
+        if (!String(error).includes("inbox full")) throw error;
+      }
+      const { metrics } = await h.rpc(h.driver, w.actor, "_observe.metrics");
+      return { watch: opened.watch, full: metrics.inboxFull };
+    }, source);
+    assert.equal(result.full, true);
+    await nativeCall("/js/source", "increment");
+    const after = await until(
+      () => nativeCall("/js/source", "get-state"),
+      (s) => s.observation.dropped.state >= 1,
+    );
+    await page.evaluate(() => window.freeInbox());
+    await page.waitForFunction(
+      () => window.notices.some((r) => r.type === "state.resync"),
+      undefined,
+      { timeout: 5000 },
+    );
+    assert.equal(
+      await page.evaluate(() => window.notices.at(-1).revision),
+      after.revision,
+    );
+    assert.equal((await nativeCall("/js/source", "get-state")).state.count, 1);
+  });
 });

@@ -57,7 +57,7 @@ const messaging: typeof accessSpecs = [
   {
     name: "aos_send",
     description:
-      "Dispatch to a local actor. Returns {enqueued,messageId}. Replies arrive through the inbox. Pin actorId when known. Optional replyDeadline (30s, 500ms, 1m, maximum 1h) sends one local reminder. Urgent replies may interrupt a supported provider. Subscribe to an outbox only with a task-specific temporary watch. Unsubscribe when done.",
+      "Dispatch to a local actor. Returns {enqueued,messageId}. Replies arrive through the inbox. Pin actorId when known. Optional replyDeadline (30s, 500ms, 1m, maximum 1h) sends one local reminder. Urgent replies may interrupt a supported provider. Use _observe.state or _observe.activity with a task-specific temporary watch. Release with _unobserve and its watch ID.",
     properties: {
       to: string,
       actorId: string,
@@ -319,24 +319,20 @@ export async function chatTool(
     !incoming(args.type)
   )
     throw Error("Expected a described incoming message");
-  await ctx.auth.self.require(args.type, resource);
+  if (args.type !== "_unobserve")
+    await ctx.auth.self.require(args.type, resource);
   let source: ActorRef | undefined;
-  if (args.type === "subscribe") {
+  if (args.type.startsWith("_observe.")) {
     const watch = args.watch as ObjectValue;
     if (
       typeof watch?.task !== "string" ||
       !watch.task.trim() ||
       !["state-changed", "activity"].includes(String(watch.event)) ||
-      !address.endsWith(
-        watch.event === "state-changed" ? "/_state-changes" : "/_events",
-      )
+      args.type !==
+        (watch.event === "activity" ? "_observe.activity" : "_observe.state")
     )
-      throw Error("Subscribe requires a named watch on the matching outbox");
-    const owner = await receiver(
-      ctx,
-      address.slice(0, address.lastIndexOf("/")),
-    );
-    source = owner.actor as ActorRef;
+      throw Error("Expected a named watch for this signal");
+    source = actor;
   }
   return inbox.dispatch(ctx, actor, args, source);
 }

@@ -1,7 +1,11 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
-export async function host(args, env = undefined) {
+export async function host(
+  args,
+  env = undefined,
+  binary = "target/debug/aos-native",
+) {
   const graceful =
     args[0] === "js" &&
     args.some((arg) => ["serve", "serve-fixture"].includes(arg));
@@ -17,7 +21,7 @@ export async function host(args, env = undefined) {
     args = args.with(mode + 1, "serve-harness");
   }
   const process = spawn(
-    "target/debug/aos-native",
+    binary,
     [...args, ...(graceful ? ["--shutdown-on-stdin"] : [])],
     {
       env,
@@ -48,6 +52,7 @@ export async function host(args, env = undefined) {
     });
   });
   return {
+    pid: process.pid,
     endpoint,
     async close() {
       if (process.exitCode === null) {
@@ -63,7 +68,17 @@ export async function host(args, env = undefined) {
     },
   };
 }
-export async function connect(endpoint, { onEvent } = {}) {
+export async function connect(
+  endpoint,
+  { onEvent, peer = "", rejectAfterMs, firstObservationAck } = {},
+) {
+  const instance = "semantic-test" + peer,
+    namespace = "/tester" + peer;
+  const driver = { address: namespace + "/driver", id: instance + ":1" };
+  const registry = {
+    address: namespace + "/_registry",
+    id: instance + ":registry",
+  };
   const ws = new WebSocket(endpoint),
     pending = new Map(),
     events = [],
@@ -107,26 +122,57 @@ export async function connect(endpoint, { onEvent } = {}) {
     // The test controller owns one actor plus its registry. A pinned
     // publication must match the registration before entering the event log.
     if (value.to_id && !value.reply_to) {
-      const known =
-        (value.to === "/tester/driver" && value.to_id === "semantic-test:1") ||
-        (value.to === "/tester/_registry" &&
-          value.to_id === "semantic-test:registry");
-      ws.send(
-        JSON.stringify({
-          auth: "accepted",
-          id: value.id,
-          target: value.to,
-          error: known ? null : "ActorGone",
-          retry: false,
-        }),
+      const known = [driver, registry].some(
+        (ref) => ref.address === value.to && ref.id === value.to_id,
       );
+      if (
+        known &&
+        rejectAfterMs !== undefined &&
+        value.message?.type === "_observation"
+      ) {
+        setTimeout(() => {
+          if (ws.readyState === WebSocket.OPEN)
+            ws.send(
+              JSON.stringify({
+                auth: "accepted",
+                id: value.id,
+                target: value.to,
+                error: "mailbox full",
+                retry: false,
+              }),
+            );
+        }, rejectAfterMs);
+        return;
+      }
+      const acknowledge = () => {
+        if (ws.readyState === WebSocket.OPEN)
+          ws.send(
+            JSON.stringify({
+              auth: "accepted",
+              id: value.id,
+              target: value.to,
+              error: known ? null : "ActorGone",
+              retry: false,
+            }),
+          );
+      };
+      if (
+        known &&
+        firstObservationAck &&
+        value.message?.type === "_observation"
+      ) {
+        firstObservationAck.then(acknowledge);
+        firstObservationAck = undefined;
+      } else {
+        acknowledge();
+      }
       if (!known) return;
     }
     if (value.channel) greet(value);
     else if (pending.has(value.reply_to)) {
       pending.get(value.reply_to)(value);
       pending.delete(value.reply_to);
-    } else if (value.to === "/tester/_registry" && !value.reply_to) {
+    } else if (value.to === registry.address && !value.reply_to) {
       // This peer drives tests; it is not another application host. Answer its
       // advertised registry honestly rather than leaving actor discovery hanging.
       const type = value.message?.type;
@@ -134,7 +180,7 @@ export async function connect(endpoint, { onEvent } = {}) {
       ws.send(
         JSON.stringify({
           id: `semantic-registry-${++serial}`,
-          from: { id: "semantic-test:registry", address: "/tester/_registry" },
+          from: registry,
           to: native(value.from.address),
           correlation: value.correlation ?? value.id,
           causation: value.id,
@@ -152,6 +198,15 @@ export async function connect(endpoint, { onEvent } = {}) {
         }),
       );
     } else {
+      if (value.message?.type === "_observation") {
+        const p = value.message.payload;
+        value.observation = p;
+        if (
+          ["activity", "state"].includes(p.signal) &&
+          p.record.type !== "state.resync"
+        )
+          value.message = { type: p.record.type, payload: p.record.payload };
+      }
       arrivals.set(value, performance.now());
       events.push(value);
       for (const waiter of waiters) {
@@ -171,17 +226,40 @@ export async function connect(endpoint, { onEvent } = {}) {
   ws.send(
     JSON.stringify({
       channel: "control",
-      version: "aos/0.3",
-      namespace: "/tester",
-      instance: "semantic-test",
+      version: "aos/0.4",
+      namespace,
+      instance,
       mount_alias: "/remote",
     }),
   );
   const hello = await greeting;
   const native = (address) =>
     address.replace(/^\/remote(?=\/)/, hello.namespace);
-  const call = async (address, type, payload = {}) => {
-    const id = `semantic-${++serial}`;
+  const call = async (target, type, payload = {}) => {
+    const address = typeof target === "string" ? target : target.address;
+    if (
+      typeof target === "string" &&
+      (type.startsWith("_observe.") || type === "_unobserve")
+    ) {
+      const { actor } = await call(
+        hello.namespace + "/_registry",
+        "registry.describe",
+        { address: native(address) },
+      );
+      target = actor;
+    }
+
+    // Match the AOS wire encoder for registry-owned ActorRef fields.
+    if (
+      address.endsWith("/_registry") &&
+      (type === "registry.lifetime.subscribe" ||
+        type === "registry.lifetime.get")
+    )
+      payload = {
+        ...payload,
+        target: { ...payload.target, address: native(payload.target.address) },
+      };
+    const id = `semantic${peer}-${++serial}`;
     const result = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
@@ -197,8 +275,9 @@ export async function connect(endpoint, { onEvent } = {}) {
     ws.send(
       JSON.stringify({
         id,
-        from: { id: "semantic-test:1", address: `${hello.mount_alias}/driver` },
+        from: { id: driver.id, address: `${hello.mount_alias}/driver` },
         to: native(address),
+        ...(target?.id ? { to_id: target.id } : {}),
         correlation: id,
         causation: null,
         reply_to: null,

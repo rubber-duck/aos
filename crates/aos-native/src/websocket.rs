@@ -2,7 +2,6 @@
 use crate::{
     byte_stream::Pipe,
     filesystem::Streams,
-    outbox,
     runtime::{Context, Host, Result, deadline},
 };
 use aos_core::{Envelope, schema};
@@ -76,7 +75,6 @@ pub fn start(host: &Arc<Host>, streams: Arc<Streams>) -> Result<()> {
         description(true),
         json!({"protocols":["ws"],"maxMessageBytes":MAX_FRAME}),
     )?;
-    outbox::start(host, &factory)?;
     smol::spawn(async move {
         let mut serial = 0;
         while let Ok(request) = inbox.recv().await {
@@ -165,8 +163,7 @@ async fn open(
         .host
         .authorization
         .grant_instance(&actor.actor, &request.from.id)?;
-    let feeds = outbox::start(&factory.host, &actor)?;
-    resources.actors.extend(feeds);
+
     let input = format!("{address}/input");
     let output = format!("{address}/output");
     resources.pipes = vec![input.clone(), output.clone()];
@@ -239,6 +236,7 @@ async fn open(
         Err("WebSocket ended without a close frame".into())
     };
     let controls = async {
+        let _owner_watch = factory.host.watch_owner(&request.from);
         loop {
             let changed = factory.host.authorization.policy.listen();
             if !factory.host.owner_present(&request.from) {

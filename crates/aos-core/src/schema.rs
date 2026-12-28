@@ -48,7 +48,7 @@ pub fn activity_schema() -> Value {
             "requester":actor_ref(),"request":{"type":"string"},
             "entry":{"type":["string","null"]},"data":{}
         }),
-        &["phase", "detail", "requester", "request", "entry"],
+        &["phase", "detail", "request", "entry"],
     )
 }
 pub fn state_delta_schema() -> Value {
@@ -59,7 +59,7 @@ pub fn state_delta_schema() -> Value {
 }
 pub fn description(actor_type: &str, text: &str, extra: BTreeMap<String, Value>) -> Value {
     let mut messages = BTreeMap::new();
-    for kind in ["get-state", "health", "subscribe", "unsubscribe"] {
+    for kind in ["get-state", "health"] {
         messages.insert(
             kind.to_owned(),
             definition(
@@ -88,22 +88,6 @@ pub fn description(actor_type: &str, text: &str, extra: BTreeMap<String, Value>)
             "Actor-owned health",
         ),
     );
-    messages.insert(
-        "subscribed".into(),
-        definition(
-            &["outgoing"],
-            object(json!({"active":{"type":"boolean"}}), &["active"]),
-            "Feed readiness; no initial snapshot",
-        ),
-    );
-    messages.insert(
-        "unsubscribed".into(),
-        definition(
-            &["outgoing"],
-            object(json!({"active":{"type":"boolean"}}), &["active"]),
-            "Feed removal complete",
-        ),
-    );
     messages.insert("error".into(), definition(&["outgoing"], object(json!({"code":{"type":"string"},"message":{"type":"string"},"origin":{"enum":["actor","host"]}}), &["code","message","origin"]), "Reported failure, not rollback"));
     messages.insert(
         "state-changed".into(),
@@ -117,50 +101,124 @@ pub fn description(actor_type: &str, text: &str, extra: BTreeMap<String, Value>)
     json!({"actorType":actor_type,"description":text,"protocolVersion":crate::PROTOCOL_VERSION,"messages":messages})
 }
 
-/// Portable structural validation; native registration additionally validates
-/// each payload schema against the JSON Schema metaschema.
+/// One immutable snapshot per registration version. Only its public JSON
+/// crosses the wire. Clones of the registration share the validators.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub struct CompiledDescription {
+    json: Value,
+    #[serde(skip)]
+    incoming: BTreeMap<String, jsonschema::Validator>,
+}
+impl std::ops::Deref for CompiledDescription {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.json
+    }
+}
+impl CompiledDescription {
+    pub fn compile(json: Value) -> Result<std::sync::Arc<Self>, String> {
+        validate_description(&json)?;
+        let mut incoming = BTreeMap::new();
+        for (name, entry) in json["messages"].as_object().unwrap() {
+            // validator_for checks the metaschema, including for outgoing
+            // declarations. Only incoming messages need a retained validator.
+            let validator = jsonschema::validator_for(&entry["schema"])
+                .map_err(|e| format!("invalid payload schema for {name}: {e}"))?;
+            if entry["directions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == "incoming")
+            {
+                incoming.insert(name.clone(), validator);
+            }
+        }
+        Ok(std::sync::Arc::new(Self { json, incoming }))
+    }
+    pub fn json(&self) -> &Value {
+        &self.json
+    }
+    pub fn accepts(&self, kind: &str) -> bool {
+        self.incoming.contains_key(kind)
+    }
+    pub fn validate(&self, kind: &str, payload: &Value) -> Result<(), String> {
+        let validator = self
+            .incoming
+            .get(kind)
+            .ok_or_else(|| format!("unsupported incoming message: {kind}"))?;
+        if !validator.is_valid(payload) {
+            return Err("payload does not match the message JSON Schema".into());
+        }
+        Ok(())
+    }
+}
+
 pub fn validate_description(value: &Value) -> Result<(), String> {
-    use serde::Deserialize;
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Description {
-        actor_type: String,
-        description: String,
-        protocol_version: String,
-        messages: BTreeMap<String, Definition>,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Definition {
-        directions: Vec<String>,
-        schema: Value,
-        description: Option<String>,
-    }
-    let description: Description =
-        serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-    if description.actor_type.is_empty()
-        || description.description.is_empty()
-        || description.protocol_version != crate::PROTOCOL_VERSION
-        || description.messages.is_empty()
-        || value.to_string().len() > 32 * 1024
-    {
+    static DESCRIPTION: std::sync::LazyLock<jsonschema::Validator> =
+        std::sync::LazyLock::new(|| {
+            jsonschema::validator_for(&description_schema())
+                .expect("built-in actor description schema")
+        });
+    if !DESCRIPTION.is_valid(value) || value.to_string().len() > 32 * 1024 {
         return Err("invalid or oversized actor description".into());
     }
-    for (name, definition) in description.messages {
-        if name.is_empty()
-            || definition.directions.is_empty()
-            || definition.directions.len() > 2
-            || definition
-                .directions
-                .iter()
-                .any(|d| d != "incoming" && d != "outgoing")
-            || (definition.directions.len() == 2
-                && definition.directions[0] == definition.directions[1])
-            || (!definition.schema.is_boolean() && !definition.schema.is_object())
-        {
-            return Err("invalid message definition".into());
-        }
-        let _ = definition.description;
-    }
     Ok(())
+}
+
+/// Extend the application declaration before compiling and cataloguing actions.
+pub fn runtime_controls(mut d: Value) -> Result<Value, String> {
+    let messages = d
+        .get_mut("messages")
+        .and_then(Value::as_object_mut)
+        .ok_or("missing messages")?;
+    if messages.is_empty() {
+        return Err("missing messages".into());
+    }
+    let reserved = messages
+        .iter()
+        .filter(|(k, _)| k.starts_with('_'))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<BTreeMap<_, _>>();
+    messages.retain(|k, _| !k.starts_with('_'));
+    for k in crate::observation::ACTIONS {
+        let schema = if k == "_unobserve" {
+            object(json!({"watch":{"type":"string","minLength":1}}), &["watch"])
+        } else {
+            object(json!({"filter":{"type":"object"}}), &[])
+        };
+        messages.insert(
+            k.into(),
+            definition(
+                &["incoming"],
+                schema,
+                match k {
+                    "_observe.state" => "Observe public state changes. Requires get-state.",
+                    "_observe.activity" => "Observe application events and their public details.",
+                    "_observe.metrics" => {
+                        "Read cumulative counters, timing distributions and inbox pressure."
+                    }
+                    "_observe.traces" => {
+                        "Observe message identities, participants, timings and outcomes."
+                    }
+                    "_observe.logs" => "Read structured logs and actor-supplied attributes.",
+                    _ => "Release your own watch by ID.",
+                },
+            ),
+        );
+    }
+    for k in ["_observed", "_unobserved", "_observation"] {
+        messages.insert(
+            k.into(),
+            definition(
+                &["outgoing"],
+                json!({"type":"object"}),
+                "Host-authenticated observation output",
+            ),
+        );
+    }
+    if reserved.iter().any(|(k, v)| messages.get(k) != Some(v)) {
+        return Err("reserved system message".into());
+    }
+    Ok(d)
 }

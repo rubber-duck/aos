@@ -1,7 +1,7 @@
 //! Native actor adapter. App-server owns model execution; AOS owns routing,
 //! tools, compact inspection, independent observation feeds and turn queueing.
 use crate::{
-    actors, outbox, registry,
+    actors, registry,
     runtime::{Context, Host, Result, deadline},
     transport,
 };
@@ -190,7 +190,6 @@ pub fn start(
     lsp: Option<Arc<smol::lock::Mutex<crate::lsp_tools::LspTools>>>,
 ) -> Result<Running> {
     let (context,inbox) = host.register(&host.address("codex"), false, description(), json!({"phase":"starting","model":MODEL,"effort":EFFORT,"session":null,"turn":null,"queued":0,"turnsCompleted":0,"tools":0,"bytesRead":0,"lastError":null}))?;
-    outbox::start(host, &context)?;
     let bridge = backend(script, fixture, filesystem.as_deref(), lsp.is_some())?;
     let actor = context.clone();
     let (stop, stopping) = bounded(1);

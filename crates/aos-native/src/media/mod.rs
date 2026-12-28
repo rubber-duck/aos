@@ -19,6 +19,7 @@ use std::{
 };
 
 pub struct Resource {
+    _owner_watch: Option<Arc<crate::registry::owners::Interest>>,
     pub queue: Arc<Queue>,
     pub owner: ActorRef,
     pub producer: ActorRef,
@@ -78,6 +79,7 @@ impl Media {
             resources.insert(
                 name.clone(),
                 Arc::new(Resource {
+                    _owner_watch: ctx.host.watch_owner(owner),
                     queue: queue.clone(),
                     owner: owner.clone(),
                     producer: producer.clone(),

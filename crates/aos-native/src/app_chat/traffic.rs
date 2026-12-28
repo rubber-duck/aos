@@ -10,7 +10,7 @@ use smol::channel::{Receiver, Sender, bounded};
 const WAITING: usize = 16;
 
 /// How the host, the Shell and a conversation keep themselves running.
-const QUIET: [&str; 13] = [
+const QUIET: [&str; 10] = [
     "access.changed",
     "activity",
     "cancel",
@@ -21,9 +21,6 @@ const QUIET: [&str; 13] = [
     "healthy",
     "state",
     "state-changed",
-    "subscribe",
-    "subscribed",
-    "unsubscribe",
 ];
 
 /// The path of an actor on this host, or the address of one on a peer.
@@ -103,21 +100,43 @@ impl agents::Viewer {
 /// Delivery must not wait for the directory, so a task of its own looks up
 /// whose agent it was.
 pub(super) fn watch(chat: &Arc<Chat>, host: &Arc<Host>) {
-    let (sender, passed) = bounded::<Passage>(256);
-    let observer = Box::new(move |passage: Passage| {
-        if !QUIET.contains(&passage.kind.as_str()) {
-            let _ = sender.try_send(passage);
-        }
-    });
-    if host.passed.set(observer).is_err() {
+    let Ok((viewer, inbox)) = host.register(
+        &host.address("_traffic"),
+        true,
+        aos_core::schema::description("traffic", "Chat traffic projection", Default::default()),
+        json!({}),
+    ) else {
         return;
-    }
-    let (chat, host) = (Arc::downgrade(chat), Arc::downgrade(host));
+    };
+    let chat = Arc::downgrade(chat);
     smol::spawn(async move {
-        while let Ok(passage) = passed.recv().await {
-            let (Some(chat), Some(host)) = (chat.upgrade(), host.upgrade()) else {
-                return;
+        let host = &viewer.host;
+        if let Err(e) = viewer
+            .observe(&host.address("_router"), "traces", None)
+            .await
+        {
+            eprintln!("traffic observation failed: {e}");
+            return;
+        }
+        while let Ok(event) = inbox.recv().await {
+            let Some(chat) = chat.upgrade() else { return };
+            if event.message.kind != "_observation" {
+                let _ = viewer.common(&event);
+                continue;
+            }
+            let r = &event.message.payload["record"];
+            if !matches!(
+                r["type"].as_str(),
+                Some("route.accepted" | "route.enqueued")
+            ) {
+                continue;
+            }
+            let Ok(passage) = serde_json::from_value::<Passage>(r.clone()) else {
+                continue;
             };
+            if QUIET.contains(&passage.kind.as_str()) {
+                continue;
+            }
             // A browser sees the messages on its own link.
             let browser = |alias: &str| {
                 host.peer(alias)
@@ -150,7 +169,7 @@ mod tests {
             // Another host whose name starts the same.
             ("/homes/build", Some("/homes/build")),
             ("/home/_registry", None),
-            ("/home/codex/7/_events", None),
+            ("/home/codex/7/_private", None),
             ("/home/os/process", None),
             ("/home/session", None),
         ] {

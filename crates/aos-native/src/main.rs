@@ -30,7 +30,7 @@ mod lsp_scenario;
 mod lsp_tools;
 mod lsp_view;
 mod media;
-mod outbox;
+mod observation;
 mod packages;
 mod persistent_files;
 mod process_actor;
@@ -74,6 +74,7 @@ async fn run() -> Result<()> {
             &argument(&args, "--export").unwrap_or_else(|_| ".".into()),
             args.iter().any(|arg| arg == "--catalog"),
         ),
+        Some("packages") => packages::command(&args[2..]),
         Some("app-host") => app::run(&PathBuf::from(argument(&args, "--bundle")?), argument(&args,"--state").ok()).await,
         Some("app-serve") => {
             app_server::serve(
@@ -105,6 +106,7 @@ async fn run() -> Result<()> {
         Some("js") => {
             let mut profiles = Vec::new();
             let mut excluded = Vec::new();
+            let mut package_roots = Vec::new();
             for (index, flag) in args.iter().enumerate() {
                 if flag == "--process-profile" {
                     let value = args.get(index + 1).ok_or("missing process profile")?;
@@ -121,6 +123,10 @@ async fn run() -> Result<()> {
                             .ok_or("missing excluded package")?
                             .clone(),
                     );
+                } else if flag == "--package-root" {
+                    package_roots.push(PathBuf::from(
+                        args.get(index + 1).ok_or("missing package root")?,
+                    ));
                 }
             }
             let config = |flag: &str| {
@@ -147,6 +153,7 @@ async fn run() -> Result<()> {
                 args.iter().any(|arg| arg == "--writable"),
                 &profiles,
                 &excluded,
+                &package_roots,
                 js_scenario::Databases {
                     graph: config("--graph-config")?,
                     turso: config("--turso-config")?,

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { requireLF, verifyCheckout } from "./source-text.mjs";
 import { Files } from "./language/files.mjs";
 import { server } from "./language/server.mjs";
 import {
@@ -35,6 +36,7 @@ function tickets() {
 }
 
 export async function createWorkspace(config, selectedSdk = () => undefined) {
+  await Promise.all([config.workspace, config.ippRoot].map(verifyCheckout));
   const projects = new Map([
     ["aos", new Files("aos", config.workspace)],
     ["ipp", new Files("ipp", config.ippRoot)],
@@ -147,6 +149,7 @@ export async function createWorkspace(config, selectedSdk = () => undefined) {
       !code.isWellFormed()
     )
       throw Error("Expected a complete declaration of up to 65536 characters");
+    requireLF(path, code);
     const checked = await validate(client, doc, symbol, code);
     if (files.read(path).revision !== revision)
       throw Error("Stale edit. Source changed during validation.");

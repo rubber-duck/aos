@@ -1,13 +1,13 @@
 {
   "manifestVersion": 1,
   "name": "@aos/claude",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Observable Claude actor using the installed native CLI and AOS authorization",
   "exports": {
     ".": "./index.ts"
   },
   "dependencies": {
-    "@aos": "^1.4.0",
+    "@aos": "^2.0.0",
     "@aos/process": "^2.0.0",
     "@aos/agent-tools": "^1.0.0",
     "@aos/agent-runtime": "^1.7.0"

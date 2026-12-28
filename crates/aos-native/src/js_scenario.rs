@@ -8,7 +8,11 @@ use crate::{
     transport,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub struct Databases<'a> {
     pub graph: Option<&'a Path>,
@@ -32,6 +36,7 @@ async fn setup(
     writable: bool,
     extra_profiles: &[(String, String)],
     excluded_packages: &[String],
+    package_roots: &[PathBuf],
     databases: Databases<'_>,
     persistent: bool,
 ) -> Result<(Arc<JavaScript>, String, smol::Task<Result<()>>)> {
@@ -202,9 +207,14 @@ async fn setup(
     let state_root = state.canonicalize().map_err(|e| e.to_string())?;
     let repo = repository.clone();
     let excluded_packages = excluded_packages.to_vec();
+    let mut roots = vec![repo.join("packages")];
+    roots.extend(package_roots.iter().cloned());
     let packages = smol::unblock(move || {
         let mut packages = Packages::new(&state.join("packages"), &repo)?;
-        packages.bootstrap(&repo.join("packages"), &excluded_packages)?;
+        packages.bootstrap(&roots, &excluded_packages)?;
+        for line in packages.report() {
+            eprintln!("Package registry: {line}");
+        }
         Ok::<_, String>(packages)
     })
     .await?;
@@ -255,6 +265,7 @@ pub async fn run(
     writable: bool,
     extra_profiles: &[(String, String)],
     excluded_packages: &[String],
+    package_roots: &[PathBuf],
     databases: Databases<'_>,
     shutdown_on_stdin: bool,
 ) -> Result<()> {
@@ -269,6 +280,7 @@ pub async fn run(
         writable,
         extra_profiles,
         excluded_packages,
+        package_roots,
         databases,
         mode == "serve",
     )
@@ -508,7 +520,7 @@ export default defineActor({
   }
 });
 "#,
-                json!({"@aos":"^1.0.0","@test/value":"^1.0.0"}),
+                json!({"@aos":"^2.0.0","@test/value":"^1.0.0"}),
             ),
             None,
         )
@@ -826,7 +838,7 @@ export default defineActor({
     } finally { await rpc.close(); await pump; }
   }
 });
-"#,json!({"@aos":"^1.1.0","@aos/process":"^2.0.0"}))}),None).await?;
+"#,json!({"@aos":"^2.0.0","@aos/process":"^2.0.0"}))}),None).await?;
         let build = service
             .resolve("@test/rpc".into(), "1.0.0".into(), ".".into())
             .await?;

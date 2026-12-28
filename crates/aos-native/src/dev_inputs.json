@@ -10,8 +10,10 @@
     "packages/os-process",
     "packages/semantic-ipp",
     "packages/semantic-vocabulary",
+    "packages/stage",
     "runtime/js",
     "scripts/ipp-sdk.mjs",
+    "scripts/packages.mjs",
     "node_modules/typescript"
   ],
   "browser": [

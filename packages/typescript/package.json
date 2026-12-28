@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@typescript",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Native TypeScript project tools backed by typescript-language-server",
   "exports": {
     ".": {
@@ -18,7 +18,7 @@
     }
   },
   "dependencies": {
-    "@aos": "^1.1.0",
+    "@aos": "^2.0.0",
     "@aos/process": "^2.1.0",
     "@aos/filesystem": "^1.1.0"
   }

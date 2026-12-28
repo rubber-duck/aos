@@ -2,7 +2,7 @@
 
 ## Server revisions in Chat
 
-Chat agents discover [the native editor](../../crates/aos-native/src/app_editor.rs) at `/local/typescript`. Use `aos_describe` for schemas and permissions and `aos_send` for commands. Select an exact version from `packages.list` on `/local/_packages`. The `typescript-editor` role permits reading and checking private copies of published packages except the host's `@aos`.
+Chat agents discover [the native editor](../../crates/aos-native/src/app_editor.rs) at `/local/typescript`. Use `aos_describe` for schemas and permissions and `aos_send` for commands. Select an exact version from `packages.list` on `/local/_packages`. The `typescript-editor` role permits reading and checking private copies of published packages except the host's `@aos`. Other packages that come with AOS, such as `@ipp`, open with a `readOnly` reason. They change only in the [repository that owns them](../../docs/architecture/package-sharing.md#which-repository-owns-a-package), so publish a copy under a name of your own to change one.
 
 Send `typescript.draft` with these payloads. Substitute the returned draft ID and current revision.
 
@@ -18,7 +18,7 @@ Send `typescript.draft` with these payloads. Substitute the returned draft ID an
 - Opening the same version pair resumes the caller's draft and lists its modules. One actor can keep one draft of up to 2 MiB. Read replies hold up to 4096 UTF-8 bytes. Pass a non-null `nextOffset` as `offset` to continue.
 - Each `find` must match exactly once in its module. Up to 32 changes apply in order as one revision. The name, exports, dependency ranges and module set stay fixed.
 - An edit immediately starts a background check. An explicit `check` waits up to six seconds to fit the ten-second request deadline. Repeat it only while the result is `checking`. A `failed` result includes a diagnostic. A newer edit supersedes any earlier check.
-- After `checked`, the owner needs both `typescript-editor` and `typescript-publisher` to send `typescript.publish` with `{"draft":"D","revision":1}`. The [registry](../../docs/architecture/packages.md#publication-and-downstream-builds) installs exactly the checked source and builds. If another source version was published in the meantime, check again. If the destination was taken, open a fresh draft with a different version.
+- After `checked`, the owner needs both `typescript-editor` and `typescript-publisher` to send `typescript.publish` with `{"draft":"D","revision":1}`. An optional `note` goes into the commit if the package is [kept in git](../../docs/architecture/package-sharing.md#what-is-built). The [registry](../../docs/architecture/packages.md#publication-and-downstream-builds) installs exactly the checked source and builds. If another source version was published in the meantime, check again. If the destination was taken, open a fresh draft with a different version.
 - Publication closes the draft. To discard one, send `typescript.draft` with `{"op":"close","draft":"D","revision":1}`. Drafts disappear when the owning actor exits.
 
 ## Browser module editor

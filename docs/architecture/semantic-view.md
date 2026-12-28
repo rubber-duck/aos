@@ -86,6 +86,8 @@ No separate GUID is needed. The address already says where to send an action and
 
 ## The semantic vocabulary
 
+**Accepted December 26, 2026, not renamed yet:** `@aos/semantic-vocabulary` becomes `@aos/semantic-ui`, and `@aos/semantic-ipp` becomes `@ipp/semantic-ui`. The [abstract definitions belong to AOS core and the drawing to IPP](package-sharing.md#which-repository-owns-a-package). This document uses the names in the code today.
+
 **One base library defines every element an assistant can understand. It draws nothing.** [`@aos/semantic-vocabulary`](../../packages/semantic-vocabulary/README.md) gives each element its role, its state and its actions:
 
 ```ts
@@ -156,7 +158,7 @@ The view is a summary with a budget of 100 elements, not a copy of the drawing. 
 
 What does not fit becomes a count, such as `and 240 more, 3 needing attention, read element 14`. So the assistant knows the view is partial, how to see the rest, and whether it is missing an alarm.
 
-A later read with `since` returns only what changed. An actor can also subscribe to `_state-changes`, the same [state feed](codex-actor.md#independent-observation-feeds) as any other actor, which settles movement into at most four updates a second. The Shell works out the text only when someone reads or subscribes.
+A later read with `since` returns only what changed. A protected `shell.follow` watch supplies the initial view and subsequent changes while the reading indicator is active. The Shell settles movement into at most four updates a second and computes text only on demand. Generic actor observation and inspection never expose screen contents.
 
 **"Visible" means inside the window, not unobstructed.** One object can still hide another. For a visual check such as clipping, occlusion or arrow contact, a permitted Chat agent can request `shell.screen`.
 

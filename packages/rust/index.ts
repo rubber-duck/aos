@@ -37,12 +37,14 @@ export default defineActor({
     const address = await ctx.spawn({
       name: request.message.payload.name as string,
       package: "@rust",
-      version: "1.0.0",
+      version: "1.0.3",
+      stopWithCaller: true,
       export: mode === "raw" ? "./raw" : "./project",
       options: {
         processService: ctx.options.processService,
         profile: ctx.options.profile ?? "rust-analyzer",
         filesystem: ctx.options.filesystem ?? null,
+        streamLsp: true,
         owner: request.from.address,
         ownerId: request.from.id,
         project: request.message.payload.project ?? ".",

@@ -82,7 +82,7 @@ function actionsFor({ actor, description }) {
         message.directions.includes("incoming") &&
         !effects.has(action) &&
         !/^(app|screen)\./.test(action) &&
-        !["subscribe", "unsubscribe"].includes(action)
+        !action.startsWith("_")
       )
         add(
           action,
@@ -91,6 +91,13 @@ function actionsFor({ actor, description }) {
             message.description,
         );
     }
+  }
+  for (const [action, message] of Object.entries(description.messages)) {
+    if (
+      action.startsWith("_observe.") &&
+      message.directions.includes("incoming")
+    )
+      add(action, "Observe " + action.slice(9), message.description);
   }
   return [...effects.values()];
 }

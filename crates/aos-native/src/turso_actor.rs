@@ -2,7 +2,6 @@
 //! Only values are supplied by callers, never SQL text or a database path.
 use crate::{
     js_scenario::SetupPackage,
-    outbox,
     runtime::{Context, Host, Result},
 };
 use aos_core::{MAX_CONTROL_BYTES, schema};
@@ -201,10 +200,6 @@ async fn start(
         json!({"engine":"turso"}),
         false,
     )?;
-    if let Err(error) = outbox::start(host, &ctx) {
-        let _ = host.remove(&ctx.actor);
-        return Err(error);
-    }
     let actor = ctx.clone();
     smol::spawn(async move {
         while let Ok(m) = inbox.recv().await {

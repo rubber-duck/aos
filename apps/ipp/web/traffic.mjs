@@ -4,7 +4,7 @@
 // said never gets here.
 
 // How the hosts and the Shell keep themselves running is not worth a light.
-const quiet = new Set([
+const quiet = [
   "access.changed",
   "activity",
   "cancel",
@@ -15,10 +15,7 @@ const quiet = new Set([
   "state",
   "healthy",
   "state-changed",
-  "subscribe",
-  "subscribed",
-  "unsubscribe",
-]);
+];
 
 /**
  * The path of an actor that takes part, or nothing. `/apps/chat` stays as it
@@ -61,15 +58,22 @@ export function watchTraffic(host, alias, { isAgent, inFront, show }) {
     // Whatever is more than this within a moment could not be told apart.
     if (waiting.length < 24) waiting.push({ from, to, reply, failed });
   }
-  host.onAccepted = ({ from, to, message, reply_to }) => {
-    if (quiet.has(message.type)) return;
-    const [sender, receiver] = [from.address, to].map((a) => partyOf(a, alias));
-    if (!sender || !receiver) return;
-    const reply = !!reply_to;
-    const failed = reply && message.type === "error";
-    add({ from: sender, to: receiver, reply, failed });
-  };
+  const ready = host.watchRouting(
+    ({ from, to, kind, reply }) => {
+      const sender = partyOf(from, alias);
+      const receiver = partyOf(to, alias);
+      if (!sender || !receiver) return;
+      add({
+        from: sender,
+        to: receiver,
+        reply,
+        failed: reply && kind === "error",
+      });
+    },
+    { excludeOperations: quiet },
+  );
   return {
+    ready,
     /** Messages on the server. Both ends are paths there. */
     reported(signals) {
       signals.forEach(add);

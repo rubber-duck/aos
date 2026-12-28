@@ -1,6 +1,6 @@
 //! The demo and integration tests drive the same actor scenario through messages.
 use crate::{
-    actors, outbox, registry,
+    actors, registry,
     runtime::{self, Context, Host, Result},
     transport::{self, ReadOptions},
 };
@@ -22,7 +22,8 @@ async fn state(driver: &Context, target: &str) -> Result<Value> {
         .message
         .payload;
     let mut state = response["state"].clone();
-    state["feedActive"] = response["observation"]["events"].clone();
+    state["feedActive"] = response["observation"]["activity"].clone();
+    state["observers"] = response["observation"]["observers"].clone();
     state["stateFeedActive"] = response["observation"]["state"].clone();
     Ok(state)
 }
@@ -108,7 +109,6 @@ pub async fn run(
         }
     }
     let (driver, inbox) = host.register(driver_address, true, actors::with_client_protocol(schema::description("scenario-driver", "Native scenario instrumentation; all participants are driven through ordinary runtime messages.", messages)), json!({"phase":"running"}))?;
-    outbox::start(&host, &driver)?;
     runtime::start_standard(driver.clone(), inbox);
     let connection = transport::connect(host.clone(), endpoint, preferred_alias).await?;
     let routing = if mode == "routing" {
@@ -120,19 +120,12 @@ pub async fn run(
     let mut initial_states = BTreeMap::new();
     for address in [
         filesystem,
-        &format!("{filesystem}/_events"),
         streams,
-        &format!("{streams}/_events"),
         reader_address,
-        &format!("{reader_address}/_events"),
         observer_address,
-        &format!("{observer_address}/_events"),
         driver_address,
-        &format!("{driver_address}/_events"),
         &host.address("_registry"),
-        &host.address("_registry/_events"),
         &format!("{alias}/_registry"),
-        &format!("{alias}/_registry/_events"),
     ] {
         let description = registry::lookup(&driver, address).await?;
         ensure(
@@ -169,7 +162,7 @@ pub async fn run(
         "upstream subscription is not ready",
     )?;
     ensure(
-        state(&driver, &format!("{filesystem}/_events")).await?["observers"] == 1,
+        state(&driver, filesystem).await?["observers"] == 2,
         "missing observer registration",
     )?;
     println!(
@@ -233,24 +226,16 @@ pub async fn run(
         return Ok(());
     }
 
-    // A second listener exercises first/last transitions without changing the source feed.
-    driver
-        .call(
-            &format!("{filesystem}/_events"),
-            "subscribe",
-            json!({}),
-            None,
-        )
-        .await?;
+    let second = driver.observe(filesystem, "activity", None).await?;
     ensure(
-        state(&driver, &format!("{filesystem}/_events")).await?["observers"] == 2,
+        state(&driver, filesystem).await?["observers"] == 3,
         "second observer was not added",
     )?;
     driver
         .call(
-            &format!("{filesystem}/_events"),
-            "unsubscribe",
-            json!({}),
+            &second.from,
+            "_unobserve",
+            json!({"watch":second.message.payload["watch"]}),
             None,
         )
         .await?;
@@ -315,7 +300,7 @@ pub async fn run(
                 filesystem,
                 "subscribe",
                 json!({}),
-                "invalid-subscription",
+                "invalid-message",
             )
             .await?,
         );
@@ -379,13 +364,10 @@ pub async fn run(
     driver
         .call(observer_address, "unwatch", json!({}), None)
         .await?;
-    let final_outbox = state(&driver, &format!("{filesystem}/_events")).await?;
     let final_source = state(&driver, filesystem).await?;
     ensure(
-        final_outbox["observers"] == 0
-            && final_outbox["upstreamActive"] == false
-            && final_source["feedActive"] == false,
-        "last unsubscribe did not clean up source and outbox",
+        final_source["observers"] == 0 && final_source["feedActive"] == false,
+        "last unsubscribe did not clean up source watches",
     )?;
     driver.call(filesystem, "list", json!({}), None).await?;
     let final_observer = state(&driver, observer_address).await?;
@@ -405,7 +387,7 @@ pub async fn run(
         json!({
             "scenario":mode,"routing":routing,"subscriptionReady":true,"initialSnapshot":false,"cleanup":true,
             "reads":[first.message.payload,second.message.payload],"events":events,"descriptions":descriptions,
-            "initialStates":initial_states,"reader":final_reader,"filesystem":final_source,"observer":final_observer,"outbox":final_outbox,"failures":failures,
+            "initialStates":initial_states,"reader":final_reader,"filesystem":final_source,"observer":final_observer,"failures":failures,
             "hostObserved":{"delivered":host.delivered.load(std::sync::atomic::Ordering::Relaxed),"rejected":host.rejected.load(std::sync::atomic::Ordering::Relaxed)}
         }),
         &outputs,

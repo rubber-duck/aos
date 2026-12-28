@@ -1,7 +1,7 @@
 //! Maintained app-server scenario: real AOS peers and streams; optional fixture
 //! replaces only the provider process, never the actor runtime or filesystem.
 use crate::{
-    actors, codex, outbox, registry,
+    actors, codex, registry,
     runtime::{Context, Host, Result, deadline},
     transport,
 };
@@ -96,7 +96,6 @@ pub async fn run(
         )),
         json!({}),
     )?;
-    outbox::start(&host, &driver)?;
     let (results, completed) = smol::channel::bounded(8);
     let instrument = driver.clone();
     smol::spawn(async move {
@@ -134,15 +133,15 @@ pub async fn run(
     let result: Result<()> = async {
         // First prove independent subscriptions: filesystem events alone activate
         // no state feed. No operation has begun, so this introduces no replay gap.
-        driver.call(&observer,"watch",json!({"source":filesystem,"feeds":["events"]}),None).await?;
+        driver.call(&observer,"watch",json!({"source":filesystem,"signals":["activity"]}),None).await?;
         let events_only=snapshot(&driver,&filesystem).await?;
-        ensure(events_only["observation"]["events"]==true && events_only["observation"]["state"]==false,"event subscription activated the wrong feed")?;
+        ensure(events_only["observation"]["activity"]==true && events_only["observation"]["state"]==false,"event subscription activated the wrong feed")?;
         driver.call(&observer,"unwatch",json!({"source":filesystem}),None).await?;
         let unsubscribed=snapshot(&driver,&filesystem).await?;
-        ensure(unsubscribed["observation"]["events"]==false,"last event subscriber did not stop its feed")?;
-        driver.call(&observer,"watch",json!({"source":filesystem,"feeds":["state"]}),None).await?;
+        ensure(unsubscribed["observation"]["activity"]==false,"last event subscriber did not stop its feed")?;
+        driver.call(&observer,"watch",json!({"source":filesystem,"signals":["state"]}),None).await?;
         let state_only=snapshot(&driver,&filesystem).await?;
-        ensure(state_only["observation"]["state"]==true && state_only["observation"]["events"]==false,"state subscription activated the wrong feed")?;
+        ensure(state_only["observation"]["state"]==true && state_only["observation"]["activity"]==false,"state subscription activated the wrong feed")?;
         let list=driver.call(&filesystem,"list",json!({}),None).await?;
         driver.call(&observer,"await-state",json!({"source":filesystem,"revision":state_only["revision"].as_u64().unwrap()+1}),None).await?;
         {
@@ -186,7 +185,7 @@ pub async fn run(
         let mut final_states=BTreeMap::new();
         for target in &targets {
             let state=snapshot(&driver,target).await?;
-            ensure(state["observation"]["events"]==false && state["observation"]["state"]==false,"subscription cleanup left an active feed")?;
+            ensure(state["observation"]["activity"]==false && state["observation"]["state"]==false,"subscription cleanup left an active feed")?;
             final_states.insert(target.clone(),state);
         }
         let events=timeline.lock().unwrap().clone();

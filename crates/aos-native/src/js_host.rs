@@ -3,10 +3,9 @@
 use crate::{
     actors,
     js_vm::Vm,
-    outbox,
     packages::{Build, Package, Packages},
     process_actor::Processes,
-    runtime::{Context, Host, Result, deadline},
+    runtime::{Context, Host, Outbound, Result, deadline},
     transport,
 };
 use aos_core::{Envelope, schema};
@@ -20,6 +19,47 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+// A partial spool belongs to one live delivery. No ticket is exposed before
+// the last chunk, and dropping the delivery or actor discards unfinished data.
+fn publish_text_part(
+    publications: &mut BTreeMap<String, std::fs::File>,
+    args: &Value,
+    cause: &Envelope,
+    actor: &Arc<Context>,
+    streams: &crate::filesystem::Streams,
+) -> Result<Value> {
+    use std::io::{Seek, Write};
+    actor
+        .host
+        .authorization
+        .require_host(&actor.actor.id, "stream.transfer")?;
+    let text = args["text"].as_str().ok_or("missing text")?;
+    if text.len() > 2 * 1024 * 1024 {
+        return Err("text part exceeds 2 MiB".into());
+    }
+    let mut file = if args["first"] == true {
+        if publications.contains_key(&cause.id) {
+            return Err("A text publication is already in progress for this delivery".into());
+        }
+        tempfile::tempfile().map_err(|e| e.to_string())?
+    } else {
+        publications
+            .remove(&cause.id)
+            .ok_or("No pending text publication")?
+    };
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    if args["last"] != true {
+        publications.insert(cause.id.clone(), file);
+        return Ok(Value::Null);
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    Ok(json!(streams.register_text_file(
+        file,
+        cause,
+        actor.clone()
+    )?))
+}
 
 enum Input {
     Message(crate::delivery::Delivery),
@@ -83,8 +123,14 @@ pub(crate) struct NativeProtocol {
     pub messages: BTreeMap<String, Value>,
     pub inbox: Sender<crate::delivery::Delivery>,
 }
+#[derive(Clone)]
+struct SessionOwner {
+    actor: aos_core::ActorRef,
+    link: Option<Sender<Outbound>>,
+}
 #[derive(Default)]
 struct InitialAuthority {
+    session_owner: Option<SessionOwner>,
     native: Option<NativeProtocol>,
     profiles: Option<Vec<String>>,
     trusted: bool,
@@ -211,6 +257,7 @@ impl JavaScript {
             build,
             options,
             InitialAuthority {
+                session_owner: None,
                 trusted: false,
                 grants,
                 profiles: Some(profiles),
@@ -292,17 +339,6 @@ impl JavaScript {
         ))?)
         .map_err(|e| e.to_string())?;
         let mut description = description(&metadata["description"])?;
-        if options["toolProfile"] == "chat"
-            && matches!(
-                build.package.as_str(),
-                "@aos/codex" | "@aos/claude" | "@aos/muse" | "@aos/agy"
-            )
-        {
-            // Keep the host schemas when a chat session receives task watches.
-            for kind in ["activity", "state-changed"] {
-                description["messages"][kind]["directions"] = json!(["incoming", "outgoing"]);
-            }
-        }
         if let Some(native) = &authority.native {
             for (name, definition) in &native.messages {
                 if !description["messages"][name].is_null() {
@@ -359,16 +395,24 @@ impl JavaScript {
                 .unwrap()
                 .continue_subject(previous, &ctx.actor.id);
         }
-        let feeds = match outbox::start(&self.host, &ctx) {
-            Ok(feeds) => feeds,
-            Err(error) => {
-                let _ = self.host.remove(&ctx.actor);
-                return Err(error);
-            }
-        };
         if let Some(profiles) = authority.profiles {
             self.processes.restrict_profiles(&ctx.actor, profiles);
         }
+        // A watch owns only this registration's stop sender. Dropping the
+        // task on exit cancels it, even when the address is immediately reused.
+        let _owner_watch = authority.session_owner.clone().map(|owner| {
+            let host = self.host.clone();
+            let stop = stop.clone();
+            smol::spawn(async move {
+                match owner.link {
+                    Some(link) => {
+                        smol::future::or(link.closed(), host.owner_gone(&owner.actor)).await
+                    }
+                    None => host.owner_gone(&owner.actor).await,
+                }
+                let _ = stop.try_send(());
+            })
+        });
         self.actors.lock().unwrap().insert(
             address.clone(),
             Running {
@@ -391,6 +435,7 @@ impl JavaScript {
         let mut causes = BTreeMap::new();
         causes.insert(init.id.clone(), init.clone());
         let mut deliveries = BTreeMap::<String, crate::delivery::Delivery>::new();
+        let mut publications = BTreeMap::<String, std::fs::File>::new();
         let mut completed_handlers = std::collections::BTreeSet::new();
         let mut references = BTreeMap::new();
         references.insert(init.id.clone(), 1usize);
@@ -414,6 +459,14 @@ impl JavaScript {
                         vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"error":"DeliveryCancelled: accepted work was cancelled"})))?;continue;
                     }
                     match op {
+                        "publish-text-part" => {
+                            let result = publish_text_part(&mut publications, &operation["args"], &cause, &ctx, &self.streams);
+                            let reply = match result {
+                                Ok(value) => json!({"id":id,"value":value}),
+                                Err(error) => json!({"id":id,"error":error}),
+                            };
+                            vm.eval(&format!("__aosComplete({reply});'ok'"))?;
+                        },
                         "dispatch" => {
                             let result = match ctx.dispatch(&operation["args"], &cause, &return_path) {
                                 Ok(value) => json!({"id":id,"value":value}),
@@ -422,13 +475,14 @@ impl JavaScript {
                             vm.eval(&format!("__aosComplete({result});'ok'"))?;
                         },
                         "stop-self" => {vm.eval(&format!("__aosComplete({});__aosStop();'ok'",json!({"id":id,"value":null})))?;stopping_at=Some(std::time::Instant::now());},
-                        "retain-cause"=>{if cause.id!=init.id {*references.entry(cause.id.clone()).or_default()+=1;}vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"value":null})))?;},
+                        "instrument"=>{let result=ctx.instrument(&cause,&operation["args"]);let response=match result{Ok(())=>json!({"id":id,"value":null}),Err(e)=>json!({"id":id,"error":e})};vm.eval(&format!("__aosComplete({response});'ok'"))?;},
+                        "retain-cause"=>{ctx.host.authorization.deliveries.mark(&ctx.actor,&cause,"retained");if cause.id!=init.id {*references.entry(cause.id.clone()).or_default()+=1;}vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"value":null})))?;},
                         "release-cause"|"complete-message"=>{
                             if cause.id!=init.id && let Some(count)=references.get_mut(&cause.id) {
                                 let completed = completed_handlers.contains(&cause.id);
                                 let invalid = if op=="complete-message" {completed} else {*count <= if completed {0} else {1}};
                                 if invalid {vm.eval(&format!("__aosComplete({});'ok'",json!({"id":id,"error":"No retained delivery to release, or handler already completed"})))?;continue;}
-                                if op=="complete-message" {completed_handlers.insert(cause.id.clone());}
+                                if op=="complete-message" {if let Some(d)=delivery.as_ref(){d.handler_returned()}completed_handlers.insert(cause.id.clone());}
                                 *count-=1;
                                 if *count==0 {references.remove(&cause.id);completed_handlers.remove(&cause.id);causes.remove(&cause.id);deliveries.remove(&cause.id);}
                             }
@@ -461,14 +515,20 @@ impl JavaScript {
                             let delivery = delivery.filter(|_| !matches!(op, "cancellation-wait" | "cancellation-status"));
                             jobs.push(smol::spawn(async move {
                                 let work=service.operation(&actor,&name,args,&cause);
-                                let result=if let Some(delivery)=delivery {
-                                    delivery.run(work).await
-                                } else {work.await};
+                                // An admitted save can commit before its reply reaches the VM.
+                                // Preserve the returned version for the next serialized save,
+                                // including a cancellation cleanup checkpoint.
+                                let result = match &delivery {
+                                    Some(d) if name != "checkpoint" => d.run(work).await,
+                                    Some(d) if d.is_cancelled() => Err("DeliveryCancelled: checkpoint not started".into()),
+                                    _ => work.await,
+                                };
                                 let reply=match result{Ok(value)=>json!({"id":id,"value":value}),Err(error)=>json!({"id":id,"error":error})};let _=completed.send(reply).await;
                             }));
                         }
                     }
                 }
+                publications.retain(|id, _| causes.contains_key(id));
                 jobs.retain(|job|!job.is_finished());
                 if stopping_at.is_some_and(|at|at.elapsed()>=Duration::from_secs(5)){return Err("actor shutdown deadline expired".into());}
                 let delay = serde_json::from_str(&vm.eval("__aosDelay()")?).map_err(|e| e.to_string())?;
@@ -504,11 +564,16 @@ impl JavaScript {
                 }
             }
         }.await;
+        for message in deliveries.values() {
+            if !completed_handlers.contains(&message.id) {
+                self.host
+                    .authorization
+                    .deliveries
+                    .mark(&ctx.actor, message, "unknown")
+            }
+        }
         drop(jobs);
         self.streams.revoke_producer(&ctx.actor, &init);
-        for feed in feeds {
-            let _ = self.host.remove(&feed.actor);
-        }
         let continuing = restart.is_some() && result.is_ok();
         let _ = self.host.remove_actor(&ctx.actor, continuing);
         self.processes.stop_owner(&ctx.actor);
@@ -524,7 +589,10 @@ impl JavaScript {
                         address,
                         build,
                         options,
-                        InitialAuthority::default(),
+                        InitialAuthority {
+                            session_owner: authority.session_owner,
+                            ..Default::default()
+                        },
                         Some(previous.clone()),
                     )
                     .await
@@ -879,6 +947,19 @@ impl JavaScript {
                 if name.contains('/') || name.starts_with('_') || name.is_empty() {
                     return Err("child name must be one non-system path segment".into());
                 }
+                // Capture the original link before resolving the build. A new
+                // connection under the same mount cannot inherit this session.
+                let session_owner = if args["stopWithCaller"] == true {
+                    if cause.message.kind == "lifecycle.start" {
+                        return Err("Session launch requires an incoming caller".into());
+                    }
+                    Some(SessionOwner {
+                        actor: cause.from.clone(),
+                        link: self.host.consumer_link(&cause.from)?,
+                    })
+                } else {
+                    None
+                };
                 let build = self
                     .resolve(
                         text("package")?.into(),
@@ -894,6 +975,7 @@ impl JavaScript {
                     let profiles = serde_json::from_value(args["profiles"].clone())
                         .map_err(|e| e.to_string())?;
                     let authority = InitialAuthority {
+                        session_owner,
                         grants,
                         profiles: Some(profiles),
                         ..Default::default()
@@ -903,7 +985,16 @@ impl JavaScript {
                             .await?
                     ));
                 }
-                Ok(json!(self.spawn(address, build, options).await?))
+                let authority = InitialAuthority {
+                    trusted: true,
+                    session_owner,
+                    ..Default::default()
+                };
+                Ok(json!(
+                    self.launch(address, build, options, authority, None)
+                        .await?
+                        .address
+                ))
             }
             _ => Err(format!("unsupported host operation: {op}")),
         }
@@ -951,7 +1042,10 @@ impl JavaScript {
                 "packages.list",
                 "List published packages. Pass search with text, prefix, limit or cursor for a page of package exports.",
             ),
-            ("packages.publish", "Publish a package"),
+            (
+                "packages.publish",
+                "Publish a package. Pass packages as an array to publish several that depend on each other. If they are kept in a git repository, the optional note says what changed and becomes part of the commit, which can be shared publicly.",
+            ),
             ("packages.build", "Build a package"),
             ("packages.artifact", "Send a built package"),
             ("packages.spawn", "Start an actor from a package"),
@@ -986,7 +1080,6 @@ impl JavaScript {
             ),
             json!({}),
         )?;
-        outbox::start(&self.host, &ctx)?;
         let registry = ctx.clone();
         let pages = Arc::new(Mutex::new(crate::registry::search::Pages::default()));
         let service = self.clone();
@@ -1040,16 +1133,23 @@ impl JavaScript {
                                     .map_err(|e| e.to_string())?
                                     }
                                 } else {
-                                    p["package"].clone()
+                                    p.get("packages").unwrap_or(&p["package"]).clone()
                                 };
-                                let package: Package =
-                                    serde_json::from_value(source).map_err(|e| e.to_string())?;
-                                if package.manifest.name == "@aos" {
+                                let sources = match source {
+                                    Value::Array(sources) => sources,
+                                    source => vec![source],
+                                };
+                                let packages = sources
+                                    .into_iter()
+                                    .map(|source| serde_json::from_value(source).map_err(|e| e.to_string()))
+                                    .collect::<Result<Vec<Package>>>()?;
+                                if packages.iter().any(|package| package.manifest.name == "@aos") {
                                     return Err("@aos is supplied by the host".into());
                                 }
+                                let note = p["note"].as_str().map(str::to_owned);
                                 let service = service.clone();
                                 smol::unblock(move || {
-                                    service.packages.lock().unwrap().publish(package)
+                                    service.packages.lock().unwrap().publish_together(packages, note.as_deref())
                                 })
                                 .await
                             }

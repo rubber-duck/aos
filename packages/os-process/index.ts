@@ -92,12 +92,16 @@ export class FramedProcess {
   private buffer: number[] = [];
   private ended = false;
   private stopped = false;
+  private active?: { lastRead: number };
+  get incomingFrame(): Readonly<{ lastRead: number }> | undefined {
+    return this.active;
+  }
   stderr: number[] = [];
   stderrError: string | null = null;
   private writes: Promise<void> = Promise.resolve();
   constructor(
     readonly raw: Process,
-    readonly framing: "jsonl" | "lsp",
+    readonly framing: "jsonl" | "lsp" | "lsp-stream",
   ) {
     void this.drainErrors();
   }
@@ -113,7 +117,7 @@ export class FramedProcess {
     profile: string,
     args: string[] = [],
     directory?: string,
-    framing: "jsonl" | "lsp" = "jsonl",
+    framing: "jsonl" | "lsp" | "lsp-stream" = "jsonl",
   ): Promise<FramedProcess> {
     return new FramedProcess(
       await Process.open(ctx, service, profile, args, directory),
@@ -138,14 +142,53 @@ export class FramedProcess {
     const bytes = encodeText(JSON.stringify(frame));
     if (bytes.length > 2097152) throw new Error("process frame exceeds 2 MiB");
     const data =
-      this.framing === "lsp"
+      this.framing !== "jsonl"
         ? encodeText(`Content-Length: ${bytes.length}\r\n\r\n`).concat(bytes)
         : bytes.concat(10);
     const write = this.writes.then(() => this.raw.write(data));
     this.writes = write;
     await write;
   }
-  private extract(): ObjectValue | undefined {
+  private async more(): Promise<void> {
+    if (this.ended) throw new Error("truncated process frame");
+    const value = await this.raw.read("stdout", { wait: true });
+    if (value.bytes) this.buffer = this.buffer.concat(value.bytes as number[]);
+    if (value.eof) this.ended = true;
+  }
+  // Each pipe read is bounded and may end inside a UTF-8 scalar or contain
+  // the next frame. Never reserve memory based on the peer's declared size.
+  private async body(
+    remaining: number,
+    progress: { lastRead: number },
+  ): Promise<ObjectValue> {
+    const parts: string[] = [];
+    while (remaining > 0) {
+      if (!this.buffer.length) await this.more();
+      let end = Math.min(remaining, this.buffer.length);
+      if (end < remaining && end) {
+        let start = end - 1;
+        while (start > 0 && (this.buffer[start] & 0xc0) === 0x80) start--;
+        const lead = this.buffer[start];
+        const width = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+        if (end - start < width) end = start;
+      }
+      if (!end) {
+        await this.more();
+        continue;
+      }
+      const bytes = this.buffer.slice(0, end);
+      parts.push(
+        bytes.every((b) => b < 128)
+          ? String.fromCharCode(...bytes)
+          : decodeText(bytes),
+      );
+      this.buffer = this.buffer.slice(end);
+      remaining -= end;
+      progress.lastRead = Date.now();
+    }
+    return { frame: JSON.parse(parts.join("")) };
+  }
+  private extract(): ObjectValue | Promise<ObjectValue> | undefined {
     let start = 0,
       end = -1;
     if (this.framing === "jsonl") {
@@ -175,6 +218,15 @@ export class FramedProcess {
       if (matches.length !== 1)
         throw new Error("one LSP Content-Length required");
       const length = Number(matches[0][1]);
+      if (!Number.isSafeInteger(length))
+        throw new Error("Invalid LSP Content-Length");
+      if (this.framing === "lsp-stream") {
+        this.buffer = this.buffer.slice(start);
+        this.active = { lastRead: 0 };
+        return this.body(length, this.active).finally(() => {
+          this.active = undefined;
+        });
+      }
       if (length > 2097152) throw new Error("process frame exceeds 2 MiB");
       if (this.buffer.length < start + length) return;
       end = start + length;
@@ -195,10 +247,7 @@ export class FramedProcess {
         if (this.buffer.length) throw new Error("truncated process frame");
         return { closed: true };
       }
-      const value = await this.raw.read("stdout", { wait: true });
-      if (value.bytes)
-        this.buffer = this.buffer.concat(value.bytes as number[]);
-      if (value.eof) this.ended = true;
+      await this.more();
     }
   }
   async close(): Promise<void> {
@@ -231,9 +280,24 @@ export class JsonRpc {
     let timer: number | undefined;
     try {
       return await new Promise<ObjectValue>((resolve, reject) => {
-        timer = setTimeout(() => {
+        const timeout = this.options.timeoutMs ?? 20000;
+        // A streamed reply has no usable request ID until the JSON is complete.
+        // At the deadline allow only this frame to finish, while it makes
+        // progress. Unrelated later messages cannot extend the wait.
+        let draining: FramedProcess["incomingFrame"];
+        const expire = () => {
+          const frame = this.process.incomingFrame;
+          if (frame && (!draining || frame === draining)) {
+            const remaining = frame.lastRead + timeout - Date.now();
+            if (remaining > 0) {
+              draining = frame;
+              timer = setTimeout(expire, remaining);
+              return;
+            }
+          }
           reject(new Error(`RPC timeout: ${method}`));
-        }, this.options.timeoutMs ?? 20000);
+        };
+        timer = setTimeout(expire, timeout);
         this.pending.set(id, { resolve, reject });
         this.process
           .write({

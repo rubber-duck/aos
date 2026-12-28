@@ -54,7 +54,7 @@ test("Native agents prioritize replies, interrupt where supported and wake the o
           processService: "/js/os/process",
         },
       });
-      await client.call(address + "/_events", "subscribe");
+      await client.call(address, "_observe.activity");
 
       const completion = (id) =>
         client.events.filter(

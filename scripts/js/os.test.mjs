@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { build } from "esbuild";
 
-async function socket(endpoint) {
+async function socket(endpoint, handleRequest) {
   const ws = new WebSocket(endpoint);
   ws.binaryType = "arraybuffer";
   const queue = [];
@@ -15,6 +16,7 @@ async function socket(endpoint) {
   ws.addEventListener("message", ({ data }) => {
     const value =
       typeof data === "string" ? JSON.parse(data) : Buffer.from(data);
+    if (handleRequest?.(value)) return;
     if (waiter) {
       const resolve = waiter;
       waiter = undefined;
@@ -104,10 +106,35 @@ async function fixture(run, options = {}) {
     const first = await lines[Symbol.asyncIterator]().next();
     assert.equal(first.done, false, errors);
     const endpoint = JSON.parse(first.value).endpoint;
-    control = await socket(endpoint);
+    // This driver only supports connection-level cleanup. Reject optional
+    // registry requests independently of the driver's outstanding calls.
+    control = await socket(endpoint, (request) => {
+      if (
+        request.to !== "/client/_registry" ||
+        request.message.type !== "registry.lifetime.subscribe"
+      )
+        return false;
+      control.send({
+        id: "unsupported-" + request.id,
+        from: { id: "client-test:registry", address: "/client/_registry" },
+        to: native(request.from.address),
+        correlation: request.correlation,
+        causation: request.id,
+        reply_to: request.id,
+        message: {
+          type: "error",
+          payload: {
+            code: "unsupported",
+            message: "No lifetime subscriptions on this test peer",
+            origin: "host",
+          },
+        },
+      });
+      return true;
+    });
     control.send({
       channel: "control",
-      version: "aos/0.3",
+      version: "aos/0.4",
       namespace: "/client",
       instance: "client-test",
       mount_alias: "/disk",
@@ -333,7 +360,7 @@ test(
       const second = await socket(endpoint);
       second.send({
         channel: "control",
-        version: "aos/0.3",
+        version: "aos/0.4",
         namespace: "/second",
         instance: "second-test",
         mount_alias: "/source",
@@ -500,4 +527,110 @@ test("sandbox resource limits apply to the whole process tree and are cleaned up
     },
     { sandbox: true, resources: true },
   );
+});
+
+async function processClient() {
+  const { outputFiles } = await build({
+    entryPoints: ["packages/os-process/index.ts"],
+    format: "esm",
+    write: false,
+  });
+  return import(
+    `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
+  );
+}
+
+test("streamed LSP reads preserve split UTF-8, frame boundaries and errors", async () => {
+  const { FramedProcess } = await processClient();
+  function reader(chunks, mode = "lsp-stream") {
+    return new FramedProcess(
+      {
+        async read(pipe) {
+          if (pipe === "stderr" || !chunks.length) return { eof: true };
+          return { bytes: Array.from(Buffer.from(chunks.shift())) };
+        },
+      },
+      mode,
+    );
+  }
+  function frame(value) {
+    const body = JSON.stringify(value);
+    return Buffer.from(
+      `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+    );
+  }
+  const first = { id: 1, result: "α中🙂" };
+  const last = { id: 2, result: true };
+  const data = frame(first);
+  // One byte at a time through the header and Unicode, then a read
+  // containing the end of one response and the whole next response.
+  const input = reader([
+    ...Array.from(data.subarray(0, -2), (b) => [b]),
+    Buffer.concat([data.subarray(-2), frame(last)]),
+  ]);
+  assert.deepEqual(await input.read(), { frame: first });
+  assert.deepEqual(await input.read(), { frame: last });
+  assert.deepEqual(await input.read(), { closed: true });
+  const header = "Content-Length: 2097153\r\n\r\n";
+  await assert.rejects(reader([header, "{}"]).read(), /truncated/);
+  await assert.rejects(reader([header], "lsp").read(), /exceeds 2 MiB/);
+  await assert.rejects(
+    reader(["Content-Length: 9999999999999999999\r\n\r\n"]).read(),
+    /Invalid LSP Content-Length/,
+  );
+  await assert.rejects(
+    reader(["Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"]).read(),
+    /one LSP Content-Length/,
+  );
+});
+
+test("streamed LSP timeouts follow one progressing body and still reject silence", async (t) => {
+  const { FramedProcess, JsonRpc } = await processClient();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  let input;
+  const process = new FramedProcess(
+    {
+      async read(pipe) {
+        if (pipe === "stderr") return { eof: true };
+        input = Promise.withResolvers();
+        return input.promise;
+      },
+      async write() {},
+      async close() {},
+    },
+    "lsp-stream",
+  );
+  const rpc = new JsonRpc(process, { timeoutMs: 100 });
+  const pump = rpc.pump();
+  async function send(ms, text) {
+    t.mock.timers.tick(ms);
+    input.resolve({ bytes: Array.from(Buffer.from(text)) });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const reply = rpc.request("large");
+  const body = '{"id":1,"result":"ok"}';
+  await send(70, `Content-Length: ${body.length}\r\n\r\n${body.slice(0, 4)}`);
+  await send(70, body.slice(4, 10));
+  await send(70, body.slice(10));
+  assert.equal(await reply, "ok");
+
+  const quiet = assert.rejects(rpc.request("quiet"), /RPC timeout: quiet/);
+  t.mock.timers.tick(100);
+  await quiet;
+  const stalled = assert.rejects(
+    rpc.request("stalled"),
+    /RPC timeout: stalled/,
+  );
+  await send(70, "Content-Length: 2\r\n\r\n{");
+  t.mock.timers.tick(100);
+  await stalled;
+  await send(1, "}");
+  const busy = assert.rejects(rpc.request("busy"), /RPC timeout: busy/);
+  await send(70, "Content-Length: 2\r\n\r\n{");
+  await send(70, "}Content-Length: 2\r\n\r\n{");
+  t.mock.timers.tick(30);
+  await busy;
+  await rpc.close();
+  input.resolve({ eof: true });
+  await pump;
 });

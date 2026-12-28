@@ -17,7 +17,7 @@ The generated SDK is an ordinary AOS dependency. `scripts/ipp-sdk.mjs` imports a
 
 The default adapter opens `os/websocket` with `options.url` and optional `options.socketService`. It carries IPP messages in length-framed named byte pipes, including across AOS host aliases. The initial native socket adapter supports binary `ws:` connections with a 1 MiB message bound. It does not claim TLS or arbitrary network transport support. A custom `transport(ctx)` can supply another IPP `MessageTransport` while preserving binary message boundaries. The desktop owns actual placement; the framework's attachment protocol does not infer parenthood from actor paths.
 
-Full managed state is available through `get-state`; changes use the ordinary `_state-changes` outbox and activity uses `_events`. Stored world references are decimal strings for lossless u64 values. State persistence does not checkpoint an external IPP host, reverse partial SDK mutations or replay in-flight messages.
+Full managed state is available through `get-state`; changes use `_observe.state` and activity uses `_observe.activity`. Stored world references are decimal strings for lossless u64 values. State persistence does not checkpoint an external IPP host, reverse partial SDK mutations or replay in-flight messages.
 
 For the bundled IPP application, [`@ipp/area`](area.ts) opens an Area: a place on the grid with a spatial child world, allocated by the [world manager](../../apps/ipp/README.md#areas). Each Area has an AOS address of its own for decoration and release. The manager owns the floor and the temporary world. The application opens its own IPP session for each child and renders directly into it. Close each handle on release or actor stop.
 

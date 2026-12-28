@@ -1,7 +1,9 @@
 // Host-only token acquisition. Actor workers never receive these credentials.
 const MAX_FRAME = 131072;
 function send(peer, frame) {
-  const text = JSON.stringify(frame);
+  sendText(peer, JSON.stringify(frame));
+}
+function sendText(peer, text) {
   if (new TextEncoder().encode(text).length > MAX_FRAME)
     throw new Error("Token control frame exceeds bound");
   if (peer.ws.readyState !== WebSocket.OPEN)
@@ -113,7 +115,35 @@ export async function tokenFrame(host, peer, frame) {
       throw new Error("Unknown token frame");
   }
 }
-export async function sendTokenMessage(host, peer, envelope) {
+// Compose only host-encoded JSON objects. User fields are never searched or
+// substituted. The translated bytes can serve both acquisition and delivery.
+function controlText(envelope, state) {
+  let text;
+  if (state) {
+    const { message, ...header } = envelope;
+    if (
+      message.type !== "_observation" ||
+      message.payload.signal !== "state" ||
+      "record" in message.payload ||
+      !envelope.to_id
+    )
+      throw new Error("Invalid state header");
+    text =
+      JSON.stringify(header).slice(0, -1) +
+      ',"message":{"type":"_observation","payload":' +
+      JSON.stringify(message.payload).slice(0, -1) +
+      ',"record":' +
+      state.text +
+      "}}}";
+  } else {
+    text = JSON.stringify(envelope);
+  }
+  if (new TextEncoder().encode(text).length > 65536)
+    throw new Error("Translated control message exceeds 64 KiB");
+  return text;
+}
+
+export async function sendTokenMessage(host, peer, envelope, state) {
   if (!peer.issuer) throw new Error("Peer lacks token protocol");
   const key = JSON.stringify([
     envelope.from.id,
@@ -122,7 +152,8 @@ export async function sendTokenMessage(host, peer, envelope) {
     envelope.message.type,
   ]);
   const exact = !envelope.to.includes("*") && !envelope.reply_to;
-  const exchange = async (frame, key) => {
+  const control = controlText(envelope, state);
+  const exchange = async ({ envelope: target, ...fields }, key) => {
     let timer;
     try {
       return await new Promise((resolve, reject) => {
@@ -134,7 +165,12 @@ export async function sendTokenMessage(host, peer, envelope) {
           10000,
         );
         peer.tokenRequests.set(key, { resolve, reject });
-        send(peer, frame);
+        const text =
+          target.to === envelope.to ? control : controlText(target, state);
+        sendText(
+          peer,
+          JSON.stringify(fields).slice(0, -1) + ',"envelope":' + text + "}",
+        );
       });
     } finally {
       clearTimeout(timer);

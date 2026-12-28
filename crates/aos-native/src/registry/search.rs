@@ -146,7 +146,10 @@ impl Pages {
     }
 
     pub(crate) fn packages(&mut self, caller: &str, p: &Value, catalog: &Value) -> Result<Value> {
-        if !jsonschema::is_valid(&schema(false), p) {
+        static QUERY: std::sync::LazyLock<jsonschema::Validator> = std::sync::LazyLock::new(|| {
+            jsonschema::validator_for(&schema(false)).expect("package search schema")
+        });
+        if !QUERY.is_valid(p) {
             return Err("Invalid package search".into());
         }
         let mut rows = BTreeMap::new();

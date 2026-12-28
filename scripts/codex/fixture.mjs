@@ -787,10 +787,7 @@ async function review(turnId, prompt, blocks) {
     const source = await call(turnId, "read_file", { file_path: "main.ts" });
     if (!source.text.includes("answer"))
       throw new Error("Bound file helpers lost");
-    await call(turnId, "aos_accept_messages", {
-      address: "/js/filesystem/_events",
-    });
-    await sendActor("/js/filesystem/_events", "subscribe");
+    const opened = await sendActor("/js/filesystem", "_observe.activity");
     await sendActor("/js/filesystem", "list", { directory: "" });
     let received;
     for (let i = 0; i < 5; i++) {
@@ -798,7 +795,7 @@ async function review(turnId, prompt, blocks) {
       if (received.messages.length) break;
     }
     if (!received.messages.length) throw new Error("Observation inbox empty");
-    await sendActor("/js/filesystem/_events", "unsubscribe");
+    await sendActor("/js/filesystem", "_unobserve", { watch: opened.watch });
     let run = await call(turnId, "process_start", {
       profile: "node",
       args: [
@@ -1219,8 +1216,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       inbox.stage = first.message.payload.actor;
     if (
       first?.sender?.address === "/js/watch-counter" &&
-      first.message.type === "activity" &&
-      first.message.payload.phase === "counter.incremented"
+      first.message.type === "_observation" &&
+      first.message.payload.record?.payload?.phase === "counter.incremented"
     ) {
       inbox.end("Counter incremented by " + first.sender.id);
       continue;

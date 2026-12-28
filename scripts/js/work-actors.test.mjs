@@ -59,8 +59,8 @@ test("Codex and Claude persist work across tasks and host restart through real o
     await setup();
     for (const provider of ["codex", "claude"]) {
       const address = `/js/${provider}`;
-      for (const feed of ["_state-changes", "_events"])
-        await client.call(`${address}/${feed}`, "subscribe");
+      for (const signal of ["activity", "state"])
+        await client.call(address, "_observe." + signal);
       const snapshot = await client.call(address, "get-state");
       const first = await client.call(address, "review", {
         prompt: "work-fixture:first",

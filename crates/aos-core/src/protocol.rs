@@ -19,6 +19,8 @@ pub struct Message {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<crate::observation::Trace>,
     pub id: String,
     pub from: ActorRef,
     pub to: String,

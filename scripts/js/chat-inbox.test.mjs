@@ -154,35 +154,59 @@ test("same-address replacements, progress, untrusted priority and unrelated traf
   );
 });
 
-test("only an exact watched event wakes Chat and expiry removes the subscription", async (t) => {
-  const { root, wakes, inbox } = setup(t);
-  const outbox = { address: "/h/worker/_events", id: "events" };
+test("state and activity on one registration release independently", async (t) => {
+  const { root, inbox, reply } = setup(t);
   const calls = [];
   root.call = async (...args) => calls.push(args);
-  await inbox.dispatch(
-    root,
-    outbox,
-    {
-      type: "subscribe",
-      watch: { duration: "1s", task: "import", event: "activity" },
-    },
-    worker,
-  );
+  for (const [i, signal] of ["state", "activity"].entries()) {
+    await inbox.dispatch(
+      root,
+      worker,
+      {
+        type: "_observe." + signal,
+        watch: {
+          task: "import",
+          event: i ? "activity" : "state-changed",
+          duration: "1s",
+          once: !i,
+        },
+      },
+      worker,
+    );
+    const request = "job-" + (i + 1);
+    reply(request, worker, "_observed", {
+      request,
+      watch: "w" + i,
+      signal,
+      source: worker,
+    });
+  }
   inbox.end();
-  const event = { from: worker, message: { type: "activity", payload: {} } };
+  const event = (i, sequence = 1) => ({
+    from: worker,
+    message: {
+      type: "_observation",
+      payload: {
+        watch: "w" + i,
+        request: "job-" + (i + 1),
+        sequence,
+        signal: i ? "activity" : "state",
+        record: { type: i ? "activity" : "state-changed", payload: {} },
+      },
+    },
+  });
   assert.equal(
-    inbox.receive({ ...event, from: { ...worker, id: "other" } }),
+    inbox.receive({ ...event(0), from: { ...worker, id: "other" } }),
     false,
   );
-  assert.equal(
-    inbox.receive({ ...event, message: { type: "state-changed" } }),
-    false,
-  );
-  assert.equal(inbox.receive(event), true);
+  assert.equal(inbox.receive(event(0)), true);
+  assert.equal(inbox.receive(event(0, 2)), false);
+  assert.equal(inbox.receive(event(1)), true);
+  assert.equal(inbox.receive(event(1)), false);
+  assert.deepEqual(calls, [[worker, "_unobserve", { watch: "w0" }]]);
   t.mock.timers.tick(1000);
-  assert.equal(inbox.receive(event), false);
-  assert.deepEqual(wakes, [["request", "activity"]]);
-  assert.deepEqual(calls, [[outbox, "unsubscribe"]]);
+  assert.equal(inbox.receive(event(1, 2)), false);
+  assert.deepEqual(calls.at(-1), [worker, "_unobserve", { watch: "w1" }]);
 });
 
 test("a known Stage needs no directory call and the sender pins the observed registration", async (t) => {
@@ -253,4 +277,39 @@ test("a burst coalesces into one wake and reports a gap before bounded batches",
   assert.equal(rest.length, 120);
   assert.ok(rest.every((m) => !("inboxDropped" in m)));
   assert.equal(rest.at(-1).reply_to, "job-130");
+});
+test("an observation can arrive before the opening reply and still close a one-shot watch", async (t) => {
+  const { root, inbox, take, reply } = setup(t);
+  const calls = [];
+  root.call = async (...args) => calls.push(args);
+  await inbox.dispatch(
+    root,
+    worker,
+    {
+      type: "_observe.activity",
+      watch: { duration: "1s", event: "activity", once: true },
+    },
+    worker,
+  );
+  const p = {
+    source: worker,
+    signal: "activity",
+    request: "job-1",
+    watch: "w",
+  };
+  const message = {
+    from: worker,
+    message: {
+      type: "_observation",
+      payload: { ...p, sequence: 1, record: { type: "activity", payload: {} } },
+    },
+  };
+  assert.equal(inbox.receive(message), true);
+  reply("job-1", worker, "_observed", p);
+  assert.equal(inbox.receive(message), false);
+  assert.equal(
+    (await take()).filter((e) => e.message.type === "_observation").length,
+    1,
+  );
+  assert.deepEqual(calls[0], [worker, "_unobserve", { watch: "w" }]);
 });

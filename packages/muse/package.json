@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@aos/muse",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Meta Muse Code CLI actor",
   "exports": {
     ".": {
@@ -12,7 +12,7 @@
     }
   },
   "dependencies": {
-    "@aos": "^1.4.0",
+    "@aos": "^2.0.0",
     "@aos/process": "^2.0.0",
     "@aos/agent-runtime": "^1.5.0"
   }

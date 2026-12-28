@@ -22,7 +22,7 @@ AOS loads TypeScript packages, checks and emits them with official TypeScript 6,
 | [`@ipp`](ipp/README.md) | Optional retained IPP world actors, registry-pinned UI code and explicit reload |
 | [`@ipp/graph`](ipp-graph/README.md) | Graph data, Mermaid in and out with layout annotations, automatic layout, routing and embeddable spatial graph views |
 
-Each directory contains its AOS `package.json` manifest and TypeScript modules. These are AOS packages, not npm workspaces. The launcher bootstraps them into its own catalog. Published source versions are immutable: change the version when changing a package in an existing catalog, or use a fresh development state directory. Fresh resolutions use highest matching versions; running actors keep their immutable build graph.
+Each directory contains its AOS `package.json` manifest and TypeScript modules. Builds [find packages by name](../scripts/packages.mjs) here, in `applications/`, in `apps/ipp` and in the IPP checkout. [Which repository owns a package](../docs/architecture/package-sharing.md#which-repository-owns-a-package) is an architecture decision. These are AOS packages, not npm workspaces. The launcher bootstraps them into its own catalog. Published source versions are immutable. Give a package a new version when you change source that `main` already has under the current one. `npm run check` fails otherwise. Fresh resolutions use highest matching versions; running actors keep their immutable build graph.
 
 ## Run
 
@@ -44,7 +44,7 @@ For a persistent package host:
 target/debug/aos-native js --root /path/to/project --state /path/to/aos-state --mode serve
 ```
 
-The first JSON line gives its loopback endpoint. The host namespace is `/js`; it exposes `_auth`, `_registry`, `_packages`, `_streams`, `filesystem`, `os/process` and a persistent `filesystem/_state` mount. `--repository` optionally selects the AOS distribution containing the packages, runtime bridge and installed TypeScript compiler. This is launcher configuration, not an actor import path.
+The first JSON line gives its loopback endpoint. The host namespace is `/js`; it exposes `_auth`, `_registry`, `_packages`, `_streams`, `filesystem`, `os/process` and a persistent `filesystem/_state` mount. `--repository` optionally selects the AOS distribution containing the packages, runtime bridge and installed TypeScript compiler. This is launcher configuration, not an actor import path. Repeat `--package-root DIR` to add package directories from other repositories.
 
 An actor can [query its delegable grants and delegate project access to a scoped reviewer](../docs/plans/delegation.md#how-an-assistant-delegates-project-access-to-a-subagent) with `ctx.auth.self.delegableGrants`, `ctx.auth.delegate` and `ctx.auth.revoke`.
 
@@ -79,9 +79,11 @@ export default defineActor({
 
 Agent actors can opt into the [shared work helper](aos/README.md) with `work: {}`. It adds compact current work to inspection, persists bounded task summaries and provides `work.list`/`work.get` without involving the model. Codex and Claude use this convention and expose the same `aos_update_work` progress tool.
 
-Use `ctx.send` for exact or host-scoped wildcard sends, `ctx.call` for an exact-target request that rejects error replies, and `ctx.request` when the caller needs the reply type/source and handles errors itself. Calls keep the default reply deadline (10 s native, 30 s browser) unless the caller supplies `ctx.call(to, type, payload, {timeoutMs})` (1–86,410,000 ms). Expiry stops waiting without cancelling the receiver. Standard `get-state` returns the exposed snapshot, `_state-changes` carries revisioned deltas, and `_events` carries independent activity. Observers resynchronize after gaps or restarts.
+Use `ctx.send` for exact or host-scoped wildcard sends, `ctx.call` for an exact-target request that rejects error replies, and `ctx.request` when the caller needs the reply type/source and handles errors itself. Calls keep the default reply deadline (10 s native, 30 s browser) unless the caller supplies `ctx.call(to, type, payload, {timeoutMs})` (1–86,410,000 ms). Expiry stops waiting without cancelling the receiver. Standard `get-state` returns the exposed snapshot, `_observe.state` carries revisioned deltas, and `_observe.activity` carries independent activity. Observers resynchronize after gaps or restarts.
 
 For a subscription, retain the [`ActorRef`](../docs/architecture/routing-discovery.md#names-aliases-and-sends) from the incoming message or the `ctx.request` reply. Pass it directly to `ctx.send`, `ctx.sendTracked`, `ctx.call` or `ctx.request` to reach that registration on either host. For example, `await ctx.send(observer, "counter.changed", { count })` confirms mailbox acceptance. Remove the subscription on `error.message === "ActorGone"`. An actor that later takes the same address needs a fresh subscription. A timeout or disconnect leaves delivery uncertain.
+
+For a [registration watch](../crates/aos-core/README.md#registration-lifetime), use `await ctx.request(registry, "registry.lifetime.subscribe", { target })` with the owning registry and an exact `ActorRef`. Declare `registry.lifetime.changed` as incoming. Match the callback sender against the registry reference in the reply and compare the target, subscription and revision. A fresh registration needs a fresh reference and an explicit subscription.
 
 The `receive` callback runs serially. To launch work that continues after it returns, retain the message context with `await ctx.retain()`, then release it in the background operation's `finally` block. That preserves causal attribution without retaining every historical message. Startup work uses the lifecycle context. Native health and inspection remain available while JavaScript awaits an OS operation.
 
@@ -97,7 +99,7 @@ await ctx.publish({
     version: "1.0.0",
     description: "A generated child actor",
     exports: { ".": "./index.ts" },
-    dependencies: { "@aos": "^1.0.0" },
+    dependencies: { "@aos": "^2.0.0" },
   },
   modules: { "./index.ts": generatedTypeScript },
 });
@@ -110,12 +112,16 @@ const address = await ctx.spawn({
 
 The host places the child under the caller's namespace. The `options` object, when needed, is ordinary actor configuration. Packages do not infer filesystem roles from option names. `@aos` is supplied by the host and cannot be overwritten through the public publication interface.
 
+A native factory can opt into `ctx.spawn({ ...spec, stopWithCaller: true })` while handling an incoming request. The host uses the caller recorded on that delivery. The child stops on confirmed local or remote registration loss or on closure of the original remote connection. An ordinary spawn has independent lifetime.
+
+Native actors can use `ctx.publishText(text, { chunked: true })` for large replies. The host spools consecutive UTF-8 parts for the current delivery and returns one ordinary stream reference when complete. Releasing the delivery discards an incomplete publication.
+
 The package actor accepts these messages:
 
 | Message | Payload/result |
 | --- | --- |
-| `packages.list` | `{}` → `{packages: [manifest, ...]}` |
-| `packages.publish` | `{package: {manifest, modules}}` or `{stream: {name}}` → checked publication result |
+| `packages.list` | `{}` → `{packages: [manifest, ...]}`. Each has a `source` with its hash, [store](../docs/architecture/package-sharing.md#where-source-is-kept) and commit |
+| `packages.publish` | `{package: {manifest, modules}}`, `{packages: [...]}` for several that need each other, or `{stream: {name}}` with one or a list → checked publication result. An optional `note` goes into the commit of packages [kept in git](../docs/architecture/package-sharing.md) |
 | `packages.build` | `{name, version, export?}` → immutable `build` ID and dependency `graph` |
 | `packages.launch` ([Web Chat](../apps/ipp/ACCESS.md#run-a-published-browser-actor)) | `{name, version}` with an exact version → `{browserAddress, id, build, status}` for a scoped browser actor in the requesting tab |
 | `packages.spawn` | `{name, version, export?, address, options?, authority?, grants?}` or `{build, address, options?, authority?, grants?}` → actor `address`, `build`, identity and authorization resource |

@@ -8,7 +8,7 @@
     "./job": "./job.ts"
   },
   "dependencies": {
-    "@aos": "^1.5.0",
+    "@aos": "^2.0.0",
     "@aos/filesystem": "^1.1.0"
   }
 }

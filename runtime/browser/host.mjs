@@ -28,6 +28,44 @@ const deferred = () => {
   return { promise, resolve, reject };
 };
 
+// Only the core's authorized watch set can enable tracing. Compile its
+// selectors when it changes, outside the per-message path. Sampling and
+// per-recipient filtering still run in the core.
+function routerInterest(entry, { traceFilters, watchCount }) {
+  if (!traceFilters) return;
+  entry.routerWatchCount = watchCount;
+  const send = [
+    "route.attempt",
+    "route.rejected",
+    "span.started",
+    "span.ended",
+  ];
+  // Union of all matching interests. A wildcard watch excludes an operation
+  // only if all other wildcard watches exclude it and none explicitly ask for it.
+  function interested(types) {
+    const allowed = new Set();
+    let excluded;
+    for (const { kinds, operations, excludeOperations } of traceFilters) {
+      if (kinds.length && !types.some((type) => kinds.includes(type))) continue;
+      const skip = new Set(excludeOperations);
+      if (operations.length) {
+        for (const op of operations) if (!skip.has(op)) allowed.add(op);
+      } else if (excluded) {
+        for (const op of excluded) if (!skip.has(op)) excluded.delete(op);
+      } else {
+        excluded = skip;
+      }
+    }
+    if (!excluded) return allowed.size ? (op) => allowed.has(op) : undefined;
+    for (const op of allowed) excluded.delete(op);
+    return (op) => !excluded.has(op);
+  }
+  entry.traceRoute = { send: interested(send) };
+  for (const type of [...send, "route.accepted", "route.enqueued"]) {
+    entry.traceRoute[type] = interested([type]);
+  }
+}
+
 /** A real browser AOS host. The page is the host trust boundary, actor workers are isolated. */
 export class BrowserHost {
   static async create({
@@ -68,6 +106,16 @@ export class BrowserHost {
       } finally {
         wasm.aos_free(address, length);
       }
+      if (response.pressure) {
+        for (const actor of response.pressure) {
+          const entry = host.entries.get(actor.address);
+          if (entry?.actor.id === actor.id) {
+            entry.observed = true;
+            host.scheduleObservations(entry);
+          }
+        }
+        queueMicrotask(() => host.flushLifetimes());
+      }
       if (response.error) throw new Error(response.error);
       return response.value;
     };
@@ -104,9 +152,12 @@ export class BrowserHost {
     // contributions even when there is no UI input. Batch one mutation turn.
     let queued = false;
     this.core = (request) => {
-      const result = core(request);
+      const result = core({
+        ...request,
+        mono: performance.now(),
+        unix: Date.now(),
+      });
       if (
-        this.policyChanged &&
         !queued &&
         (request.op === "remove" ||
           request.op === "continue-subject" ||
@@ -127,6 +178,8 @@ export class BrowserHost {
         queueMicrotask(() => {
           queued = false;
           this.policyChanged?.();
+          this.refreshObservers();
+          if (this.registry) this.flushLifetimes();
         });
       }
       return result;
@@ -136,14 +189,73 @@ export class BrowserHost {
     this.peers = new Map();
     this.pending = new Map();
     this.builds = new Map();
-    // Told of each message once this host has accepted it, or passed it on to a
-    // peer. Only the page that owns the host can set it. It must not throw.
-    this.onAccepted = undefined;
     this.serial = 0;
     this.errors = [];
     this.cancelWaiters = new Map();
   }
+  routingEvent(e, type, fields = {}) {
+    if (
+      !this.router?.traceRoute?.[type]?.(e.message.type) ||
+      e.message.type.startsWith("_") ||
+      e.message.type === "otlp.export" ||
+      (e.trace && !(e.trace.flags & 1))
+    )
+      return;
+    this.core({
+      op: "emit",
+      actor: this.router.actor,
+      signal: "traces",
+      host: true,
+      record: {
+        type,
+        operation: e.message.type,
+        kind: e.message.type,
+        from: e.from.address,
+        to: e.to,
+        requested: e.to,
+        messageId: e.id,
+        reply: !!e.reply_to,
+        trace: e.trace,
+        ...e.trace,
+        ...fields,
+        time: Date.now(),
+      },
+    });
+    this.scheduleObservations(this.router);
+  }
+  watchRouting(listener, { excludeOperations = [] } = {}) {
+    const entry = this.register(
+      this.namespace + "/_traffic",
+      actorDescription("traffic", []),
+      (event) => {
+        const r = event.message.payload.record;
+        if (
+          event.message.type === "_observation" &&
+          ["route.accepted", "route.enqueued"].includes(r.type)
+        )
+          listener(r);
+      },
+      true,
+      true,
+    );
+    return this.rpc(entry, this.router.actor, "_observe.traces", {
+      filter: {
+        kinds: ["route.accepted", "route.enqueued"],
+        excludeOperations,
+      },
+    }).catch((e) => {
+      this.errors.push(String(e));
+    });
+  }
   installServices() {
+    this.router = this.register(
+      this.namespace + "/_router",
+      actorDescription("router", []),
+      () => {},
+      true,
+      true,
+    );
+
     this.driver = this.register(
       `${this.namespace}/controller`,
       actorDescription("browser-controller", ["activity", "state-changed"]),
@@ -252,12 +364,40 @@ export class BrowserHost {
     );
     this.registry = this.register(
       `${this.namespace}/_registry`,
-      actorDescription("registry", ["registry.list", "registry.describe"]),
+      {
+        actorType: "registry",
+        description: "Registration discovery and lifetime subscriptions",
+        messages: {
+          "registry.list": definition("Visible local registrations"),
+          "registry.describe": definition("Describe a local registration"),
+          ...this.core({ op: "lifetime.definitions" }),
+        },
+      },
       async (request) => {
         const remote = !this.entries.has(request.from.address);
         const visible = (address) =>
           !remote || address.startsWith(this.namespace + "/");
-        if (request.message.type === "registry.list") {
+        const { type, payload } = request.message;
+        if (
+          type === "registry.lifetime.get" ||
+          type === "registry.lifetime.subscribe" ||
+          type === "registry.lifetime.unsubscribe"
+        ) {
+          const result = this.core({
+            op: "lifetime.request",
+            message: request,
+          });
+          if (type === "registry.lifetime.unsubscribe" && payload.all === true)
+            return;
+          await this.reply(
+            this.registry,
+            request,
+            type !== "registry.lifetime.unsubscribe"
+              ? "registry.lifetime.snapshot"
+              : "registry.lifetime.released",
+            result,
+          );
+        } else if (request.message.type === "registry.list") {
           const actors = this.core({ op: "records" })
             .filter((r) => {
               if (!visible(r.actor.address)) return false;
@@ -462,11 +602,32 @@ export class BrowserHost {
       revision: 0,
       deliveries: new Map(),
       queue: Promise.resolve(),
-      count: 0,
-      observers: new Map(),
+      observed: false,
     };
     this.entries.set(address, entry);
     return entry;
+  }
+  flushLifetimes() {
+    for (const [observer, payload] of this.core({ op: "lifetime.changes" })) {
+      // Exact, separately authorized sends. A lost callback is recoverable
+      // by requesting a fresh snapshot of this same registration.
+      void this.route(
+        this.envelope(
+          this.registry,
+          observer,
+          "registry.lifetime.changed",
+          payload,
+        ),
+      ).catch((error) => {
+        if (error.message === "ActorGone")
+          this.core({
+            op: "lifetime.release",
+            observer,
+            subscription: payload.subscription,
+          });
+        else this.errors.push(String(error));
+      });
+    }
   }
   async connect(endpoint, preferred = "/native") {
     const alias = this.core({ op: "alias", preferred });
@@ -487,7 +648,7 @@ export class BrowserHost {
           throw new Error("Invalid control frame size");
         const value = JSON.parse(data);
         if (value.channel) {
-          if (value.channel !== "control" || value.version !== "aos/0.3")
+          if (value.channel !== "control" || value.version !== "aos/0.4")
             throw new Error("Unsupported host handshake");
           Object.assign(peer, {
             namespace: value.namespace,
@@ -545,6 +706,8 @@ export class BrowserHost {
       detachTokens(peer);
       this.core({ op: "unmount", alias, issuer: peer.issuer });
       this.peers.delete(alias);
+      for (const entry of this.entries.values())
+        entry.lifetimePeers?.delete(peer);
       this.forgetObservers((actor) => actor.address.startsWith(alias + "/"));
       greeted.reject(new Error("Peer disconnected"));
       for (const [id, p] of this.pending)
@@ -561,7 +724,7 @@ export class BrowserHost {
       });
       peer.localHello = {
         channel: "control",
-        version: "aos/0.3",
+        version: "aos/0.4",
         namespace: this.namespace,
         instance: this.instance,
         mount_alias: alias,
@@ -587,6 +750,15 @@ export class BrowserHost {
     const id = `${this.instance}:m${++this.serial}`;
     return {
       id,
+      trace: this.core({
+        op: "trace.send",
+        id,
+        kind: type,
+        source: entry.actor.id,
+        sender: cause?.from?.id,
+        message: cause?.id,
+        trace: cause?.trace,
+      }),
       from: entry.actor,
       to: pinned ? to.address : to,
       ...(pinned && { to_id: to.id }),
@@ -596,17 +768,78 @@ export class BrowserHost {
       message: { type, payload },
     };
   }
-  async route(envelope) {
-    if (JSON.stringify(envelope).length > 65536)
+  async route(envelope, state) {
+    // An opaque state record can stay out of per-peer WASM translation.
+    const extra = state ? ',"record":'.length + state.bytes : 0;
+    if (
+      new TextEncoder().encode(JSON.stringify(envelope)).length + extra >
+      65536
+    )
       throw new Error("Control message exceeds 64 KiB");
     this.core({ op: "source", from: envelope.from });
+    if (
+      !this.router?.traceRoute?.send?.(envelope.message.type) ||
+      envelope.message.type.startsWith("_") ||
+      envelope.message.type === "otlp.export" ||
+      (envelope.trace && !(envelope.trace.flags & 1))
+    )
+      return this.enqueueSelected(envelope, state);
+    this.routingEvent(envelope, "route.attempt");
+    const start = performance.now();
+    const fields = {
+      name: "send",
+      startTime: Date.now(),
+      sender: envelope.from,
+      correlation: envelope.correlation,
+      causation: envelope.causation,
+      replyTo: envelope.reply_to,
+    };
+    this.routingEvent(envelope, "span.started", fields);
+    let outcome = "enqueued";
+    try {
+      return await this.enqueueSelected(envelope, state);
+    } catch (e) {
+      outcome = "failed";
+      this.routingEvent(envelope, "route.rejected");
+      throw e;
+    } finally {
+      this.routingEvent(envelope, "span.ended", {
+        ...fields,
+        durationMs: performance.now() - start,
+        outcome,
+      });
+    }
+  }
+  async enqueueSelected(envelope, state) {
+    const type = envelope.message.type;
+    const watch =
+      type.startsWith("_observe.") ||
+      type === "_unobserve" ||
+      type === "shell.follow";
+    // A concrete local destination already has a queue. Rust still validates
+    // both endpoints in accept or reply-validate. Select watch targets before
+    // recording an outbound interest, even when they look local.
+    const local = this.entries.get(envelope.to);
+    if (
+      !watch &&
+      !state &&
+      local &&
+      (envelope.to_id === undefined || envelope.to_id === local.actor.id)
+    ) {
+      if (!this.settleReply(envelope)) return this.deliverTo(local, envelope);
+      return;
+    }
     const selection = this.core({
       op: "select",
       address: envelope.to,
       to_id: envelope.to_id,
     });
+    if (watch) this.core({ op: "watch.sent", envelope });
     if (selection.remote) {
-      if (!envelope.reply_to)
+      if (
+        !envelope.reply_to &&
+        !["_observation", "_ready", "_unobserve"].includes(type)
+      )
         this.core({
           op: "host-action",
           subject: envelope.from.id,
@@ -617,14 +850,24 @@ export class BrowserHost {
         throw new Error("Peer disconnected");
       if (peer.ws.bufferedAmount > 131072)
         throw new Error("Peer control queue full");
+      if (
+        envelope.message.type === "registry.lifetime.subscribe" &&
+        envelope.to === peer.alias + "/_registry"
+      ) {
+        const observer = this.entries.get(envelope.from.address);
+        observer.lifetimePeers ??= new Set();
+        observer.lifetimePeers.add(peer);
+      }
       await sendTokenMessage(
         this,
         peer,
         this.core({ op: "encode", alias: peer.alias, envelope }),
+        state,
       );
-      this.onAccepted?.(envelope);
+      this.routingEvent(envelope, "route.enqueued");
       return;
     }
+    if (state) throw new Error("ActorGone");
     for (const actor of selection.local)
       await this.deliver({ ...envelope, to: actor.address });
   }
@@ -634,6 +877,22 @@ export class BrowserHost {
     this.core({ op: "source", from: envelope.from, peer });
     if (peer && !envelope.to.startsWith(`${this.namespace}/`))
       throw new Error("Peer forwarding is not allowed");
+    if (this.settleReply(envelope, peer, token)) return;
+    const selection = this.core({
+      op: "select",
+      address: envelope.to,
+      to_id: envelope.to_id,
+    });
+    if (selection.remote) throw new Error("Peer forwarding is not allowed");
+    for (const actor of selection.local)
+      await this.deliverTo(
+        this.entries.get(actor.address),
+        { ...envelope, to: actor.address },
+        peer,
+        token,
+      );
+  }
+  settleReply(envelope, peer, token) {
     const pending = this.pending.get(envelope.reply_to);
     if (pending) {
       this.core({ op: "reply-validate", envelope, peer, token });
@@ -641,90 +900,102 @@ export class BrowserHost {
       if (!pending.fullReply && envelope.message.type === "error")
         pending.reject(new Error(envelope.message.payload.message));
       else pending.resolve(envelope);
-      this.onAccepted?.(envelope);
-      return;
+      this.routingEvent(envelope, "route.accepted");
+      return true;
     }
-    const selection = this.core({
-      op: "select",
-      address: envelope.to,
-      to_id: envelope.to_id,
-    });
-    if (selection.remote) throw new Error("Peer forwarding is not allowed");
-    for (const actor of selection.local) {
-      const e = { ...envelope, to: actor.address },
-        entry = this.entries.get(actor.address);
-      try {
-        if (entry.count >= 128) throw new Error("Actor inbox full");
-        this.core({ op: "accept", envelope: e, peer, token });
-        entry.deliveries.set(e.id, e);
-        entry.count++;
-        this.onAccepted?.(e);
-        // Recipient verification may await a peer. Keep local revocations
-        // responsive and recheck the selected parent when the lookup returns.
-        const independent =
-          entry === this.auth && e.message.type === "auth.delegate";
-        const handling = (independent ? Promise.resolve() : entry.queue)
-          .then(async () => {
-            let workerDelivery = false;
-            try {
-              if (
-                !entry.worker ||
-                ["get-state", "health"].includes(e.message.type)
-              )
-                this.core({ op: "begin", key: `${entry.actor.id}:${e.id}` });
-              if (e.message.type === "get-state")
-                await this.reply(entry, e, "state", {
-                  revision: entry.revision,
-                  state: entry.state,
-                });
-              else if (e.message.type === "health")
-                await this.reply(entry, e, "healthy", {
-                  status: "ok",
-                  detail: "Browser worker host",
-                });
-              else {
-                workerDelivery = !!entry.worker;
-                await entry.handler(e);
-              }
-            } catch (error) {
-              if (!String(error).includes("DeliveryCancelled"))
-                await this.reply(entry, e, "error", {
-                  code: "browser-handler",
-                  message: String(error),
-                  origin: "host",
-                });
-              workerDelivery = false;
-            } finally {
-              if (!workerDelivery) this.complete(entry, e.id);
-            }
-          })
-          .catch((error) => this.errors.push(String(error)));
-        if (!independent) entry.queue = handling;
-      } catch (error) {
-        // A one-way fanout can produce replies with no waiter. A rejected
-        // local reply must not abort delivery to the remaining recipients.
-        if (token || (e.to_id && !e.reply_to)) throw error;
-        if (!e.reply_to)
-          await this.reply(entry, e, "error", {
-            code: "rejected",
-            message: String(error),
-            origin: "host",
-          });
+    return false;
+  }
+  async deliverTo(entry, e, peer, token) {
+    try {
+      const result = this.core({
+        op: "accept",
+        envelope: e,
+        peer,
+        token,
+        router: entry === this.router || undefined,
+      });
+      if (result.control || result.ready) {
+        if (entry === this.router) routerInterest(entry, result);
+        entry.observed = true;
+        if (result.control)
+          await this.reply(entry, e, result.control, result.payload);
+        this.scheduleObservations(entry);
+        return;
       }
+      this.queueAccepted(entry, e);
+    } catch (error) {
+      this.routingEvent(e, "route.rejected");
+      // A one-way fanout can produce replies with no waiter. A rejected
+      // local reply must not abort delivery to the remaining recipients.
+      if (token || (e.to_id && !e.reply_to)) throw error;
+      if (!e.reply_to)
+        await this.reply(entry, e, "error", {
+          code: "rejected",
+          message: String(error),
+          origin: "host",
+        });
     }
   }
+  queueAccepted(entry, e) {
+    this.scheduleObservations(entry);
+    entry.deliveries.set(e.id, e);
+    this.routingEvent(e, "route.accepted");
+    // Recipient verification may await a peer. Keep local revocations
+    // responsive and recheck the selected parent when the lookup returns.
+    const independent =
+      entry === this.auth && e.message.type === "auth.delegate";
+    const handling = (independent ? Promise.resolve() : entry.queue)
+      .then(async () => {
+        let workerDelivery = false;
+        try {
+          if (
+            !entry.worker ||
+            ["get-state", "health"].includes(e.message.type)
+          ) {
+            this.core({ op: "begin", key: `${entry.actor.id}:${e.id}` });
+            this.scheduleObservations(entry);
+          }
+          if (e.message.type === "get-state")
+            await this.reply(entry, e, "state", {
+              revision: entry.revision,
+              state: entry.state,
+            });
+          else if (e.message.type === "health")
+            await this.reply(entry, e, "healthy", {
+              status: "ok",
+              detail: "Browser worker host",
+            });
+          else {
+            workerDelivery = !!entry.worker;
+            await entry.handler(e);
+          }
+        } catch (error) {
+          if (!String(error).includes("DeliveryCancelled")) {
+            this.core({ op: "failure", key: `${entry.actor.id}:${e.id}` });
+            await this.reply(entry, e, "error", {
+              code: "browser-handler",
+              message: String(error),
+              origin: "host",
+            });
+          }
+          workerDelivery = false;
+        } finally {
+          if (!workerDelivery) this.complete(entry, e.id);
+        }
+      })
+      .catch((error) => this.errors.push(String(error)));
+    if (!independent) entry.queue = handling;
+  }
   complete(entry, id, operation = "complete") {
-    if (
-      this.core({ op: operation, key: `${entry.actor.id}:${id}` }) &&
-      entry.deliveries.delete(id)
-    )
-      entry.count--;
+    if (this.core({ op: operation, key: `${entry.actor.id}:${id}` }))
+      entry.deliveries.delete(id);
+    this.scheduleObservations(entry);
   }
   async flushCancellations() {
     for (const event of this.core({ op: "take-cancellations" })) {
       const e = event.envelope,
         entry = this.entries.get(e.to);
-      if (entry && event.queued && entry.deliveries.delete(e.id)) entry.count--;
+      if (entry && event.queued) entry.deliveries.delete(e.id);
       for (const wake of this.cancelWaiters.get(event.key) ?? []) wake();
       this.cancelWaiters.delete(event.key);
       if (!e.reply_to)
@@ -737,6 +1008,19 @@ export class BrowserHost {
     }
   }
   reply(entry, request, type, payload) {
+    if (request.message.type === "_observation") return Promise.resolve();
+    if (entry.deliveries.has(request.id))
+      this.core({ op: "reply.sent", key: `${entry.actor.id}:${request.id}` });
+    if (
+      request.message.type === "health" &&
+      type === "healthy" &&
+      this.core({
+        op: "lifetime.report",
+        actor: entry.actor,
+        status: payload.status,
+      })
+    )
+      this.flushLifetimes();
     return this.route(
       this.envelope(entry, request.from, type, payload, request, true),
     );
@@ -891,31 +1175,6 @@ export class BrowserHost {
           entry.build = build;
           entry.managedState = authority.managedState;
           entry.options = options;
-          for (const suffix of ["_state-changes", "_events"]) {
-            const feed = this.register(
-              `${address}/${suffix}`,
-              actorDescription("outbox", ["subscribe", "unsubscribe"]),
-              async (request) => {
-                const subscribers = entry.observers.get(suffix);
-                if (request.message.type === "subscribe")
-                  subscribers.set(request.from.id, request.from);
-                else {
-                  this.forgetObserver(entry, suffix, request.from);
-                }
-                await this.reply(
-                  feed,
-                  request,
-                  request.message.type === "subscribe"
-                    ? "subscribed"
-                    : "unsubscribed",
-                  { active: subscribers.size > 0 },
-                );
-              },
-              true,
-              true,
-            );
-            entry.observers.set(suffix, new Map());
-          }
         },
         dispatch: (operation) => this.dispatch(entry, operation),
       });
@@ -926,55 +1185,99 @@ export class BrowserHost {
       throw error;
     }
   }
-  forgetObserver(entry, suffix, observer) {
-    const subscribers = entry.observers.get(suffix);
-    if (subscribers?.get(observer.id)?.address !== observer.address) return;
-    subscribers.delete(observer.id);
-    const feed = this.entries.get(`${entry.actor.address}/${suffix}`);
-    if (feed)
-      this.core({
-        op: "unobserve",
-        observer: observer.id,
-        feed: feed.actor.id,
-      });
-  }
   forgetObservers(matches) {
-    for (const entry of this.entries.values())
-      for (const [suffix, observers] of entry.observers)
-        for (const observer of observers.values())
-          if (matches(observer)) this.forgetObserver(entry, suffix, observer);
+    this.refreshObservers();
     for (const peer of this.peers.values())
       if (peer.accessSubscriber && matches(peer.accessSubscriber))
         peer.accessSubscriber = undefined;
   }
-  async publish(entry, suffix, type, payload, cause) {
-    for (const observer of entry.observers.get(suffix)?.values() ?? []) {
-      try {
-        const feed = this.entries.get(`${entry.actor.address}/${suffix}`);
-        this.core({
-          op: "check",
-          subject: observer.id,
-          action: "subscribe",
-          target: feed.actor.id,
+  refreshObservers() {
+    for (const entry of this.entries.values()) this.scheduleObservations(entry);
+  }
+  scheduleObservations(entry) {
+    if (!entry.observed || entry.flushScheduled) return;
+    entry.flushScheduled = true;
+    queueMicrotask(() => {
+      entry.flushScheduled = false;
+      if (this.entries.get(entry.actor.address) !== entry) return;
+      const result = this.core({
+        op: "drain",
+        actor: entry.actor,
+        routerWatchCount: entry.routerWatchCount,
+      });
+      if (entry === this.router) routerInterest(entry, result);
+      const { batch, records, screen, ready, active } = result;
+      entry.observed = active;
+      entry.onFollow?.(screen);
+      for (const [watch, target] of Object.entries(ready ?? {}))
+        void this.route(
+          this.envelope(entry, target, "_ready", { watch }),
+        ).catch(() => {});
+      if (result.retry) this.scheduleObservations(entry);
+      const encoded = [];
+      for (const { local, observer, payload, record: index } of batch) {
+        const record = records[index];
+        if (local) {
+          const recipient = this.entries.get(local.to);
+          if (recipient?.actor.id !== local.to_id) continue;
+          // Admission is complete. Keep one record across the WASM boundary,
+          // then isolate the mutable JS copies handed to individual handlers.
+          local.message.payload.record = structuredClone(record);
+          this.queueAccepted(recipient, local);
+          continue;
+        }
+        let state;
+        if (payload.signal === "state") {
+          if (!encoded[index]) {
+            const text = JSON.stringify(record);
+            encoded[index] = {
+              text,
+              bytes: new TextEncoder().encode(text).length,
+            };
+          }
+          state = encoded[index];
+        } else {
+          // Host traces and activity may need per-peer address translation.
+          payload.record = structuredClone(record);
+        }
+        const event = this.envelope(entry, observer, "_observation", payload);
+        event.causation = record.causation ?? null;
+        event.correlation = record.correlation ?? event.id;
+        void this.route(event, state).catch((error) => {
+          if (this.entries.get(entry.actor.address) !== entry) return;
+          const gone = /ActorGone|observation ended/.test(String(error));
+          this.core({
+            op: "loss",
+            actor: entry.actor,
+            signal: payload.signal,
+            watch: payload.watch,
+            gone,
+          });
+          if (
+            gone ||
+            (payload.signal === "state" &&
+              record.type !== "state.resync" &&
+              !/full/i.test(String(error)))
+          )
+            this.scheduleObservations(entry);
         });
-        this.core({
-          op: "observe",
-          source: entry.actor.id,
-          target: observer.id,
-          kind: type,
-          observer: observer.id,
-          feed: feed.actor.id,
-        });
-        await this.route(this.envelope(entry, observer, type, payload, cause));
-      } catch (error) {
-        if (
-          error.message === "ActorGone" ||
-          error.message?.startsWith("PermissionDenied")
-        )
-          this.forgetObserver(entry, suffix, observer);
-        else this.errors.push(String(error));
       }
-    }
+    });
+  }
+  async publish(entry, signal, type, payload, cause) {
+    if (!entry.observed) return;
+    this.core({
+      op: "emit",
+      actor: entry.actor,
+      signal,
+      record: {
+        type,
+        payload,
+        correlation: cause?.correlation,
+        causation: cause?.id,
+      },
+    });
+    this.scheduleObservations(entry);
   }
   async view(entry, state, cause) {
     const previous = entry.state;
@@ -990,7 +1293,7 @@ export class BrowserHost {
       const baseRevision = entry.revision++;
       await this.publish(
         entry,
-        "_state-changes",
+        "state",
         "state-changed",
         { baseRevision, revision: entry.revision, set, remove },
         cause,
@@ -1029,7 +1332,9 @@ export class BrowserHost {
       "cancellation-status",
       "cancellation-wait",
     ];
-    if (!cause || special.includes(op))
+    // execute still checks cancellation before a checkpoint starts. Once
+    // admitted, always return its version even if revocation races storage.
+    if (!cause || special.includes(op) || op === "checkpoint")
       return this.execute(entry, operation, signal);
     const key = `${entry.actor.id}:${cause}`;
     let cancel;
@@ -1096,9 +1401,29 @@ export class BrowserHost {
             : null;
     if (action)
       this.core({ op: "host-action", subject: entry.actor.id, action });
+    if (
+      ["call", "request", "send", "reply"].includes(op) &&
+      args.type?.startsWith("_") &&
+      (op === "reply" ||
+        !/^_observe\.(?:activity|state|logs|metrics|traces)$|^_unobserve$/.test(
+          args.type,
+        ))
+    )
+      throw Error("Reserved system message");
     switch (op) {
+      case "instrument":
+        this.core({
+          op: "instrument",
+          actor: entry.actor,
+          record: args,
+          cause:
+            request ?? this.envelope(entry, entry.actor, "lifecycle.start", {}),
+        });
+        this.scheduleObservations(entry);
+        return null;
       case "begin-message":
         this.core({ op: "begin", key: deliveryKey });
+        this.scheduleObservations(entry);
         return null;
       case "retain-cause":
         if (request) this.core({ op: "retain", key: deliveryKey });
@@ -1134,6 +1459,7 @@ export class BrowserHost {
         this.complete(entry, cause);
         return null;
       case "handler-error":
+        if (request) this.core({ op: "failure", key: deliveryKey });
         if (request && !String(args.error).includes("DeliveryCancelled"))
           await this.reply(entry, request, "error", {
             code: "handler",
@@ -1158,7 +1484,7 @@ export class BrowserHost {
       case "event":
         await this.publish(
           entry,
-          "_events",
+          "activity",
           "activity",
           {
             phase: args.phase,
@@ -1220,6 +1546,8 @@ export class BrowserHost {
       case "upload-text":
         return upload(call, args.host, new TextEncoder().encode(args.text));
       case "spawn": {
+        if (args.stopWithCaller === true)
+          throw Error("stopWithCaller requires a native host");
         if (args.scoped === true) {
           if (
             typeof args.name !== "string" ||
@@ -1272,15 +1600,33 @@ export class BrowserHost {
   }
   remove(entry, continuing = false) {
     for (const wait of entry.waits ?? []) wait.abort();
-    for (const id of entry.deliveries.keys()) this.complete(entry, id);
-    for (const address of [
-      entry.actor.address,
-      ...["_state-changes", "_events"].map(
-        (s) => `${entry.actor.address}/${s}`,
-      ),
-    ]) {
+    for (const [source, watch] of this.core({
+      op: "watch.releases",
+      actor: entry.actor,
+    })) {
+      if (!this.entries.has(source.address))
+        void this.route(
+          this.envelope(entry, source, "_unobserve", { watch }),
+        ).catch(() => {});
+    }
+    entry.onFollow?.(false);
+    entry.deliveries.clear();
+    for (const address of [entry.actor.address]) {
       const old = this.entries.get(address);
       if (old) {
+        // Release only observations made by this exact subscriber. The
+        // owning peer also drops subscriptions if the original link ends.
+        for (const peer of old.lifetimePeers ?? []) {
+          if (this.peers.get(peer.alias) === peer)
+            void this.route(
+              this.envelope(
+                old,
+                peer.alias + "/_registry",
+                "registry.lifetime.unsubscribe",
+                { all: true },
+              ),
+            ).catch(() => {});
+        }
         this.forgetObservers((actor) => actor.id === old.actor.id);
         this.core({
           op: "remove",

@@ -59,7 +59,7 @@ async function agent(provider, name, options = {}) {
       ...options,
     },
   });
-  await client.call(`${address}/_events`, "subscribe");
+  await client.call(address, "_observe.activity");
   const phases = (request, kind) =>
     client.events.filter(
       (e) =>
@@ -250,7 +250,7 @@ test("A stop reaches a turn that has not started, and only its own turn", {
         version: "1.0.0",
         description: "Tries to stop a turn it did not start",
         exports: { ".": "./index.ts" },
-        dependencies: { "@aos": "^1.0.0" },
+        dependencies: { "@aos": "^2.0.0" },
       },
       modules: {
         "./index.ts": `import { defineActor, message } from "@aos";

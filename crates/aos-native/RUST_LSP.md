@@ -31,7 +31,7 @@ The factory resolves `project` under its configured root and rejects absolute pa
 }
 ```
 
-Only the actor address is translated through host aliases. `rootUri` is a native LSP identifier, preserved unchanged when forming document URIs. It is not a host-independent resource reference or an instruction to open the caller's filesystem. The child, its description, `_state-changes` and `_events` are discoverable through the existing host registry. Description lookup and standard health/state queries do not wait for rust-analyzer to finish a request.
+Only the actor address is translated through host aliases. `rootUri` is a native LSP identifier, preserved unchanged when forming document URIs. It is not a host-independent resource reference or an instruction to open the caller's filesystem. The child and its runtime observation actions are discoverable through the existing host registry. Description lookup and standard health/state queries do not wait for rust-analyzer to finish a request.
 
 ## Forward LSP
 
@@ -76,11 +76,11 @@ The bridge bounds each LSP body at 4 MiB, headers at 8 KiB, writer queue at 32 f
 
 ## State, activity and lifecycle
 
-Inspection state contains phase, PID, sent/received counts, pending counts and last error. Deltas contain only changed fields. Activity identifies lifecycle, direction, method, ID, size and error code, with causal request context where known. It excludes source text, complete diagnostics and repeated session copies. A notification without a provable originating request uses the session-open cause rather than inventing per-request attribution. Optional state and activity subscriptions remain independent. Standard outboxes are bounded best-effort delivery, not durable audit logs.
+Inspection state contains phase, PID, sent/received counts, pending counts and last error. Deltas contain only changed fields. Activity identifies lifecycle, direction, method, ID, size and error code, with causal request context where known. It excludes source text, complete diagnostics and repeated session copies. A notification without a provable originating request uses the session-open cause rather than inventing per-request attribution. Optional state and activity subscriptions remain independent. Observation is live and best effort. Use separate storage for durable audit.
 
 A normal LSP client sends `shutdown`, awaits its response and then sends `exit`. Alternatively, `lsp.close` performs shutdown/exit and replies with `lsp.closed` after reaping the process. A five-second close grace period is followed by forced termination when necessary. Manual `exit` also has a five-second exit deadline. The closing reply reports `forced` and `success`; forced termination is never presented as graceful shutdown. A final `lsp.terminated` message goes to the owner. Pending client requests receive JSON-RPC error `-32097` on session loss, subject to the same bounded routing/delivery behavior.
 
-The child and its outboxes are removed when the process ends. The factory retires the child name, allowing a fresh session under that name with a new actor identity. Losing the owning local actor or remote host closes the session. An explicit native `Running::shutdown` stops and reaps all factory-owned children. An abruptly killed host does not run this cleanup and has no crash-recovery guarantee. rust-analyzer's own build/check subprocesses and OS process isolation remain separate concerns.
+The child and its watches are removed when the process ends. The factory retires the child name, allowing a fresh session under that name with a new actor identity. Losing the owning local actor or remote host closes the session. An explicit native `Running::shutdown` stops and reaps all factory-owned children. An abruptly killed host does not run this cleanup and has no crash-recovery guarantee. rust-analyzer's own build/check subprocesses and OS process isolation remain separate concerns.
 
 ## Validation
 

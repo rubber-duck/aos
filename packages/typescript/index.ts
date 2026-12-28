@@ -37,7 +37,7 @@ export default defineActor({
     const address = await ctx.spawn({
       name: request.message.payload.name as string,
       package: "@typescript",
-      version: "1.0.0",
+      version: "1.0.2",
       export: mode === "raw" ? "./raw" : "./project",
       options: {
         processService: ctx.options.processService,

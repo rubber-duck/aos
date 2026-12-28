@@ -122,7 +122,7 @@ test("the parts of a host take no part", () => {
     ["/apps/chat", "/apps/chat"],
     ["/apps/infra/child", "/apps/infra/child"],
     ["/server/codex/7", "codex/7"],
-    ["/server/codex/7/_events", undefined],
+    ["/server/codex/7/_private", undefined],
     ["/server/_registry", undefined],
     ["/server/session", undefined],
     ["/server/os/process", undefined],
@@ -136,7 +136,14 @@ test("the parts of a host take no part", () => {
 
 test("what a host accepted becomes light, without its type or content", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const host = {},
+  let route;
+  const host = {
+      watchRouting(fn, { excludeOperations }) {
+        route = (event) => {
+          if (!excludeOperations.includes(event.kind)) fn(event);
+        };
+      },
+    },
     shown = [];
   let front = "codex/7";
   const traffic = watchTraffic(host, "/server", {
@@ -145,12 +152,7 @@ test("what a host accepted becomes light, without its type or content", async (t
     show: (signals) => shown.push(signals),
   });
   const send = (from, to, type, reply_to) =>
-    host.onAccepted({
-      from: { address: from, id: "1" },
-      to,
-      reply_to,
-      message: { type, payload: { secret: "x" } },
-    });
+    route({ from, to, kind: type, reply: !!reply_to });
   send("/apps/infra", "/server/demo/health", "health.report");
   send("/server/demo/health", "/apps/infra", "error", "m1");
   // An actor may call a message of its own "error".

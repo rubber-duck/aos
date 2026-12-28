@@ -166,11 +166,13 @@
       );
       return module.exports;
     }
+    const sdk = build.imports[build.entry]?.["@aos"];
+    if (!sdk || load(sdk).Context?.bridgeVersion !== 2)
+      throw Error("Incompatible actor bridge. Rebuild with @aos 2");
     active = load(build.entry).default;
     if (!active?.description || typeof active.receive !== "function")
       throw new Error("Package export is not an actor");
-    const sdk = build.imports[build.entry]?.["@aos"];
-    if (!sdk) throw new Error("Actor must depend on @aos");
+
     const Context = load(sdk).Context;
     globalThis.__aosStart = (address, options) => {
       context = new Context(address, options, active);
@@ -192,7 +194,10 @@
       try {
         // Claim the already authorized delivery; this only checks cancellation.
         await __aosHost.op("begin-message", {}, message.id);
-        await active.receive(message, context.forMessage(message));
+        const ctx = context.forMessage(message);
+        if (message.message.type === "_observation")
+          await active.receiveObservation?.(message, ctx);
+        else await active.receive(message, ctx);
       } catch (error) {
         await __aosHost.op(
           "handler-error",

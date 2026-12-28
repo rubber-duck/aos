@@ -50,9 +50,13 @@ Follow the accepted [process isolation contract](../architecture/os-services.md)
 
 Follow the accepted [media and voice contract](../architecture/media-voice.md). Verify queue limits, explicit terminal states, negotiated data reliability, native peer round trips and real Chromium interoperability before connecting devices. Exercise PCM and Opus through the same native audio actors with an explicitly virtual device in CI. Test the standalone voice coordinator and opt-in per-agent voice over native virtual audio with deterministic provider processes, including independent text task lifetime; keep physical-device and subscription-backed realtime results separate. Preserve required process isolation, permission revocation and worker independence from speech interruption.
 
+## Runtime observation proposal
+
+The [implementation plan for runtime observation](runtime-observation.md) describes one coordinated change to the native host, browser host, actor SDK and their consumers. It replaces the standard outbox actors with per-actor observation controls handled by AOS. The plan covers live state and activity, tracing, metrics, logs, health and optional OpenTelemetry export. The [current observation contract](../architecture.md#observation-audit-and-resumable-state) remains in effect pending review.
+
 ## Agent work observation strategy
 
-Follow the accepted [agent work-view contract](../architecture/agent-work.md). Exercise the four provider adapters through actual hosts, process streams and observation outboxes. Open sibling conversations, interleave prompts, verify recall within each child and check that closing one leaves the other usable. Check compact state queries during a running task, independent progress events, reconstruction from deltas, queued work, successful/failed completion and retained summaries after later tasks and restart. Test serialized saves shared with ordinary actor state, failed-save visibility, bounded history and interrupted rather than resumed work. Provider fixtures establish harness behavior; live models separately establish the usefulness of their self-reported summaries. Do not infer voice latency guarantees from ordinary fixture success.
+Follow the accepted [agent work-view contract](../architecture/agent-work.md). Exercise the four provider adapters through actual hosts, process streams and observation controls. Open sibling conversations, interleave prompts, verify recall within each child and check that closing one leaves the other usable. Check compact state queries during a running task, independent progress events, reconstruction from deltas, queued work, successful/failed completion and retained summaries after later tasks and restart. Test serialized saves shared with ordinary actor state, failed-save visibility, bounded history and interrupted rather than resumed work. Provider fixtures establish harness behavior; live models separately establish the usefulness of their self-reported summaries. Do not infer voice latency guarantees from ordinary fixture success.
 
 ## OS service consolidation strategy
 
@@ -61,6 +65,8 @@ Follow the accepted [filesystem/process boundary](../architecture/os-services.md
 Add standard filesystem scratch facilities with explicit lifetime and cleanup. Move managed-state record handling onto persistent filesystem storage while preserving restart restoration, failed-save behavior and stale-write protection. Temporary scratch and durable state require separate retention contracts. Validate those boundaries independently with real filesystem/process actors; rerun the affected Codex/LSP and two-process scenarios. Update the actor explorer from implemented results, without displaying accepted future behavior as already available. Beads owns the executable migration sequence.
 
 ## Rust semantic actor strategy
+
+The [agent development proposal](agent-development.md) explores how a Chat agent could edit, test and restart AOS and IPP using private Git trees, language actors and Studio. Its repository, workspace and deployment interfaces are pending review.
 
 Follow the accepted [language-specific LSP direction](../architecture/rust-lsp.md). Bind the TypeScript Rust project actor directly to rust-analyzer and keep raw access available. Validate automatic initialization, file synchronization, semantic navigation, trait implementation and macro queries, bounded output, stale handles, versioned edit previews and independent observation through real actors and transport. Preserve the transparent raw-session scenarios. Keep semantic behavior in actor messages; optional model tools only bind to them.
 
@@ -90,7 +96,7 @@ For the TypeScript 7 migration, reuse these package scenarios through a replacem
 
 ## Accepted MVP strategy
 
-Implement the [observable filesystem MVP](../architecture/filesystem-mvp.md) first. Keep protocol, routing and observation state machines in the portable Rust core and native I/O in a smol adapter. A source process hosts a folder-scoped filesystem actor; a client process hosts reader and independent observer actors. Confirm outbox readiness before the reader lists files, obtains a named stream and reads actual bytes. Use the same actors and transport for the runnable demo and maintained integration tests.
+Implement the [observable filesystem MVP](../architecture/filesystem-mvp.md) first. Keep protocol, routing and observation state machines in the portable Rust core and native I/O in a smol adapter. A source process hosts a folder-scoped filesystem actor; a client process hosts reader and independent observer actors. Confirm watch registration before the reader lists files, obtains a named stream and reads actual bytes. Use the same actors and transport for the runnable demo and maintained integration tests.
 
 The validation gate must launch both real processes with bounded readiness/completion waits and cleanup on all exits. Assert exact nontrivial binary and empty-file bytes, standard state/health/description replies, descriptive causal observer activity, subscription cleanup, unknown names, missing files, traversal/absolute/symlink escape rejection and interruption without false EOF. Browser execution and checkpoints were outside this initial slice; authorization is now implemented as described above. The exploration sections below describe future work beyond it.
 

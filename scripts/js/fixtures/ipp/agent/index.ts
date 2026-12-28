@@ -11,11 +11,6 @@ export default defineActor<ObjectValue>({
       ),
       "ui.change": message(["incoming"], "Tell the UI to display new text"),
       "ui.action": message(["incoming"], "User action from my UI"),
-      "state-changed": message(
-        ["incoming", "outgoing"],
-        "Observed UI state deltas",
-      ),
-      activity: message(["incoming", "outgoing"], "Observed UI activity"),
       "agent.result": message(["outgoing"], "Current UI or action result"),
     },
   },
@@ -36,8 +31,10 @@ export default defineActor<ObjectValue>({
         options: { url: p.url, socketService: p.socketService },
       });
       const address = spawned.address as string;
-      await ctx.call(`${address}/_state-changes`, "subscribe");
-      await ctx.call(`${address}/_events`, "subscribe");
+      const actor = (await ctx.describe(address))
+        .actor as import("@aos").ActorRef;
+      await ctx.observe(actor, "state");
+      await ctx.observe(actor, "activity");
       await ctx.call(address, "ui.bind");
       await ctx.call(address, "world.attach", { parent: p.desktop });
       await ctx.update((state) => {
@@ -55,11 +52,14 @@ export default defineActor<ObjectValue>({
         state.actions = [...(state.actions as ObjectValue[]), p];
       });
       await ctx.emit("agent.ui-action", "Received the user's UI action", p);
-    } else if (request.message.type === "state-changed") {
+    }
+  },
+  async receiveObservation(request, ctx) {
+    if (request.message.payload.signal === "state") {
       await ctx.update((state) => {
         state.stateChanges = Number(state.stateChanges) + 1;
       });
-    } else if (request.message.type === "activity") {
+    } else if (request.message.payload.signal === "activity") {
       await ctx.update((state) => {
         state.eventCount = Number(state.eventCount) + 1;
       });

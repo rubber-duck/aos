@@ -8,7 +8,12 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, ops::Deref, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    ops::Deref,
+    sync::{Arc, Weak},
+};
 type Result<T> = std::result::Result<T, String>;
 pub const TOKEN_LIFETIME: u64 = 300;
 pub const FRESHNESS: u64 = 15;
@@ -71,9 +76,20 @@ pub struct Claims {
     pub reply: Option<String>,
     pub authority: ResolvedAuthority,
 }
+type TokenId = (String, String);
+type ReuseKey = [u8; 32];
+// Store owned keys but borrow both strings for allocation-free lookups.
+type GrantKey<'a> = (Cow<'a, str>, Cow<'a, str>, u64);
+
+enum TokenSource<'a> {
+    Local(ReuseKey),
+    Imported(&'a str),
+}
+
 pub struct Token {
     pub claims: Claims,
-    signed: String,
+    signed: Arc<str>,
+    reuse_key: Option<ReuseKey>,
     revocation: ArcSwapOption<Revocation>,
 }
 impl Deref for Token {
@@ -165,6 +181,36 @@ pub struct SavedStore {
     revision: u64,
     records: Vec<Revocation>,
 }
+/// Each cached token is scheduled for expiry or queued for reclamation
+/// after revocation, expiry or pressure. Neither index pins the token.
+#[derive(Default)]
+struct Reclamation {
+    expiry: BTreeSet<(u64, TokenId)>,
+    deferred: VecDeque<TokenId>,
+}
+impl Reclamation {
+    fn invalidate(&mut self, token: &Token, record: Arc<Revocation>) {
+        let c = &token.claims;
+        token.invalidate(record);
+        if let Some((_, id)) = self.expiry.take(&(c.exp, (c.iss.clone(), c.jti.clone()))) {
+            self.deferred.push_back(id);
+        }
+    }
+
+    fn invalidate_matching(
+        &mut self,
+        entries: &BTreeMap<TokenId, Arc<Token>>,
+        issuer: &str,
+        record: Arc<Revocation>,
+    ) {
+        for token in entries.values() {
+            if token.claims.iss == issuer && record.matches(&token.claims) {
+                self.invalidate(token, record.clone());
+            }
+        }
+    }
+}
+
 pub struct TokenStore {
     signer: SigningKey,
     pub issuer: Issuer,
@@ -173,8 +219,14 @@ pub struct TokenStore {
     serial: u64,
     revision: u64,
     records: Vec<Revocation>,
-    entries: BTreeMap<(String, String), Arc<Token>>,
-    reuse: BTreeMap<String, (String, String)>,
+    entries: BTreeMap<TokenId, Arc<Token>>,
+    reuse: BTreeMap<ReuseKey, TokenId>,
+    // Weak references leave entries as the only store-owned strong reference.
+    // Multiple authorities can share a grant key. Preserve token ID order.
+    grants: HashMap<GrantKey<'static>, BTreeMap<String, Weak<Token>>>,
+    // Ordered comparisons can stop at the first differing byte of a long JWT.
+    signed: BTreeMap<Arc<str>, Weak<Token>>,
+    reclamation: Reclamation,
     remote: BTreeMap<String, Remote>,
     peers: BTreeMap<String, String>,
 }
@@ -198,6 +250,9 @@ impl TokenStore {
             records: vec![],
             entries: BTreeMap::new(),
             reuse: BTreeMap::new(),
+            grants: HashMap::new(),
+            signed: BTreeMap::new(),
+            reclamation: Reclamation::default(),
             remote: BTreeMap::new(),
             peers: BTreeMap::new(),
         }
@@ -228,18 +283,12 @@ impl TokenStore {
         revision: u64,
         now: u64,
     ) -> Option<Arc<Token>> {
-        self.entries
+        let key = (Cow::Borrowed(subject), Cow::Borrowed(target), revision);
+        self.grants
+            .get(&key)?
             .values()
-            .find(|t| {
-                t.claims.iss == self.issuer.id
-                    && t.claims.sub == subject
-                    && t.claims.target == target
-                    && t.claims.reply.is_none()
-                    && t.policy_version == revision
-                    && !t.depends_on("@observation")
-                    && t.active(now).is_ok()
-            })
-            .cloned()
+            .filter_map(Weak::upgrade)
+            .find(|t| t.active(now).is_ok())
     }
     pub fn trust(&mut self, issuer: Issuer) -> Result<()> {
         if !self.remote.contains_key(&issuer.id) && self.remote.len() >= 128 {
@@ -374,17 +423,15 @@ impl TokenStore {
         reply: Option<String>,
         now: u64,
     ) -> Result<Arc<Token>> {
-        self.gc(now);
-        let cache_key =
-            digest(&serde_json::to_vec(&(target, &authority, &reply)).map_err(|e| e.to_string())?);
+        let cache_key: ReuseKey = Sha256::digest(
+            serde_json::to_vec(&(target, &authority, &reply)).map_err(|e| e.to_string())?,
+        )
+        .into();
         if let Some(key) = self.reuse.get(&cache_key)
             && let Some(token) = self.entries.get(key)
             && token.active(now).is_ok()
         {
             return Ok(token.clone());
-        }
-        if self.entries.len() >= MAX_ENTRIES {
-            return Err("token store capacity reached".into());
         }
         self.serial += 1;
         let claims = Claims {
@@ -399,16 +446,7 @@ impl TokenStore {
             reply,
             authority,
         };
-        let signed = self.sign("at+jwt", &claims)?;
-        let token = Arc::new(Token {
-            claims,
-            signed,
-            revocation: ArcSwapOption::empty(),
-        });
-        let key = (self.issuer.id.clone(), token.claims.jti.clone());
-        self.entries.insert(key.clone(), token.clone());
-        self.reuse.insert(cache_key, key);
-        Ok(token)
+        self.insert(claims, TokenSource::Local(cache_key), now)
     }
     pub fn issue_reply(
         &mut self,
@@ -439,8 +477,8 @@ impl TokenStore {
         reply: Option<&str>,
         now: u64,
     ) -> Result<Arc<Token>> {
-        // Match the exact signed bytes, never trust an unverified jti as a cache key.
-        let existing = self.entries.values().find(|t| t.signed == signed).cloned();
+        // Compare the entire signed token on a hit. Never trust an unverified jti.
+        let existing = self.signed.get(signed).and_then(Weak::upgrade);
         let token = if let Some(t) = existing {
             t
         } else {
@@ -457,21 +495,7 @@ impl TokenStore {
             {
                 return Err("invalid token claims".into());
             }
-            let key = (claims.iss.clone(), claims.jti.clone());
-            if self.entries.contains_key(&key) {
-                return Err("token identity collision".into());
-            }
-            self.gc(now);
-            if self.entries.len() >= MAX_ENTRIES {
-                return Err("token store capacity reached".into());
-            }
-            let t = Arc::new(Token {
-                claims,
-                signed: signed.into(),
-                revocation: ArcSwapOption::empty(),
-            });
-            self.entries.insert(key, t.clone());
-            t
+            self.insert(claims, TokenSource::Imported(signed), now)?
         };
         if token.claims.iss != issuer
             || token.claims.sub != subject
@@ -481,6 +505,7 @@ impl TokenStore {
             return Err("token does not match sender/recipient/reply".into());
         }
         let records = if issuer == self.issuer.id {
+            self.records.retain(|r| r.until > now);
             &self.records
         } else {
             let remote = self.remote.get(issuer).ok_or("untrusted issuer")?;
@@ -491,7 +516,7 @@ impl TokenStore {
         };
         for r in records {
             if r.matches(&token.claims) {
-                token.invalidate(Arc::new(r.clone()));
+                self.reclamation.invalidate(&token, Arc::new(r.clone()));
             }
         }
         token.active(now)?;
@@ -541,13 +566,8 @@ impl TokenStore {
         )?;
         self.sequence = sequence;
         let shared = Arc::new(record.clone());
-        for token in self
-            .entries
-            .values()
-            .filter(|t| t.claims.iss == self.issuer.id && record.matches(&t.claims))
-        {
-            token.invalidate(shared.clone());
-        }
+        self.reclamation
+            .invalidate_matching(&self.entries, &self.issuer.id, shared);
         self.records = records;
         Ok(record)
     }
@@ -580,14 +600,8 @@ impl TokenStore {
             return Err("out-of-order revocation snapshot".into());
         }
         for record in &snapshot.records {
-            let shared = Arc::new(record.clone());
-            for t in self
-                .entries
-                .values()
-                .filter(|t| t.claims.iss == issuer && record.matches(&t.claims))
-            {
-                t.invalidate(shared.clone());
-            }
+            self.reclamation
+                .invalidate_matching(&self.entries, issuer, Arc::new(record.clone()));
         }
         remote.sequence = snapshot.sequence;
         remote.fresh_until = snapshot.at + FRESHNESS;
@@ -608,23 +622,127 @@ impl TokenStore {
             .collect();
         json!({"issuer":self.issuer,"entries":entries.iter().skip(offset).take(limit).map(|t|json!({"id":t.claims.jti,"issuer":t.claims.iss,"subject":t.claims.sub,"target":t.claims.target,"expires":t.claims.exp,"policyVersion":t.policy_version,"revocation":t.revocation().as_deref()})).collect::<Vec<_>>(),"sequence":self.sequence,"total":entries.len(),"nextOffset":if offset.saturating_add(limit)<entries.len(){Some(offset+limit)}else{None}})
     }
-    pub fn gc(&mut self, now: u64) {
-        self.entries.retain(|_, t| {
-            Arc::strong_count(t) > 1 || (t.claims.exp > now && t.revocation().is_none())
+    fn grant_key(&self, claims: &Claims) -> Option<GrantKey<'static>> {
+        (claims.iss == self.issuer.id
+            && claims.reply.is_none()
+            && !claims.authority.depends_on("@observation"))
+        .then(|| {
+            (
+                claims.sub.clone().into(),
+                claims.target.clone().into(),
+                claims.authority.policy_version,
+            )
+        })
+    }
+
+    fn insert(&mut self, claims: Claims, source: TokenSource<'_>, now: u64) -> Result<Arc<Token>> {
+        let id = (claims.iss.clone(), claims.jti.clone());
+        if self.entries.contains_key(&id) {
+            return Err("token identity collision".into());
+        }
+        self.make_room(now)?;
+        let (signed, reuse_key) = match source {
+            TokenSource::Local(key) => (Arc::from(self.sign("at+jwt", &claims)?), Some(key)),
+            TokenSource::Imported(signed) => (Arc::from(signed), None),
+        };
+        if let Some(key) = reuse_key {
+            self.reuse.insert(key, id.clone());
+        }
+        self.reclamation.expiry.insert((claims.exp, id.clone()));
+        let token = Arc::new(Token {
+            claims,
+            signed,
+            reuse_key,
+            revocation: ArcSwapOption::empty(),
         });
-        self.reuse.retain(|_, id| self.entries.contains_key(id));
-        self.records.retain(|r| r.until > now);
-        // Unreferenced active entries are expendable; tombstones remain independent.
-        if self.entries.len() >= MAX_ENTRIES {
-            let key = self
-                .entries
-                .iter()
-                .find(|(_, t)| Arc::strong_count(t) == 1)
-                .map(|(k, _)| k.clone());
-            if let Some(key) = key {
-                self.entries.remove(&key);
+        self.signed
+            .insert(token.signed.clone(), Arc::downgrade(&token));
+        if let Some(key) = self.grant_key(&token.claims) {
+            self.grants
+                .entry(key)
+                .or_default()
+                .insert(token.claims.jti.clone(), Arc::downgrade(&token));
+        }
+        self.entries.insert(id, token.clone());
+        Ok(token)
+    }
+
+    // The caller has popped the ID from its scheduling index. Accepted work
+    // keeps the original token reachable for later revocation, even past expiry.
+    fn reclaim(&mut self, id: TokenId) {
+        let token = &self.entries[&id];
+        if Arc::strong_count(token) > 1 {
+            self.reclamation.deferred.push_back(id);
+            return;
+        }
+        // An expired or revoked token can outlive its replacement.
+        if let Some(key) = token.reuse_key
+            && self.reuse.get(&key) == Some(&id)
+        {
+            self.reuse.remove(&key);
+        }
+        self.signed.remove(&token.signed);
+        if let Some(key) = self.grant_key(&token.claims) {
+            let candidates = self.grants.get_mut(&key).unwrap();
+            candidates.remove(&token.claims.jti);
+            if candidates.is_empty() {
+                self.grants.remove(&key);
             }
         }
+        self.entries.remove(&id);
+    }
+
+    fn make_room(&mut self, now: u64) -> Result<()> {
+        // Revisit one deferred token per insertion. Rotate past busy entries
+        // instead of repeatedly scanning a pinned prefix at capacity.
+        let deferred = self.reclamation.deferred.len();
+        if let Some(id) = self.reclamation.deferred.pop_front() {
+            self.reclaim(id);
+        }
+        // Pay for one expiry per insertion, unless we need to find a free
+        // slot. Validation still rejects expired tokens immediately.
+        while self
+            .reclamation
+            .expiry
+            .first()
+            .is_some_and(|(at, _)| *at <= now || self.entries.len() >= MAX_ENTRIES)
+        {
+            let (_, id) = self.reclamation.expiry.pop_first().unwrap();
+            self.reclaim(id);
+            if self.entries.len() < MAX_ENTRIES {
+                return Ok(());
+            }
+        }
+        // Only a saturated store with no scheduled candidates needs to
+        // search the remaining deferred tokens for a recently released one.
+        for _ in 1..deferred {
+            if self.entries.len() < MAX_ENTRIES {
+                break;
+            }
+            let id = self.reclamation.deferred.pop_front().unwrap();
+            self.reclaim(id);
+        }
+        if self.entries.len() >= MAX_ENTRIES {
+            return Err("token store capacity reached".into());
+        }
+        Ok(())
+    }
+
+    pub fn gc(&mut self, now: u64) {
+        for _ in 0..self.reclamation.deferred.len() {
+            let id = self.reclamation.deferred.pop_front().unwrap();
+            self.reclaim(id);
+        }
+        while self
+            .reclamation
+            .expiry
+            .first()
+            .is_some_and(|(at, _)| *at <= now)
+        {
+            let (_, id) = self.reclamation.expiry.pop_first().unwrap();
+            self.reclaim(id);
+        }
+        self.records.retain(|r| r.until > now);
     }
 }
 
@@ -653,6 +771,223 @@ mod tests {
         b.apply_snapshot(&a.snapshot(now).unwrap(), &a.issuer.id, now)
             .unwrap();
     }
+
+    fn assert_indexes(store: &TokenStore) {
+        let mut scheduled = BTreeSet::new();
+        for (expiry, id) in &store.reclamation.expiry {
+            assert_eq!(store.entries[id].claims.exp, *expiry);
+            assert!(scheduled.insert(id));
+        }
+        for id in &store.reclamation.deferred {
+            assert!(store.entries.contains_key(id));
+            assert!(scheduled.insert(id));
+        }
+        assert_eq!(scheduled.len(), store.entries.len());
+        for (key, id) in &store.reuse {
+            assert_eq!(store.entries[id].reuse_key.as_ref(), Some(key));
+        }
+        assert_eq!(store.signed.len(), store.entries.len());
+        let mut grants = 0;
+        for token in store.entries.values() {
+            assert!(Weak::ptr_eq(
+                &store.signed[token.signed()],
+                &Arc::downgrade(token)
+            ));
+            if let Some(key) = store.grant_key(&token.claims) {
+                grants += 1;
+                assert!(Weak::ptr_eq(
+                    &store.grants[&key][&token.claims.jti],
+                    &Arc::downgrade(token)
+                ));
+            }
+        }
+        assert!(
+            store
+                .grants
+                .values()
+                .all(|candidates| !candidates.is_empty())
+        );
+        assert_eq!(
+            store.grants.values().map(BTreeMap::len).sum::<usize>(),
+            grants
+        );
+    }
+
+    #[test]
+    fn grant_lookup_selects_the_first_active_local_authority() {
+        let (mut store, _) = pair();
+        let mut observation = authority(1);
+        observation
+            .grants
+            .values_mut()
+            .next()
+            .unwrap()
+            .get_mut("read")
+            .unwrap()
+            .insert("@observation".into());
+        store.issue("target", observation, None, 100).unwrap();
+        store
+            .issue("target", authority(1), Some("reply".into()), 100)
+            .unwrap();
+        assert!(store.cached("caller", "target", 1, 100).is_none());
+        let first = store.issue("target", authority(1), None, 100).unwrap();
+        let mut other = authority(1);
+        other.grants.clear();
+        let second = store.issue("target", other, None, 101).unwrap();
+        assert!(store.cached("other", "target", 1, 101).is_none());
+        assert!(store.cached("caller", "other", 1, 101).is_none());
+        assert!(store.cached("caller", "target", 2, 101).is_none());
+        assert!(store.cached("caller", "target", 1, 99).is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &store.cached("caller", "target", 1, 101).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &second,
+            &store
+                .cached("caller", "target", 1, first.claims.exp)
+                .unwrap()
+        ));
+        store
+            .revoke(
+                Selector::Token(first.claims.jti.clone()),
+                RevokeMode::Future,
+                "withdrawn",
+                102,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &second,
+            &store.cached("caller", "target", 1, 102).unwrap()
+        ));
+        drop(first);
+        store.gc(103);
+        assert_indexes(&store);
+        store.sync_policy(2, 104).unwrap();
+        assert!(store.cached("caller", "target", 1, 104).is_none());
+        drop(second);
+        store.gc(105);
+        assert_indexes(&store);
+        assert!(store.grants.is_empty());
+    }
+
+    #[test]
+    fn only_own_issuer_imports_can_supply_local_grants() {
+        let (mut a, mut b) = pair();
+        let token = a.issue("target", authority(1), None, 100).unwrap();
+        synchronize(&mut a, &mut b, 100);
+        let import = |store: &mut TokenStore| {
+            store
+                .import(token.signed(), &a.issuer.id, "caller", "target", None, 100)
+                .unwrap()
+        };
+        let remote = import(&mut b);
+        assert!(Arc::ptr_eq(&remote, &import(&mut b)));
+        assert!(b.cached("caller", "target", 1, 100).is_none());
+        assert_indexes(&b);
+
+        let mut restored = TokenStore::restore(a.save(), "restart".into()).unwrap();
+        let local = import(&mut restored);
+        assert!(Arc::ptr_eq(
+            &local,
+            &restored.cached("caller", "target", 1, 100).unwrap()
+        ));
+        assert_indexes(&restored);
+    }
+
+    #[test]
+    fn full_store_reuses_before_eviction_and_finds_a_released_slot() {
+        let (mut store, _) = pair();
+        let issue =
+            |s: &mut TokenStore, i: usize| s.issue_reply("source", "sink", &i.to_string(), 100);
+        let mut held: Vec<_> = (0..MAX_ENTRIES)
+            .map(|i| issue(&mut store, i).unwrap())
+            .collect();
+        let first = held.swap_remove(0).claims.jti.clone();
+        store.snapshot(100).unwrap();
+        assert_eq!(store.entries.len(), MAX_ENTRIES);
+        let hit = issue(&mut store, 0).unwrap();
+        assert_eq!(hit.claims.jti, first);
+        assert_eq!(
+            issue(&mut store, MAX_ENTRIES).err().unwrap(),
+            "token store capacity reached"
+        );
+        assert!(Arc::ptr_eq(&hit, &issue(&mut store, 0).unwrap()));
+        assert_indexes(&store);
+
+        let released = held.swap_remove(MAX_ENTRIES / 2).claims.jti.clone();
+        issue(&mut store, MAX_ENTRIES).unwrap();
+        assert!(
+            !store
+                .entries
+                .contains_key(&(store.issuer.id.clone(), released))
+        );
+        assert_eq!(store.entries.len(), MAX_ENTRIES);
+        assert_eq!(store.reuse.len(), MAX_ENTRIES);
+        assert_indexes(&store);
+        drop(held);
+        drop(hit);
+        store.gc(100 + TOKEN_LIFETIME);
+        assert!(store.entries.is_empty());
+        assert_indexes(&store);
+    }
+
+    #[test]
+    fn reclaiming_a_held_token_preserves_its_replacement() {
+        for expire in [true, false] {
+            let (mut store, _) = pair();
+            let original = store.issue("target", authority(1), None, 100).unwrap();
+            let selector = Selector::Token(original.claims.jti.clone());
+            let now = if expire {
+                100 + TOKEN_LIFETIME
+            } else {
+                store
+                    .revoke(selector.clone(), RevokeMode::Future, "withdrawn", 101)
+                    .unwrap();
+                101
+            };
+            let replacement = store.issue("target", authority(1), None, now).unwrap();
+            assert!(original.active(now).is_err());
+            store
+                .revoke(selector, RevokeMode::Running, "cancel", now + 1)
+                .unwrap();
+            assert_eq!(original.revocation().unwrap().mode, RevokeMode::Running);
+            assert_indexes(&store);
+            drop(original);
+            store.gc(now + 2);
+            assert_eq!(store.entries.len(), 1);
+            assert!(Arc::ptr_eq(
+                &replacement,
+                &store.issue("target", authority(1), None, now + 2).unwrap()
+            ));
+            assert_indexes(&store);
+        }
+    }
+
+    #[test]
+    fn imports_expire_in_claim_order_even_when_arriving_out_of_order() {
+        let (mut a, mut b) = pair();
+        let early = a.issue_reply("caller", "target", "early", 100).unwrap();
+        let late = a.issue_reply("caller", "target", "late", 110).unwrap();
+        synchronize(&mut a, &mut b, 110);
+        for token in [&late, &early] {
+            b.import(
+                token.signed(),
+                &a.issuer.id,
+                "caller",
+                "target",
+                token.claims.reply.as_deref(),
+                110,
+            )
+            .unwrap();
+        }
+        assert!(b.reuse.is_empty());
+        b.gc(early.claims.exp);
+        assert_eq!(b.entries.len(), 1);
+        assert_eq!(b.entries.values().next().unwrap().signed(), late.signed());
+        assert_indexes(&b);
+    }
+
     #[test]
     fn shared_claims_signature_binding_and_expiry() {
         let (mut a, mut b) = pair();
@@ -769,6 +1104,7 @@ mod tests {
         .unwrap();
         synchronize(&mut a, &mut b, 102);
         assert_eq!(remote.revocation().unwrap().mode, RevokeMode::Running);
+        assert_indexes(&b);
         drop(remote);
         b.gc(102);
         assert!(b.entries.is_empty());

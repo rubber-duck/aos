@@ -314,7 +314,7 @@ Tracking is initially in memory. It is a foundation for future retry and recover
 
 ## Enforcement boundaries
 
-Actor message descriptions supply the initial action catalog. Custom resource actions can be checked inside a handler or attached as an additional host-enforced message guard. Discovery, state queries and observation subscriptions are protected operations. A new scoped actor has no external permissions. The host provides its own outbox connection and private managed-state storage without granting arbitrary filesystem access.
+Actor message descriptions supply the initial action catalog. Custom resource actions can be checked inside a handler or attached as an additional host-enforced message guard. Discovery, state queries and observation subscriptions are protected operations. A new scoped actor has no external permissions. The host provides observation delivery and private managed-state storage without granting arbitrary filesystem access.
 
 Native bootstrap explicitly assigns administrator authority to trusted services and the existing demonstrations. `packages.spawn` supports `authority: "scoped"` to create an actor without those grants. The policy service remains the source of permission decisions; role administration and privileged child launch do not become available merely because an actor declares them.
 

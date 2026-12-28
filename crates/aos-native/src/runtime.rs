@@ -1,6 +1,6 @@
 use aos_core::{
-    ActorRecord, ActorRef, Envelope, Feed, FeedKind, MAX_CONTROL_BYTES, Message, Pattern, Peer,
-    Router, Selection, StateDelta, schema,
+    ActorRecord, ActorRef, Envelope, MAX_CONTROL_BYTES, Message, Pattern, Peer, Router, Selection,
+    StateDelta, schema,
 };
 use serde_json::{Value, json};
 use smol::channel::{Sender, bounded};
@@ -31,7 +31,7 @@ pub async fn deadline<T>(
     })
     .await
 }
-/// A receipt belongs to a single enqueue, even if an outbox forwards the
+/// A receipt belongs to a single enqueue, even if the runtime forwards the
 /// same publication ID to several observers. It never waits for actor code.
 pub struct Receipt(smol::channel::Receiver<Result<()>>);
 impl Receipt {
@@ -73,8 +73,17 @@ impl<K: Send + 'static> Receipts<K> {
     }
 }
 
+pub(crate) const OUTBOUND_FULL: &str = "outbound control queue full";
+
+struct ControlLink {
+    sender: Sender<Outbound>,
+    // At most one wakeup per source, irrespective of how many deltas it
+    // missed. The source still owns its watches, grants and latest revision.
+    blocked: BTreeMap<String, std::sync::Weak<crate::observation::Probe>>,
+}
+
 pub struct Outbound {
-    pub envelope: Envelope,
+    pub frame: crate::wire::OutboundFrame,
     pub accepted: Option<Sender<Result<()>>>,
 }
 
@@ -140,7 +149,14 @@ impl Drop for PendingRequest<'_> {
     }
 }
 /// Who sent a message that a host accepted, and to whom. Not what it says.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Passage {
+    pub message_id: String,
+    pub requested: String,
+    pub trace: Option<aos_core::observation::Trace>,
+    pub time: f64,
+
     pub from: String,
     pub to: String,
     pub kind: String,
@@ -148,18 +164,20 @@ pub struct Passage {
     /// The recipient belongs to this peer. The message is on its link.
     pub peer: Option<String>,
 }
-type Observer = Box<dyn Fn(Passage) + Send + Sync>;
 pub struct Host {
-    /// Told of every accepted message. It runs while a message is delivered,
-    /// so it must neither wait nor send.
-    pub passed: OnceLock<Observer>,
+    pub routing: OnceLock<Arc<crate::observation::Probe>>,
     pub authorization: crate::authorization::Service,
     pub trusted_peers: AtomicBool,
     trusted_subjects: Mutex<std::collections::BTreeSet<String>>,
     pub namespace: String,
     pub instance: String,
     router: Mutex<Router>,
-    peers: Mutex<BTreeMap<String, Sender<Outbound>>>,
+    lifetimes: Mutex<aos_core::lifetime::Lifetimes>,
+    pub(crate) health_changed: event_listener::Event,
+    pub(crate) owner_watches: crate::registry::owners::Owners,
+    // At most one cleanup destination per local subscriber and mounted link.
+    lifetime_peers: Mutex<BTreeMap<String, std::collections::BTreeSet<String>>>,
+    peers: Mutex<BTreeMap<String, ControlLink>>,
     pending: Mutex<BTreeMap<String, Pending>>,
     completed_requests: Mutex<VecDeque<String>>,
     sequence: AtomicU64,
@@ -179,7 +197,7 @@ impl Host {
             nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
         Arc::new(Self {
-            passed: OnceLock::new(),
+            routing: OnceLock::new(),
             authorization: crate::authorization::Service::new(),
             trusted_peers: AtomicBool::new(false),
             trusted_subjects: Mutex::new(std::collections::BTreeSet::new()),
@@ -191,6 +209,10 @@ impl Host {
             ),
             instance,
             peers: Mutex::new(BTreeMap::new()),
+            lifetimes: Mutex::default(),
+            health_changed: event_listener::Event::new(),
+            owner_watches: Default::default(),
+            lifetime_peers: Mutex::default(),
             pending: Mutex::new(BTreeMap::new()),
             completed_requests: Mutex::new(VecDeque::new()),
             sequence: AtomicU64::new(0),
@@ -208,18 +230,37 @@ impl Host {
     pub fn delegation_recipient(&self, actor: &ActorRef) -> Result<ActorRef> {
         self.router.lock().unwrap().delegation_recipient(actor)
     }
-    /// Remote ownership can be observed only at connection granularity today.
+    pub(crate) fn is_local(&self, actor: &ActorRef) -> bool {
+        self.router.lock().unwrap().is_local(actor)
+    }
+    /// Routing availability plus any confirmed registration loss. An open
+    /// link alone never establishes remote presence or grants authority.
     pub fn owner_present(&self, actor: &aos_core::ActorRef) -> bool {
-        self.router
+        let selection = self
+            .router
             .lock()
             .unwrap()
-            .select_target(&actor.address, Some(&actor.id))
-            .is_ok()
+            .select_target(&actor.address, Some(&actor.id));
+        match selection {
+            Ok(Selection::Local(_)) => true,
+            Ok(Selection::Remote(_)) => !self.owner_watches.retired(actor),
+            Err(_) => false,
+        }
+    }
+    pub(crate) fn watch_owner(
+        &self,
+        actor: &ActorRef,
+    ) -> Option<Arc<crate::registry::owners::Interest>> {
+        self.owner_watches
+            .acquire(actor, self.consumer_link(actor).ok()??)
     }
     pub async fn owner_gone(&self, actor: &ActorRef) {
+        let interest = self.watch_owner(actor);
         loop {
             let changed = self.authorization.policy.listen();
-            if !self.owner_present(actor) {
+            if interest.as_ref().is_some_and(|watch| watch.link_closed())
+                || !self.owner_present(actor)
+            {
                 return;
             }
             changed.await;
@@ -232,19 +273,6 @@ impl Host {
     }
     pub fn address(&self, suffix: &str) -> String {
         format!("{}/{}", self.namespace, suffix.trim_start_matches('/'))
-    }
-    fn validate_description(description: &Value) -> Result<()> {
-        schema::validate_description(description)?;
-        if !jsonschema::is_valid(&schema::description_schema(), description) {
-            return Err("invalid actor description".into());
-        }
-        for message in description["messages"].as_object().unwrap().values() {
-            jsonschema::meta::validate(&message["schema"])
-                .map_err(|e| format!("invalid payload schema: {e}"))?;
-            jsonschema::validator_for(&message["schema"])
-                .map_err(|e| format!("unsupported payload schema: {e}"))?;
-        }
-        Ok(())
     }
     pub fn register(
         self: &Arc<Self>,
@@ -274,12 +302,13 @@ impl Host {
         state: Value,
         trusted: bool,
     ) -> Result<(Arc<Context>, crate::delivery::Inbox)> {
-        Self::validate_description(&description)?;
+        let description =
+            schema::CompiledDescription::compile(schema::runtime_controls(description)?)?;
         if !state.is_object() {
             return Err("inspection state must be an object".into());
         }
         let mut router = self.router.lock().unwrap();
-        let actor = router.register(address, system, description.clone())?;
+        let actor = router.register_compiled(address, system, description.clone())?;
         if let Err(error) = self
             .authorization
             .register_actor(&actor, &description, trusted)
@@ -288,18 +317,33 @@ impl Host {
             return Err(error);
         }
         let rx = self.authorization.deliveries.open(actor.clone());
+        let probe = self.authorization.deliveries.probe(&actor)?;
+        probe.source.lock().unwrap().describe(&description);
         drop(router);
+        probe.start(self, actor.clone());
         Ok((
             Arc::new(Context {
                 host: self.clone(),
                 actor,
                 state: Mutex::new(state),
                 revision: AtomicU64::new(0),
-                feeds: Mutex::new(BTreeMap::new()),
-                dropped: AtomicU64::new(0),
+
+                probe,
             }),
             rx,
         ))
+    }
+    pub(crate) fn registration_view<T>(
+        &self,
+        f: impl FnOnce(
+            &mut aos_core::lifetime::Lifetimes,
+            &Router,
+            &aos_core::authorization::Authorization,
+        ) -> T,
+    ) -> T {
+        let router = self.router.lock().unwrap();
+        let policy = self.authorization.policy.lock().unwrap();
+        f(&mut self.lifetimes.lock().unwrap(), &router, &policy)
     }
     pub fn records(&self) -> Vec<ActorRecord> {
         self.router.lock().unwrap().records()
@@ -313,20 +357,61 @@ impl Host {
             .ok_or_else(|| format!("unknown local actor: {address}"))
     }
     pub fn update_description(&self, actor: &ActorRef, description: Value) -> Result<()> {
-        Self::validate_description(&description)?;
+        let description =
+            schema::CompiledDescription::compile(schema::runtime_controls(description)?)?;
         let mut router = self.router.lock().unwrap();
         if !router.is_local(actor) {
             return Err("actor is no longer registered".into());
         }
+        let probe = self.authorization.deliveries.probe(actor)?;
         self.authorization.update_actor(actor, &description)?;
-        router.update_description(actor, description)
+        probe.source.lock().unwrap().describe(&description);
+        router.update_compiled(actor, description)
     }
     pub fn remove(&self, actor: &ActorRef) -> Result<()> {
         self.remove_actor(actor, false)
     }
     pub fn remove_actor(&self, actor: &ActorRef, continuing: bool) -> Result<()> {
+        let releases = self.authorization.callbacks.lock().unwrap().releases(actor);
+        for (source, watch) in releases {
+            if self.consumer_link(&source).ok().flatten().is_some() {
+                let _ = self.route(
+                    self.envelope(
+                        actor,
+                        &source,
+                        "_unobserve",
+                        json!({"watch":watch}),
+                        None,
+                        false,
+                    ),
+                    None,
+                );
+            }
+        }
+        let peers = self
+            .lifetime_peers
+            .lock()
+            .unwrap()
+            .remove(&actor.id)
+            .unwrap_or_default();
+        for alias in peers {
+            // Release under the original identity while it is still live.
+            let destination = format!("{alias}/_registry");
+            let _ = self.route(
+                self.envelope(
+                    actor,
+                    destination.as_str(),
+                    aos_core::lifetime::UNSUBSCRIBE,
+                    json!({"all":true}),
+                    None,
+                    false,
+                ),
+                None,
+            );
+        }
         let mut router = self.router.lock().unwrap();
         router.remove(actor)?;
+        self.lifetimes.lock().unwrap().remove(actor);
         self.authorization.remove(actor, continuing);
         drop(router);
         self.pending
@@ -344,7 +429,13 @@ impl Host {
             return Err("host supports at most eight direct control peers".into());
         }
         self.router.lock().unwrap().mount(peer.clone())?;
-        peers.insert(peer.alias, sender);
+        peers.insert(
+            peer.alias,
+            ControlLink {
+                sender,
+                blocked: Default::default(),
+            },
+        );
         Ok(())
     }
     pub fn peer(&self, alias: &str) -> Result<Peer> {
@@ -366,8 +457,8 @@ impl Host {
         self.peer(&pattern.host)?.translate(&self.namespace, name)
     }
     pub fn close_peer(&self, alias: &str) {
-        if let Some(sender) = self.peers.lock().unwrap().remove(alias) {
-            sender.close();
+        if let Some(link) = self.peers.lock().unwrap().remove(alias) {
+            link.sender.close();
         }
     }
     /// Capture the current control link for a remote consumer. An alias can be reused.
@@ -377,18 +468,69 @@ impl Host {
             return Ok(None);
         }
         let peers = self.peers.lock().unwrap();
-        let sender = peers.get(&alias).ok_or("stream consumer disconnected")?;
+        let link = peers.get(&alias).ok_or("stream consumer disconnected")?;
         if !actor
             .id
             .starts_with(&format!("{}:", self.peer(&alias)?.instance))
         {
             return Err("stream consumer instance changed".into());
         }
-        Ok(Some(sender.clone()))
+        Ok(Some(link.sender.clone()))
+    }
+    pub(crate) fn wait_for_link_capacity(
+        &self,
+        observer: &ActorRef,
+        source: &ActorRef,
+        probe: &Arc<crate::observation::Probe>,
+    ) {
+        let Ok(route) = Pattern::parse(&observer.address) else {
+            return;
+        };
+        let mut peers = self.peers.lock().unwrap();
+        let Some(link) = peers.get_mut(&route.host) else {
+            return;
+        };
+        // Check under the same lock as link_writable. A dequeue between
+        // failed enqueue and registration must not strand the last revision.
+        if link.sender.is_full() {
+            link.blocked.retain(|_, p| p.strong_count() > 0);
+            link.blocked
+                .insert(source.id.clone(), Arc::downgrade(probe));
+        } else {
+            probe.wake();
+        }
+    }
+    pub(crate) fn link_writable(&self, alias: &str) {
+        let blocked = {
+            let mut peers = self.peers.lock().unwrap();
+            let Some(link) = peers.get_mut(alias) else {
+                return;
+            };
+            std::mem::take(&mut link.blocked)
+        };
+        for probe in blocked.into_values().filter_map(|p| p.upgrade()) {
+            probe.wake();
+        }
     }
     pub fn disconnect(&self, alias: &str) {
         self.close_peer(alias);
-        self.router.lock().unwrap().unmount(alias);
+        {
+            let mut router = self.router.lock().unwrap();
+            router.unmount(alias);
+            self.lifetimes.lock().unwrap().disconnect(alias);
+            self.lifetime_peers
+                .lock()
+                .unwrap()
+                .retain(|_, destinations| {
+                    destinations.remove(alias);
+                    !destinations.is_empty()
+                });
+        }
+        self.authorization
+            .callbacks
+            .lock()
+            .unwrap()
+            .forget(|a| a.address.starts_with(&format!("{alias}/")));
         self.authorization.policy.invalidate();
         self.pending
             .lock()
@@ -410,7 +552,18 @@ impl Host {
             from.id,
             self.sequence.fetch_add(1, Ordering::Relaxed)
         );
+        let mut trace = aos_core::observation::Trace::send(
+            &id,
+            &from.id,
+            cause.map(|e| (e.from.id.as_str(), e.id.as_str(), e.trace.as_ref())),
+        );
+        // Replies and causal follow-up work must not feed transport telemetry
+        // back into the observer or the collector that triggered them.
+        if !aos_core::observation::automatic(kind) {
+            trace.flags = 0;
+        }
         Envelope {
+            trace: Some(trace),
             correlation: cause.map_or_else(|| id.clone(), |e| e.correlation.clone()),
             causation: cause.map(|e| e.id.clone()),
             reply_to: if reply {
@@ -438,7 +591,8 @@ impl Host {
         peer: Option<&str>,
         token: Option<&str>,
     ) -> Result<()> {
-        self.route_selected(envelope, peer, token, false).map(drop)
+        self.route_selected(envelope, peer, token, false, None)
+            .map(drop)
     }
     /// Local acceptance is immediate. Remote acceptance completes through
     /// the authenticated link's receipt, independently of any actor reply.
@@ -446,7 +600,17 @@ impl Host {
         if envelope.to_id.is_none() {
             return Err("delivery receipt requires an ActorRef".into());
         }
-        self.route_selected(envelope, None, None, true)
+        self.route_selected(envelope, None, None, true, None)
+    }
+    pub(crate) fn begin_state_delivery(
+        &self,
+        envelope: Envelope,
+        record: &crate::wire::StateRecord,
+    ) -> Result<Option<Receipt>> {
+        debug_assert_eq!(envelope.message.kind, "_observation");
+        debug_assert_eq!(envelope.message.payload["signal"], "state");
+        debug_assert!(envelope.to_id.is_some());
+        self.route_selected(envelope, None, None, true, Some(record))
     }
     fn route_selected(
         &self,
@@ -454,14 +618,47 @@ impl Host {
         peer: Option<&str>,
         token: Option<&str>,
         confirm: bool,
+        record: Option<&crate::wire::StateRecord>,
     ) -> Result<Option<Receipt>> {
-        if serde_json::to_vec(&envelope)
-            .map_err(|e| e.to_string())?
-            .len()
-            > MAX_CONTROL_BYTES
-        {
+        if crate::wire::control_size(&envelope, record)? > MAX_CONTROL_BYTES {
             return Err("control message exceeds 64 KiB".into());
         }
+        let attempt = self.passage(&envelope, &envelope.to, None);
+        if let Some(p) = attempt.as_ref() {
+            self.route_event(p, "route.attempt");
+        }
+        // One send span at origin, independent of how many recipients the
+        // destination resolves. Enqueue success says nothing about completion.
+        let send=attempt.filter(|_|peer.is_none()).and_then(|p|{
+            let trace=p.trace.as_ref()?;
+            let start=crate::observation::now();
+            let record=json!({"name":"send","type":"span.started","operation":p.kind,"sender":envelope.from,"requested":p.requested,"messageId":p.message_id,"correlation":envelope.correlation,"causation":envelope.causation,"replyTo":envelope.reply_to,"startTime":start.unix,"time":start.unix,"traceId":trace.trace_id,"spanId":trace.span_id,"parentSpanId":trace.parent_span_id});
+            self.routing.get()?.emit("traces",record.clone(),"host");
+            Some((start,record))
+        });
+        let result = self.enqueue_selected(envelope, peer, token, confirm, record);
+        if let Some((start, mut record)) = send {
+            let end = crate::observation::now();
+            record["type"] = json!("span.ended");
+            record["time"] = json!(end.unix);
+            record["durationMs"] = json!(end.mono - start.mono);
+            record["outcome"] = json!(if result.is_err() {
+                "failed"
+            } else {
+                "enqueued"
+            });
+            self.routing.get().unwrap().emit("traces", record, "host");
+        }
+        result
+    }
+    fn enqueue_selected(
+        &self,
+        envelope: Envelope,
+        peer: Option<&str>,
+        token: Option<&str>,
+        confirm: bool,
+        record: Option<&crate::wire::StateRecord>,
+    ) -> Result<Option<Receipt>> {
         let selection = {
             let router = self.router.lock().unwrap();
             let known = match peer {
@@ -471,14 +668,53 @@ impl Host {
             if !known || envelope.id.is_empty() || envelope.correlation.is_empty() {
                 return Err("unknown sender or invalid message identity".into());
             }
-            let selected = router.select_target(&envelope.to, envelope.to_id.as_deref())?;
+            let selected = router
+                .select_target(&envelope.to, envelope.to_id.as_deref())
+                .inspect_err(|_| {
+                    if let Some(p) = self.passage(&envelope, &envelope.to, None) {
+                        self.route_event(&p, "route.rejected")
+                    }
+                })?;
             if peer.is_some() && matches!(selected, Selection::Remote(_)) {
                 return Err("cross-host relaying is outside this topology".into());
             }
             selected
         };
+        let kind = envelope.message.kind.as_str();
+        if let Some(trace) = &envelope.trace {
+            trace.validate()?
+        }
+        if kind.starts_with('_')
+            && !aos_core::observation::system(kind)
+            && !aos_core::observation::control(kind)
+        {
+            return Err("unknown runtime control".into());
+        }
+        if aos_core::observation::control(kind) {
+            if (kind == "shell.follow" && matches!(selection, Selection::Local(_)))
+                || envelope.to_id.is_none()
+            {
+                return Err("observe an exact ActorRef".into());
+            }
+            if peer.is_none() {
+                self.authorization
+                    .callbacks
+                    .lock()
+                    .unwrap()
+                    .sent(&envelope)?;
+            }
+        }
+        if kind == "_observed" && matches!(selection, Selection::Local(_)) {
+            self.authorization
+                .callbacks
+                .lock()
+                .unwrap()
+                .verify(&envelope, true)?;
+        }
         if let Selection::Remote(alias) = selection {
-            if envelope.reply_to.is_none() {
+            if envelope.reply_to.is_none()
+                && !matches!(kind, "_observation" | "_ready" | "_unobserve")
+            {
                 self.authorization
                     .require_host(&envelope.from.id, "peer.send")?;
             }
@@ -486,7 +722,7 @@ impl Host {
             // never see the payload of an earlier instance's token request.
             let (sender, mounted) = {
                 let peers = self.peers.lock().unwrap();
-                let sender = peers.get(&alias).ok_or("peer disconnected")?.clone();
+                let sender = peers.get(&alias).ok_or("peer disconnected")?.sender.clone();
                 let router = self.router.lock().unwrap();
                 if let Some(id) = envelope.to_id.as_deref() {
                     router.select_target(&envelope.to, Some(id))?;
@@ -498,24 +734,31 @@ impl Host {
             };
             // Translation is fallible before enqueue, so one malformed protocol
             // field cannot terminate the shared link's background writer.
-            let passage = self.passage(&envelope, &envelope.to, Some(&alias));
-            let envelope = crate::wire::encode(envelope, &mounted, &self.namespace)?;
-            if serde_json::to_vec(&envelope)
-                .map_err(|e| e.to_string())?
-                .len()
-                > MAX_CONTROL_BYTES
+            if envelope.message.kind == aos_core::lifetime::SUBSCRIBE
+                && envelope.to == format!("{alias}/_registry")
             {
-                return Err("translated control message exceeds 64 KiB".into());
+                self.lifetime_peers
+                    .lock()
+                    .unwrap()
+                    .entry(envelope.from.id.clone())
+                    .or_default()
+                    .insert(alias.clone());
             }
+            let passage = self.passage(&envelope, &envelope.to, Some(&alias));
+            let frame =
+                crate::wire::OutboundFrame::translate(envelope, &mounted, &self.namespace, record)?;
             let (accepted, receipt) = if confirm {
                 let (tx, rx) = bounded(1);
                 (Some(tx), Some(Receipt(rx)))
             } else {
                 (None, None)
             };
-            self.enqueue(&sender, Outbound { envelope, accepted })?;
+            self.enqueue(&sender, Outbound { frame, accepted })?;
             self.report(passage);
             return Ok(receipt);
+        }
+        if record.is_some() {
+            return Err(aos_core::ACTOR_GONE.into());
         }
         let Selection::Local(recipients) = selection else {
             unreachable!()
@@ -582,12 +825,45 @@ impl Host {
         for target in recipients {
             let mut message = envelope.clone();
             message.to = target.address.clone();
+            if aos_core::observation::control(kind) {
+                let (reply, payload) = self.authorization.control(&message, &target, token)?;
+                return self
+                    .route(
+                        self.envelope(&target, &message.from, reply, payload, Some(&message), true),
+                        None,
+                    )
+                    .map(|_| None);
+            }
+            if kind == "_ready" {
+                self.authorization.ready(&message, &target, token)?;
+                let probe = self.authorization.deliveries.probe(&target)?;
+                if let Some(w) = probe.watch(
+                    &message.from,
+                    message.message.payload["watch"]
+                        .as_str()
+                        .ok_or("missing watch")?,
+                ) && w.signal == "state"
+                {
+                    let mut s = probe.source.lock().unwrap();
+                    if let Some(x) = s.watches.iter_mut().find(|x| x.id == w.id) {
+                        x.dirty = true
+                    }
+                    probe.wake()
+                }
+                return Ok(None);
+            }
+            if matches!(kind, "_observed" | "_unobserved") {
+                return Ok(None);
+            }
             match self.authorization.accept_token(message, &target, token) {
                 Ok(()) => {
                     self.delivered.fetch_add(1, Ordering::Relaxed);
                     self.report(self.passage(&envelope, &target.address, None));
                 }
                 Err(error) => {
+                    if let Some(p) = self.passage(&envelope, &target.address, None) {
+                        self.route_event(&p, "route.rejected")
+                    }
                     self.rejected.fetch_add(1, Ordering::Relaxed);
                     if envelope.to_id.is_some() {
                         // Retirement can race authorization or inbox enqueue.
@@ -607,8 +883,18 @@ impl Host {
         }
     }
     fn passage(&self, envelope: &Envelope, to: &str, peer: Option<&str>) -> Option<Passage> {
-        self.passed.get()?;
+        let p = self.routing.get()?;
+        if !aos_core::observation::automatic(&envelope.message.kind)
+            || !p.traces()
+            || envelope.trace.as_ref().is_some_and(|t| t.flags & 1 == 0)
+        {
+            return None;
+        }
         Some(Passage {
+            message_id: envelope.id.clone(),
+            requested: envelope.to.clone(),
+            trace: envelope.trace.clone(),
+            time: crate::observation::now().unix,
             from: envelope.from.address.clone(),
             to: to.to_owned(),
             kind: envelope.message.kind.clone(),
@@ -617,8 +903,25 @@ impl Host {
         })
     }
     fn report(&self, passage: Option<Passage>) {
-        if let (Some(passage), Some(observer)) = (passage, self.passed.get()) {
-            observer(passage);
+        if let Some(passage) = passage {
+            let kind = if passage.peer.is_some() {
+                "route.enqueued"
+            } else {
+                "route.accepted"
+            };
+            self.route_event(&passage, kind);
+        }
+    }
+    fn route_event(&self, passage: &Passage, kind: &str) {
+        if let Some(probe) = self.routing.get() {
+            let mut record = json!(passage);
+            record["type"] = json!(kind);
+            record["operation"] = json!(passage.kind);
+            if let Some(trace) = &passage.trace {
+                record["traceId"] = json!(trace.trace_id);
+                record["spanId"] = json!(trace.span_id);
+            }
+            probe.emit("traces", record, "host");
         }
     }
     fn enqueue(&self, sender: &Sender<Outbound>, envelope: Outbound) -> Result<()> {
@@ -629,7 +932,11 @@ impl Host {
             }
             Err(error) => {
                 self.rejected.fetch_add(1, Ordering::Relaxed);
-                Err(format!("mailbox unavailable: {error}"))
+                if error.is_full() {
+                    Err(OUTBOUND_FULL.into())
+                } else {
+                    Err(format!("mailbox unavailable: {error}"))
+                }
             }
         }
     }
@@ -779,6 +1086,7 @@ impl Host {
             }
             let peer = self.peer(alias).ok();
             let envelope = Envelope {
+                trace: original.trace.clone(),
                 id: format!("{}:denied", original.id),
                 from: ActorRef {
                     id: format!(
@@ -865,17 +1173,18 @@ pub struct Context {
     pub actor: ActorRef,
     pub state: Mutex<Value>,
     pub revision: AtomicU64,
-    pub feeds: Mutex<BTreeMap<FeedKind, Feed>>,
-    pub dropped: AtomicU64,
+
+    probe: Arc<crate::observation::Probe>,
 }
 
 impl Context {
-    pub fn description(&self) -> Result<Value> {
-        let record = self.host.record(&self.actor.address)?;
-        if record.actor != self.actor {
-            return Err("actor is no longer registered".into());
-        }
-        Ok(record.description)
+    pub fn description(&self) -> Result<Arc<schema::CompiledDescription>> {
+        let router = self.host.router.lock().unwrap();
+        let record = router
+            .record(&self.actor.address)
+            .filter(|r| r.actor == self.actor)
+            .ok_or("actor is no longer registered")?;
+        Ok(record.description.clone())
     }
     pub fn update_description(&self, description: Value) -> Result<()> {
         self.host.update_description(&self.actor, description)
@@ -887,6 +1196,7 @@ impl Context {
         payload: Value,
         cause: Option<&Envelope>,
     ) -> Result<Envelope> {
+        aos_core::observation::outgoing(kind)?;
         if let Some(cause) = cause {
             self.host
                 .authorization
@@ -975,28 +1285,35 @@ impl Context {
             .authorization
             .deliveries
             .ensure(&self.actor, message)?;
-        let description = self.description()?;
-        let entry = &description["messages"][&message.message.kind];
-        let incoming = entry["directions"]
-            .as_array()
-            .is_some_and(|d| d.iter().any(|v| v == "incoming"));
-        if !incoming {
-            return Err(format!(
-                "unsupported incoming message: {}",
-                message.message.kind
-            ));
+        if message.message.kind == "_observation" {
+            return Ok(());
         }
-        if !jsonschema::is_valid(&entry["schema"], &message.message.payload) {
-            return Err("payload does not match the message JSON Schema".into());
-        }
-        Ok(())
+        // Release the router lock before running any schema code.
+        self.description()?
+            .validate(&message.message.kind, &message.message.payload)
     }
     pub fn reply(&self, request: &Envelope, kind: &str, payload: Value) -> Result<()> {
+        if kind.starts_with('_') || request.message.kind == "_observation" {
+            return Err("reserved reply type".into());
+        }
+        self.host
+            .authorization
+            .deliveries
+            .mark(&self.actor, request, "reply");
         if kind != "error" {
             self.host
                 .authorization
                 .deliveries
                 .check_cause(&self.actor, request)?;
+        }
+        if request.message.kind == "health"
+            && kind == "healthy"
+            && let Some(status) = payload["status"].as_str()
+            && self.host.registration_view(|watches, router, _| {
+                router.is_local(&self.actor) && watches.report(&self.actor, status)
+            })
+        {
+            self.host.health_changed.notify(usize::MAX);
         }
         self.host.route(
             self.host.envelope(
@@ -1015,7 +1332,7 @@ impl Context {
             .authorization
             .deliveries
             .failed(&self.actor, request);
-        if request.reply_to.is_some() {
+        if request.reply_to.is_some() || request.message.kind == "_observation" {
             return;
         }
         if let Err(error) = self.reply(
@@ -1077,34 +1394,43 @@ impl Context {
         Ok(reply)
     }
     pub fn publish(&self, kind: &str, payload: Value, cause: &Envelope) {
-        let feed = if kind == "state-changed" {
-            FeedKind::State
-        } else {
-            FeedKind::Events
-        };
-        let destination = self
-            .feeds
-            .lock()
-            .unwrap()
-            .get(&feed)
-            .and_then(Feed::destination)
-            .cloned();
-        let Some(destination) = destination else {
+        if kind.starts_with('_') {
             return;
-        };
-        let event =
-            self.host
-                .envelope(&self.actor, &destination, kind, payload, Some(cause), false);
-        if let Err(error) = self.host.route(event, None) {
-            if error == aos_core::ACTOR_GONE {
-                // A concurrent replacement subscription owns its own feed.
-                if let Some(feed) = self.feeds.lock().unwrap().get_mut(&feed) {
-                    let _ = feed.unsubscribe(&destination);
-                }
-            } else {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
         }
+        let signal = if kind == "state-changed" {
+            "state"
+        } else {
+            "activity"
+        };
+        let mut source = self.probe.source.lock().unwrap();
+        if source.interested(signal) {
+            source.emit(signal,json!({"type":kind,"payload":payload,"correlation":cause.correlation,"causation":cause.id}),"actor");
+            self.probe.wake();
+        }
+    }
+    pub async fn observe(
+        &self,
+        address: &str,
+        signal: &str,
+        cause: Option<&Envelope>,
+    ) -> Result<Envelope> {
+        let host = Pattern::parse(address)?.host;
+        let source = if host == self.host.namespace {
+            self.host.record(address)?.actor
+        } else {
+            let desc = self
+                .call(
+                    &format!("{host}/_registry"),
+                    "registry.describe",
+                    json!({"address":address}),
+                    cause,
+                )
+                .await?;
+            serde_json::from_value(desc.message.payload["actor"].clone())
+                .map_err(|e| e.to_string())?
+        };
+        self.call(&source, &format!("_observe.{signal}"), json!({}), cause)
+            .await
     }
     pub fn mutate_state(&self, cause: &Envelope, change: impl FnOnce(&mut Value)) {
         let mut state = self.state.lock().unwrap();
@@ -1121,17 +1447,20 @@ impl Context {
     }
     pub fn state_view(&self) -> Value {
         let state = self.state.lock().unwrap();
-        let feeds = self.feeds.lock().unwrap();
-        json!({"revision":self.revision.load(Ordering::Relaxed),"state":*state,
-            "observation":{"state":feeds.get(&FeedKind::State).and_then(Feed::destination).is_some(),
-            "events":feeds.get(&FeedKind::Events).and_then(Feed::destination).is_some(),
-            "dropped":self.dropped.load(Ordering::Relaxed)}})
+        let s = self.probe.source.lock().unwrap();
+        json!({
+            "revision":self.revision.load(Ordering::Relaxed),
+            "state":*state,
+            "observation":{
+                "state":s.interested("state"),
+                "activity":s.interested("activity"),
+                "observers":s.watches.len(),
+                "dropped":s.drops
+            }
+        })
     }
     pub fn common(&self, request: &Envelope) -> Result<bool> {
-        if matches!(
-            request.message.kind.as_str(),
-            "health" | "get-state" | "subscribe" | "unsubscribe"
-        ) {
+        if matches!(request.message.kind.as_str(), "health" | "get-state") {
             self.host
                 .authorization
                 .deliveries
@@ -1143,17 +1472,7 @@ impl Context {
             .ensure(&self.actor, request)?;
         match request.message.kind.as_str() {
             "get-state" => self.reply(request, "state", self.state_view())?,
-            "health" => self.reply(request, "healthy", json!({"status":if self.dropped.load(Ordering::Relaxed) == 0 && self.state.lock().unwrap()["phase"] != "failed" { "ok" } else { "degraded" }, "detail":"in-memory actor; no persistence or delivery durability"}))?,
-            "subscribe" => {
-                let kind = FeedKind::for_subscriber(&self.actor.address, &request.from.address)?;
-                self.feeds.lock().unwrap().entry(kind).or_default().subscribe(&self.actor.address, kind, &request.from)?;
-                self.reply(request, "subscribed", json!({"active":true}))?;
-            }
-            "unsubscribe" => {
-                let kind = FeedKind::for_subscriber(&self.actor.address, &request.from.address)?;
-                self.feeds.lock().unwrap().entry(kind).or_default().unsubscribe(&request.from)?;
-                self.reply(request, "unsubscribed", json!({"active":false}))?;
-            }
+            "health" => self.reply(request, "healthy", json!({"status":if self.state.lock().unwrap()["phase"] != "failed" { "ok" } else { "degraded" }, "detail":"in-memory actor; no persistence or delivery durability"}))?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -1375,18 +1694,54 @@ mod send_tests {
     fn description_validation_and_address_reuse_preserve_actor_identity() {
         let host = Host::new_trusted("/test");
         let description = schema::description("test", "Identity boundary", Default::default());
-        let (original, _) = host
+        let (original, inbox) = host
             .register("/test/actor", false, description.clone(), json!({}))
             .unwrap();
+        let first = original.description().unwrap();
+        assert!(Arc::ptr_eq(&first, &host.records()[0].description));
+        assert_eq!(json!(host.records()[0])["description"], *first.json());
+        assert!(first.validate("health", &json!({})).is_ok());
+        assert!(first.validate("healthy", &json!({})).is_err());
         let mut invalid = description.clone();
         invalid["messages"]["health"]["schema"] = json!({"$ref":"#/$defs/missing"});
         assert!(original.update_description(invalid).is_err());
-        assert_eq!(original.description().unwrap(), description);
+        assert_eq!(
+            original.description().unwrap().json(),
+            &schema::runtime_controls(description.clone()).unwrap()
+        );
+        assert!(Arc::ptr_eq(&first, &original.description().unwrap()));
+        // The entire new declaration must compile, even outgoing entries.
+        let mut invalid = description.clone();
+        invalid["messages"]["healthy"]["schema"] = json!({"type":"nonsense"});
+        assert!(original.update_description(invalid).is_err());
+        assert!(original.update_description(Value::Null).is_err());
+        assert!(Arc::ptr_eq(&first, &original.description().unwrap()));
+
+        let mut changed = description.clone();
+        changed["messages"]["health"]["schema"] = json!({"type":"string"});
+        original.update_description(changed).unwrap();
+        let second = original.description().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.validate("health", &json!({})).is_err());
+        assert!(second.validate("health", &json!("ok")).is_ok());
+        assert!(first.validate("health", &json!({})).is_ok());
+        drop(inbox);
+        let revision = host.authorization.policy.lock().unwrap().revision;
+        assert!(original.update_description(description.clone()).is_err());
+        assert_eq!(host.authorization.policy.lock().unwrap().revision, revision);
+        assert!(Arc::ptr_eq(&second, &original.description().unwrap()));
         host.remove(&original.actor).unwrap();
         let (replacement, _) = host
             .register("/test/actor", false, description.clone(), json!({}))
             .unwrap();
         assert_ne!(original.actor.id, replacement.actor.id);
+        assert!(
+            replacement
+                .description()
+                .unwrap()
+                .validate("health", &json!({}))
+                .is_ok()
+        );
         assert!(original.description().is_err());
         assert!(original.update_description(description).is_err());
     }
@@ -1436,7 +1791,8 @@ mod send_tests {
         caller
             .send("/peer/actor", "message", json!({}), None)
             .unwrap();
-        let transmitted = receiver.try_recv().unwrap().envelope;
+        let transmitted: Envelope =
+            serde_json::from_str(&receiver.try_recv().unwrap().frame.text).unwrap();
         assert_eq!(transmitted.to, "/longer_native_peer_name/actor");
         assert_eq!(transmitted.from.address, "/local/caller");
     }

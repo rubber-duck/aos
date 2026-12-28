@@ -95,7 +95,7 @@ try {
         description: "Parent for a nested timing probe",
         version: "1.0.0",
         exports: { ".": "./index.ts" },
-        dependencies: { "@aos": "^1.5.0" },
+        dependencies: { "@aos": "^2.0.0" },
       },
       modules: { "./index.ts": parentSource },
     },
@@ -109,8 +109,8 @@ try {
     grants: roles.grants,
   });
   await roles.grantInboxRegistration(childResult.actor);
-  for (const feed of ["_events", "_state-changes"])
-    await peer.call(`${child}/${feed}`, "subscribe");
+  for (const signal of ["activity", "state"])
+    await peer.call(child, "_observe." + signal);
   const baseline = (await peer.call(child, "get-state")).state;
   assert.ok(baseline.session);
   result.model = baseline.model;

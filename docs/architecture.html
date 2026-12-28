@@ -328,7 +328,7 @@
         <section id="overview">
           <div class="bar">
             <span class="cap">01 &nbsp; / &nbsp; AOS Web &nbsp; · &nbsp; Host map</span
-            ><time datetime="2026-12-18">18 Dec 2026</time>
+            ><time datetime="2026-12-28">28 Dec 2026</time>
           </div>
           <h1>AOS architecture</h1>
           <p class="lede">
@@ -524,10 +524,9 @@
             <div>
               <h3>State and activity</h3>
               <p>
-                Read <code>get-state</code> for a compact view and <code>health</code> for readiness.
-                Subscribe to <code>_state-changes</code> for deltas or <code>_events</code> for activity.
-                Resynchronize from a snapshot after a revision gap. A model’s progress report and a host’s
-                delivery record answer different questions.
+                Open <code>_observe.state</code> on the exact actor before reading <code>get-state</code>.
+                Refresh that snapshot on a revision gap or resync notice. Use <code>_observe.activity</code>
+                for progress. A separate <code>health</code> request asks the actor for its current assessment.
               </p>
             </div>
           </div>
@@ -948,8 +947,8 @@
           ["Both","/local/controller","Host controller","A trusted endpoint for host operations. The browser controller establishes the authenticated link and mediates calls for approved builds. The native application runtime also uses a local driver during startup.","Host-owned endpoint",browser],
           ["Server","/local/session","Web session gateway","Exposes approved build IDs, available features, Shell layout and restoration. Chat and voice actions are installed only when those bundles are present. Conversation traffic goes to individual actors.","get-state · shell.load · shell.save · shell.restore · chat.list · app.restore · app.checkpoint",rust+"app_server.rs"],
           ["Server","/local/shell","Screen gateway","Registered with the Chat bundle. Forwards an agent’s request to the screen that sent its current prompt, so an agent never reaches another browser’s screen.","shell.read · shell.focus · shell.reveal",rust+"app_screen.rs"],
-          ["Both","{actor}/_state-changes","State outbox","A separately addressable feed for changes to an observable actor’s inspection view. Subscribe and read a snapshot to establish a baseline. Recover a revision gap by querying again.","subscribe · unsubscribe · state-changed",rust+"outbox.rs"],
-          ["Both","{actor}/_events","Activity outbox","Delivers activity events separately from state changes. A subscriber can follow progress without owning the task. The feed provides no guarantee of replay after a disconnect.","subscribe · unsubscribe · activity",rust+"outbox.rs"]
+          ["Both","{actor}","Runtime observation","The host handles each authorized watch before application delivery. Typed notifications reach the observer’s ordinary inbox. Replace a watch explicitly after an actor is replaced.","_observe.state · _observe.activity · _observe.logs · _observe.metrics · _observe.traces · _unobserve",rust+"observation.rs"],
+          ["Both","/local/_router","Host router","Authorized routing traces distinguish an attempted send from acceptance and handler execution. The application traffic displays select visible events for their audience.","_observe.traces · _unobserve",rust+"runtime.rs"]
         ]],
         ["Browser applications and presentation",[
           ["Browser","/local/services","Application service","Validates each requesting app’s address, pinned build, server route and operation. It routes server events to the subscribed app instance and schedules refreshes when actors report a change.","app.call · app.event · app.invalidate",web+"services.mjs"],

@@ -22,7 +22,7 @@ export class LspClient {
       (ctx.options.profile as string) || "rust-analyzer",
       [],
       (ctx.options.project as string) || ".",
-      "lsp",
+      "lsp-stream",
     );
     const state = object((await ctx.call(process.address, "get-state")).state);
     return new LspClient(

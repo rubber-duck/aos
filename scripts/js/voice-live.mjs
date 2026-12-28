@@ -41,7 +41,7 @@ try {
       voice: { audioService: "/js/os/audio", streamService: "/js/_streams" },
     },
   });
-  await c.call(address + "/_state-changes", "subscribe");
+  await c.call(address, "_observe.state");
   const since = c.events.length;
   await c.call(address, "voice.start", { device: "/js/os/audio/virtual" });
   let voice = await c.call(address, "voice.status");

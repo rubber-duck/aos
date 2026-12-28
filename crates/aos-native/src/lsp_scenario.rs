@@ -331,14 +331,6 @@ async fn exercise(
     {
         return Err("closed child remains in registry".into());
     }
-    for suffix in ["_events", "_state-changes"] {
-        if registry::lookup(&client.context, &format!("{}/{suffix}", client.child))
-            .await
-            .is_ok()
-        {
-            return Err("closed outbox remains in registry".into());
-        }
-    }
     let terminal = client.terminal().await?;
     if terminal.message.kind != "lsp.terminated" || terminal.message.payload["success"] != true {
         return Err("missing successful terminal session event".into());

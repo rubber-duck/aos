@@ -3,8 +3,12 @@ use crate::{js_vm::Vm, runtime::Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+mod command;
+mod git;
+pub use command::run as command;
+pub use git::Author;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -19,7 +23,7 @@ pub struct Manifest {
     #[serde(default)]
     pub dependencies: BTreeMap<String, String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Package {
     pub manifest: Manifest,
@@ -36,10 +40,172 @@ pub struct Build {
     pub imports: BTreeMap<String, BTreeMap<String, String>>,
     pub graph: BTreeMap<String, BTreeMap<String, String>>,
 }
-#[derive(Default, Clone, Serialize, Deserialize)]
+// A coordinated SDK rebuild can touch every export. TypeScript checks and
+// emits all roots together. Reuse that result only within the same immutable
+// graph and identical export selections. Entry and platform remain part of
+// each individual content hash.
+struct CompiledGraph {
+    root: String,
+    graph: BTreeMap<String, BTreeMap<String, String>>,
+    files: BTreeMap<String, String>,
+    imports: BTreeMap<String, BTreeMap<String, String>>,
+    output: BTreeMap<String, String>,
+}
+impl CompiledGraph {
+    fn build(&self, package: &Package, entry: String, platform: &str) -> Result<Build> {
+        let Self {
+            root,
+            graph,
+            files,
+            imports,
+            output,
+        } = self;
+        let content = json!({"root":root,"graph":graph,"files":files,"imports":imports,"platform":platform,"entry":entry,"compiler":COMPILER,"output":output});
+        let id = format!(
+            "sha256:{:x}",
+            Sha256::digest(content.to_string().as_bytes())
+        );
+        Ok(Build {
+            id,
+            package: package.manifest.name.clone(),
+            version: package.manifest.version.clone(),
+            platform: platform.into(),
+            entry,
+            files: output.clone(),
+            imports: imports.clone(),
+            graph: graph.clone(),
+        })
+    }
+}
+
+/// Where new versions of a package name come from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Store {
+    /// Published on this host. The catalog holds the source.
+    Internal,
+    /// Comes with AOS. The catalog keeps a copy of the source.
+    Bundle,
+    /// Published on this host into a local git repository.
+    Git {
+        repository: String,
+        directory: String,
+    },
+}
+/// The commit that the source of a bundled version was built from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    pub repository: String,
+    pub commit: String,
+    /// The source was not the one in the commit. Missing if that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Version {
+    hash: String,
+    /// Missing for versions saved before AOS recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store: Option<Store>,
+    /// The commit that holds the source, if the store is git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
+    /// The hash in the current bundle, if it has other source for this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundled: Option<String>,
+}
+impl Version {
+    /// A bundle has the same source. It stays where this registry keeps it.
+    fn confirm(&mut self, bundled: Self) {
+        if self.commit.is_none() {
+            self.store = bundled.store;
+        }
+        self.origin = bundled.origin.or(self.origin.take());
+        self.bundled = None;
+    }
+    fn new(package: &Package, store: Store) -> Self {
+        Self {
+            hash: source_hash(package),
+            store: Some(store),
+            commit: None,
+            origin: None,
+            bundled: None,
+        }
+    }
+}
+#[derive(Default, Clone)]
 struct Catalog {
+    /// Every version with its source, wherever that is kept. One whose source
+    /// is `unavailable` may have no modules.
     packages: BTreeMap<String, Package>,
     builds: BTreeMap<String, Build>,
+    /// What is known about each package version, by the same key.
+    versions: BTreeMap<String, Version>,
+    /// By package name.
+    stores: BTreeMap<String, Store>,
+    /// Local git repositories and who commits to them.
+    repositories: BTreeMap<String, Author>,
+    /// Why a source cannot be used, by version. Found out at every start.
+    unavailable: BTreeMap<String, String>,
+}
+/// The catalog file. A version in git has only its manifest here.
+#[derive(Serialize)]
+struct Saved<'a> {
+    packages: BTreeMap<&'a String, &'a Package>,
+    manifests: BTreeMap<&'a String, &'a Manifest>,
+    builds: &'a BTreeMap<String, Build>,
+    versions: &'a BTreeMap<String, Version>,
+    stores: &'a BTreeMap<String, Store>,
+    repositories: &'a BTreeMap<String, Author>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Loaded {
+    packages: BTreeMap<String, Package>,
+    manifests: BTreeMap<String, Manifest>,
+    builds: BTreeMap<String, Build>,
+    versions: BTreeMap<String, Version>,
+    stores: BTreeMap<String, Store>,
+    repositories: BTreeMap<String, Author>,
+}
+impl Catalog {
+    fn add(&mut self, package: Package, version: Version) -> String {
+        let id = key(&package.manifest.name, &package.manifest.version);
+        if let Some(store) = &version.store {
+            self.stores
+                .insert(package.manifest.name.clone(), store.clone());
+        }
+        self.packages.insert(id.clone(), package);
+        self.versions.insert(id.clone(), version);
+        id
+    }
+    /// Everything except the builds, to check a draft against.
+    fn sources(&self) -> Self {
+        Self {
+            packages: self.packages.clone(),
+            builds: BTreeMap::new(),
+            versions: self.versions.clone(),
+            stores: self.stores.clone(),
+            repositories: self.repositories.clone(),
+            unavailable: self.unavailable.clone(),
+        }
+    }
+    fn available(&self, id: &str) -> Result<()> {
+        match self.unavailable.get(id) {
+            Some(reason) => Err(format!("The source of {id} is unavailable: {reason}")),
+            None => Ok(()),
+        }
+    }
+}
+/// A bundle also says where its sources come from.
+#[derive(Deserialize)]
+struct Bundle {
+    packages: BTreeMap<String, Package>,
+    builds: BTreeMap<String, Build>,
+    #[serde(default)]
+    origins: BTreeMap<String, Origin>,
 }
 /// The exact source and builds approved by a dry run. The editor cannot change
 /// them between checking the draft and requesting publication.
@@ -55,9 +221,20 @@ pub struct Packages {
     compiler: PathBuf,
     bridge: PathBuf,
     offline_build: bool,
+    /// Trouble with a repository since the start, for the report.
+    notices: Vec<String>,
+    /// An older AOS saved this catalog, without a store for each name.
+    unrecorded: bool,
 }
+const COMPILER: &str = "typescript@6.0.3";
 fn key(name: &str, version: &str) -> String {
     format!("{name}@{version}")
+}
+/// Hash the parsed manifest and the modules, with all keys sorted. The layout of
+/// a package.json and the order of its keys make no difference.
+fn source_hash(package: &Package) -> String {
+    let source = serde_json::to_value(package).unwrap().to_string();
+    format!("sha256:{:x}", Sha256::digest(source))
 }
 fn module_path(package: &str, member: &str) -> String {
     format!("/{package}/{}", member.trim_start_matches("./"))
@@ -106,23 +283,166 @@ fn normalize(package: &str, parent: &str, relative: &str) -> Result<String> {
     }
     Ok(parts.join("/"))
 }
+/// Map package names to directories. A package belongs to one repository, so
+/// two directories with the same name are an error.
+fn find(roots: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
+    let mut found = BTreeMap::new();
+    for root in roots {
+        for entry in std::fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let Ok(text) = std::fs::read(path.join("package.json")) else {
+                continue;
+            };
+            let manifest: Value =
+                serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            // An npm package has the same file name and no manifestVersion.
+            let (Some(_), Some(name)) = (
+                manifest.get("manifestVersion"),
+                manifest.get("name").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if let Some(other) = found.insert(name.to_owned(), path.clone()) {
+                return Err(format!(
+                    "{name} is in both {} and {}",
+                    other.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
 impl Packages {
     pub fn new(root: &Path, repository: &Path) -> Result<Self> {
+        let mut registry = Self::read(root, repository)?;
+        for name in registry
+            .catalog
+            .repositories
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            // Its versions say what is wrong with a damaged repository.
+            if registry.repository(&name).path().exists()
+                && let Err(error) = registry.recover(&name)
+            {
+                registry.notices.push(format!("Repository {name}: {error}"));
+            }
+        }
+        Ok(registry)
+    }
+    /// Load the catalog without finishing interrupted work. A running host may
+    /// be using it.
+    pub fn read(root: &Path, repository: &Path) -> Result<Self> {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let file = root.join("catalog.json");
-        let catalog = if file.exists() {
+        let loaded: Loaded = if file.exists() {
             serde_json::from_slice(&std::fs::read(file).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("invalid package catalog: {e}"))?
         } else {
-            Catalog::default()
+            Loaded::default()
         };
-        Ok(Self {
-            catalog,
+        let mut registry = Self {
+            catalog: Catalog {
+                packages: loaded.packages,
+                builds: loaded.builds,
+                versions: loaded.versions,
+                stores: loaded.stores,
+                repositories: loaded.repositories,
+                unavailable: BTreeMap::new(),
+            },
             root: root.into(),
             compiler: repository.join("node_modules/typescript/lib"),
             bridge: repository.join("runtime/js/compiler.js"),
             offline_build: false,
-        })
+            notices: Vec::new(),
+            unrecorded: false,
+        };
+        registry.unrecorded =
+            registry.catalog.stores.is_empty() && !registry.catalog.packages.is_empty();
+        for (id, manifest) in loaded.manifests {
+            if !registry.catalog.versions.contains_key(&id) {
+                return Err(format!("invalid package catalog: {id} has no source"));
+            }
+            let package = registry.load(&id).unwrap_or_else(|reason| {
+                registry.catalog.unavailable.insert(id.clone(), reason);
+                Package {
+                    manifest,
+                    modules: BTreeMap::new(),
+                }
+            });
+            registry.catalog.packages.insert(id, package);
+        }
+        let catalog = &mut registry.catalog;
+        for (id, package) in &catalog.packages {
+            catalog
+                .stores
+                .entry(package.manifest.name.clone())
+                .or_insert(Store::Internal);
+            if catalog.unavailable.contains_key(id) {
+                continue;
+            }
+            let hash = source_hash(package);
+            let version = catalog.versions.entry(id.clone()).or_insert(Version {
+                hash: hash.clone(),
+                store: None,
+                commit: None,
+                origin: None,
+                bundled: None,
+            });
+            if version.hash != hash {
+                catalog.unavailable.insert(
+                    id.clone(),
+                    "it does not match the hash recorded at publication".into(),
+                );
+            }
+        }
+        Ok(registry)
+    }
+    fn repository(&self, name: &str) -> git::Repository {
+        git::Repository::new(self.root.join("repositories").join(format!("{name}.git")))
+    }
+    /// Read the source of a version from its commit.
+    fn load(&self, id: &str) -> Result<Package> {
+        let version = self.catalog.versions.get(id);
+        let (
+            Some(Store::Git {
+                repository,
+                directory,
+            }),
+            Some(commit),
+        ) = (
+            version.and_then(|v| v.store.as_ref()),
+            version.and_then(|v| v.commit.as_ref()),
+        )
+        else {
+            return Err("the catalog does not say where it is".into());
+        };
+        let repository = self.repository(repository);
+        if !repository.path().exists() {
+            return Err(format!("{} is missing", repository.path().display()));
+        }
+        repository
+            .read(commit, directory)?
+            .ok_or_else(|| format!("commit {commit} has nothing in {directory}"))
+    }
+    /// Finish or drop what an interruption left behind. The catalog decides
+    /// whether the versions in that commit exist.
+    fn recover(&self, name: &str) -> Result<()> {
+        let repository = self.repository(name);
+        let Some(commit) = repository.pending()? else {
+            return Ok(());
+        };
+        let published = self.catalog.versions.values().any(|version| {
+            version.commit.as_ref() == Some(&commit)
+                && matches!(&version.store, Some(Store::Git { repository, .. }) if repository == name)
+        });
+        if published {
+            repository.finish()
+        } else {
+            repository.discard()
+        }
     }
     // Only the local app-build command creates this short-lived registry.
     pub fn for_build(root: &Path, repository: &Path) -> Result<Self> {
@@ -132,13 +452,43 @@ impl Packages {
         })
     }
     pub fn list(&self) -> Value {
-        json!(
-            self.catalog
-                .packages
-                .values()
-                .map(|p| &p.manifest)
-                .collect::<Vec<_>>()
-        )
+        let entry = |(id, package): (&String, &Package)| {
+            let mut entry = json!(package.manifest);
+            entry["source"] = json!(self.catalog.versions[id]);
+            if let Some(reason) = self.catalog.unavailable.get(id) {
+                entry["source"]["unavailable"] = json!(reason);
+            }
+            entry
+        };
+        self.catalog.packages.iter().map(entry).collect()
+    }
+    /// What the operator should know about this catalog, one line each.
+    pub fn report(&self) -> Vec<String> {
+        let mut lines = self.notices.clone();
+        lines.extend(self.catalog.unavailable.iter().map(|(id, reason)| {
+            format!("The source of {id} is unavailable: {reason}. Its builds still start, but nothing that uses it can be built or published")
+        }));
+        let mut strangers = Vec::new();
+        for (id, version) in &self.catalog.versions {
+            let name = &self.catalog.packages[id].manifest.name;
+            if let Some(bundled) = &version.bundled {
+                lines.push(format!(
+                    "{id}: this bundle has other source for the same version. The saved source stays in use. Saved {}, bundle {bundled}",
+                    version.hash
+                ));
+            } else if self.catalog.stores[name] == Store::Bundle
+                && version.store != Some(Store::Bundle)
+            {
+                strangers.push(id.as_str());
+            }
+        }
+        if !strangers.is_empty() {
+            lines.push(format!(
+                "Versions of bundled packages from elsewhere, or saved before AOS recorded where they came from: {}",
+                strangers.join(", ")
+            ));
+        }
+        lines
     }
     pub fn artifact(&self, id: &str) -> Result<Build> {
         self.catalog
@@ -245,8 +595,21 @@ impl Packages {
                 platform,
             )?,
         );
+        self.compile_graph(catalog, package, platform)?
+            .build(package, entry, platform)
+    }
+    fn compile_graph(
+        &self,
+        catalog: &Catalog,
+        package: &Package,
+        platform: &str,
+    ) -> Result<CompiledGraph> {
+        let root = key(&package.manifest.name, &package.manifest.version);
         let mut graph = BTreeMap::new();
         Self::graph(catalog, package, &mut graph, &mut Vec::new())?;
+        for id in graph.keys() {
+            catalog.available(id)?;
+        }
         let mut files = BTreeMap::new();
         let mut imports = BTreeMap::<String, BTreeMap<String, String>>::new();
         for id in graph.keys() {
@@ -336,20 +699,12 @@ impl Packages {
         }
         let output: BTreeMap<String, String> =
             serde_json::from_value(result["output"].clone()).map_err(|e| e.to_string())?;
-        let content = json!({"root":root,"graph":graph,"files":files,"imports":imports,"platform":platform,"entry":entry,"compiler":"typescript@6.0.3","output":output});
-        let id = format!(
-            "sha256:{:x}",
-            Sha256::digest(content.to_string().as_bytes())
-        );
-        Ok(Build {
-            id,
-            package: package.manifest.name.clone(),
-            version: package.manifest.version.clone(),
-            platform: platform.into(),
-            entry,
-            files: output,
-            imports,
+        Ok(CompiledGraph {
+            root,
             graph,
+            files,
+            imports,
+            output,
         })
     }
     pub fn build(
@@ -367,7 +722,43 @@ impl Packages {
         self.catalog = candidate;
         Ok(build)
     }
+    #[cfg(test)]
     pub fn publish(&mut self, package: Package) -> Result<Value> {
+        self.publish_together(vec![package], None)
+    }
+    /// Publish several packages that need each other. They are checked as one
+    /// set, and either all of the versions exist afterwards or none do. The
+    /// note becomes part of the commit for packages that are kept in git.
+    pub fn publish_together(
+        &mut self,
+        packages: Vec<Package>,
+        note: Option<&str>,
+    ) -> Result<Value> {
+        self.add(packages, false, note)
+    }
+    /// Add a package that comes with AOS.
+    pub fn publish_bundled(&mut self, package: Package) -> Result<Value> {
+        self.add(vec![package], true, None)
+    }
+    /// The store for a new version that is published on this host.
+    fn store(&self, name: &str) -> Store {
+        self.catalog
+            .stores
+            .get(name)
+            .cloned()
+            .unwrap_or(Store::Internal)
+    }
+    /// A bundled package changes only in the repository that owns it. A later
+    /// bundle could otherwise use the same version for other source.
+    pub fn writable(&self, name: &str) -> Result<()> {
+        if name == "@aos" || self.catalog.stores.get(name) == Some(&Store::Bundle) {
+            return Err(format!(
+                "{name} comes with AOS, so only a newer AOS brings a new version. To change it, publish a copy under a name of your own"
+            ));
+        }
+        Ok(())
+    }
+    fn validate(package: &Package) -> Result<()> {
         let m = &package.manifest;
         if m.manifest_version != 1
             || m.description.is_empty()
@@ -412,17 +803,55 @@ impl Packages {
                 return Err("export references a missing module".into());
             }
         }
-        let id = key(&m.name, &m.version);
-        if let Some(existing) = self.catalog.packages.get(&id) {
-            if serde_json::to_value(existing).unwrap() == serde_json::to_value(&package).unwrap() {
-                return Ok(json!({"package":id,"unchanged":true}));
-            }
-            return Err("published source versions are immutable".into());
-        }
+        Ok(())
+    }
+    fn add(&mut self, packages: Vec<Package>, bundled: bool, note: Option<&str>) -> Result<Value> {
         let mut candidate = self.catalog.clone();
-        candidate.packages.insert(id.clone(), package);
-        let builds = self.promote(candidate, std::slice::from_ref(&id))?;
-        Ok(json!({"package":id,"builds":builds}))
+        let mut added = Vec::new();
+        let mut ids = Vec::new();
+        for package in packages {
+            Self::validate(&package)?;
+            let name = &package.manifest.name;
+            let id = key(name, &package.manifest.version);
+            if ids.contains(&id) {
+                return Err(format!("{id} is there twice"));
+            }
+            ids.push(id.clone());
+            let store = if bundled {
+                Store::Bundle
+            } else {
+                self.store(name)
+            };
+            let version = Version::new(&package, store.clone());
+            if let Some(existing) = candidate.versions.get_mut(&id) {
+                if existing.hash != version.hash {
+                    return Err(format!("{id}: published source versions are immutable"));
+                }
+                if bundled {
+                    existing.confirm(version);
+                    candidate.stores.insert(name.clone(), store);
+                }
+                continue;
+            }
+            if !bundled {
+                self.writable(name)?;
+            }
+            added.push(candidate.add(package, version));
+        }
+        let package = match ids.as_slice() {
+            [] => return Err("Expected a package".into()),
+            [id] => json!({ "package": id }),
+            _ => json!({ "packages": ids }),
+        };
+        let mut result = package;
+        if added.is_empty() {
+            self.update(candidate)?;
+            result["unchanged"] = json!(true);
+        } else {
+            let checked = self.check_affected(&candidate, &added)?;
+            result["builds"] = json!(self.install(candidate, checked, &added, "Publish", note)?);
+        }
+        Ok(result)
     }
     /// Copy an exact source version. Keep its identity, exports and dependency
     /// requirements. An edit never acquires the ability to replace host code.
@@ -438,12 +867,10 @@ impl Packages {
         if self.catalog.packages.contains_key(&key(name, version)) {
             return Err("Version already published".into());
         }
-        let mut draft = self
-            .catalog
-            .packages
-            .get(&key(name, base))
-            .ok_or("Unknown base version")?
-            .clone();
+        let id = key(name, base);
+        let package = self.catalog.packages.get(&id);
+        let mut draft = package.ok_or("Unknown base version")?.clone();
+        self.catalog.available(&id)?;
         draft.manifest.version = version.into();
         Ok(draft)
     }
@@ -456,6 +883,7 @@ impl Packages {
         base: &str,
         source: Package,
     ) -> Result<impl FnOnce() -> Result<CheckedRevision> + use<>> {
+        self.writable(&source.manifest.name)?;
         let original = self.revision(&source.manifest.name, base, &source.manifest.version)?;
         if original.manifest != source.manifest
             || !original.modules.keys().eq(source.modules.keys())
@@ -473,14 +901,13 @@ impl Packages {
         }
         let id = key(&source.manifest.name, &source.manifest.version);
         let mut candidate = Self {
-            catalog: Catalog {
-                packages: self.catalog.packages.clone(),
-                builds: BTreeMap::new(),
-            },
+            catalog: self.catalog.sources(),
             root: self.root.clone(),
             compiler: self.compiler.clone(),
             bridge: self.bridge.clone(),
             offline_build: self.offline_build,
+            notices: Vec::new(),
+            unrecorded: false,
         };
         let sources = candidate.catalog.packages.len();
         candidate.catalog.packages.insert(id.clone(), source);
@@ -510,7 +937,11 @@ impl Packages {
         })
     }
 
-    pub(crate) fn publish_revision(&mut self, revision: CheckedRevision) -> Result<Value> {
+    pub(crate) fn publish_revision(
+        &mut self,
+        revision: CheckedRevision,
+        note: Option<&str>,
+    ) -> Result<Value> {
         // This local catalog is append-only. A new source can change which
         // dependencies resolve or add a new consumer since the dry run.
         let id = key(
@@ -524,14 +955,12 @@ impl Packages {
             return Err("Catalog changed, check the revision again".into());
         }
         let mut candidate = self.catalog.clone();
-        candidate.packages.insert(id.clone(), revision.source);
-        let builds = self.install(candidate, revision.builds)?;
+        let store = self.store(&revision.source.manifest.name);
+        let version = Version::new(&revision.source, store);
+        candidate.add(revision.source, version);
+        let added = std::slice::from_ref(&id);
+        let builds = self.install(candidate, revision.builds, added, "Publish", note)?;
         Ok(json!({"package":id,"builds":builds}))
-    }
-
-    fn promote(&mut self, candidate: Catalog, added: &[String]) -> Result<Vec<String>> {
-        let checked = self.check_affected(&candidate, added)?;
-        self.install(candidate, checked)
     }
 
     fn check_affected(&self, candidate: &Catalog, added: &[String]) -> Result<Vec<Build>> {
@@ -544,8 +973,14 @@ impl Packages {
             if !added.iter().any(|id| graph.contains_key(id)) {
                 continue;
             }
-            for (export, value) in &p.manifest.exports {
-                for platform in ["native", "browser"] {
+            let mut programs = BTreeMap::new();
+            for platform in ["native", "browser"] {
+                let selections: Vec<_> = graph
+                    .keys()
+                    .flat_map(|id| candidate.packages[id].manifest.exports.values())
+                    .map(|value| selected_export(value, platform).ok())
+                    .collect();
+                for value in p.manifest.exports.values() {
                     let Ok(member) = selected_export(value, platform) else {
                         continue;
                     };
@@ -555,81 +990,311 @@ impl Packages {
                     }) {
                         continue;
                     }
-                    checked.push(self.compile(candidate, p, export, platform)?);
+                    let program = match programs.entry(selections.clone()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(self.compile_graph(candidate, p, platform)?)
+                        }
+                    };
+                    checked.push(program.build(p, entry, platform)?);
                 }
             }
         }
         Ok(checked)
     }
 
-    fn install(&mut self, mut candidate: Catalog, checked: Vec<Build>) -> Result<Vec<String>> {
+    /// Make the added versions exist. The source of a linked package goes into
+    /// a commit first, then the catalog is saved, then the branch and tags move.
+    fn install(
+        &mut self,
+        mut candidate: Catalog,
+        checked: Vec<Build>,
+        added: &[String],
+        verb: &str,
+        note: Option<&str>,
+    ) -> Result<Vec<String>> {
         let ids = checked.iter().map(|b| b.id.clone()).collect();
         for build in checked {
             candidate.builds.insert(build.id.clone(), build);
         }
+        let repositories = self.commit(&mut candidate, added, verb, note)?;
+        // If this fails, the commit stays pending until the next publication
+        // or start, which asks the catalog again.
         self.save(&candidate)?;
         self.catalog = candidate;
+        for name in repositories {
+            // The versions exist. Only their branch and tags are not in place.
+            if let Err(error) = self.repository(&name).finish() {
+                let notice = format!("Repository {name}: {error}");
+                eprintln!("Package registry: {notice}");
+                self.notices.push(notice);
+            }
+        }
         Ok(ids)
     }
+    /// Commit the added versions of linked packages, one commit per repository.
+    fn commit(
+        &self,
+        candidate: &mut Catalog,
+        added: &[String],
+        verb: &str,
+        note: Option<&str>,
+    ) -> Result<BTreeSet<String>> {
+        let mut linked = BTreeMap::<String, Vec<(&String, String)>>::new();
+        for id in added {
+            if let Some(Store::Git {
+                repository,
+                directory,
+            }) = &candidate.versions[id].store
+            {
+                linked
+                    .entry(repository.clone())
+                    .or_default()
+                    .push((id, directory.clone()));
+            }
+        }
+        let mut done = BTreeSet::new();
+        for (name, members) in linked {
+            let author = candidate
+                .repositories
+                .get(&name)
+                .ok_or_else(|| format!("Unknown repository {name}"))?;
+            let releases: Vec<_> = members
+                .iter()
+                .map(|(id, directory)| {
+                    Ok(git::Release {
+                        package: &candidate.packages[*id],
+                        directory,
+                        checked: Self::checked_with(candidate, id)?,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let versions: Vec<_> = releases
+                .iter()
+                .map(|r| format!("{} {}", r.package.manifest.name, r.package.manifest.version))
+                .collect();
+            let mut message = format!("{verb} {}\n", versions.join(" and "));
+            let note = note.unwrap_or_default().replace('\0', "");
+            if !note.trim().is_empty() {
+                message += &format!("\n{}\n", note.trim());
+            }
+            let known = |package: &Package| {
+                let id = key(&package.manifest.name, &package.manifest.version);
+                let version = self.catalog.versions.get(&id);
+                version.is_some_and(|version| version.hash == source_hash(package))
+            };
+            let repository = self.repository(&name);
+            self.recover(&name)?;
+            let commit = match repository.prepare(author, &message, &releases, &known) {
+                Ok(commit) => commit,
+                Err(error) => {
+                    for name in done.iter().chain([&name]) {
+                        let _ = self.repository(name).discard();
+                    }
+                    return Err(error);
+                }
+            };
+            for (id, _) in members {
+                candidate.versions.get_mut(id).unwrap().commit = Some(commit.clone());
+            }
+            done.insert(name);
+        }
+        Ok(done)
+    }
+    /// The compiler and the exact dependencies of a version, for its tag.
+    fn checked_with(catalog: &Catalog, id: &str) -> Result<String> {
+        let package = &catalog.packages[id];
+        let mut graph = BTreeMap::new();
+        Self::graph(catalog, package, &mut graph, &mut Vec::new())?;
+        let mut text = format!(
+            "{} {}\n\nSource: {}\nCompiler: {COMPILER}",
+            package.manifest.name, package.manifest.version, catalog.versions[id].hash
+        );
+        for dependency in graph.keys().filter(|dependency| *dependency != id) {
+            text += &format!(
+                "\nDependency: {dependency} {}",
+                catalog.versions[dependency].hash
+            );
+        }
+        Ok(text)
+    }
+    /// Keep new versions of these packages in a local git repository. Each gets
+    /// a directory there. The newest version is the first one in git, and older
+    /// ones stay in the catalog.
+    pub fn link(
+        &mut self,
+        repository: &str,
+        author: Option<Author>,
+        packages: &BTreeMap<String, String>,
+    ) -> Result<Value> {
+        if !regex::Regex::new(r"^[a-z0-9][a-z0-9_-]*$")
+            .unwrap()
+            .is_match(repository)
+        {
+            return Err("Name the repository with a-z, 0-9, - and _".into());
+        }
+        if packages.is_empty() {
+            return Err("Choose at least one package".into());
+        }
+        if self.unrecorded {
+            return Err("Start the server with this version of AOS once first, so that the registry knows which packages come with it".into());
+        }
+        let mut candidate = self.catalog.clone();
+        if let Some(author) = author {
+            author.check()?;
+            candidate.repositories.insert(repository.into(), author);
+        }
+        if !candidate.repositories.contains_key(repository) {
+            return Err("A new repository needs the author name and email for its commits".into());
+        }
+        let mut added = Vec::new();
+        for (name, directory) in packages {
+            self.writable(name)?;
+            git::check_directory(directory)?;
+            if let Some(Store::Git { repository, .. }) = self.catalog.stores.get(name) {
+                return Err(format!("{name} is already in repository {repository}"));
+            }
+            for (other, store) in &candidate.stores {
+                if let Store::Git {
+                    repository: used,
+                    directory: taken,
+                } = store
+                    && used == repository
+                    && git::overlap(directory, taken)
+                {
+                    return Err(format!("{directory} overlaps {taken}, which has {other}"));
+                }
+            }
+            let id = self
+                .catalog
+                .packages
+                .iter()
+                .filter(|(_, package)| package.manifest.name == *name)
+                .filter_map(|(id, package)| {
+                    let version = semver::Version::parse(&package.manifest.version).ok()?;
+                    Some((version, id))
+                })
+                .max()
+                .map(|(_, id)| id.clone())
+                .ok_or_else(|| format!("No published version of {name}"))?;
+            self.catalog.available(&id)?;
+            let store = Store::Git {
+                repository: repository.into(),
+                directory: directory.clone(),
+            };
+            candidate.stores.insert(name.clone(), store.clone());
+            candidate.versions.get_mut(&id).unwrap().store = Some(store);
+            added.push(id);
+        }
+        std::fs::create_dir_all(self.root.join("repositories")).map_err(|e| e.to_string())?;
+        let target = self.repository(repository);
+        target.create()?;
+        self.install(candidate, Vec::new(), &added, "Add", None)?;
+        let commit = &self.catalog.versions[&added[0]].commit;
+        Ok(json!({"repository":target.path(),"commit":commit,"packages":added}))
+    }
+    /// Save changes that need no check, if there are any.
+    fn update(&mut self, candidate: Catalog) -> Result<()> {
+        let current = &self.catalog;
+        if candidate.versions != current.versions || candidate.stores != current.stores {
+            self.save(&candidate)?;
+            self.catalog = candidate;
+        }
+        Ok(())
+    }
     /// Offer the versions that a newer bundle brings. A saved version never
-    /// changes, so applications keep building against the ones they name.
+    /// changes, so applications keep building against the ones they name. If the
+    /// bundle has other source for one of them, remember that for the report.
     pub fn add_bundled(&mut self, path: &Path) -> Result<Vec<String>> {
-        let bundled: Catalog =
+        let mut bundled: Bundle =
             serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("invalid bundled catalog: {e}"))?;
         let mut candidate = self.catalog.clone();
-        let mut added = Vec::new();
-        for (id, package) in &bundled.packages {
-            if !candidate.packages.contains_key(id) {
-                candidate.packages.insert(id.clone(), package.clone());
-                added.push(id.clone());
-            }
+        for version in candidate.versions.values_mut() {
+            version.bundled = None;
         }
-        if added.is_empty() {
-            return Ok(added);
-        }
+        let mut new = Vec::new();
         // Bundled builds are checked already. They count here only if all their
         // sources are the ones this registry has.
-        let known: BTreeMap<_, _> = bundled
-            .packages
-            .iter()
-            .map(|(id, package)| {
-                let same = serde_json::to_value(package).unwrap()
-                    == serde_json::to_value(&candidate.packages[id]).unwrap();
-                (id, same)
-            })
+        let mut known = BTreeSet::new();
+        for (id, package) in bundled.packages {
+            let mut version = Version::new(&package, Store::Bundle);
+            version.origin = bundled.origins.remove(&id);
+            candidate
+                .stores
+                .insert(package.manifest.name.clone(), Store::Bundle);
+            match candidate.versions.get_mut(&id) {
+                Some(saved) if saved.hash != version.hash => saved.bundled = Some(version.hash),
+                Some(saved) => {
+                    saved.confirm(version);
+                    known.insert(id);
+                }
+                None => {
+                    known.insert(id);
+                    new.push((package, version));
+                }
+            }
+        }
+        // Keep this even if a new version cannot be added.
+        self.update(candidate)?;
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut candidate = self.catalog.clone();
+        let added: Vec<_> = new
+            .into_iter()
+            .map(|(package, version)| candidate.add(package, version))
             .collect();
         for (id, build) in bundled.builds {
-            if build.graph.keys().all(|id| known.get(id) == Some(&true)) {
+            if build.graph.keys().all(|id| known.contains(id)) {
                 candidate.builds.entry(id).or_insert(build);
             }
         }
-        self.promote(candidate, &added)?;
+        let checked = self.check_affected(&candidate, &added)?;
+        self.install(candidate, checked, &added, "Add", None)?;
         Ok(added)
     }
     fn save(&self, catalog: &Catalog) -> Result<()> {
+        let (linked, packages): (Vec<_>, Vec<_>) = catalog
+            .packages
+            .iter()
+            .partition(|(id, _)| catalog.versions[*id].commit.is_some());
+        let saved = Saved {
+            packages: packages.into_iter().collect(),
+            manifests: linked
+                .into_iter()
+                .map(|(id, package)| (id, &package.manifest))
+                .collect(),
+            builds: &catalog.builds,
+            versions: &catalog.versions,
+            stores: &catalog.stores,
+            repositories: &catalog.repositories,
+        };
         crate::persistent_files::atomic_write(
             &self.root.join("catalog.json"),
-            &serde_json::to_vec(catalog).map_err(|e| e.to_string())?,
+            &serde_json::to_vec(&saved).map_err(|e| e.to_string())?,
         )
     }
-    pub fn bootstrap(&mut self, path: &Path, excluded: &[String]) -> Result<()> {
+    /// Publish the stock packages. Each root holds package directories, and the
+    /// roots can belong to different repositories.
+    pub fn bootstrap(&mut self, roots: &[PathBuf], excluded: &[String]) -> Result<()> {
+        // Dependencies first.
         let order = [
-            "aos",
-            "os-process",
-            "filesystem",
-            "agent-tools",
-            "agent-runtime",
-            "codex",
-            "claude",
-            "agy",
-            "muse",
-            "voice",
-            "ipp",
-            "rust",
-            "python",
-            "typescript",
-            "counter",
+            "@aos",
+            "@aos/process",
+            "@aos/filesystem",
+            "@aos/agent-tools",
+            "@aos/agent-runtime",
+            "@aos/codex",
+            "@aos/claude",
+            "@aos/agy",
+            "@aos/muse",
+            "@aos/voice",
+            "@ipp",
+            "@rust",
+            "@python",
+            "@typescript",
+            "@aos/counter",
         ];
         // Exclusion selects a fresh host's installed packages, not an authorization policy.
         for package in self.catalog.packages.values() {
@@ -639,20 +1304,20 @@ impl Packages {
                 );
             }
         }
-        for directory in order {
-            let path = path.join(directory);
-            if !path.join("package.json").exists() {
+        let found = find(roots)?;
+        for name in order {
+            let Some(path) = found.get(name) else {
+                continue;
+            };
+            if excluded.iter().any(|excluded| excluded == name) {
                 continue;
             }
             let manifest: Manifest = serde_json::from_slice(
                 &std::fs::read(path.join("package.json")).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
-            if excluded.contains(&manifest.name) {
-                continue;
-            }
             let mut modules = BTreeMap::new();
-            for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
+            for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.ends_with(".ts") {
@@ -662,7 +1327,7 @@ impl Packages {
                     );
                 }
             }
-            self.publish(Package { manifest, modules })?;
+            self.publish_bundled(Package { manifest, modules })?;
         }
         Ok(())
     }
@@ -727,7 +1392,7 @@ mod tests {
         let stale = run().unwrap();
         assert!(
             registry
-                .publish_revision(stale)
+                .publish_revision(stale, None)
                 .unwrap_err()
                 .contains("Catalog changed")
         );
@@ -742,8 +1407,8 @@ mod tests {
         let checked = registry.prepare_revision("1.0.0", draft.clone()).unwrap()().unwrap();
         let concurrent = registry.prepare_revision("1.0.0", draft).unwrap()().unwrap();
         assert!(registry.published_browser("@test/base", "1.0.1").is_err());
-        registry.publish_revision(checked).unwrap();
-        assert!(registry.publish_revision(concurrent).is_err());
+        registry.publish_revision(checked, None).unwrap();
+        assert!(registry.publish_revision(concurrent, None).is_err());
         let restored = Packages::new(root.path(), &repository).unwrap();
         assert_eq!(
             restored
@@ -865,6 +1530,40 @@ mod tests {
     }
 
     #[test]
+    fn finds_packages_by_name_in_several_repositories() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let write = |root: &Path, directory: &str, manifest: Value| {
+            let path = root.join(directory);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("package.json"), manifest.to_string()).unwrap();
+            path
+        };
+        let aos = write(
+            one.path(),
+            "aos",
+            json!({"manifestVersion":1,"name":"@aos"}),
+        );
+        let graph = write(
+            two.path(),
+            "any-directory",
+            json!({"manifestVersion":1,"name":"@ipp/graph"}),
+        );
+        write(two.path(), "client", json!({"name":"@ipp/client"}));
+        std::fs::create_dir(two.path().join("empty")).unwrap();
+        let roots = [one.path().to_owned(), two.path().to_owned()];
+        assert_eq!(
+            find(&roots).unwrap(),
+            BTreeMap::from([("@aos".into(), aos), ("@ipp/graph".into(), graph)])
+        );
+        write(
+            one.path(),
+            "copy",
+            json!({"manifestVersion":1,"name":"@ipp/graph"}),
+        );
+        assert!(find(&roots).unwrap_err().contains("@ipp/graph is in both"));
+    }
+
+    #[test]
     fn a_newer_bundle_adds_versions_and_leaves_saved_ones_alone() {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let registry = |packages: &[Package]| {
@@ -924,6 +1623,181 @@ mod tests {
         assert_eq!(restored.list().as_array().unwrap().len(), 4);
         restored.artifact(&app.id).unwrap();
         restored.published_browser("@test/ranged", "1.0.0").unwrap();
+    }
+
+    #[test]
+    fn a_source_hash_ignores_formatting_and_stays_the_same_across_hosts() {
+        let hash = |text: &str| source_hash(&serde_json::from_str(text).unwrap());
+        // A new optional field in the manifest must not change this value.
+        let expected = "sha256:f0a779be7c6ff147e835927eec000a5c4f9ae3fb4e4a7383d084675919af828c";
+        assert_eq!(
+            hash(
+                r#"{"manifest":{"manifestVersion":1,"name":"@test/a","version":"1.0.0","description":"é","exports":{".":{"native":"./n.ts","browser":"./b.ts"}}},"modules":{"./n.ts":"1","./b.ts":"2"}}"#
+            ),
+            expected
+        );
+        assert_eq!(
+            hash(
+                r#"{ "modules": {"./b.ts": "2", "./n.ts": "1"}, "manifest": {"dependencies": {}, "exports":
+                {".": {"browser": "./b.ts", "native": "./n.ts"}}, "description": "\u00e9",
+                "version": "1.0.0", "name": "@test/a", "manifestVersion": 1} }"#
+            ),
+            expected
+        );
+        assert_ne!(
+            hash(
+                r#"{"manifest":{"manifestVersion":1,"name":"@test/a","version":"1.0.0","description":"é","exports":{".":{"native":"./n.ts","browser":"./b.ts"}}},"modules":{"./n.ts":"1 ","./b.ts":"2"}}"#
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_saved_catalog_gets_hashes_and_a_differing_bundle_is_reported() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let base = |version, source| package("@test/base", version, source, json!({}));
+        let app = package("@test/app", "1.0.0", "export const n = 1;", json!({}));
+        let same = base("1.0.0", "export const x = 1;");
+        let old = base("1.1.0", "export const x = 2;");
+        let changed = base("1.1.0", "export const x = 3;");
+        let new = base("1.2.0", "export const x = 4;");
+        let id = |p: &Package| key(&p.manifest.name, &p.manifest.version);
+
+        // A catalog as hosts wrote it before versions had hashes.
+        let root = tempfile::tempdir().unwrap();
+        let saved: BTreeMap<_, _> = [&same, &old, &app].map(|p| (id(p), p)).into();
+        std::fs::write(
+            root.path().join("catalog.json"),
+            json!({"packages":saved,"builds":{}}).to_string(),
+        )
+        .unwrap();
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        assert!(registry.report().is_empty());
+        // Nobody knows yet that @test/base comes with AOS.
+        let members = BTreeMap::from([("@test/base".into(), "base".into())]);
+        let error = registry
+            .link("apps", Linked::author(), &members)
+            .unwrap_err();
+        assert!(error.contains("Start the server"), "{error}");
+        let source = |registry: &Packages, id: &str| {
+            let list = registry.list();
+            let entry = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| key(p["name"].as_str().unwrap(), p["version"].as_str().unwrap()) == id)
+                .unwrap()
+                .clone();
+            entry["source"].clone()
+        };
+        assert_eq!(
+            source(&registry, "@test/base@1.1.0"),
+            json!({"hash":source_hash(&old)})
+        );
+
+        let bundle = root.path().join("bundle.json");
+        let bundled: BTreeMap<_, _> = [&same, &changed, &new].map(|p| (id(p), p)).into();
+        std::fs::write(
+            &bundle,
+            json!({"packages":bundled,"builds":{},"origins":{
+                "@test/base@1.0.0":{"repository":"aos","commit":"c1","modified":false},
+                "@test/base@1.2.0":{"repository":"aos","commit":"c1","modified":true}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(registry.add_bundled(&bundle).unwrap(), ["@test/base@1.2.0"]);
+        let check = |registry: &Packages| {
+            let report = registry.report();
+            assert_eq!(report.len(), 1, "{report:?}");
+            assert!(report[0].starts_with("@test/base@1.1.0: "), "{report:?}");
+            assert!(report[0].contains(&source_hash(&old)));
+            assert!(report[0].contains(&source_hash(&changed)));
+            assert_eq!(
+                registry.catalog.packages["@test/base@1.1.0"].modules,
+                old.modules
+            );
+            assert_eq!(
+                source(registry, "@test/base@1.1.0"),
+                json!({"hash":source_hash(&old),"bundled":source_hash(&changed)})
+            );
+            assert_eq!(
+                source(registry, "@test/base@1.2.0"),
+                json!({"hash":source_hash(&new),"store":{"kind":"bundle"},
+                    "origin":{"repository":"aos","commit":"c1","modified":true}})
+            );
+            assert_eq!(
+                registry.catalog.stores,
+                BTreeMap::from([
+                    ("@test/app".into(), Store::Internal),
+                    ("@test/base".into(), Store::Bundle)
+                ])
+            );
+        };
+        check(&registry);
+        // The operator still sees it after a restart, until a bundle agrees.
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        let error = registry
+            .link("apps", Linked::author(), &members)
+            .unwrap_err();
+        assert!(error.contains("@test/base comes with AOS"), "{error}");
+        check(&registry);
+        let agreed: BTreeMap<_, _> = [(id(&old), &old)].into();
+        std::fs::write(&bundle, json!({"packages":agreed,"builds":{}}).to_string()).unwrap();
+        assert!(registry.add_bundled(&bundle).unwrap().is_empty());
+        assert!(
+            Packages::new(root.path(), &repository)
+                .unwrap()
+                .report()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn bundled_packages_get_new_versions_only_from_a_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        let base = |version| package("@test/base", version, "export const x = 1;", json!({}));
+        // An agent published this version before the bundle had the package.
+        registry.publish(base("1.1.0")).unwrap();
+        let bundle = root.path().join("bundle.json");
+        std::fs::write(
+            &bundle,
+            json!({"packages":{"@test/base@1.0.0":base("1.0.0")},"builds":{}}).to_string(),
+        )
+        .unwrap();
+        registry.add_bundled(&bundle).unwrap();
+        let before = std::fs::read(root.path().join("catalog.json")).unwrap();
+        let refused = |result: Result<Value>| {
+            let error = result.unwrap_err();
+            assert!(error.contains("@test/base comes with AOS"), "{error}");
+        };
+        refused(registry.publish(base("1.2.0")));
+        // Its source can still be read, for example to make a copy of it.
+        let mut draft = registry.revision("@test/base", "1.0.0", "1.2.0").unwrap();
+        draft
+            .modules
+            .insert("./index.ts".into(), "export const x = 2;".into());
+        refused(
+            registry
+                .prepare_revision("1.0.0", draft.clone())
+                .map(|_| json!({})),
+        );
+        // Sending the same source again was never a new version.
+        registry.publish(base("1.0.0")).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("catalog.json")).unwrap(),
+            before
+        );
+        registry.published_browser("@test/base", "1.1.0").unwrap();
+        let report = registry.report();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(report[0].ends_with(": @test/base@1.1.0"), "{report:?}");
+
+        draft.manifest.name = "@demo/base".into();
+        registry.publish(draft).unwrap();
+        registry.publish_bundled(base("1.2.0")).unwrap();
     }
 
     #[test]
@@ -990,5 +1864,408 @@ mod tests {
                 .unwrap_err()
                 .contains("import escapes package")
         );
+    }
+
+    /// A registry with `@test/base`, `@test/app`, which uses it, and
+    /// `@test/other`, and somebody's own checkout of its linked repository.
+    struct Linked {
+        root: tempfile::TempDir,
+        registry: Packages,
+    }
+    impl Linked {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let mut registry = Self::open(root.path());
+            registry.publish(Self::base("1.0.0", 1)).unwrap();
+            registry.publish(Self::base("1.1.0", 2)).unwrap();
+            registry.publish(Self::app("1.0.0", "^1.0.0")).unwrap();
+            registry
+                .publish(package("@test/other", "1.0.0", "export {};", json!({})))
+                .unwrap();
+            Self { root, registry }
+        }
+        fn open(root: &Path) -> Packages {
+            let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            Packages::new(root, &repository).unwrap()
+        }
+        fn base(version: &str, x: u32) -> Package {
+            let source = format!("export const x: number = {x};");
+            package("@test/base", version, &source, json!({}))
+        }
+        fn app(version: &str, base: &str) -> Package {
+            let source = "import { x } from '@test/base'; export const y: number = x;";
+            package("@test/app", version, source, json!({ "@test/base": base }))
+        }
+        fn author() -> Option<Author> {
+            Some(Author {
+                name: "Test".into(),
+                email: "test@example.invalid".into(),
+            })
+        }
+        fn link(&mut self, members: &[(&str, &str)]) -> Result<Value> {
+            let members = members
+                .iter()
+                .map(|(name, directory)| ((*name).into(), (*directory).into()))
+                .collect();
+            self.registry.link("apps", Self::author(), &members)
+        }
+        fn both(&mut self) {
+            self.link(&[("@test/base", "libraries/base"), ("@test/app", "app")])
+                .unwrap();
+        }
+        fn restart(&mut self) {
+            self.registry = Self::open(self.root.path());
+        }
+        fn repository(&self) -> PathBuf {
+            self.root.path().join("repositories/apps.git")
+        }
+        /// The user's git, on the repository or on the user's checkout of it.
+        fn git(&self, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=User",
+                    "-c",
+                    "user.email=user@example.invalid",
+                ])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(self.repository())
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "git {args:?}: {error}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+        fn edit(&self, path: &str, text: &str) {
+            let work = self.root.path().join("checkout");
+            let checkout = work.to_str().unwrap().to_owned();
+            if work.exists() {
+                std::fs::remove_dir_all(&work).unwrap();
+            }
+            self.git(&["clone", "-q", ".", &checkout]);
+            std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
+            std::fs::write(work.join(path), text).unwrap();
+            self.git(&["-C", &checkout, "add", "-A"]);
+            self.git(&["-C", &checkout, "commit", "-qm", "Edit"]);
+            self.git(&["-C", &checkout, "push", "-q", "origin", "HEAD:main"]);
+        }
+        fn refs(&self) -> Vec<String> {
+            self.git(&["for-each-ref", "--format=%(refname)"])
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+        fn saved(&self) -> Value {
+            let file = std::fs::read(self.root.path().join("catalog.json")).unwrap();
+            serde_json::from_slice(&file).unwrap()
+        }
+    }
+
+    #[test]
+    fn linked_packages_keep_their_source_in_one_git_repository() {
+        let mut linked = Linked::new();
+        linked.both();
+        assert_eq!(
+            linked.git(&["ls-tree", "-r", "--name-only", "main"]),
+            "app/index.ts\napp/package.json\nlibraries/base/index.ts\nlibraries/base/package.json"
+        );
+        // Only the newest version moves. The older one stays in the catalog.
+        let saved = linked.saved();
+        assert_eq!(saved["packages"].get("@test/base@1.1.0"), None);
+        assert!(saved["packages"].get("@test/base@1.0.0").is_some());
+        assert_eq!(saved["manifests"]["@test/base@1.1.0"]["name"], "@test/base");
+
+        // Files that are not part of a package belong to the user.
+        linked.edit("README.md", "Mine");
+        linked.edit("app/LICENSE", "Mine too");
+        // Neither package compiles without the other's new version.
+        let mut base = Linked::base("2.0.0", 0);
+        base.modules
+            .insert("./index.ts".into(), "export const x: string = 'x';".into());
+        base.modules.insert(
+            "./more/names.ts".into(),
+            "export const names = ['ü'];".into(),
+        );
+        let mut app = Linked::app("2.0.0", "^2.0.0");
+        app.modules.insert(
+            "./index.ts".into(),
+            "import { x } from '@test/base'; export const y: string = x;".into(),
+        );
+        assert!(linked.registry.publish(app.clone()).is_err());
+        let published = linked
+            .registry
+            .publish_together(vec![app.clone(), base.clone()], Some("Use text.\n"))
+            .unwrap();
+        assert_eq!(
+            published["packages"],
+            json!(["@test/app@2.0.0", "@test/base@2.0.0"])
+        );
+        assert_eq!(
+            linked.git(&[
+                "log",
+                "-1",
+                "--format=%an <%ae> %ad%n%B",
+                "--date=format:%z",
+                "main"
+            ]),
+            "Test <test@example.invalid> +0000\nPublish @test/app 2.0.0 and @test/base 2.0.0\n\nUse text."
+        );
+        assert_eq!(linked.git(&["show", "main:README.md"]), "Mine");
+        assert_eq!(linked.git(&["show", "main:app/LICENSE"]), "Mine too");
+        assert_eq!(
+            linked.refs(),
+            [
+                "refs/heads/main",
+                "refs/tags/@test/app@1.0.0",
+                "refs/tags/@test/app@2.0.0",
+                "refs/tags/@test/base@1.1.0",
+                "refs/tags/@test/base@2.0.0"
+            ]
+        );
+        let tag = linked.git(&[
+            "for-each-ref",
+            "--format=%(contents)",
+            "refs/tags/@test/app@2.0.0",
+        ]);
+        for line in [
+            format!("Source: {}", source_hash(&app)),
+            format!("Compiler: {COMPILER}"),
+            format!("Dependency: @test/base@2.0.0 {}", source_hash(&base)),
+        ] {
+            assert!(tag.contains(&line), "{tag}");
+        }
+
+        // A module that a new version no longer has leaves the repository too.
+        linked
+            .registry
+            .publish(Linked::base("2.0.1", 3))
+            .unwrap_err();
+        base.manifest.version = "2.0.1".into();
+        base.modules.remove("./more/names.ts");
+        linked.registry.publish(base.clone()).unwrap();
+        assert!(
+            !linked
+                .git(&["ls-tree", "-r", "--name-only", "main"])
+                .contains("names.ts")
+        );
+
+        // Only the recorded commit counts, wherever the branch and tags are.
+        linked.git(&["tag", "-f", "@test/base@2.0.1", "@test/base@1.1.0^{}"]);
+        linked.git(&["tag", "-d", "@test/app@2.0.0"]);
+        linked.restart();
+        assert_eq!(linked.registry.report(), Vec::<String>::new());
+        assert_eq!(linked.registry.catalog.packages["@test/base@2.0.1"], base);
+        assert_eq!(linked.registry.catalog.packages["@test/app@2.0.0"], app);
+        linked
+            .registry
+            .build("@test/app", "2.0.0", ".", "native")
+            .unwrap();
+        // The same source again is no new version, and other source is refused.
+        assert_eq!(linked.registry.publish(base).unwrap()["unchanged"], true);
+        assert!(linked.registry.publish(Linked::base("2.0.1", 9)).is_err());
+    }
+
+    #[test]
+    fn a_publication_that_stops_partway_is_finished_or_dropped() {
+        let mut linked = Linked::new();
+        linked.both();
+        let tip = linked.git(&["rev-parse", "main"]);
+        let id = "@test/base@1.2.0".to_owned();
+        let prepare = |linked: &Linked| {
+            let mut candidate = linked.registry.catalog.clone();
+            let source = Linked::base("1.2.0", 3);
+            let store = linked.registry.store("@test/base");
+            let version = Version::new(&source, store);
+            candidate.add(source, version);
+            let added = std::slice::from_ref(&id);
+            linked
+                .registry
+                .commit(&mut candidate, added, "Publish", None)
+                .unwrap();
+            candidate
+        };
+        let pending = |linked: &Linked| linked.refs().iter().any(|name| name.contains("pending"));
+
+        // Stopped before the catalog was saved: there is no such version.
+        prepare(&linked);
+        assert!(pending(&linked));
+        assert_eq!(linked.git(&["rev-parse", "main"]), tip);
+        linked.restart();
+        assert!(!pending(&linked));
+        assert_eq!(linked.git(&["rev-parse", "main"]), tip);
+        assert!(!linked.registry.catalog.packages.contains_key(&id));
+
+        // Without a restart, the next publication drops it.
+        prepare(&linked);
+        linked.registry.publish(Linked::base("1.1.1", 4)).unwrap();
+        assert!(!pending(&linked));
+        assert!(!linked.registry.catalog.packages.contains_key(&id));
+
+        // Stopped after the catalog was saved: the version exists.
+        let candidate = prepare(&linked);
+        linked.registry.save(&candidate).unwrap();
+        // Reading beside a running host leaves its work alone.
+        let reader = Packages::read(linked.root.path(), Path::new(".")).unwrap();
+        assert!(reader.catalog.packages.contains_key(&id));
+        assert!(pending(&linked));
+        linked.restart();
+        assert!(!pending(&linked));
+        let commit = candidate.versions[&id].commit.clone().unwrap();
+        assert_eq!(linked.git(&["rev-parse", "main"]), commit);
+        assert_eq!(
+            linked.git(&["rev-parse", "@test/base@1.2.0^{commit}"]),
+            commit
+        );
+        assert_eq!(linked.registry.report(), Vec::<String>::new());
+
+        // The branch moved while the host was down. Nothing is overwritten.
+        let mut candidate = linked.registry.catalog.clone();
+        let source = Linked::base("1.3.0", 5);
+        let version = Version::new(&source, linked.registry.store("@test/base"));
+        let id = candidate.add(source, version);
+        let added = std::slice::from_ref(&id);
+        linked
+            .registry
+            .commit(&mut candidate, added, "Publish", None)
+            .unwrap();
+        linked.registry.save(&candidate).unwrap();
+        linked.edit("README.md", "Mine");
+        linked.restart();
+        assert_eq!(linked.git(&["show", "main:README.md"]), "Mine");
+        assert!(linked.refs().contains(&format!("refs/tags/{id}")));
+        let report = linked.registry.report();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(report[0].contains("Somebody moved refs/heads/main"));
+        linked.registry.publish(Linked::base("1.3.1", 6)).unwrap();
+        assert_eq!(linked.git(&["show", "main:README.md"]), "Mine");
+    }
+
+    #[test]
+    fn a_missing_repository_stops_only_what_needs_its_source() {
+        let mut linked = Linked::new();
+        linked.both();
+        let build = linked
+            .registry
+            .build("@test/app", "1.0.0", ".", "native")
+            .unwrap();
+        let away = linked.root.path().join("away.git");
+        std::fs::rename(linked.repository(), &away).unwrap();
+        linked.restart();
+        let report = linked.registry.report();
+        assert_eq!(report.len(), 2, "{report:?}");
+        assert!(report[0].contains("@test/app@1.0.0") && report[1].contains("@test/base@1.1.0"));
+        linked.registry.artifact(&build.id).unwrap();
+        let other = |version| package("@test/other", version, "export {};", json!({}));
+        linked.registry.publish(other("1.1.0")).unwrap();
+        for result in [
+            linked.registry.publish(Linked::base("1.2.0", 3)),
+            linked
+                .registry
+                .build("@test/app", "1.0.0", ".", "native")
+                .map(|_| json!({})),
+            linked
+                .registry
+                .revision("@test/app", "1.0.0", "1.0.1")
+                .map(|_| json!({})),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.contains("unavailable"), "{error}");
+        }
+        // Saving meanwhile forgot nothing.
+        std::fs::rename(&away, linked.repository()).unwrap();
+        linked.restart();
+        assert_eq!(linked.registry.report(), Vec::<String>::new());
+        linked.registry.publish(Linked::base("1.2.0", 3)).unwrap();
+    }
+
+    #[test]
+    fn linking_and_publishing_refuse_to_overwrite_what_is_there() {
+        let mut linked = Linked::new();
+        let refused = |result: Result<Value>, text: &str| {
+            let error = result.unwrap_err();
+            assert!(error.contains(text), "{error}");
+        };
+        for directory in [
+            "", ".", "/app", "app/", "../app", "a/.git/b", "a\\b", "a\nb",
+        ] {
+            refused(
+                linked.link(&[("@test/app", directory)]),
+                "is not a directory",
+            );
+        }
+        refused(
+            linked.link(&[("@test/app", "app"), ("@test/base", "app/base")]),
+            "overlaps",
+        );
+        refused(
+            linked.link(&[("@test/none", "app")]),
+            "No published version",
+        );
+        refused(linked.link(&[]), "at least one");
+        let one = BTreeMap::from([("@test/app".into(), "app".into())]);
+        refused(
+            linked.registry.link("../apps", Linked::author(), &one),
+            "Name",
+        );
+        refused(linked.registry.link("apps", None, &one), "author name");
+        assert_eq!(linked.saved().get("repositories"), Some(&json!({})));
+
+        linked.link(&[("@test/app", "app")]).unwrap();
+        refused(linked.link(&[("@test/app", "other")]), "already in");
+        // The rest can join later, without the author again.
+        let base = BTreeMap::from([("@test/base".into(), "base".into())]);
+        linked.registry.link("apps", None, &base).unwrap();
+
+        // Someone edited the package in the repository, under the same version.
+        linked.edit("base/index.ts", "export const x: number = 100;");
+        refused(
+            linked.registry.publish(Linked::base("1.2.0", 3)),
+            "not a published version",
+        );
+        linked.edit(
+            "base/index.ts",
+            &Linked::base("1.1.0", 2).modules["./index.ts"],
+        );
+        // Someone already used the version's tag.
+        linked.git(&["tag", "@test/base@1.2.0", "main"]);
+        refused(
+            linked.registry.publish(Linked::base("1.2.0", 3)),
+            "already has a tag",
+        );
+        linked.git(&["tag", "-d", "@test/base@1.2.0"]);
+        // The same package in a second directory.
+        linked.edit(
+            "copy/package.json",
+            &serde_json::to_string(&Linked::base("1.1.0", 2).manifest).unwrap(),
+        );
+        refused(
+            linked.registry.publish(Linked::base("1.2.0", 3)),
+            "already has @test/base in copy",
+        );
+        // An npm package with that name is somebody else's.
+        linked.edit("copy/package.json", r#"{"name":"@test/base"}"#);
+        linked.registry.publish(Linked::base("1.2.0", 3)).unwrap();
+        assert!(
+            !linked
+                .registry
+                .catalog
+                .packages
+                .contains_key("@test/base@1.3.0")
+        );
+
+        // A repository that already has the published source is not changed.
+        linked.edit("other/README.md", "Mine");
+        let other = package("@test/other", "1.0.0", "export {};", json!({}));
+        linked.edit("other/index.ts", &other.modules["./index.ts"]);
+        linked.edit(
+            "other/package.json",
+            &serde_json::to_string(&other.manifest).unwrap(),
+        );
+        let tip = linked.git(&["rev-parse", "main"]);
+        linked.link(&[("@test/other", "other")]).unwrap();
+        assert_eq!(linked.git(&["rev-parse", "main"]), tip);
+        linked.restart();
+        assert_eq!(linked.registry.report(), Vec::<String>::new());
     }
 }

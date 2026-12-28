@@ -23,6 +23,7 @@ pub struct LspTools {
     streams: String,
     next: u64,
     opened: BTreeSet<String>,
+    quiescent: bool,
     pub stats: Value,
     view: View,
 }
@@ -81,6 +82,7 @@ impl LspTools {
             streams: format!("{remote}/_streams"),
             next: 0,
             opened: BTreeSet::new(),
+            quiescent: false,
             view: View::default(),
             stats: json!({"requests":0,"actorCalls":1,"bytesRead":0,"bytesWritten":0,"downloads":0,"uploads":0,"notifications":0}),
         };
@@ -92,7 +94,7 @@ impl LspTools {
             None,
             false,
         );
-        let initialized=client.rpc("initialize",json!({"processId":null,"rootUri":client.root.as_str(),"workspaceFolders":[{"uri":client.root.as_str(),"name":"review"}],"capabilities":{"workspace":{"configuration":true},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["plaintext"]}}},"initializationOptions":{"checkOnSave":false,"procMacro":{"enable":false},"cargo":{"buildScripts":{"enable":false}}}}),&cause).await;
+        let initialized=client.rpc("initialize",json!({"processId":null,"rootUri":client.root.as_str(),"workspaceFolders":[{"uri":client.root.as_str(),"name":"review"}],"capabilities":{"experimental":{"serverStatusNotification":true},"workspace":{"configuration":true},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["plaintext"]}}},"initializationOptions":{"checkOnSave":false,"procMacro":{"enable":false},"cargo":{"buildScripts":{"enable":false}}}}),&cause).await;
         if let Err(error) = initialized {
             let _ = client.shutdown().await;
             return Err(error);
@@ -181,14 +183,18 @@ impl LspTools {
     async fn rpc(&mut self, method: &str, params: Value, cause: &Envelope) -> Result<Value> {
         self.next += 1;
         let id = self.next;
-        self.count("requests", 1);
-        self.send(
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
-            cause,
-        )
-        .await?;
+        // References depend on the workspace index. While waiting, keep
+        // servicing server requests, including workspace/configuration.
+        let mut pending = Some(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        let references = method == "textDocument/references";
         deadline(Duration::from_secs(60), async {
             loop {
+                if (!references || self.quiescent)
+                    && let Some(request) = pending.take()
+                {
+                    self.count("requests", 1);
+                    self.send(request, cause).await?;
+                }
                 let message = self.inbox.recv().await.map_err(|e| e.to_string())?;
                 if self.context.common(&message)? {
                     continue;
@@ -217,10 +223,16 @@ impl LspTools {
                     if let Some(error) = value.get("error") {
                         return Err(format!("LSP {method}: {error}"));
                     }
+                    if references && !self.quiescent {
+                        return Err("rust-analyzer is still indexing, references incomplete".into());
+                    }
                     return Ok(value["result"].clone());
                 }
                 if let Some(method) = value["method"].as_str() {
                     self.count("notifications", 1);
+                    if method == "experimental/serverStatus" {
+                        self.quiescent = value["params"]["quiescent"] == true;
+                    }
                     if value.get("id").is_some() {
                         let result = match method {
                             "workspace/configuration" => Value::Array(
@@ -320,6 +332,9 @@ impl LspTools {
                     .read_stream(opened["name"].as_str().ok_or("missing file stream")?, cause)
                     .await?;
                 let text = String::from_utf8(bytes).map_err(|_| "source file is not UTF-8")?;
+                if text.contains('\r') {
+                    return Err(format!("{path}: source requires LF line endings"));
+                }
                 self.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"languageId":"rust","version":1,"text":text}}}),cause).await?;
                 self.opened.insert(path.to_owned());
             }

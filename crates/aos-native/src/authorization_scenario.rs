@@ -101,10 +101,10 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
     )?;
     let (auditor, audited) =
         host.register_trusted(&host.address("auditor"), false, description(), json!({}))?;
-    auditor
-        .call(&host.address("_auth/_events"), "subscribe", json!({}), None)
+    let opened = auditor
+        .observe(&host.address("_auth"), "activity", None)
         .await?;
-    let package = json!({"manifest":{"manifestVersion":1,"name":"@test/authorization","version":"1.0.0","description":"Authorization fixture","exports":{".":"./index.ts"},"dependencies":{"@aos":"^1.1.0"}},"modules":{"./index.ts":include_str!("../tests/fixtures/authorization.ts")}});
+    let package = json!({"manifest":{"manifestVersion":1,"name":"@test/authorization","version":"1.0.0","description":"Authorization fixture","exports":{".":"./index.ts"},"dependencies":{"@aos":"^2.0.0"}},"modules":{"./index.ts":include_str!("../tests/fixtures/authorization.ts")}});
     admin
         .call(
             &host.address("_packages"),
@@ -143,16 +143,17 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
         audited.recv().await.map_err(|e| e.to_string())
     })
     .await?;
-    if policy_event.message.kind != "activity"
-        || policy_event.message.payload["phase"] != "authorization.roles.publish"
+    if policy_event.message.kind != "_observation"
+        || policy_event.message.payload["record"]["payload"]["phase"]
+            != "authorization.roles.publish"
     {
         return Err(format!("missing policy audit event: {policy_event:?}"));
     }
     auditor
         .call(
-            &host.address("_auth/_events"),
-            "unsubscribe",
-            json!({}),
+            &opened.from,
+            "_unobserve",
+            json!({"watch":opened.message.payload["watch"]}),
             None,
         )
         .await?;
@@ -184,14 +185,12 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
             .call(&board.actor.address, "read", json!({"other":true}), None)
             .await,
     )?;
-    let event_feed = host
-        .record(&format!("{}/_events", board.actor.address))?
-        .actor;
+    let event_feed = board.actor.clone();
     let events_resource = host.authorization.resource(&event_feed);
     let observation_role = role(
         &admin,
         "observation",
-        json!([{"resourceType":events_resource.resource_type,"action":"subscribe"}]),
+        json!([{"resourceType":events_resource.resource_type,"action":"_observe.activity"}]),
     )
     .await?;
     let observation_binding = assign(
@@ -202,16 +201,11 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
     )
     .await?;
     observer
-        .call(&event_feed.address, "subscribe", json!({}), None)
+        .call(&event_feed, "_observe.activity", json!({}), None)
         .await?;
     denied(
         observer
-            .call(
-                &format!("{}/_state-changes", board.actor.address),
-                "subscribe",
-                json!({}),
-                None,
-            )
+            .call(&board.actor, "_observe.state", json!({}), None)
             .await,
     )?;
     reader
@@ -221,7 +215,9 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
         observed.recv().await.map_err(|e| e.to_string())
     })
     .await?;
-    if event.message.kind != "activity" || event.message.payload["phase"] != "board.read" {
+    if event.message.kind != "_observation"
+        || event.message.payload["record"]["payload"]["phase"] != "board.read"
+    {
         return Err(format!("wrong observation: {event:?}"));
     }
     auth(
@@ -233,7 +229,7 @@ pub async fn run(service: &Arc<JavaScript>, endpoint: &str) -> Result<Value> {
     reader
         .call(&board.actor.address, "guarded", json!({}), None)
         .await?;
-    // A following outbox health query is a mailbox barrier after the publication.
+    // Confirm that the application is still serving requests.
     admin
         .call(&event_feed.address, "health", json!({}), None)
         .await?;

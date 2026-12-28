@@ -785,8 +785,12 @@ export function nativeAgent(provider: Provider, connect: Connect) {
         throw error;
       }
     },
+    async receiveObservation(request) {
+      (review.conversation ?? inbox).receive(request);
+    },
     receiveReply(message) {
-      review.conversation?.reply(message);
+      if (review.conversation) review.conversation.reply(message);
+      else inbox.receive(message);
     },
     async receive(request, ctx) {
       const type = request.message.type;

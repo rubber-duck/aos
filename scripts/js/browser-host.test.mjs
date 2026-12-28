@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -30,7 +30,7 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
         version: "1.0.0",
         description: "Host integration actor",
         exports: { ".": "./index.ts" },
-        dependencies: { "@aos": "^1.7.0" },
+        dependencies: { "@aos": "^2.0.0" },
       },
       modules: {
         "./index.ts": `
@@ -87,8 +87,17 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
         const alias = await h.connect(endpoint, "/js");
         const build = await h.getBuild("@test/browser-host", "1.0.0");
         await h.spawn("/js/probe", build);
+        const routes = [];
+        const watch = await h.watchRouting(({ type, kind, from, to }) => {
+          routes.push({ type, kind, from, to });
+        });
         const remote = await h.call(`${alias}/probe`, "echo", {
           text: "from browser",
+        });
+        const traffic = h.entries.get("/js/_traffic");
+        await traffic.queue;
+        await h.rpc(traffic, h.router.actor, "_unobserve", {
+          watch: watch.watch,
         });
         const relay = await h.call(`${alias}/probe`, "relay", {
           address: "/js-2/probe",
@@ -140,6 +149,7 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
         return {
           alias,
           remote,
+          routes,
           relay,
           largeBytes: large.text.length,
           discovery,
@@ -165,6 +175,20 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
     );
     assert.equal(result.alias, "/js-2");
     assert.equal(result.remote.text, "from browser");
+    assert.deepEqual(result.routes, [
+      {
+        type: "route.enqueued",
+        kind: "echo",
+        from: "/js/controller",
+        to: "/js-2/probe",
+      },
+      {
+        type: "route.accepted",
+        kind: "result",
+        from: "/js-2/probe",
+        to: "/js/controller",
+      },
+    ]);
     assert.equal(result.relay.text, "back to browser");
     assert.equal(result.largeBytes, 64000);
     assert.ok(result.sentId);
@@ -187,4 +211,829 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
     peer?.close();
     await native?.close();
   }
+});
+
+test("registry watches span mounts and retire only the Rust session of a departed opener", {
+  timeout: 120000,
+}, async (t) => {
+  const state = await mkdtemp(join(tmpdir(), "aos-lifetime-"));
+  const native = await host([
+    "js",
+    "--state",
+    state,
+    "--root",
+    process.cwd(),
+    "--mode",
+    "serve-fixture",
+    ...[
+      "@python",
+      "@typescript",
+      "@ipp",
+      "@aos/voice",
+      "@aos/agy",
+      "@aos/muse",
+      "@aos/codex",
+      "@aos/claude",
+      "@aos/agent-runtime",
+      "@aos/agent-tools",
+      "@aos/counter",
+    ].flatMap((n) => ["--exclude-package", n]),
+  ]);
+  let page, browser, server;
+  t.after(async () => {
+    await page?.evaluate(() => window.aos?.close());
+    await browser?.close();
+    await new Promise((resolve) =>
+      server ? server.close(resolve) : resolve(),
+    );
+    await native.close();
+    await rm(state, { recursive: true, force: true });
+  });
+  server = await browserServer();
+  browser = await chromium.launch();
+  page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const result = await page.evaluate(
+    async ({ endpoint, bridge }) => {
+      const { BrowserHost } = await import("/runtime/browser/host.mjs");
+      const h = await BrowserHost.create({
+        wasmModule: "/work/browser/aos_browser.js",
+        namespace: "/js",
+        localRoots: ["/world"],
+        bridge,
+        trustedActors: true,
+        trustedPeers: true,
+        storage: crypto.randomUUID(),
+      });
+      window.aos = h;
+      const alias = await h.connect(endpoint, "/js");
+      const factory = alias + "/rust";
+      const registry = alias + "/_registry";
+      await h.call(alias + "/_packages", "packages.spawn", {
+        name: "@rust",
+        version: "^1.0.0",
+        address: factory,
+        options: {
+          processService: "/js/os/process",
+          filesystem: "/js/filesystem",
+        },
+      });
+      const notices = [];
+      const closed = Promise.withResolvers();
+      const make = (name, receive) =>
+        h.register(
+          "/js/" + name,
+          {
+            actorType: "observer",
+            description: "lifetime test",
+            messages: {
+              "registry.lifetime.changed": {
+                directions: ["incoming"],
+                schema: { type: "object" },
+              },
+            },
+          },
+          receive,
+        );
+      // Reserved browser roots can name a local actor directly. Its
+      // registration is observable locally, even once it has been removed.
+      const root = h.register("/world", {
+        actorType: "world",
+        description: "local root",
+        messages: {},
+      });
+      const inspect = () =>
+        h.call("/js/_registry", "registry.lifetime.get", {
+          target: root.actor,
+        });
+      const registered = await inspect();
+      await h.stop(root);
+      const removed = await inspect();
+      const first = make("first"),
+        second = make("second", async (notice) => {
+          notices.push(notice);
+          if (notice.message.payload.status === "retired")
+            closed.resolve(notice);
+        });
+      const open = (who, name) =>
+        h.rpc(who, factory, "project.open", { name, mode: "raw" });
+      const a = await open(first, "one");
+      const list = async () => (await h.call(registry, "registry.list")).actors;
+      const before = await list();
+      const resources = before.filter(
+        (item) =>
+          item.address.startsWith(a.address) ||
+          item.address.includes("/os/process/p"),
+      );
+      const target = before.find((item) => item.address === a.address);
+      const b = await open(second, "two");
+      const watch = await h.rpc(
+        second,
+        registry,
+        "registry.lifetime.subscribe",
+        { target, health: true },
+      );
+      // Independent, registration-only observer. Cleanup can finish in any
+      // order, so wait for the process and each feed as well as the project.
+      const allClosed = Promise.withResolvers();
+      const pending = new Map();
+      const cleanup = make("cleanup", async (event) => {
+        const update = event.message.payload;
+        if (
+          event.from.address !== registry ||
+          update.status !== "retired" ||
+          update.lastReportedHealth !== undefined ||
+          pending.get(update.target.id) !== update.subscription
+        )
+          return allClosed.reject(Error("Unexpected registry update"));
+        pending.delete(update.target.id);
+        if (!pending.size) allClosed.resolve();
+      });
+      for (const resource of resources) {
+        const snapshot = await h.rpc(
+          cleanup,
+          registry,
+          "registry.lifetime.subscribe",
+          { target: resource },
+        );
+        pending.set(resource.id, snapshot.subscription);
+      }
+      await h.call(target, "health");
+      const health = await h.call(registry, "registry.lifetime.get", {
+        target,
+        health: true,
+      });
+      // A forged callback from an application actor must not end a session.
+      await h
+        .route(
+          h.envelope(second, registry, "registry.lifetime.changed", {
+            subscription: watch.subscription,
+            revision: 1,
+            status: "retired",
+            target: first.actor,
+          }),
+        )
+        .catch(() => {});
+      await h.call(target, "get-state");
+      await h.stop(first);
+      const replacement = make("first");
+      await Promise.race([
+        Promise.all([closed.promise, allClosed.promise]),
+        new Promise((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                Error(
+                  "No retirement " +
+                    JSON.stringify({
+                      notices,
+                      pending: [...pending],
+                      errors: h.errors,
+                    }),
+                ),
+              ),
+            10000,
+          ),
+        ),
+      ]);
+      const old = await h.call(registry, "registry.lifetime.get", { target });
+      const live = await list();
+      const next = await open(replacement, "one");
+      const current = (await list()).find(
+        (item) => item.address === next.address,
+      );
+      const attempt = async (actor) => {
+        try {
+          await h.route(h.envelope(second, actor, "health", {}));
+          return "accepted";
+        } catch (error) {
+          return String(error);
+        }
+      };
+      const stale = await attempt(target);
+      const gone = await h.call(registry, "registry.lifetime.subscribe", {
+        target,
+      });
+      const other = await h.call(b.address, "get-state");
+      await h.rpc(second, b.address, "project.close");
+      await h.rpc(replacement, next.address, "project.close");
+      return {
+        alias,
+        registered,
+        removed,
+        watch,
+        target,
+        health,
+        notices,
+        old,
+        current,
+        stale,
+        gone,
+        other,
+        resources,
+        remaining: resources.filter((a) => live.some((b) => a.id === b.id)),
+      };
+    },
+    {
+      endpoint: native.endpoint,
+      bridge: await readFile("runtime/js/actor.js", "utf8"),
+    },
+  );
+  assert.equal(result.alias, "/js-2");
+  assert.equal(result.registered.status, "registered");
+  assert.equal(result.removed.status, "retired");
+  assert.equal(result.watch.status, "registered");
+  assert.equal(result.watch.lastReportedHealth, null);
+  assert.equal(result.health.lastReportedHealth, "ok");
+  assert.equal(result.notices[0].message.payload.lastReportedHealth, "ok");
+  assert.deepEqual(
+    result.notices.map((n) => n.message.payload.revision),
+    [1, 2],
+  );
+  assert.equal(result.old.status, "retired");
+  assert.equal(result.gone.status, "retired");
+  assert.equal(result.gone.subscription, undefined);
+  assert.equal(result.current.address, result.target.address);
+  assert.notEqual(result.current.id, result.target.id);
+  assert.match(result.stale, /ActorGone/);
+  assert.ok(result.other.state);
+  assert.ok(result.resources.some((r) => r.address.includes("/os/process/p")));
+  assert.deepEqual(result.remaining, []);
+  assert.deepEqual(
+    result.notices.map((n) => n.message.payload.status),
+    ["registered", "retired"],
+  );
+  for (const n of result.notices) {
+    assert.equal(n.from.address, "/js-2/_registry");
+    assert.equal(n.message.payload.subscription, result.watch.subscription);
+    assert.deepEqual(n.message.payload.target, result.target);
+  }
+});
+
+test("router filters IPP traffic before WASM while independent traces stay complete", async (t) => {
+  const server = await browserServer();
+  t.after(() => new Promise((r) => server.close(r)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const result = await page.evaluate(async () => {
+    const { BrowserHost } = await import("/runtime/browser/host.mjs");
+    const { watchTraffic } = await import("/apps/ipp/web/traffic.mjs");
+    const h = await BrowserHost.create({
+      wasmModule: "/work/browser/aos_browser.js",
+      localRoots: ["/apps"],
+      trustedActors: true,
+    });
+    const spec = {
+      actorType: "fixture",
+      description: "Traffic probe",
+      messages: {
+        echo: {
+          directions: ["incoming"],
+          description: "Echo",
+          schema: { type: "object" },
+        },
+        result: {
+          directions: ["outgoing"],
+          description: "Result",
+          schema: { type: "object" },
+        },
+      },
+    };
+    const traces = [];
+    const observer = h.register("/web/inspector", spec, (e) =>
+      traces.push(e.message.payload.record.type),
+    );
+    const sender = h.register("/apps/sender", spec, () => {});
+    const receiver = h.register("/apps/receiver", spec, (e) => {
+      if (e.message.payload.fail) throw Error("expected");
+      return h.reply(receiver, e, "result", {});
+    });
+    const original = h.core;
+    let ops = [];
+    const notices = [];
+    h.core = (request) => {
+      ops.push(request.op);
+      return original(request);
+    };
+    async function run(kind, payload = {}) {
+      ops = [];
+      await h.rpc(
+        sender,
+        receiver.actor,
+        kind,
+        payload,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      );
+      await receiver.queue;
+      await h.entries.get("/web/_traffic")?.queue;
+      await observer.queue;
+      return ops.slice();
+    }
+    const baseline = await run("get-state");
+    const shown = [];
+    const traffic = watchTraffic(h, "/server", {
+      isAgent: () => false,
+      inFront: () => null,
+      show: (signals) => shown.push(...signals),
+    });
+    await traffic.ready;
+    const tap = h.entries.get("/web/_traffic");
+    const display = tap.handler;
+    tap.handler = (e) => {
+      const { sequence, record } = e.message.payload;
+      notices.push([sequence, record.type, record.kind]);
+      return display(e);
+    };
+    const quiet = await run("get-state");
+    const full = await h.rpc(observer, h.router.actor, "_observe.traces");
+    await run("get-state");
+    const all = traces.splice(0);
+    await h.rpc(observer, h.router.actor, "_unobserve", { watch: full.watch });
+    const released = await run("get-state");
+    const selected = await h.rpc(observer, h.router.actor, "_observe.traces", {
+      filter: {
+        kinds: ["span.ended", "route.accepted"],
+        operations: ["get-state", "state"],
+        excludeOperations: ["state"],
+      },
+    });
+    await run("get-state");
+    const narrow = traces.splice(0);
+    await h.rpc(observer, h.router.actor, "_unobserve", {
+      watch: selected.watch,
+    });
+    const visible = await run("echo");
+    await run("echo", { fail: true });
+    // Allow the Shell's existing 40 ms display batch to flush.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await h.close();
+    return {
+      baseline,
+      quiet,
+      visible,
+      all,
+      released,
+      narrow,
+      notices,
+      shown,
+      errors: h.errors,
+    };
+  });
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.quiet, result.baseline);
+  assert.deepEqual(result.released, result.baseline);
+  assert.ok(!result.visible.includes("select"));
+  assert.equal(result.visible.filter((op) => op === "accept").length, 1);
+  assert.equal(result.visible.filter((op) => op === "trace.send").length, 2);
+  for (const phase of ["begin", "complete"])
+    assert.equal(result.visible.filter((op) => op === phase).length, 3);
+  assert.deepEqual(
+    result.all.sort(),
+    ["route.attempt", "span.started", "route.accepted", "span.ended"]
+      .flatMap((type) => [type, type])
+      .sort(),
+  );
+  assert.deepEqual(result.narrow.sort(), ["route.accepted", "span.ended"]);
+  assert.deepEqual(
+    result.notices,
+    ["echo", "result", "echo", "error"].map((kind, i) => [
+      i + 1,
+      "route.accepted",
+      kind,
+    ]),
+  );
+  const forward = {
+    from: "/apps/sender",
+    to: "/apps/receiver",
+    reply: false,
+    failed: false,
+  };
+  const reply = {
+    from: forward.to,
+    to: forward.from,
+    reply: true,
+    failed: false,
+  };
+  assert.deepEqual(result.shown, [
+    forward,
+    reply,
+    forward,
+    { ...reply, failed: true },
+  ]);
+});
+
+test("local observation isolates fan-out and repairs the last update after inbox pressure", async (t) => {
+  const server = await browserServer();
+  t.after(() => new Promise((r) => server.close(r)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const result = await page.evaluate(async () => {
+    const { BrowserHost } = await import("/runtime/browser/host.mjs");
+    const h = await BrowserHost.create({
+      wasmModule: "/work/browser/aos_browser.js",
+      trustedActors: true,
+    });
+    const spec = {
+      actorType: "fixture",
+      description: "Local fan-out",
+      messages: {
+        pause: {
+          directions: ["incoming"],
+          description: "Hold",
+          schema: { type: "object" },
+        },
+      },
+    };
+    const source = h.register("/web/source", spec, () => {});
+    const slow = [],
+      first = [],
+      second = [],
+      replacement = [];
+    const hold = Promise.withResolvers(),
+      resumed = Promise.withResolvers();
+    const ids = new Set();
+    function viewer(name, events) {
+      return h.register("/web/" + name, spec, async (e) => {
+        if (e.message.type === "pause") return hold.promise;
+        const { sequence, record } = e.message.payload;
+        ids.add(e.id);
+        events.push([
+          sequence,
+          record.type,
+          record.payload?.set?.value ?? record.revision,
+        ]);
+        if (record.payload) record.payload.set.value = "mutated";
+        if (events === slow) resumed.resolve();
+      });
+    }
+    const blocked = viewer("blocked", slow),
+      a = viewer("first", first),
+      b = viewer("second", second);
+    for (const w of [a, blocked, b])
+      await h.rpc(w, source.actor, "_observe.state");
+    try {
+      for (;;) await h.route(h.envelope(h.driver, blocked.actor, "pause", {}));
+    } catch (error) {
+      if (!String(error).includes("inbox full")) throw error;
+    }
+    const original = h.core;
+    let sharing;
+    h.core = (req) => {
+      const result = original(req);
+      if (
+        req.op === "drain" &&
+        req.actor === source.actor &&
+        result.batch.length &&
+        !sharing
+      )
+        sharing = [
+          result.records.length,
+          result.batch.map(({ local, record }) => [local.to, record]),
+        ];
+      return result;
+    };
+    await h.view(source, { value: "one" });
+    await Promise.all([a.queue, b.queue]);
+    const before = slow.length;
+    hold.resolve();
+    await resumed.promise;
+    await blocked.queue;
+    await h.stop(b);
+    const next = viewer("second", replacement);
+    const stale = await h
+      .route(h.envelope(h.driver, b.actor, "pause", {}))
+      .then(
+        () => false,
+        (e) => String(e).includes("ActorGone"),
+      );
+    // An oversized update must never enter a mailbox. The small resync must.
+    await h.view(source, { value: "x".repeat(65536) });
+    await Promise.all([a.queue, blocked.queue, next.queue]);
+    await h.view(source, { value: "three" });
+    await Promise.all([a.queue, blocked.queue, next.queue]);
+    const pending = h.core({ op: "pending" });
+    await h.close();
+    return {
+      slow,
+      first,
+      second,
+      replacement,
+      before,
+      stale,
+      pending,
+      sharing,
+      ids: ids.size,
+      errors: h.errors,
+    };
+  });
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.before, 0);
+  assert.equal(result.stale, true);
+  assert.equal(result.pending, 0);
+  assert.deepEqual(result.sharing, [
+    1,
+    [
+      ["/web/first", 0],
+      ["/web/second", 0],
+    ],
+  ]);
+  assert.deepEqual(result.replacement, []);
+  const change = [1, "state-changed", "one"];
+  assert.deepEqual(result.second, [change]);
+  const tail = [
+    [3, "state.resync", 2],
+    [4, "state-changed", "three"],
+  ];
+  assert.deepEqual(result.first, [change, ...tail]);
+  assert.deepEqual(result.slow, [
+    [2, "state.resync", 1],
+    [4, "state.resync", 2],
+    [5, "state-changed", "three"],
+  ]);
+  assert.equal(result.ids, 7);
+});
+
+test("the browser runtime observes a blocked handler and its failure without granting commands", async (t) => {
+  const server = await browserServer();
+  t.after(() => new Promise((r) => server.close(r)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const result = await page.evaluate(async () => {
+    const { BrowserHost } = await import("/runtime/browser/host.mjs");
+    const h = await BrowserHost.create({
+      wasmModule: "/work/browser/aos_browser.js",
+    });
+    const d = {
+      actorType: "fixture",
+      description: "runtime actor",
+      messages: {
+        work: {
+          directions: ["incoming"],
+          description: "Work",
+          schema: { type: "object" },
+        },
+      },
+    };
+    let enter, unblock, done;
+    const began = new Promise((r) => (enter = r)),
+      hold = new Promise((r) => (unblock = r)),
+      ended = new Promise((r) => (done = r));
+    const worker = h.register(
+      "/web/blocked",
+      d,
+      async () => {
+        enter();
+        await hold;
+        throw Error("broken");
+      },
+      false,
+    );
+    const records = [];
+    const observer = h.register(
+      "/web/observer",
+      d,
+      (e) => {
+        if (e.message.type !== "_observation")
+          throw Error("command reached observer");
+        const r = e.message.payload.record;
+        records.push(r);
+        if (r.type === "span.ended" && r.name === "process") done(r);
+      },
+      true,
+    );
+    const deny = async (fn) => {
+      try {
+        await fn();
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    const denied = await deny(() => h.rpc(worker, observer.actor, "work"));
+    const pending = h
+      .rpc(observer, worker.actor, "work")
+      .catch((e) => String(e));
+    await began;
+    const { metrics } = await h.rpc(observer, worker.actor, "_observe.metrics");
+    const watch = await h.rpc(observer, worker.actor, "_observe.traces");
+    const forged = await deny(() =>
+      h.route(
+        h.envelope(worker, observer.actor, "_observation", {
+          ...watch,
+          watch: "bogus",
+          sequence: 1,
+          record: { type: "work" },
+        }),
+      ),
+    );
+    unblock();
+    const [error, end] = await Promise.all([pending, ended]);
+    const after = await h.rpc(observer, worker.actor, "_observe.metrics");
+    await h.rpc(observer, worker.actor, "_unobserve", { watch: watch.watch });
+    const stillDenied = await deny(() => h.rpc(worker, observer.actor, "work"));
+    await h.close();
+    return {
+      denied,
+      forged,
+      stillDenied,
+      error,
+      end,
+      metrics,
+      after: after.metrics,
+    };
+  });
+  assert.equal(result.denied, true);
+  assert.equal(result.forged, true);
+  assert.equal(result.stillDenied, true);
+  assert.equal(result.metrics.active, 1);
+  assert.match(result.error, /broken/);
+  assert.equal(result.end.outcome, "failed");
+  assert.ok(result.end.durationMs >= 0 && result.end.queueMs >= 0);
+  assert.equal(result.after.operations.work.errors, 1);
+});
+
+test("the Shell follow indicator tracks authorized readers independently of generic observation", async (t) => {
+  const server = await browserServer();
+  t.after(() => new Promise((r) => server.close(r)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const result = await page.evaluate(async () => {
+    const { BrowserHost } = await import("/runtime/browser/host.mjs");
+    const { startScreenService } = await import(
+      "/apps/ipp/web/screen-service.mjs"
+    );
+    const host = await BrowserHost.create({
+      wasmModule: "/work/browser/aos_browser.js",
+    });
+    const indicators = [];
+    const service = await startScreenService(
+      host,
+      { read: () => ({ text: "private visual content" }) },
+      () => {},
+      {
+        reading: { follow: (active) => indicators.push(active) },
+      },
+    );
+    const { actor } = service;
+    const {
+      authorization: { resource },
+    } = await host.call("/web/_registry", "registry.describe", {
+      address: actor.address,
+    });
+    const auth = (op, args) => host.call("/web/_auth", "auth." + op, args);
+    let resolve;
+    const delivered = new Promise((done) => {
+      resolve = done;
+    });
+    const reader = host.register(
+      "/web/reader",
+      {
+        actorType: "reader",
+        description: "Read a protected view",
+        messages: {},
+      },
+      (e) => resolve(e.message.payload.record),
+      false,
+    );
+    await host.call(actor, "_observe.state");
+    const snapshot = await host.call(actor, "get-state");
+    const before = indicators.slice();
+    const follow = () => host.rpc(reader, actor, "shell.follow");
+    const denied = () =>
+      follow().then(
+        () => "",
+        (e) => String(e),
+      );
+    const initialDenial = await denied();
+    const role = await auth("roles.publish", {
+      name: "follow-only",
+      expectedRevision: 0,
+      permissions: [
+        { resourceType: resource.resourceType, action: "shell.follow" },
+      ],
+    });
+    await auth("roles.activate", { role: role.id, revision: 1 });
+    const binding = await auth("roles.assign", {
+      role: role.id,
+      expectedRevision: 1,
+      subject: reader.actor.id,
+      scope: { kind: "resource", id: resource.id, descendants: false },
+    });
+    await follow();
+    const record = await delivered;
+    await auth("roles.revoke", { binding: binding.id });
+    const finalDenial = await denied();
+    const after = indicators.slice();
+    await host.close();
+    return { snapshot, before, record, initialDenial, finalDenial, after };
+  });
+  assert.doesNotMatch(
+    JSON.stringify(result.snapshot),
+    /private visual content/,
+  );
+  assert.deepEqual(result.before, []);
+  assert.match(result.initialDenial, /PermissionDenied/);
+  assert.equal(result.record.payload.text, "private visual content");
+  assert.match(result.finalDenial, /PermissionDenied/);
+  assert.deepEqual(result.after, [true, false]);
+});
+
+test("revocation during a checkpoint preserves the committed version and denies subsequent work", async (t) => {
+  const server = await browserServer();
+  t.after(() => new Promise((r) => server.close(r)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const result = await page.evaluate(async () => {
+    const { BrowserHost } = await import("/runtime/browser/host.mjs");
+    const h = await BrowserHost.create({
+      wasmModule: "/work/browser/aos_browser.js",
+    });
+    const d = {
+      actorType: "worker",
+      description: "Exercise a save during cancellation",
+      messages: {
+        work: {
+          directions: ["incoming"],
+          description: "Work",
+          schema: { type: "object" },
+        },
+      },
+    };
+    const requester = h.register("/web/requester", d, () => {}, false);
+    const started = Promise.withResolvers(),
+      storage = Promise.withResolvers(),
+      completed = Promise.withResolvers();
+    const target = h.register(
+      "/web/saver",
+      d,
+      async (e) => {
+        const save = () =>
+          h.dispatch(target, {
+            op: "checkpoint",
+            cause: e.id,
+            args: { view: { saved: true } },
+          });
+        try {
+          const { version } = await save();
+          const after = await save().then(
+            () => "accepted",
+            (e) => String(e),
+          );
+          completed.resolve({ version, after });
+        } catch (e) {
+          completed.reject(e);
+        }
+      },
+      false,
+    );
+    target.build = { package: "saver" };
+    target.managedState = async () => {
+      started.resolve();
+      await storage.promise;
+      return { version: 1 };
+    };
+    const {
+      authorization: { resource },
+    } = await h.call("/web/_registry", "registry.describe", {
+      address: target.actor.address,
+    });
+    const auth = (op, args) => h.call("/web/_auth", "auth." + op, args);
+    const role = await auth("roles.publish", {
+      name: "save-work",
+      expectedRevision: 0,
+      permissions: [{ resourceType: resource.resourceType, action: "work" }],
+    });
+    await auth("roles.activate", { role: role.id, revision: 1 });
+    const binding = await auth("roles.assign", {
+      role: role.id,
+      expectedRevision: 1,
+      subject: requester.actor.id,
+      scope: { kind: "all" },
+    });
+    const request = h
+      .rpc(requester, target.actor, "work")
+      .catch((e) => String(e));
+    await started.promise;
+    await auth("roles.revoke", { binding: binding.id, mode: "running" });
+    storage.resolve();
+    const result = { error: await request, ...(await completed.promise) };
+    await h.close();
+    return result;
+  });
+  assert.match(result.error, /DeliveryCancelled/);
+  assert.equal(result.version, 1);
+  assert.match(result.after, /DeliveryCancelled/);
 });

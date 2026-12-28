@@ -1,7 +1,4 @@
-use crate::{
-    outbox,
-    runtime::{Context, Host, Result},
-};
+use crate::runtime::{Context, Host, Result};
 use aos_core::{ActorRef, Envelope, StreamRef, schema};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir, File, OpenOptions};
@@ -284,6 +281,23 @@ impl Streams {
         producer: Arc<Context>,
     ) -> Result<StreamRef> {
         self.spool_bytes(bytes, cause, entry, producer, None)
+    }
+
+    pub(crate) fn register_text_file(
+        &self,
+        file: std::fs::File,
+        cause: &Envelope,
+        producer: Arc<Context>,
+    ) -> Result<StreamRef> {
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        self.register_for(
+            File::from_std(file),
+            size,
+            cause,
+            "actor-text",
+            producer,
+            None,
+        )
     }
 
     /// Same recipient-only transfer checks as a snapshot, with no graph scopes.
@@ -629,7 +643,6 @@ pub fn start(
         desc,
         json!({"lists":0,"streams":0,"sourcesFinished":0,"sourcesFailed":0}),
     )?;
-    outbox::start(host, &filesystem)?;
     let stream_description = schema::description(
         "streams",
         "Resolves finite file transfers, uploads and ongoing process byte pipes to separate binary WebSocket channels.",
@@ -685,7 +698,6 @@ pub fn start(
         stream_description,
         json!({"pending":0,"limit":TICKET_LIMIT}),
     )?;
-    outbox::start(host, &service)?;
     let streams = Arc::new(Streams {
         media: crate::media::Media::default(),
         pipe_owners: Mutex::new(BTreeMap::new()),
@@ -806,10 +818,6 @@ pub fn mount(
         mount_description(writable),
         json!({"lists":0,"streams":0,"sourcesFinished":0,"sourcesFailed":0,"writable":writable}),
     )?;
-    if let Err(error) = outbox::start(host, &actor) {
-        let _ = host.remove(&actor.actor);
-        return Err(error);
-    }
     run_mount(actor, inbox, dir, writable, streams, owner, temporary)
 }
 fn run_mount(
@@ -824,13 +832,18 @@ fn run_mount(
     let fs_streams = streams.clone();
     smol::spawn(async move {
         let mut closing = None;
+        let mut gone = std::pin::pin!(async {
+            if let Some(owner) = &owner {
+                filesystem.host.owner_gone(owner).await;
+            }
+        });
         loop {
             let message = if let Some(owner) = &owner {
                 if !filesystem.host.owner_present(owner) {
                     break;
                 }
                 match smol::future::race(async { inbox.recv().await.ok() }, async {
-                    filesystem.host.owner_gone(owner).await;
+                    gone.as_mut().await;
                     None
                 })
                 .await
@@ -864,7 +877,6 @@ fn run_mount(
             }
             if message.message.kind == "tmp" {
                 let result = (|| -> Result<String> {
-                    filesystem.validate(&message)?;
                     if owner.is_some() {
                         return Err("request temporary folders from the root filesystem".into());
                     }
@@ -876,8 +888,6 @@ fn run_mount(
                             r.actor
                                 .address
                                 .starts_with(&format!("{}/_tmp-", filesystem.actor.address))
-                                && !r.actor.address.ends_with("/_events")
-                                && !r.actor.address.ends_with("/_state-changes")
                         })
                         .count()
                         >= 64
@@ -910,10 +920,6 @@ fn run_mount(
                     }
                     Err(error) => filesystem.error(&message, "filesystem-failed", error),
                 };
-                continue;
-            }
-            if let Err(error) = filesystem.validate(&message) {
-                filesystem.error(&message, "invalid-message", error);
                 continue;
             }
             match filesystem.common(&message) {
@@ -1137,14 +1143,6 @@ fn run_mount(
                 false,
             );
             fs_streams.revoke_producer(&filesystem.actor, &cause);
-            for suffix in ["_events", "_state-changes"] {
-                if let Ok(record) = filesystem
-                    .host
-                    .record(&format!("{}/{suffix}", filesystem.actor.address))
-                {
-                    let _ = filesystem.host.remove(&record.actor);
-                }
-            }
             let cleanup =
                 smol::unblock(move || std::fs::remove_dir_all(path).map_err(|e| e.to_string()))
                     .await;

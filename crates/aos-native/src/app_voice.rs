@@ -42,14 +42,6 @@ pub fn description(enabled: bool) -> Value {
             );
         }
         messages.insert(
-            "state-changed".into(),
-            schema::definition(
-                &["incoming", "outgoing"],
-                schema::state_delta_schema(),
-                "Agent state changes from the active voice outbox",
-            ),
-        );
-        messages.insert(
             "voice.ended".into(),
             schema::definition(
                 &["outgoing"],
@@ -74,7 +66,7 @@ pub fn description(enabled: bool) -> Value {
 
 struct Observation {
     callback: ActorRef,
-    feed: ActorRef,
+    watch: Value,
     actor: ActorRef,
     session: String,
     revision: u64,
@@ -134,7 +126,12 @@ impl Agent {
         if let Some(watch) = self.observation.take() {
             let _ = watch
                 .gateway
-                .call(&watch.feed, "unsubscribe", json!({}), None)
+                .call(
+                    &watch.actor,
+                    "_unobserve",
+                    json!({"watch":watch.watch}),
+                    None,
+                )
                 .await;
         }
         if self.owner.take().is_some() && self.call("voice.stop", json!({})).await.is_err() {
@@ -205,11 +202,13 @@ impl Agent {
                 .unwrap_or(&request.id)
                 .to_owned();
             let source = self.host.service.context(AGENT)?;
-            let feed = actor.host.record(&format!("{AGENT}/_state-changes"))?.actor;
-            actor.call(&feed, "subscribe", json!({}), None).await?;
+
+            let opened = actor
+                .call(&source.actor, "_observe.state", json!({}), None)
+                .await?;
             self.observation = Some(Observation {
                 callback,
-                feed,
+                watch: opened.message.payload["watch"].clone(),
                 gateway: actor.clone(),
                 actor: source.actor.clone(),
                 session,
@@ -283,14 +282,22 @@ impl Voice {
     }
     pub async fn changed(&self, actor: &Context, notice: &Envelope) {
         let mut agent = self.0.lock().await;
-        let delta = &notice.message.payload;
+        let r = &notice.message.payload["record"];
+        let delta = if r["type"] == "state.resync" {
+            r
+        } else {
+            &r["payload"]
+        };
         let Some(watch) = agent.observation.as_mut() else {
             return;
         };
         let Some(revision) = delta["revision"].as_u64() else {
             return;
         };
-        if watch.actor != notice.from || revision <= watch.revision {
+        if watch.watch != notice.message.payload["watch"]
+            || watch.actor != notice.from
+            || revision <= watch.revision
+        {
             return;
         }
         let phase = if delta["baseRevision"] == watch.revision {

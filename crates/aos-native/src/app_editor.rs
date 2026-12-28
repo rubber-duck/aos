@@ -36,12 +36,12 @@ pub fn target(host: &Host) -> Result<access::Target> {
             access::Action {
                 action: "typescript.draft",
                 title: "Edit TypeScript drafts",
-                effect: "Read source for any published server package except @aos. Edit private copies and use the server compiler to check them. This grants no publication or launch permission.",
+                effect: "Read source for any published server package except @aos. Edit private copies of packages that do not come with AOS and use the server compiler to check them. This grants no publication or launch permission.",
             },
             access::Action {
                 action: "typescript.publish",
                 title: "Publish TypeScript revisions",
-                effect: "While also permitted to edit, repeatedly publish this actor's checked drafts as new versions of any editable package. Other sessions and future builds can use them. Revocation leaves published versions in place.",
+                effect: "While also permitted to edit, repeatedly publish this actor's checked drafts as new versions of any package that does not come with AOS. Other sessions and future builds can use them. Revocation leaves published versions in place.",
             },
         ],
     )
@@ -50,7 +50,6 @@ pub fn target(host: &Host) -> Result<access::Target> {
 fn description() -> Value {
     let name = json!({"type":"string","minLength":1,"maxLength":256});
     let number = json!({"type":"integer","minimum":0});
-    let reference = json!({"draft":name,"revision":number});
     let change = schema::object(
         json!({"module":name,"find":{"type":"string","minLength":1},"replace":{"type":"string"}}),
         &["module", "find", "replace"],
@@ -66,15 +65,15 @@ fn description() -> Value {
                 schema::object(json!({"op":{"const":"edit"},"draft":name,"revision":number,"changes":{"type":"array","minItems":1,"maxItems":32,"items":change}}), &["op","draft","revision","changes"]),
                 schema::object(json!({"op":{"enum":["check","close"]},"draft":name,"revision":number}), &["op","draft","revision"])
             ]}),
-            "Open or resume your private copy of an exact published version with a fresh higher nextVersion. Read a module by path, passing nextOffset as offset for further UTF-8 bytes. Edit the current revision with ordered, atomic, unique text replacements. Each edit starts a typecheck. Send check for that revision until checked or failed. Close to discard.",
+            "Open or resume your private copy of an exact published version with a fresh higher nextVersion. A package that comes with AOS opens with a readOnly reason and cannot be edited. Read a module by path, passing nextOffset as offset for further UTF-8 bytes. Edit the current revision with ordered, atomic, unique text replacements. Each edit starts a typecheck. Send check for that revision until checked or failed. Close to discard.",
         ),
     );
     messages.insert(
         "typescript.publish".into(),
         schema::definition(
             &["incoming"],
-            schema::object(reference, &["draft","revision"]),
-            "Publish only your current checked revision as a fresh version and close the draft. Existing sources and running builds stay pinned.",
+            schema::object(json!({"draft":name,"revision":number,"note":{"type":"string"}}), &["draft","revision"]),
+            "Publish only your current checked revision as a fresh version and close the draft. If the package is kept in a git repository, the optional note says what changed and becomes part of the commit, which can be shared publicly. Existing sources and running builds stay pinned.",
         ),
     );
     messages.insert(
@@ -106,6 +105,8 @@ struct Draft {
     base: String,
     revision: u64,
     source: Package,
+    /// Why this package cannot get a new version here.
+    read_only: Option<String>,
     checking: Option<Task<Result<CheckedRevision>>>,
     checked: Option<CheckedRevision>,
 }
@@ -192,11 +193,10 @@ impl Editor {
             let service = self.runtime.clone();
             *slot = Some(
                 smol::unblock(move || {
-                    let source = service
-                        .packages
-                        .lock()
-                        .unwrap()
-                        .revision(&name, &base, &next)?;
+                    let registry = service.packages.lock().unwrap();
+                    let source = registry.revision(&name, &base, &next)?;
+                    let read_only = registry.writable(&name).err();
+                    drop(registry);
                     guard_size(&source)?;
                     if source.modules.keys().any(|k| k.chars().count() > 256)
                         || serde_json::to_vec(&source.modules.keys().collect::<Vec<_>>())
@@ -211,6 +211,7 @@ impl Editor {
                         base,
                         revision: 0,
                         source,
+                        read_only,
                         checking: None,
                         checked: None,
                     })
@@ -239,7 +240,11 @@ impl Editor {
                 {
                     return Err("Close your existing draft first".into());
                 }
-                json!({"name":manifest.name,"version":draft.base,"nextVersion":manifest.version,"modules":draft.source.modules.keys().collect::<Vec<_>>()})
+                let mut reply = json!({"name":manifest.name,"version":draft.base,"nextVersion":manifest.version,"modules":draft.source.modules.keys().collect::<Vec<_>>()});
+                if let Some(reason) = &draft.read_only {
+                    reply["readOnly"] = json!(reason);
+                }
+                reply
             }
             "read" => {
                 let module = p["module"].as_str().ok_or("Expected module")?;
@@ -252,6 +257,9 @@ impl Editor {
                 page(text, usize::try_from(offset).map_err(|_| "Invalid offset")?)?
             }
             "edit" => {
+                if let Some(reason) = &draft.read_only {
+                    return Err(reason.clone());
+                }
                 draft.source = edit(
                     &draft.source,
                     p["changes"].as_array().ok_or("Expected changes")?,
@@ -298,6 +306,7 @@ impl Editor {
                 let service = self.runtime.clone();
                 let actor = self.actor.clone();
                 let owner = message.from.clone();
+                let note = p["note"].as_str().map(str::to_owned);
                 smol::unblock(move || {
                     let mut registry = service.packages.lock().unwrap();
                     let auth = &actor.host.authorization;
@@ -308,7 +317,7 @@ impl Editor {
                     if !actor.host.owner_present(&owner) {
                         return Err("Draft owner has gone".into());
                     }
-                    registry.publish_revision(checked)
+                    registry.publish_revision(checked, note.as_deref())
                 })
                 .await?
             }

@@ -37,7 +37,32 @@ export type ObjectValue = { [key: string]: Json };
 /** One registration, including on a mounted host. Addresses alone follow name reuse. */
 export type ActorRef = { id: string; address: string };
 export type ActorReply = { from: ActorRef; type: string; payload: ObjectValue };
+export type Signal = "state" | "activity" | "metrics" | "traces" | "logs";
+export type Watch = {
+  source: ActorRef;
+  watch: string;
+  request: string;
+  signal: Signal;
+  sequence: number;
+  cursor: number;
+  metrics?: ObjectValue;
+};
+export type Observation = Message & {
+  message: {
+    type: "_observation";
+    payload: Omit<Watch, "cursor" | "metrics"> & {
+      provenance: "host" | "actor";
+      record: ObjectValue;
+    };
+  };
+};
 export interface Message {
+  trace?: {
+    traceId: string;
+    spanId: string;
+    parentSpanId?: string;
+    flags: number;
+  };
   id: string;
   to: string;
   to_id?: string;
@@ -70,6 +95,7 @@ export interface Actor<S extends ObjectValue = ObjectValue> {
   start?(ctx: Context<S>): Promise<void>;
   receive(message: Message, ctx: Context<S>): Promise<void>;
   receiveReply?(message: Message): void;
+  receiveObservation?(message: Observation, ctx: Context<S>): Promise<void>;
   stop?(ctx: Context<S>): Promise<void>;
 }
 declare const __aosHost: {
@@ -596,7 +622,9 @@ export async function grantActorAccess(
   });
 }
 
+let spanSerial = 0;
 export class Context<S extends ObjectValue = ObjectValue> {
+  static readonly bridgeVersion = 2;
   readonly auth: Auth;
   readonly work: Work;
   readonly address: string;
@@ -736,6 +764,59 @@ export class Context<S extends ObjectValue = ObjectValue> {
     this.managed.serial = next.catch(() => {});
     return next;
   }
+  async observe(
+    source: ActorRef,
+    signal: Signal,
+    filter: ObjectValue = {},
+  ): Promise<Watch> {
+    const reply = await this.request(source, "_observe." + signal, { filter });
+    if (
+      reply.type !== "_observed" ||
+      reply.from.id !== source.id ||
+      reply.payload.signal !== signal
+    )
+      throw Error(String(reply.payload.message ?? "Observation failed"));
+    return reply.payload as Watch;
+  }
+  async unobserve({ source, watch }: Pick<Watch, "source" | "watch">) {
+    await this.call(source, "_unobserve", { watch });
+  }
+  async log(name: string, severity: number, attributes: ObjectValue = {}) {
+    await this.op("instrument", { type: "log", name, severity, attributes });
+  }
+  async measure(
+    type: "counter" | "gauge" | "histogram",
+    name: string,
+    value: number,
+    unit = "1",
+  ) {
+    await this.op("instrument", { type, name, value, unit });
+  }
+  async span<T>(
+    name: string,
+    run: () => Promise<T>,
+    attributes: ObjectValue = {},
+  ): Promise<T> {
+    const data = {
+      name,
+      attributes,
+      id: String(++spanSerial),
+      startTime: Date.now(),
+    };
+    await this.op("instrument", { ...data, type: "span.started" });
+    let outcome = "failed";
+    try {
+      const value = await run();
+      outcome = "returned";
+      return value;
+    } finally {
+      await this.op("instrument", {
+        ...data,
+        type: "span.ended",
+        outcome,
+      }).catch(() => {});
+    }
+  }
   /** A caller deadline limits waiting for a reply. Expiry cannot undo effects. */
   async call(
     to: string | ActorRef,
@@ -845,8 +926,28 @@ export class Context<S extends ObjectValue = ObjectValue> {
     await this.managed.serial;
     await this.op("stop-self");
   }
-  async publishText(text: string): Promise<ObjectValue> {
-    return (await this.op("publish-text", { text })) as ObjectValue;
+  async publishText(
+    text: string,
+    options: { chunked?: boolean } = {},
+  ): Promise<ObjectValue> {
+    // At most three UTF-8 bytes per UTF-16 code unit. Each host operation
+    // fits the existing 2 MiB transfer budget, including non-ASCII text.
+    const units = Math.floor((2 * 1024 * 1024) / 3);
+    if (!options.chunked || text.length <= units)
+      return (await this.op("publish-text", { text })) as ObjectValue;
+    let offset = 0;
+    for (;;) {
+      let end = Math.min(offset + units, text.length);
+      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+      const last = end === text.length;
+      const result = await this.op("publish-text-part", {
+        text: text.slice(offset, end),
+        first: offset === 0,
+        last,
+      });
+      if (last) return result as ObjectValue;
+      offset = end;
+    }
   }
   async uploadText(host: string, text: string): Promise<ObjectValue> {
     return (await this.op("upload-text", { host, text })) as ObjectValue;
@@ -872,6 +973,9 @@ export class Context<S extends ObjectValue = ObjectValue> {
     } as unknown as ObjectValue)) as ActorRef;
   }
   async spawn(spec: {
+    /** Native session. Close when the authenticated caller retires locally
+     * or the caller's mounted connection ends. */
+    stopWithCaller?: boolean;
     name: string;
     package: string;
     version: string;
@@ -897,3 +1001,9 @@ export class Context<S extends ObjectValue = ObjectValue> {
     await this.op("restart", { build: build ?? null });
   }
 }
+export {
+  LatencyWatchdog,
+  OtlpExporter,
+  ObservedState,
+  otlp,
+} from "./observation";

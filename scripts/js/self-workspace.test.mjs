@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   link,
   mkdir,
@@ -13,6 +14,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { authority } from "../self-dev/authority.mjs";
 import { discover } from "../self-dev/config.mjs";
+import { verifyGitSource } from "../self-dev/source-text.mjs";
 import { createWorkspace } from "../self-dev/workspace.mjs";
 
 async function put(root, path, text) {
@@ -157,6 +159,9 @@ for (const [project, language, path] of [
     const file = join(root, path);
     const params = { project, path };
     const { source, revision } = await call("read", params);
+    await writeFile(file, source.replaceAll("\n", "\r\n"));
+    await assert.rejects(call("read", params), /LF line endings/);
+    await writeFile(file, source);
     const outline = await call("outline", params);
     const target = outline.symbols.find((s) => s.name === "value");
     assert.ok(target.editable);
@@ -171,6 +176,10 @@ for (const [project, language, path] of [
     const selection = inspection.selection;
     const changed = inspection.source.replace("12", "34");
     assert.equal(inspection.revision, revision);
+    await assert.rejects(
+      call("preview", { project, selection, code: `${changed}\r\n` }),
+      /LF line endings/,
+    );
     for (const code of [changed.replace("34", "("), changed + changed]) {
       const rejected = await call("preview", { project, selection, code });
       assert.ok(rejected.diagnostics.some((d) => d.severity === "error"));
@@ -336,4 +345,47 @@ test("Rust type edits keep a declaration boundary", async (t) => {
   assert.ok(edit);
   await call("apply", { project: "aos", edit });
   assert.match((await call("read", params)).source, /u64/);
+});
+
+test("Git project intake checks the selected tree and leaves binary files and dirty sources intact", async (t) => {
+  const { workspace, ippRoot } = await setup(t);
+  const git = (...args) =>
+    execFileSync(
+      "git",
+      [
+        "-C",
+        ippRoot,
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        ...args,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+  git("init", "-q");
+  const path = "crates/widget/src/other file.rs";
+  const binary = Buffer.from([0, 13, 10, 255]);
+  await put(ippRoot, "asset.bin", binary);
+  await put(ippRoot, path, "// unix\n");
+  git("add", ".");
+  git("commit", "-qm", "Clean");
+  const clean = git("rev-parse", "HEAD");
+  for (const ending of ["\r\n", "\r"]) {
+    await put(ippRoot, path, `// invalid${ending}`);
+    git("commit", "-qam", "Invalid");
+    await put(ippRoot, path, "// pending\n");
+    await assert.rejects(
+      createWorkspace({ workspace, ippRoot }),
+      /other file.rs.*LF line endings/,
+    );
+    assert.equal(
+      await verifyGitSource(ippRoot, clean),
+      git("rev-parse", `${clean}^{tree}`),
+    );
+    assert.equal(await readFile(join(ippRoot, path), "utf8"), "// pending\n");
+    assert.deepEqual(await readFile(join(ippRoot, "asset.bin")), binary);
+  }
 });

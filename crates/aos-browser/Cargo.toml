@@ -12,4 +12,3 @@ crate-type = ["cdylib", "rlib"]
 aos-core = { path = "../aos-core" }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
-jsonschema = { version = "0.46", default-features = false }

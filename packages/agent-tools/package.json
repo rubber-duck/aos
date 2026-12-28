@@ -1,13 +1,13 @@
 {
   "manifestVersion": 1,
   "name": "@aos/agent-tools",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Familiar file tools using actor messages and stream side channels",
   "exports": {
     ".": "./index.ts"
   },
   "dependencies": {
-    "@aos": "^1.0.0",
+    "@aos": "^2.0.0",
     "@aos/filesystem": "^1.0.0",
     "@aos/process": "^2.0.0"
   }

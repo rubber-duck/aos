@@ -40,7 +40,7 @@ export async function publishWorker(client) {
         version: "1.0.0",
         description: "Controlled worker fixture",
         exports: { ".": "./index.ts" },
-        dependencies: { "@aos": "^1.0.0" },
+        dependencies: { "@aos": "^2.0.0" },
       },
       modules: { "./index.ts": worker },
     },

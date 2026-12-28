@@ -156,8 +156,8 @@ export async function runSession({
         JSON.stringify(authorization, null, 2),
       );
     for (const actor of [address, "/js/filesystem"])
-      for (const outbox of ["_events", "_state-changes"])
-        await client.call(`${actor}/${outbox}`, "subscribe");
+      for (const signal of ["activity", "state"])
+        await client.call(actor, "_observe." + signal);
     requested = performance.now();
     const accepted = await client.call(address, "review", { prompt });
     const completion = await client.waitForCompletion(accepted.request);

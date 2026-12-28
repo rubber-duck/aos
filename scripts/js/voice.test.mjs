@@ -59,8 +59,8 @@ test("voice discovers Codex/Claude, delegates, observes summaries, preserves his
         audioService: "/js/os/audio",
       },
     });
-    for (const feed of ["_state-changes", "_events"])
-      await client.call(`/js/voice/${feed}`, "subscribe");
+    for (const signal of ["state", "activity"])
+      await client.call("/js/voice", "_observe." + signal);
     const initial = await client.call("/js/voice", "voice.status");
     assert.equal(initial.workers.length, 2);
     const delegated = [];
@@ -231,8 +231,8 @@ test("Voice is opt-in on each native agent and stopping WebRTC leaves a delegate
     for (const provider of ["codex", "claude", "agy", "muse"]) {
       const address = "/js/" + provider;
       await spawn(provider, address, voice);
-      await client.call(address + "/_events", "subscribe");
-      await client.call(address + "/_state-changes", "subscribe");
+      await client.call(address, "_observe.activity");
+      await client.call(address, "_observe.state");
       const status = () => client.call(address, "voice.status");
       assert.equal((await status()).phase, "idle");
       await assert.rejects(

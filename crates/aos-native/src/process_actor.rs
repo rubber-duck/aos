@@ -2,7 +2,6 @@
 //! protocols; this service owns raw pipes, process exit and cleanup.
 use crate::{
     filesystem::Streams,
-    outbox,
     process_sandbox::{self, Launch, Prepared, Sandbox},
     runtime::{Context, Host, Result, deadline},
 };
@@ -125,7 +124,6 @@ impl Processes {
             description,
             json!({"opened":0,"profiles":names}),
         )?;
-        outbox::start(host, &actor)?;
         let retained = service.clone();
         smol::spawn(async move {
             let mut serial = 0;
@@ -350,13 +348,12 @@ impl Processes {
             }
         };
         let (actor, inbox) = factory.host.register(address, false, description(), json!({"phase":"running","pid":pid,"cwd":cwd,"rootUri":url::Url::from_directory_path(&cwd).map_err(|_|"invalid cwd")?.to_string(),"isolation":isolation}))?;
-        let feeds = match factory
+        match factory
             .host
             .authorization
             .grant_instance(&actor.actor, &request.from.id)
-            .and_then(|()| outbox::start(&factory.host, &actor))
         {
-            Ok(feeds) => feeds,
+            Ok(()) => (),
             Err(error) => {
                 let _ = factory.host.remove(&actor.actor);
                 group.terminate();
@@ -449,12 +446,13 @@ impl Processes {
         smol::spawn(async move {
             let mut waiters = Vec::<smol::Task<()>>::new();
             let mut closed_reply = None;
+            let mut gone = std::pin::pin!(actor.host.owner_gone(&owner));
             loop {
                 if !actor.host.owner_present(&owner) {
                     break;
                 }
                 let message = match smol::future::race(async { inbox.recv().await.ok() }, async {
-                    actor.host.owner_gone(&owner).await;
+                    gone.as_mut().await;
                     None
                 })
                 .await
@@ -546,9 +544,6 @@ impl Processes {
                 .lock()
                 .unwrap()
                 .remove(&actor.actor.address);
-            for feed in feeds {
-                let _ = actor.host.remove(&feed.actor);
-            }
             if let Some((request, value)) = closed_reply {
                 let _ = actor.reply(&request, "process.result", value);
             }
@@ -740,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_process_outbox_start_rolls_back_only_new_registrations() {
+    fn failed_process_registration_rolls_back_only_new_registrations() {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
             let host = Host::new_trusted("/test");
@@ -772,12 +767,7 @@ mod tests {
                 .register("/test/owner", false, description(), json!({}))
                 .unwrap();
             let (reserved, _inbox) = host
-                .register(
-                    "/test/os/process/p1/_events",
-                    true,
-                    description(),
-                    json!({}),
-                )
+                .register("/test/os/process/p1", true, description(), json!({}))
                 .unwrap();
             let result = owner
                 .call(
@@ -788,10 +778,9 @@ mod tests {
                 )
                 .await;
             assert!(result.is_err());
-            assert!(host.record("/test/os/process/p1").is_err());
-            assert!(host.record("/test/os/process/p1/_state-changes").is_err());
+
             assert_eq!(
-                host.record("/test/os/process/p1/_events").unwrap().actor,
+                host.record("/test/os/process/p1").unwrap().actor,
                 reserved.actor
             );
             assert!(service.children.lock().unwrap().is_empty());
