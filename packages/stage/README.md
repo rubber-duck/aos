@@ -26,6 +26,7 @@ await ctx.call(String(payload.stage), "stage.update", {
 - **Whose screen:** open the Stage while you handle a message that goes back to something the user asked for. It appears in that user's World.
 - **Events:** what the user does arrives as `stage.event` with a `StageEvent`. Declare it as an incoming message, or it cannot reach you.
 - **Labels:** every element has one, a graph too. An assistant reads it.
+- **Mistakes:** an error reply names the element and the field to correct.
 
 Keep the `base` of the last reply and send it with the next update. A `stage.conflict` lists what others changed and the `base` to go on with.
 

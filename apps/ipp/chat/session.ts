@@ -119,7 +119,10 @@ export function sessions(ctx: Context, agents: Provider[]) {
     const view = views.get(address);
     if (!view || stopped) return;
     if (data.cursor === view.cursor) return;
-    if (data.reset || data.previous !== view.cursor) {
+    // The link to the server was lost. Nothing is new if it resumes from here.
+    if (data.resume) {
+      if ((await subscribe(address)) === view) return;
+    } else if (data.reset || data.previous !== view.cursor) {
       await subscribe(address, true);
     } else {
       const { messages } = view;

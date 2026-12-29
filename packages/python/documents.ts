@@ -1,5 +1,6 @@
 import type { Context, Json, ObjectValue } from "@aos";
 import { Filesystem } from "@aos/filesystem";
+import type { Lender, Loan } from "@aos/process/edits";
 import { object, type LspClient } from "./client";
 export type Position = { line: number; character: number };
 export type Range = { start: Position; end: Position };
@@ -42,7 +43,9 @@ export function publicRange(r: Range): ObjectValue {
     end: { line: r.end.line + 1, column: r.end.character + 1 },
   };
 }
-export class Documents {
+export class Documents implements Lender {
+  readonly pattern = /\.pyi?$/;
+  readonly include = "**/*.{py,pyi}";
   readonly files = new Map<string, Document>();
   readonly fs: Filesystem;
   readonly project: string;
@@ -102,34 +105,34 @@ export class Documents {
       await this.fs.call("read-lines", { entry: this.entry(file), limit: 1 })
     ).sha256 as string;
   }
+  private async close(doc: Document): Promise<void> {
+    await this.client.notify("textDocument/didClose", {
+      textDocument: { uri: doc.uri },
+    });
+    this.files.delete(doc.file);
+    this.revision++;
+  }
   async sync(file: string): Promise<Document> {
     relative(file);
     const old = this.files.get(file);
-    let hash: string;
+    let data: { text: string; hash: string };
     try {
-      hash = await this.hash(file);
+      if (old && old.hash === (await this.hash(file))) return old;
+      data = await this.read(file);
     } catch (error) {
-      if (old) {
-        await this.client.notify("textDocument/didClose", {
-          textDocument: { uri: old.uri },
-        });
-        this.files.delete(file);
-        this.revision++;
-      }
+      if (old) await this.close(old);
       throw error;
     }
-    if (old?.hash === hash) return old;
-    if (!old && this.files.size >= 128)
-      throw new Error(
-        "Session document limit reached (128); open another project session",
-      );
-    const data = await this.read(file);
-    const total = [...this.files.values()].reduce(
-      (n, doc) => n + (doc.file === file ? 0 : doc.text.length),
-      data.text.length,
-    );
-    if (total > 16 * 1024 * 1024)
-      throw new Error("Session source cache exceeds 16 MiB");
+    // The cache budget limits open documents, never the project.
+    let total = data.text.length;
+    for (const doc of this.files.values())
+      if (doc !== old) total += doc.text.length;
+    for (const doc of this.files.values()) {
+      if (total <= 16 * 1024 * 1024) break;
+      if (doc === old) continue;
+      await this.close(doc);
+      total -= doc.text.length;
+    }
     const doc = {
       file,
       uri: this.uri(file),
@@ -157,35 +160,36 @@ export class Documents {
     return doc;
   }
   async refresh(): Promise<void> {
-    for (const file of [...this.files.keys()]) await this.sync(file);
+    // A file that cannot be read any more is closed. It must not block requests
+    // about other files, and a request that needs it reports the reason.
+    for (const file of [...this.files.keys()])
+      if (this.files.has(file)) await this.sync(file).catch(() => {});
   }
-  async snapshot(): Promise<Map<string, Document>> {
-    const entries = new Set<string>();
-    for (const pattern of ["**/*.py", "**/*.pyi"]) {
-      const found = await this.fs.call("glob", {
-        pattern,
-        directory: this.project,
-        limit: 129,
-      });
-      for (const entry of String(found.text ?? "")
-        .split("\n")
-        .filter(Boolean))
-        entries.add(entry);
-      if (found.truncated || entries.size > 128)
-        throw new Error(
-          "Edit preview exceeds 128 documents; narrow the project root",
-        );
-    }
-    for (const entry of entries)
-      await this.sync(
-        this.project ? entry.slice(this.project.length + 1) : entry,
+  // Pyright answers before it has listed the project, does not watch the disk
+  // and skips what its configuration excludes. Files that are open are always
+  // searched, so open every one that can use a name.
+  async load(loan: Loan, names: string[]): Promise<void> {
+    await loan.open(await loan.mentions(names));
+  }
+  async open(files: { file: string; text: string }[]): Promise<void> {
+    await this.client.notify(
+      "textDocument/didOpen",
+      ...files.map(({ file, text }) => ({
+        textDocument: {
+          uri: this.uri(file),
+          languageId: "python",
+          version: 1,
+          text,
+        },
+      })),
+    );
+  }
+  async release(files: string[]): Promise<void> {
+    if (files.length)
+      await this.client.notify(
+        "textDocument/didClose",
+        ...files.map((file) => ({ textDocument: { uri: this.uri(file) } })),
       );
-    return new Map([...this.files].map(([file, doc]) => [file, { ...doc }]));
-  }
-  async assertCurrent(snapshot: Map<string, Document>): Promise<void> {
-    for (const [file, doc] of snapshot)
-      if ((await this.hash(file)) !== doc.hash)
-        throw new Error("stale: source changed during operation; retry");
   }
   position(doc: Document, line: number, column: number): Position {
     const lines = doc.text.split("\n"),

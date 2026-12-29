@@ -346,11 +346,12 @@ function safeNames(ids: string[]) {
   );
 }
 
+// A backslash at the end would keep the closing quote from closing.
 function quoted(label: string) {
   const text = label
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/["#<>[\]|;]/g, (c) =>
+    .replace(/["#<>[\]|;]|\\$/g, (c) =>
       c === '"' ? "#quot;" : `#${c.charCodeAt(0)};`,
     );
   return `"${text}"`;
@@ -371,8 +372,9 @@ export function formatMermaid(
   const write = name ?? ((id: string) => safe.get(id) ?? id);
   const lines = [`flowchart ${graph.direction}`];
   function body(parent: string, indent: string) {
-    for (const { id, label, kind, group } of nodes) {
+    for (const { id, label: written, kind, group } of nodes) {
       if (group !== parent) continue;
+      const label = written.trim() ? written : write(id);
       const [open, close] = brackets[kind];
       const plainBox = kind === "box" && label === write(id);
       lines.push(

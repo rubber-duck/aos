@@ -45,7 +45,7 @@
     "test:self": "cargo build --locked -p aos-native --features window && node --test scripts/js/self-dev.test.mjs",
     "app:native": "node work/ipp-app/native/native.mjs",
     "app:shell": "node work/ipp-app/native/shell/native/main.mjs",
-    "test:app": "npm run build:app && node --test scripts/js/ipp-graph.test.mjs scripts/js/ipp-semantics.test.mjs scripts/js/stage.test.mjs scripts/js/ipp-markdown.test.mjs scripts/js/ipp-icons.test.mjs scripts/js/ipp-unfold.test.mjs scripts/js/signals.test.mjs scripts/js/access-desk.test.mjs scripts/js/ipp-access-panel.test.mjs scripts/js/shell-native.test.mjs scripts/js/ipp-app.test.mjs",
+    "test:app": "npm run build:app && node --test scripts/js/ipp-graph.test.mjs scripts/js/ipp-semantics.test.mjs scripts/js/ipp-connection.test.mjs scripts/js/stage.test.mjs scripts/js/ipp-markdown.test.mjs scripts/js/ipp-icons.test.mjs scripts/js/ipp-unfold.test.mjs scripts/js/signals.test.mjs scripts/js/access-desk.test.mjs scripts/js/ipp-access-panel.test.mjs scripts/js/shell-native.test.mjs scripts/js/ipp-app.test.mjs",
     "test:ipp": "cargo build -p aos-native --locked && npm run build:browser && node --test scripts/js/ipp.test.mjs",
     "build:tsgo-editor": "node scripts/build-tsgo-editor.mjs"
   },

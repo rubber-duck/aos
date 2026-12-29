@@ -287,3 +287,104 @@ test("Voice is opt-in on each native agent and stopping WebRTC leaves a delegate
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("native voice pairs separate devices, leaves nothing open when one is missing and names a lost one", {
+  timeout: 120000,
+}, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "aos-voice-devices-"));
+  let runtime, client;
+  try {
+    runtime = await host([
+      "js",
+      "--root",
+      directory,
+      "--state",
+      join(directory, "state"),
+      "--mode",
+      "serve-fixture",
+      ...[
+        "@rust",
+        "@python",
+        "@ipp",
+        "@typescript",
+        "@aos/agy",
+        "@aos/muse",
+        "@aos/codex",
+        "@aos/claude",
+      ].flatMap((n) => ["--exclude-package", n]),
+    ]);
+    client = await connect(runtime.endpoint);
+    const voice = "/js/voice";
+    const device = (name) => `/js/os/audio/${name}`;
+    const simulate = (name, event) =>
+      client.call(device(name), "audio.simulate", { event });
+    const sessions = async () =>
+      (await client.call("/js/_registry", "registry.list")).actors
+        .map(({ address }) => /\/os\/audio\/(.+)\/_session-/.exec(address)?.[1])
+        .filter(Boolean)
+        .sort();
+    const start = (payload) => client.call(voice, "voice.start", payload);
+    const status = () => client.call(voice, "voice.status");
+    await client.call("/js/_packages", "packages.spawn", {
+      name: "@aos/voice",
+      version: "^1.0.0",
+      address: voice,
+      options: {
+        fixture: true,
+        hosts: ["/js"],
+        processService: "/js/os/process",
+        streamService: "/js/_streams",
+        audioService: "/js/os/audio",
+      },
+    });
+    await client.call(voice, "_observe.activity");
+    for (const [payload, expected] of [
+      [{}, ["default", "default"]],
+      [{ device: device("virtual") }, ["virtual", "virtual"]],
+      [
+        {
+          captureDevice: device("virtual-microphone"),
+          playbackDevice: device("virtual-speakers"),
+        },
+        ["virtual-microphone", "virtual-speakers"],
+      ],
+    ]) {
+      await start(payload);
+      assert.equal((await status()).phase, "connecting");
+      assert.deepEqual(await sessions(), expected);
+      await client.call(voice, "voice.stop");
+      assert.deepEqual(await sessions(), []);
+    }
+    await assert.rejects(
+      start({ device: device("virtual-microphone") }),
+      /Virtual microphone has no audio output/,
+    );
+    await simulate("virtual-speakers", "unplug");
+    await assert.rejects(
+      start({}),
+      /Audio output device Virtual speakers is not available/,
+    );
+    assert.equal((await status()).phase, "failed");
+    assert.deepEqual(await sessions(), []);
+    await simulate("virtual-speakers", "plug");
+    await start({});
+    const since = client.events.length;
+    await simulate("virtual-microphone", "unplug");
+    const failed = await client.waitForEvent(
+      (e) =>
+        e.from?.address.endsWith("/voice") &&
+        e.message?.payload?.phase === "voice.failed",
+      { since, timeoutMs: 15000 },
+    );
+    assert.equal(
+      failed.message.payload.data.error,
+      "Voice media connection lost: Audio input stopped: Device disconnected",
+    );
+    assert.equal((await status()).phase, "failed");
+    assert.deepEqual(await sessions(), []);
+  } finally {
+    client?.close();
+    await runtime?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

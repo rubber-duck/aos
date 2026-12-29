@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { connect, host } from "./semantic-transport.mjs";
 
-test("An oversized native LSP response can be recovered by restarting the project", {
+test("A large native LSP response arrives and a corrupt one can be recovered by restarting the project", {
   timeout: 90000,
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "aos-ts-recovery-"));
@@ -42,12 +42,20 @@ test("An oversized native LSP response can be recovered by restarting the projec
     const { address } = await client.call("/js/typescript", "project.open", {
       name: "fixture",
     });
-    const first = await client.call(address, "lsp.request", {
+    const large = await client.call(address, "lsp.request", {
       method: "fixture.oversize",
+    });
+    assert.equal(large.status, "ok", JSON.stringify(large));
+    assert.equal(
+      JSON.parse(await client.stream(large.stream)).length,
+      3 * 1024 * 1024,
+    );
+    const first = await client.call(address, "lsp.request", {
+      method: "fixture.corrupt",
     });
     assert.equal(first.status, "error");
     assert.equal(first.analysis.health, "failed");
-    assert.match(first.error, /frame exceeds 2 MiB/);
+    assert.match(first.error, /one LSP Content-Length required/);
     await writeFile(join(root, "fail-init"), "fixture");
     const failedRestart = await client.call(address, "restart-project");
     assert.equal(failedRestart.status, "error");

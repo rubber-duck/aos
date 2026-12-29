@@ -1,6 +1,7 @@
 import { accessCenter } from "./access-center.mjs";
 import { accessLink } from "./access-link.mjs";
 import { accessWorld } from "./access-world.mjs";
+import { setConnection } from "./connection.mjs";
 import "./login.mjs";
 import { inputPlatform } from "./input-platform.mjs";
 import { IppHostClient, MAX_MESSAGE_BYTES } from "./ipp/generated.js";
@@ -103,7 +104,11 @@ function gridRuntime() {
       if (!response.ok) throw Error("Grid renderer unavailable");
       return file.endsWith(".js") ? response.text() : response.arrayBuffer();
     }),
-  );
+  ).catch((error) => {
+    // The next application asks again.
+    runtime = undefined;
+    throw error;
+  });
   return runtime;
 }
 
@@ -262,6 +267,11 @@ async function receive({ data }) {
         link ? [link.port] : [],
       );
       break;
+    case "connection":
+      setConnection(data.value);
+      // Its other end is on the server.
+      if (data.value.state === "lost") shell?.pause();
+      break;
     case "voice-ended":
       shell?.voiceEnded(data.id, data.phase);
       break;
@@ -269,7 +279,11 @@ async function receive({ data }) {
       openAccess(undefined, data.request);
       break;
     case "isolate":
-      return startActor(data);
+      // The host hears it as the failure of this one application.
+      return startActor(data).catch((error) => {
+        console.warn("Could not start an application", error);
+        data.channel.postMessage({ kind: "failed", error: String(error) });
+      });
     case "layout":
       report("layout", { layout: data.layout });
       break;
@@ -292,7 +306,9 @@ aos.onerror = (event) => shutdown(event.message || "Unable to start AOS");
 addEventListener("pagehide", () => shutdown("Session closed"));
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) shell?.pause();
+  else aos.postMessage({ op: "wake" });
 });
+addEventListener("online", () => aos.postMessage({ op: "wake" }));
 addEventListener("pageshow", (event) => {
   if (event.persisted) location.reload();
 });

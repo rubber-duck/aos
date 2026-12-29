@@ -38,23 +38,26 @@ export const voiceControls = {
   "stream.webrtc.changed": message(
     ["incoming"],
     "Readiness of this actor's native voice transport",
-    object({ session: text, connected: { type: "boolean" } }, [
-      "session",
-      "connected",
-    ]),
+    object(
+      {
+        session: text,
+        connected: { type: "boolean" },
+        reason: { type: "string" },
+      },
+      ["session", "connected"],
+    ),
   ),
   "voice.start": message(
     ["incoming"],
-    "Start subscription-backed voice over native Opus/WebRTC",
-    object(
-      {
-        device: text,
-        channels: { type: "integer", minimum: 1, maximum: 2 },
-        captureChannels: { type: "array", items: { type: "integer" } },
-        playbackChannels: { type: "array", items: { type: "integer" } },
-      },
-      ["device"],
-    ),
+    "Start subscription-backed voice over native Opus/WebRTC. Without a device it uses the system's default input and output",
+    object({
+      device: { ...text, description: "Audio device for both directions" },
+      captureDevice: { ...text, description: "Audio device to listen on" },
+      playbackDevice: { ...text, description: "Audio device to speak on" },
+      channels: { type: "integer", minimum: 1, maximum: 2 },
+      captureChannels: { type: "array", items: { type: "integer" } },
+      playbackChannels: { type: "array", items: { type: "integer" } },
+    }),
   ),
   "voice.text": message(
     ["incoming"],
@@ -90,7 +93,8 @@ export function realtime(
   let rpc: JsonRpc | undefined;
   let threadId = "";
 
-  let audio: ObjectValue | undefined;
+  // One session per direction, so each can be on its own device.
+  let audio: ObjectValue[] = [];
   let rtc: ObjectValue | undefined;
 
   let answerReady: ((answer?: string) => void) | undefined;
@@ -298,11 +302,16 @@ export function realtime(
       event.session !== peer.session
     )
       return;
-    if (!event.connected) return fail("Voice media connection lost");
+    if (!event.connected)
+      return fail(
+        "Voice media connection lost" +
+          (event.reason ? `: ${event.reason}` : ""),
+      );
     if (awaitingPeer !== peer.session) return;
     awaitingPeer = undefined;
     try {
-      if (audio) await root.call(audio.address as string, "audio.start");
+      for (const { address } of [...audio])
+        await root.call(address as string, "audio.start");
       if (live && rtc === peer)
         await update((s) => {
           s.phase = "listening";
@@ -313,29 +322,25 @@ export function realtime(
   }
   async function closeMedia(): Promise<void> {
     if (closingMedia) return closingMedia;
-    const device = audio,
+    const devices = audio.map(({ address }) => address as string),
       connection = rtc,
       connections = links.splice(0);
     browserPeer = false;
     awaitingPeer = undefined;
     answerReady?.();
     answerReady = undefined;
-    audio = undefined;
+    audio = [];
     rtc = undefined;
     closingMedia = (async () => {
-      if (device) {
-        await root.call(device.address as string, "audio.stop").catch(() => {});
-        await root
-          .call(device.address as string, "audio.flush")
-          .catch(() => {});
+      for (const device of devices) {
+        await root.call(device, "audio.stop").catch(() => {});
+        await root.call(device, "audio.flush").catch(() => {});
       }
       for (const link of connections) await streams.close(link).catch(() => {});
       if (connection)
         await streams.close(connection.session as string).catch(() => {});
-      if (device)
-        await root
-          .call(device.address as string, "audio.close")
-          .catch(() => {});
+      for (const device of devices)
+        await root.call(device, "audio.close").catch(() => {});
     })();
     try {
       await closingMedia;
@@ -429,20 +434,26 @@ export function realtime(
       await openProvider();
       const contract = opusContract((args.channels as number) ?? 1);
       const devices = new Audio(root, audioService);
-      audio = await devices.open(args.device as string, {
-        capture: {
-          channels: (args.captureChannels as number[]) ?? [0],
-          format: contract.format,
-        },
-        playback: {
-          channels: (args.playbackChannels as number[]) ?? [0],
-          format: contract.format,
-        },
-      });
+      const open = async (direction: "capture" | "playback") => {
+        const device = args[`${direction}Device`] ?? args.device;
+        const session = await devices.open(
+          (device ?? `${audioService}/default`) as string,
+          {
+            [direction]: {
+              channels: (args[`${direction}Channels`] as number[]) ?? [0],
+              format: contract.format,
+            },
+          },
+        );
+        audio.push(session);
+        return session;
+      };
+      const capture = await open("capture");
+      const playback = await open("playback");
       rtc = await streams.webrtc(contract, undefined, true);
       for (const [source, sink] of [
-        [audio.capture, rtc.sink],
-        [rtc.source, audio.playback],
+        [capture.capture, rtc.sink],
+        [rtc.source, playback.playback],
       ]) {
         const link = await streams.connect(
           source as StreamRef,
@@ -454,7 +465,8 @@ export function realtime(
       await update((s) => {
         s.phase = "connecting";
         s.media = {
-          audio: audio?.address ?? null,
+          capture: capture.address,
+          playback: playback.address,
           session: rtc?.session ?? null,
           contract: contract as Json,
         };
@@ -509,7 +521,8 @@ export function realtime(
         });
         break;
       case "voice.interrupt":
-        if (audio) await ctx.call(audio.address as string, "audio.flush");
+        for (const { address } of [...audio])
+          await ctx.call(address as string, "audio.flush");
         await ctx.emit(
           "voice.interrupted",
           "Queued audio discarded; worker tasks continue",

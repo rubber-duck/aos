@@ -22,7 +22,7 @@ import {
   type Room,
   type Slab,
 } from "./platforms";
-import { Streets } from "./routes";
+import { Streets, wordsOn } from "./routes";
 
 // X is right, Y is up and +Z points to the viewer. All of them count cells of
 // the World's floor.
@@ -188,13 +188,52 @@ function distance(a: Body, b: Body) {
 }
 
 type Network = { routes: Point[][]; overlaps: number };
+type Seated = {
+  room: Room;
+  plan: Plan;
+  step: number;
+  corner: number[];
+  space: number[][];
+  network?: Network;
+};
+/** What a layout leaves for the next one of the same graph. */
+export type Memory = {
+  /** What the author chose, and the space for it. */
+  intent: string;
+  seat: Seated;
+  /** Everything that decides where links run. */
+  ground: string;
+  names: string[];
+  /** The longest text so far of each node and link, by its name. */
+  longest: Map<string, string>;
+  /** Ways that were asked for, by the numbers of their links. */
+  ways: Map<string, Point[][]>;
+  bundles?: Bundle[];
+};
 
-/** Lays a graph out. The routes follow when they are needed. */
+/** A name for each link that it keeps when others come and go. */
+function namesOf(edges: Edge[]) {
+  const count = new Map<string, number>();
+  return edges.map(({ source, target }) => {
+    const ends = JSON.stringify([source, target]);
+    const nth = count.get(ends) ?? 0;
+    count.set(ends, nth + 1);
+    return `${ends} ${nth}`;
+  });
+}
+const longer = (a: string, b = "") =>
+  Array.from(b).length > Array.from(a).length ? b : a;
+
+/**
+ * Lays a graph out. The routes follow when they are needed. A graph that
+ * changed keeps the arrangement from `before` as long as it has space for it.
+ */
 export function settle(
   input: Graph,
   spatial: boolean,
   depth: DepthOptions,
   frame: Frame,
+  before?: Memory,
 ) {
   const graph = normalize(input);
   const { layers, shown, spacing } = depthPlan(graph, depth);
@@ -250,18 +289,18 @@ export function settle(
 
   const local: Topology = { ...graph, edges };
   const spaceAt = bounds(frame);
-  const place = (room: Room, size: number[]) => {
+  const place = (room: Room, size: number[], graph = local) => {
     const spread = (n: number) => Math.round(n * spacing);
     return layered
       ? placePlatforms(
           platforms,
           { ...visibly, degree: relations.degree },
-          local,
+          graph,
           hubs,
           { ...room, street: spread(room.street), avenue: spread(room.avenue) },
           size,
         )
-      : placeNodes(nodes, local, room, size);
+      : placeNodes(nodes, graph, room, size);
   };
   function streets(plan: Plan, corner: number[], space: number[][]) {
     const [[left, right], , [back, front]] = space;
@@ -273,11 +312,17 @@ export function settle(
       front: free(front - corner[2] - plan.depth),
     });
   }
-  /** Runs the links with these numbers from node to node. */
+  /**
+   * Runs the links with these numbers from node to node. Gives up with nothing
+   * as soon as there are as many overlaps as `limit`. Links with a way in
+   * `kept` keep it where it is still open.
+   */
   function network(
     { plan, corner, space }: Seated,
     chosen: readonly number[],
-  ): Network {
+    limit = Infinity,
+    kept: Point[][] = [],
+  ): Network | undefined {
     const field = streets(plan, corner, space);
     const at = new Map(plan.blocks.map((b, i) => [b.node.id, i]));
     const routes: Point[][] = [];
@@ -297,8 +342,15 @@ export function settle(
           a.far - b.far ||
           (a.key < b.key ? -1 : a.key > b.key ? 1 : a.index - b.index),
       );
+    const keys = ({ source, target }: Edge) => [
+      `from ${source}`,
+      `to ${target}`,
+    ];
+    for (const { index } of items)
+      if (kept[index] && field.keep(kept[index], keys(edges[index])))
+        routes[index] = kept[index];
     for (const { index, a, b } of items) {
-      const { source, target } = edges[index];
+      if (routes[index]) continue;
       const target_ports = field.nodePorts(b);
       const path = field.route({
         source:
@@ -307,19 +359,14 @@ export function settle(
             : field.nodePorts(a),
         target:
           a === b ? target_ports.filter((p) => p.way === 2) : target_ports,
-        keys: [`from ${source}`, `to ${target}`],
+        keys: keys(edges[index]),
       });
       if (!path.length) missing++;
+      if (field.overlaps + 10 * missing >= limit) return;
       routes[index] = path.length ? path : leap(plan.blocks[a], plan.blocks[b]);
     }
     return { routes, overlaps: field.overlaps + 10 * missing };
   }
-  type Seated = {
-    plan: Plan;
-    step: number;
-    corner: number[];
-    space: number[][];
-  };
   const all = edges.map((_, i) => i);
   const fits = !spatial ? flat : bundled ? grouped : detailed;
   // One line with small gaps reads better than two.
@@ -329,28 +376,154 @@ export function settle(
         ...fits.filter((room) => room.upright),
         ...fits.map((room) => ({ ...room, wrap: true })),
       ];
-  let best: (Seated & { network?: Network }) | undefined;
-  for (let step = 1; !best || step >= best.step / 2; step /= 2) {
-    const space = spaceAt(step);
-    const size = space.map(([low, high]) => high - low);
-    for (const room of rooms) {
-      const plan = place(room, size);
-      if (!plan) continue;
-      const seat = { plan, step, corner: center(plan, space, step), space };
-      if (bundled || edges.length > 120) {
-        best = seat;
-        break;
+  const direct = !bundled && edges.length <= 120;
+  const dimensions = (space: number[][]) =>
+    space.map(([low, high]) => high - low);
+  function search(): Seated {
+    let best: Seated | undefined;
+    for (let step = 1; !best || step >= best.step / 2; step /= 2) {
+      const space = spaceAt(step);
+      for (const room of rooms) {
+        const plan = place(room, dimensions(space));
+        if (!plan) continue;
+        const corner = center(plan, space, step);
+        const seat = { room, plan, step, corner, space };
+        if (!direct) {
+          best = seat;
+          break;
+        }
+        // Links that would lie on each other need more space.
+        const found = network(seat, all, best?.network?.overlaps);
+        if (found) best = { ...seat, network: found };
+        if (found?.overlaps === 0) break;
       }
-      // Links that would lie on each other need more space.
-      const found = { ...seat, network: network(seat, all) };
-      if (!best?.network || found.network.overlaps < best.network.overlaps)
-        best = found;
-      if (!found.network.overlaps) break;
+      if (best && !best.network?.overlaps) break;
     }
-    if (best && !best.network?.overlaps) break;
+    return best as Seated;
   }
-  const seat = best as Seated & { network?: Network };
+
+  const names = namesOf(edges);
+  let longest = new Map([
+    ...nodes.map((n) => [n.id, n.label] as const),
+    ...edges.map((e, i) => [names[i], e.label] as const),
+  ]);
+  const intent = JSON.stringify([
+    ...[spatial, depth, frame.size, links, layered, bundled, direct],
+    ...[graph.direction, graph.layout],
+  ]);
+  const old = before?.intent === intent ? before : undefined;
+  /** The arrangement from before, with what is new in it. */
+  function again(old: Memory): Seated | undefined {
+    const { room, step, ...was } = old.seat;
+    const space = spaceAt(step);
+    // Boxes do not get smaller. Otherwise a number that goes up and down would
+    // move everything beside it each time.
+    const most = new Map(
+      [...longest].map(([key, text]) => [
+        key,
+        longer(text, old.longest.get(key)),
+      ]),
+    );
+    const wide = edges.map((e, i) => ({
+      ...e,
+      label: required(most.get(names[i])),
+    }));
+    const known = new Map(was.plan.blocks.map((b) => [b.node.id, b]));
+    function attempt(order: string[]) {
+      const layout = {
+        ...graph.layout,
+        order: [...new Set([...(graph.layout?.order ?? []), ...order])],
+      };
+      const plan = place(room, dimensions(space), {
+        ...local,
+        edges: wide,
+        layout,
+      });
+      if (!plan) return;
+      // Where most nodes stay in their place.
+      const size = [plan.width, plan.height, plan.depth];
+      let stay = 0;
+      const corner = center(plan, space, step).map((middle, k) => {
+        const [low, high] = space[k];
+        const votes = new Map<number, number>();
+        for (const block of plan.blocks) {
+          const own = known.get(block.node.id);
+          if (!own) continue;
+          const axis = (["x", "y", "z"] as const)[k];
+          const at = was.corner[k] - was.space[k][0] + own[axis] - block[axis];
+          votes.set(at, (votes.get(at) ?? 0) + 1);
+        }
+        const [at, count] = [...votes]
+          .filter(([n]) => (k === 1 ? !n : n >= 0 && low + n + size[k] <= high))
+          .sort(([, a], [, b]) => b - a)[0] ?? [middle - low, 0];
+        stay += count;
+        return low + at;
+      });
+      return { plan, corner, stay };
+    }
+    const texts = nodes.map((n) => n.label);
+    for (const n of nodes) n.label = required(most.get(n.id));
+    // What is new goes to the front, or behind the others if fewer of them have
+    // to move for it.
+    const { order } = was.plan;
+    const added = nodes
+      .flatMap((n) => (layered ? [n.id, n.group] : [n.id]))
+      .filter((id) => !order.includes(id));
+    const front = attempt([...order, ...added]);
+    const behind = added.length ? attempt([...added, ...order]) : undefined;
+    const chosen =
+      behind && (!front || behind.stay > front.stay) ? behind : front;
+    for (const [i, n] of nodes.entries()) n.label = texts[i];
+    if (!chosen) return;
+    const { plan, corner } = chosen;
+    const seat = { room, plan, step, corner, space };
+    const last = was.network;
+    if (!last || groundOf(seat) === old.ground) {
+      longest = most;
+      return { ...seat, network: last };
+    }
+    // A link between two boxes that stand as before keeps its way.
+    const ways = new Map(old.names.map((name, i) => [name, last.routes[i]]));
+    const moved = new Map(
+      plan.blocks.map((b) => {
+        const own = known.get(b.node.id);
+        const same = own && own.w === b.w && own.h === b.h;
+        return [b.node.id, same && [b.x - own.x, b.y - own.y, b.z - own.z]];
+      }),
+    );
+    const kept: Point[][] = [];
+    for (const [i, { source, target }] of edges.entries()) {
+      const way = ways.get(names[i]);
+      const by = moved.get(source);
+      if (way && by && String(by) === String(moved.get(target)))
+        kept[i] = way.map((p) => p.map((n, k) => n + by[k]) as Point);
+    }
+    const limit = last.overlaps + 1;
+    const found = network(seat, all, limit, kept) ?? network(seat, all, limit);
+    if (!found) return;
+    longest = most;
+    return { ...seat, network: found };
+  }
+  function groundOf({ plan, corner, space, step }: Seated) {
+    return JSON.stringify([
+      step,
+      ...corner.map((n, k) => [n - space[k][0], space[k][1] - n]),
+      plan.blocks.map(({ node, x, y, z, w, h }) => [
+        ...[node.id, node.kind, node.hub, x, y, z, w, h],
+      ]),
+      plan.slabs.map(({ label, ...slab }) => [slab, wordsOn({ label })]),
+      names,
+    ]);
+  }
+  const seat = (old && again(old)) ?? search();
   const { plan, step, corner } = seat;
+  const ground = groundOf(seat);
+  const same = old?.ground === ground ? old : undefined;
+  const memory: Memory = {
+    ...{ intent, seat, ground, names, longest },
+    ways: same?.ways ?? new Map(),
+    bundles: same?.bundles,
+  };
   const world = ([x, y, z]: number[]): Point => [
     (corner[0] + x) * step,
     (corner[1] + y) * step,
@@ -373,12 +546,16 @@ export function settle(
     world,
     /** The ways of the links with these numbers, in units. */
     routes(chosen: readonly number[] = all) {
-      return (
-        chosen === all && seat.network ? seat.network : network(seat, chosen)
-      ).routes;
+      if (chosen === all && seat.network) return seat.network.routes;
+      const key = chosen.join();
+      const routes =
+        memory.ways.get(key) ?? required(network(seat, chosen)).routes;
+      memory.ways.set(key, routes);
+      return routes;
     },
     /** The ways between platforms, in units. */
     bundles(): Bundle[] {
+      if (memory.bundles) return memory.bundles;
       const field = streets(plan, corner, seat.space);
       const at = new Map(shown.map((l, i) => [l.id, i]));
       const area = (id: string) => {
@@ -398,8 +575,13 @@ export function settle(
         });
         paths.set(pair, path.length ? path : leap(area(source), area(target)));
       }
-      return pairs.map((pair) => ({ ...pair, path: paths.get(pair) ?? [] }));
+      memory.bundles = pairs.map((pair) => ({
+        ...pair,
+        path: paths.get(pair) ?? [],
+      }));
+      return memory.bundles;
     },
+    memory,
   };
 }
 

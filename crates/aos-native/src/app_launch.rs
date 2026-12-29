@@ -34,7 +34,9 @@ struct Artifact {
 
 #[derive(Default)]
 struct State {
-    delivered: BTreeMap<(String, String), String>,
+    /// The name and the login of what each controller runs. A link can be lost
+    /// and opened again, so this stays until the login ends.
+    delivered: BTreeMap<(String, String), (String, String)>,
     browsers: BTreeMap<String, Browser>,
     turns: BTreeMap<(String, String), Browser>,
     calls: BTreeMap<String, Browser>,
@@ -84,18 +86,28 @@ impl Launches {
         );
     }
 
+    /// Whether any screen of this login has a link.
+    pub fn online(&self, login: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.browsers.values().any(|b| b.login == login)
+    }
+
+    /// A turn or a call that still runs keeps its controller. It can use that
+    /// screen again once the link is back.
     pub fn disconnect(&self, controller: &str) {
         let mut state = self.state.lock().unwrap();
         state.browsers.remove(controller);
-        state.delivered.retain(|(c, _), _| c != controller);
         state
             .captures
             .retain(|_, c| c.browser.controller != controller);
-        state.turns.retain(|_, b| b.controller != controller);
-        state.calls.retain(|_, b| b.controller != controller);
         state
             .artifacts
             .retain(|_, a| a.browser.controller != controller);
+    }
+
+    pub fn expire(&self, login: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.delivered.retain(|_, (_, owner)| owner != login);
     }
 
     pub fn turn(self: &Arc<Self>, agent: &str, review: &str, controller: &str) -> Option<Turn> {
@@ -145,9 +157,10 @@ impl Launches {
         // Register the exact pinned transfer before the browser can render
         // its first frame, which can race the install reply.
         let artifact = state.artifacts.remove(ticket)?;
-        state
-            .delivered
-            .insert((artifact.browser.controller, artifact.build), artifact.name);
+        state.delivered.insert(
+            (artifact.browser.controller, artifact.build),
+            (artifact.name, login.into()),
+        );
         Some(artifact.bytes)
     }
 
@@ -157,7 +170,10 @@ impl Launches {
             .turns
             .get(&(request.from.id.clone(), request.correlation.clone()))
             .or_else(|| state.calls.get(&request.from.id))
-            .cloned()
+            .and_then(|asked| {
+                let browser = state.browsers.get(&asked.controller)?;
+                (browser.login == asked.login).then(|| browser.clone())
+            })
             .ok_or_else(|| "No connected browser for this turn".into())
     }
 
@@ -251,12 +267,14 @@ impl Launches {
     }
 
     pub fn delivered(&self, controller: &str, id: &str, name: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        let Some(browser) = state.browsers.get(controller) else {
+            return false;
+        };
+        state
             .delivered
             .get(&(controller.into(), id.into()))
-            .is_some_and(|path| path == name)
+            .is_some_and(|(path, login)| path == name && *login == browser.login)
     }
 
     pub async fn restore(
@@ -330,6 +348,15 @@ impl Launches {
 mod tests {
     use super::*;
 
+    fn envelope(agent: &str, correlation: &str) -> Envelope {
+        serde_json::from_value(json!({
+            "id":"request","from":{"id":agent,"address":"/local/agent"},
+            "to":"/local/screen","correlation":correlation,
+            "message":{"type":"shell.read","payload":{}}
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn screen_uploads_are_single_use_and_retired_with_the_link() {
         let launches = Launches::default();
@@ -383,8 +410,22 @@ mod tests {
         launches.disconnect("second");
         launches.connect("new", "/browser-2", "owner", "home");
         assert_eq!(launches.claim("stale", "owner"), None);
-        assert!(launches.state.lock().unwrap().turns.is_empty());
+        // The turn goes on without a screen. It never moves to another one.
+        let request = envelope("agent", "review");
+        assert!(launches.destination(&request).is_err());
+        assert!(!launches.delivered("second", "id", "demo"));
+        launches.connect("second", "/browser-3", "intruder", "home");
+        assert!(launches.destination(&request).is_err());
+        assert!(!launches.delivered("second", "id", "demo"));
+        // The same controller of the same login is the same screen.
+        launches.connect("second", "/browser-3", "owner", "home");
+        assert_eq!(launches.destination(&request).unwrap().alias, "/browser-3");
+        assert!(launches.delivered("second", "id", "demo"));
+        assert!(!launches.delivered("second", "id", "other"));
+        launches.expire("owner");
+        assert!(!launches.delivered("second", "id", "demo"));
         drop(turn);
+        assert!(launches.destination(&request).is_err());
         let late = launches.turn("agent", "previous", "new").unwrap();
         let turn = launches.turn("agent", "next", "first").unwrap();
         drop(late);
@@ -401,7 +442,8 @@ mod tests {
             "/browser"
         );
         launches.disconnect("first");
-        assert!(launches.state.lock().unwrap().calls.is_empty());
+        assert!(launches.destination(&envelope("voice", "any")).is_err());
         drop(call);
+        assert!(launches.state.lock().unwrap().calls.is_empty());
     }
 }

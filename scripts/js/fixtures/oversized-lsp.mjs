@@ -24,6 +24,10 @@ process.stdin.on("data", (chunk) => {
     buffer = buffer.subarray(end + 4 + size);
     if (frame.method === "exit") process.exit(0);
     if (frame.id === undefined) continue;
+    if (frame.method === "fixture.corrupt") {
+      process.stdout.write("Content-Length: none\r\n\r\n");
+      continue;
+    }
     send(
       frame.id,
       frame.method === "initialize"

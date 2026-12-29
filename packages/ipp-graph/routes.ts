@@ -36,12 +36,6 @@ export type Ends = {
   around?: boolean;
 };
 
-const steps = [
-  [1, 0],
-  [-1, 0],
-  [0, 1],
-  [0, -1],
-];
 const cost = {
   bend: 2.5,
   climb: 1,
@@ -65,12 +59,21 @@ export class Streets {
   private solid: Uint8Array;
   private owned: Uint8Array;
   private roof: Float64Array;
-  private across: Float64Array;
-  private along: Float64Array;
+  // Points are numbered row by row. Two stretches start at each: the half unit
+  // to its right has the number of the point, and the one towards the viewer
+  // comes `points` later. This has the level of each, or NaN where nothing can
+  // run.
+  private tiles: Float64Array;
   private dim: Uint8Array;
+  // For each way out of a point: how much further the number of the stretch
+  // is, and that of the next point.
+  private out: readonly number[];
+  private step: readonly number[];
   // Which links use a stretch of tiles or a point, by its number.
-  private taken = new Map<number, Set<string>>();
+  private taken: (Set<string> | undefined)[] = [];
   private points = new Map<number, Use>();
+  /** How many stretches the links with a key have. */
+  private lengths = new Map<string, number>();
   private walls = new Set<number>();
   // The search for one route. Only what it has reached is cleared again.
   private best: Float64Array;
@@ -122,13 +125,14 @@ export class Streets {
               2 * (slab.z + slab.d + room.back),
             ),
           );
-    // The level of each half unit of tiles, or NaN where nothing can run.
-    this.across = new Float64Array(2 * w * (2 * d + 1)).fill(NaN);
-    this.along = new Float64Array((2 * w + 1) * 2 * d).fill(NaN);
-    this.dim = new Uint8Array(this.across.length + this.along.length);
-    const states = 4 * (2 * w + 1) * (2 * d + 1);
-    this.best = new Float64Array(states).fill(Infinity);
-    this.from = new Int32Array(states);
+    const across = 2 * w + 1;
+    const points = across * (2 * d + 1);
+    this.out = [0, -1, points, points - across];
+    this.step = [1, -1, across, -across];
+    this.tiles = new Float64Array(2 * points).fill(NaN);
+    this.dim = new Uint8Array(2 * points);
+    this.best = new Float64Array(4 * points).fill(Infinity);
+    this.from = new Int32Array(4 * points);
     const cell = (x: number, z: number) =>
       x < 0 || z < 0 || x >= w || z >= d ? -1 : x + w * z;
     const between = (a: number, b: number) =>
@@ -142,17 +146,16 @@ export class Streets {
     for (let j = 0; j <= 2 * d; j++)
       for (let i = 0; i < 2 * w; i++) {
         const level = between(cell(i >> 1, (j - 1) >> 1), cell(i >> 1, j >> 1));
-        const at = i + 2 * w * j;
-        this.across[at] = level;
+        const at = this.point(i, j);
+        this.tiles[at] = level;
         if (this.covered((i + 0.5) / 2, j / 2, level)) this.dim[at] = 1;
       }
     for (let j = 0; j < 2 * d; j++)
       for (let i = 0; i <= 2 * w; i++) {
         const level = between(cell((i - 1) >> 1, j >> 1), cell(i >> 1, j >> 1));
-        const at = i + (2 * w + 1) * j;
-        this.along[at] = level;
-        if (this.covered(i / 2, (j + 0.5) / 2, level))
-          this.dim[this.across.length + at] = 1;
+        const at = points + this.point(i, j);
+        this.tiles[at] = level;
+        if (this.covered(i / 2, (j + 0.5) / 2, level)) this.dim[at] = 1;
       }
   }
   private point(i: number, j: number) {
@@ -174,20 +177,9 @@ export class Streets {
     }
     return false;
   }
-  /** The half unit that leaves a point one way, by its number and level. */
-  private stretch(i: number, j: number, way: number): [number, number] {
-    const w = 2 * this.columns,
-      d = 2 * this.rows;
-    if (way < 2) {
-      const from = way ? i - 1 : i;
-      if (from < 0 || from >= w || j < 0 || j > d) return [-1, NaN];
-      const at = from + w * j;
-      return [at, this.across[at]];
-    }
-    const from = way === 3 ? j - 1 : j;
-    if (from < 0 || from >= d || i < 0 || i > w) return [-1, NaN];
-    const at = i + (w + 1) * from;
-    return [at + this.across.length, this.along[at]];
+  /** The level of the half unit that leaves a point one way. */
+  private leaving(i: number, j: number, way: number) {
+    return this.tiles[this.point(i, j) + this.out[way]] ?? NaN;
   }
 
   /** Where links meet a node: its front, its sides and the edge behind it. */
@@ -208,7 +200,7 @@ export class Streets {
       const cost = 0.2 * Math.abs(i - left - w);
       ports.push({ i, j: back + 2, way: 2, cost });
       // Behind a block a link only shows if it arrives at its top.
-      const [, level] = this.stretch(i, back, 3);
+      const level = this.leaving(i, back, 3);
       const over = Math.abs(level - y - h) <= 0.25;
       ports.push({ i, j: back, way: 3, cost: cost + (over ? 0 : 6) });
     }
@@ -221,7 +213,7 @@ export class Streets {
     const left = 2 * (x + this.room.left);
     const ports: Port[] = [];
     for (let i = left + 1; i < left + 2 * w; i++) {
-      const [, street] = this.stretch(i, j, 2);
+      const street = this.leaving(i, j, 2);
       if (this.walls.has(this.point(i, j)) || Number.isNaN(street)) continue;
       const beyond: Point = [
         i / 2 - this.room.left,
@@ -234,7 +226,7 @@ export class Streets {
     for (let k = j - 2 * d + 1; k < j; k++)
       for (const way of [0, 1]) {
         const side = way ? left : left + 2 * w;
-        const [, street] = this.stretch(side, k, way);
+        const street = this.leaving(side, k, way);
         if (Number.isNaN(street)) continue;
         const [x, z] = [side / 2 - this.room.left, k / 2 - this.room.back];
         // The opening view shows the right side only.
@@ -288,26 +280,42 @@ export class Streets {
       back = Math.min(back, port.j);
       front = Math.max(front, port.j);
     }
-    const guess = (i: number, j: number) =>
-      cost.shared *
-      (Math.max(0, low - i, i - high) + Math.max(0, back - j, j - front));
+    const { tiles, taken, out, step } = this;
+    const wide = step[2];
+    // A bound for the rest of the way, which decides how far the search spreads.
+    // Only the stretches that links with the same end have can be cheap.
+    let shared = 0;
+    for (const key of keys) shared += this.lengths.get(key) ?? 0;
+    const save = 1 - cost.shared;
+    const guess = (i: number, j: number, way: number) => {
+      const x = Math.max(0, low - i, i - high),
+        z = Math.max(0, back - j, j - front);
+      const far = x + z;
+      return (
+        far - save * Math.min(far, shared) + ((way < 2 ? z : x) ? cost.bend : 0)
+      );
+    };
     const queue = new Queue();
     // Go on from a point. `last` is the way there, or -1 at a port.
     const go = (
-      i: number,
-      j: number,
+      point: number,
       way: number,
       last: number,
       before: number,
       paid: number,
     ) => {
-      const [stretch, level] = this.stretch(i, j, way);
-      if (Number.isNaN(level)) return;
-      const point = this.point(i, j);
+      const stretch = point + out[way];
+      const level = tiles[stretch];
+      // Also outside of the floor, where there is no number.
+      if (!(level >= 0)) return;
+      const to = point + step[way];
+      const i = to % wide,
+        j = (to - i) / wide;
+      if (i < left || i > right || j < top || j > bottom) return;
       let sum = paid;
       if (last >= 0) {
         if (axisOf(last) !== axisOf(way)) sum += cost.bend;
-        const [, was] = this.stretch(i, j, last ^ 1);
+        const was = tiles[point + out[last ^ 1]];
         if (was !== level) {
           if (this.walls.has(point)) return;
           sum += cost.climb * (1 + Math.abs(level - was));
@@ -317,43 +325,41 @@ export class Streets {
         }
         sum += this.passing(point, last, way, keys);
       }
-      const [di, dj] = steps[way];
-      if (i + di < left || i + di > right || j + dj < top || j + dj > bottom)
-        return;
-      const next = 4 * this.point(i + di, j + dj) + way;
-      const use = this.taken.get(stretch);
+      const next = 4 * to + way;
+      const use = taken[stretch];
       sum += !use ? 1 : this.shares(use, keys) ? cost.shared : cost.overlap;
       if (this.dim[stretch]) sum += cost.hidden;
       if (around) {
-        const x = Math.min(this.columns - 1, (way === 1 ? i - 1 : i) >> 1);
-        const z = Math.min(this.rows - 1, (way === 3 ? j - 1 : j) >> 1);
+        // The tile to the right of the stretch or in front of it.
+        const x = Math.min(this.columns - 1, (way ? i : i - 1) >> 1);
+        const z = Math.min(this.rows - 1, (way === 2 ? j - 1 : j) >> 1);
         if (this.owned[x + this.columns * z]) sum += cost.platform;
       }
       if (sum >= best[next]) return;
       if (best[next] === Infinity) reached.push(next);
       best[next] = sum;
       from[next] = before;
-      queue.push(sum + guess(i + di, j + dj), next);
+      queue.push(sum + guess(i, j, way), next);
     };
-    for (const [n, port] of source.entries())
-      go(port.i, port.j, port.way, -1, -2 - n, port.cost);
+    for (const [n, { i, j, way, cost }] of source.entries())
+      go(this.point(i, j), way, -1, -2 - n, cost);
     let end = -1,
       total = Infinity;
-    for (;;) {
-      const item = queue.pop();
-      if (!item || item.cost >= total) break;
-      const state = item.value,
-        way = state & 3;
-      const [i, j] = this.place(state >> 2);
+    while (queue.next() && queue.cost < total) {
+      const state = queue.value,
+        way = state & 3,
+        point = state >> 2;
       const paid = best[state];
-      if (item.cost > paid + guess(i, j) + 1e-9) continue;
+      const i = point % wide;
+      if (queue.cost > paid + guess(i, (point - i) / wide, way) + 1e-9)
+        continue;
       const goal = goals.get(state);
       if (goal && paid + goal.cost < total) {
         total = paid + goal.cost;
         end = state;
       }
       for (let next = 0; next < 4; next++)
-        if (next !== (way ^ 1)) go(i, j, next, way, state, paid);
+        if (next !== (way ^ 1)) go(point, next, way, state, paid);
     }
     const states = [];
     let at = end;
@@ -361,6 +367,33 @@ export class Streets {
     for (const state of reached) best[state] = Infinity;
     if (end < 0) return [];
     return this.claim(source[-2 - at], states.reverse(), keys, goals.get(end));
+  }
+
+  /** Takes a way from before again, if it is still open. */
+  keep(path: Point[], keys: readonly string[]) {
+    const [first] = path;
+    let point = this.point(
+      2 * (first[0] + this.room.left),
+      2 * (first[2] + this.room.back),
+    );
+    const start = point;
+    const states: number[] = [];
+    for (const [n, to] of path.slice(1).entries()) {
+      const [x, z] = [to[0] - path[n][0], to[2] - path[n][2]];
+      const way = x ? (x > 0 ? 0 : 1) : z > 0 ? 2 : 3;
+      for (let left = 2 * Math.abs(x || z); left > 0; left--) {
+        const stretch = point + this.out[way];
+        const use = this.taken[stretch];
+        if (this.tiles[stretch] !== to[1]) return false;
+        if (use && !this.shares(use, keys)) return false;
+        point += this.step[way];
+        states.push(4 * point + way);
+      }
+    }
+    if (!states.length) return false;
+    const [i, j] = this.place(start);
+    this.claim({ i, j, way: 0, cost: 0 }, states, keys);
+    return true;
   }
 
   /** Takes the tiles of a route and returns its points. */
@@ -391,11 +424,13 @@ export class Streets {
       last = 0;
     for (const state of states) {
       const way = state & 3;
-      const [i, j] = this.place(point);
-      const [stretch, level] = this.stretch(i, j, way);
+      const stretch = point + this.out[way];
+      const level = this.tiles[stretch];
       add(point, level);
-      const use = this.taken.get(stretch);
-      if (!use) this.taken.set(stretch, new Set(keys));
+      const use = this.taken[stretch];
+      for (const key of keys)
+        this.lengths.set(key, (this.lengths.get(key) ?? 0) + 1);
+      if (!use) this.taken[stretch] = new Set(keys);
       else if (!narrow(use)) this.overlaps++;
       visit(point, last | axisOf(way));
       last = axisOf(way);
@@ -434,42 +469,57 @@ function simplify(path: Point[]) {
 class Queue {
   private costs: number[] = [];
   private values: number[] = [];
-  private before(a: number, b: number) {
-    const d = this.costs[a] - this.costs[b];
-    return d < 0 || (d === 0 && this.values[a] < this.values[b]);
-  }
-  private swap(a: number, b: number) {
-    const { costs, values } = this;
-    const cost = costs[a],
-      value = values[a];
-    costs[a] = costs[b];
-    values[a] = values[b];
-    costs[b] = cost;
-    values[b] = value;
-  }
+  /** The one that `next` took out. */
+  cost = 0;
+  value = 0;
+
   push(cost: number, value: number) {
-    let at = this.costs.push(cost) - 1;
-    this.values.push(value);
+    const { costs, values } = this;
+    let at = costs.length;
     while (at) {
       const up = (at - 1) >> 1;
-      if (!this.before(at, up)) break;
-      this.swap(at, up);
+      if (cost > costs[up] || (cost === costs[up] && value >= values[up]))
+        break;
+      costs[at] = costs[up];
+      values[at] = values[up];
       at = up;
     }
+    costs[at] = cost;
+    values[at] = value;
   }
-  pop() {
+  next() {
     const { costs, values } = this;
-    if (!costs.length) return;
-    this.swap(0, costs.length - 1);
-    const item = { cost: costs.pop() as number, value: values.pop() as number };
-    for (let at = 0; ; ) {
+    const cost = costs.pop(),
+      value = values.pop();
+    if (cost === undefined || value === undefined) return false;
+    const count = costs.length;
+    if (!count) {
+      this.cost = cost;
+      this.value = value;
+      return true;
+    }
+    this.cost = costs[0];
+    this.value = values[0];
+    // The last one goes down from the top to its place.
+    let at = 0;
+    for (;;) {
       let down = 2 * at + 1;
-      if (down >= costs.length) break;
-      if (down + 1 < costs.length && this.before(down + 1, down)) down++;
-      if (!this.before(down, at)) break;
-      this.swap(at, down);
+      if (down >= count) break;
+      const other = down + 1;
+      if (
+        other < count &&
+        (costs[other] < costs[down] ||
+          (costs[other] === costs[down] && values[other] < values[down]))
+      )
+        down = other;
+      if (costs[down] > cost || (costs[down] === cost && values[down] >= value))
+        break;
+      costs[at] = costs[down];
+      values[at] = values[down];
       at = down;
     }
-    return item;
+    costs[at] = cost;
+    values[at] = value;
+    return true;
   }
 }

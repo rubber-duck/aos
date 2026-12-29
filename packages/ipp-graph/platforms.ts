@@ -94,6 +94,8 @@ export type Plan = {
   slabs: Slab[];
   /** The area of each platform, in the order of the layers. */
   platforms: Slab[];
+  /** Nodes and groups in the order they were placed in. */
+  order: string[];
 };
 
 type Seat = { node: Placed; x: number; w: number; h: number };
@@ -114,7 +116,16 @@ export function labelSize({ nodeSize }: Placed) {
 function heightOf(node: Placed) {
   return bodyHeight(node) + (node.hub ? 1 : node.kind === "cylinder" ? 0.5 : 0);
 }
+const widths = new WeakMap<Placed, { label: string; w: number }>();
 function widthOf(node: Placed) {
+  const { label } = node;
+  const known = widths.get(node);
+  if (known?.label === label) return known.w;
+  const w = measure(node);
+  widths.set(node, { label, w });
+  return w;
+}
+function measure(node: Placed) {
   // The ends of these are not as wide as their middle.
   const ends = node.kind === "diamond" ? 1 : node.kind === "circle" ? 0.4 : 0;
   const padding = ends ? 0.3 + ends * bodyHeight(node) : 0.32;
@@ -423,7 +434,12 @@ class Builder {
     return deck;
   }
   /** The finished plan, with Z towards the viewer. */
-  finish(width: number, depth: number, platforms: Slab[]): Plan {
+  finish(
+    width: number,
+    depth: number,
+    platforms: Slab[],
+    order: string[],
+  ): Plan {
     const turn = <T extends { z: number }>(item: T, d: number) => ({
       ...item,
       z: depth - item.z - d,
@@ -435,6 +451,7 @@ class Builder {
       blocks: this.blocks.map((b) => turn(b, 1)),
       slabs: this.slabs.map((s) => turn(s, s.d)),
       platforms: platforms.map((s) => turn(s, s.d)),
+      order,
     };
   }
 }
@@ -467,6 +484,7 @@ export function placePlatforms(
   const labels = new Map(graph.groups.map((g) => [g.id, g.label]));
   const order = new Map(graph.layout?.order?.map((id, i) => [id, i]));
   const gap = captionGap(graph.edges, room);
+  const placed: string[] = [];
   const { degree, children } = relations;
   const upright = graph.direction !== "LR" && graph.direction !== "RL";
   const traysOf = (platform: Platform) => {
@@ -500,7 +518,10 @@ export function placePlatforms(
           b.nodes.length - a.nodes.length ||
           byId(a, b),
       )
-      .map((t) => trayOptions(t.id, t.title, t.nodes, room, gap, t.serial));
+      .map((t) => {
+        placed.push(t.id, ...t.nodes.map((n) => n.id));
+        return trayOptions(t.id, t.title, t.nodes, room, gap, t.serial);
+      });
   };
   const side = room.open ? 1 : 0;
   const bands = [];
@@ -565,6 +586,7 @@ export function placePlatforms(
     wide,
     t,
     platforms.map((p) => places.get(p.id) as Slab),
+    placed,
   );
   return plan.height <= height ? plan : undefined;
 }
@@ -585,6 +607,7 @@ export function placeNodes(
   }
   for (const rank of ranks)
     rank.sort((a, b) => chosenOrder(order, a, b) || byId(a, b));
+  const placed = ranks.flat().map((n) => n.id);
   const { direction } = graph;
   const inner = width - 2 * room.margin;
   if (nodes.some((n) => widthOf(n) > inner)) return;
@@ -643,6 +666,7 @@ export function placeNodes(
       blocks: [],
       slabs: [],
       platforms: [],
+      order: [],
     };
   const wide = Math.max(...rows.map((r) => r.w)) + 2 * room.margin;
   const deep = depthOf(rows, room, 0, 0);
@@ -650,6 +674,6 @@ export function placeNodes(
   const builder = new Builder(room);
   const area = { x: 0, z: 0, w: wide, d: deep };
   builder.rows({ id: "nodes", rows }, area, 0, 0, [], true);
-  const plan = builder.finish(wide, deep, []);
+  const plan = builder.finish(wide, deep, [], placed);
   return plan.height <= height ? plan : undefined;
 }

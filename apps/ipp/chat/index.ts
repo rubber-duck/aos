@@ -433,10 +433,13 @@ export default defineActor<ObjectValue>({
         JSON.stringify(ctx.state.stack) !== JSON.stringify(stack) ||
         JSON.stringify(ctx.state.selected) !== JSON.stringify(selected)
       )
-        await ctx.update((view) => {
-          view.selected = selected;
-          view.stack = stack;
-        });
+        // Without the server this waits for the next change.
+        await ctx
+          .update((view) => {
+            view.selected = selected;
+            view.stack = stack;
+          })
+          .catch((error) => console.warn("Could not save the view", error));
     }
     await ctx.reply(request, "app.drawn", {
       submitted,

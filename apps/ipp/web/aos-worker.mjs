@@ -2,6 +2,7 @@ import { startAccess } from "./access.mjs";
 import { startAgents } from "./agents.mjs";
 import { applications } from "./apps.mjs";
 import { role, startWorldManager } from "./areas.mjs";
+import { connection } from "./connection.mjs";
 import { startNotifications } from "./notifications.mjs";
 import { startReading } from "./reading.mjs";
 import { connectRegistry } from "./registry.mjs";
@@ -9,6 +10,7 @@ import { BrowserHost } from "./runtime/browser/host.mjs";
 import { uploadScreen } from "./screen-image.mjs";
 import { startScreenService } from "./screen-service.mjs";
 import { screenView } from "./screen-view.mjs";
+import { serverLink, updated } from "./server-link.mjs";
 import { startServices } from "./services.mjs";
 import { incoming, startShell } from "./shell.mjs";
 import { shellSession } from "./shell-session.mjs";
@@ -25,18 +27,29 @@ const entered = new Promise((resolve) => {
 const entering = ({ value }) =>
   value?.op === "call" && value.args?.type === "world.allocate";
 
+// A worker that broke down answers nothing any more. Do not wait for it.
+let abandon = () => {};
+const broken = ({ kind, error, value }) =>
+  kind === "failed" ? error : value?.op === "fatal" && value.args.error;
+
 // Only the page can create the opaque-origin sandbox. Give the AOS host
 // a private channel for the ordinary startActor protocol.
 function createWorker(source, deferred = false) {
   const { port1, port2 } = new MessageChannel();
   postMessage({ type: "isolate", source, deferred, channel: port2 }, [port2]);
+  let address;
   return {
     enableRendering: () => port1.postMessage({ kind: "render" }),
-    send: (value) => port1.postMessage(value),
+    send(value) {
+      if (value.kind === "start") ({ address } = value);
+      port1.postMessage(value);
+    },
     onMessage(callback) {
       port1.onmessage = async ({ data }) => {
         if (entering(data)) await entered;
         callback(data);
+        const error = broken(data);
+        if (error) abandon(address, error);
       };
     },
     close() {
@@ -67,23 +80,24 @@ async function run({ standalone = false, server, speech = true }) {
     packageDelivery: !standalone,
     createWorker,
   });
+  abandon = (address, error) => {
+    for (const [id, { to, reject }] of host.pending)
+      if (to === address) {
+        host.pending.delete(id);
+        reject(Error(error));
+      }
+  };
   // Each surface owns a fresh IPP runtime. Retire its world references when
   // this connection to IndexedDB closes, including on worker termination.
   indexedDB.deleteDatabase(storage);
-  const url = new URL("/aos", server);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.search = `?controller=${host.driver.actor.id}&auth=${host.auth.actor.id}`;
-  const alias = await host.connect(url.href, "/server");
-  const link = host.peers.get(alias).ws;
-  link.addEventListener("close", () => failed("Disconnected from AOS"));
+  const link = await serverLink(host, server, failed);
+  const { alias, session } = link;
   const manager = "/world";
   const target = standalone ? `${host.namespace}/standalone` : manager;
   const build = await (
     await load(standalone ? "/screen.json" : "/world.json")
   ).json();
-  const { state: session } = await host.call(`${alias}/session`, "get-state");
-  if ((standalone ? session.build : session.world) !== build.id)
-    throw Error("Server did not authorize this build");
+  if ((standalone ? session.build : session.world) !== build.id) throw updated;
   let apps;
   async function fetchApps() {
     const loaded = await (await load("/apps.json")).json();
@@ -92,8 +106,11 @@ async function run({ standalone = false, server, speech = true }) {
       Object.entries(loaded).some(
         ([name, app]) => session.apps[name] !== app.id,
       )
-    )
-      throw Error("Server did not authorize this build");
+    ) {
+      // No application can open any more, so this is not about one of them.
+      failed(updated);
+      throw Error(updated);
+    }
     return loaded;
   }
   function loadApps() {
@@ -103,9 +120,6 @@ async function run({ standalone = false, server, speech = true }) {
     });
     return apps;
   }
-  const peer = host.peers.get(alias);
-  peer.operator = session.access === true;
-  peer.accessSource = session.accessSource;
   const voice = speech && session.voice === true;
   let voiceEvents;
   if (voice) {
@@ -142,18 +156,6 @@ async function run({ standalone = false, server, speech = true }) {
       .filter(([, app]) => app.shortcut)
       .map(([name, app]) => [app.shortcut, name]),
   );
-  // Build IDs are pinned for this authenticated connection. The signed
-  // heartbeat detects silent link loss without a second session RPC.
-  let deadline;
-  peer.onSnapshot = () => {
-    clearTimeout(deadline);
-    deadline = setTimeout(() => {
-      failed("Lost contact with AOS");
-      link.close();
-    }, 15000);
-  };
-  peer.onSnapshot();
-  link.addEventListener("close", () => clearTimeout(deadline));
   let screen, shell, screenService, painted;
   let busy = 0;
   function changed() {
@@ -165,21 +167,36 @@ async function run({ standalone = false, server, speech = true }) {
     )
       postMessage({ type: "overlays" });
   }
+  /** The Shell is up, so from now on it outlives the link. */
+  function stay() {
+    link.keep();
+    let lost = false;
+    connection.subscribe((value) => {
+      if (lost !== (value.state === "lost")) {
+        lost = !lost;
+        if (shell)
+          void host
+            .call("/apps/notifications", "notifications.post", {
+              source: "AOS",
+              text: "Connection lost",
+              gone: !lost,
+            })
+            .catch((error) => console.warn("Could not show the loss", error));
+      }
+      postMessage({ type: "connection", value });
+    });
+  }
   globalThis.onmessage = async ({ data }) => {
     try {
-      if (data.op === "start") {
+      if (data.op === "wake") link.wake();
+      else if (data.op === "start") {
         if (standalone) {
           await host.spawn(target, build);
           screen = (name, payload) => host.call(target, name, payload);
         } else {
           const grant = await startWorldManager(host, manager, build);
           shell = await startShell(host, manager, changed);
-          shell.session = await shellSession(
-            host,
-            alias,
-            session,
-            data.preview,
-          );
+          shell.session = await shellSession(host, link, data.preview);
           const openAccess = (request) =>
             postMessage({ type: "open-access", request });
           const repaint = () => postMessage({ type: "overlays" });
@@ -188,13 +205,13 @@ async function run({ standalone = false, server, speech = true }) {
             (await startReading(host, shell, () => openAccess()));
           const talk = voice ? await startVoice(host, shell) : undefined;
           await startNotifications(host, shell);
-          const services = await startServices(host, alias, session, repaint);
+          const services = await startServices(host, link, repaint);
           const access = await startAccess(
             host,
             data.access,
             services.accessChanged,
             repaint,
-            alias,
+            link,
           );
           await connectRegistry(
             host,
@@ -237,14 +254,8 @@ async function run({ standalone = false, server, speech = true }) {
                 .catch((error) => console.warn("Could not show", error));
             },
           });
-          agents = await startAgents(
-            host,
-            alias,
-            session,
-            repaint,
-            traffic.reported,
-          );
-          stages = await startStages(host, alias, session, repaint, {
+          agents = await startAgents(host, link, repaint, traffic.reported);
+          stages = await startStages(host, link, repaint, {
             requests: access.waiting,
             review: openAccess,
             // A window picks its own title, so a card never relies on it. Say
@@ -296,6 +307,7 @@ async function run({ standalone = false, server, speech = true }) {
             if (shell.prune()) changed();
           };
         }
+        stay();
         postMessage({
           type: "started",
           build: build.id,
@@ -313,8 +325,7 @@ async function run({ standalone = false, server, speech = true }) {
         busy++;
         try {
           const value = server
-            ? await host.call(
-                `${alias}/session`,
+            ? await link.call(
                 data.name,
                 data.name === "voice.offer"
                   ? { ...data.payload, callbackId: voiceEvents.actor.id }

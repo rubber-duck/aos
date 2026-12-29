@@ -4,7 +4,7 @@ use crate::{
     authorization::access,
     delivery::Delivery,
     js_host::JavaScript,
-    packages::{CheckedRevision, Package},
+    packages::{CheckedRevision, Package, Packages},
     runtime::{Context, Host, Result},
 };
 use aos_core::{Envelope, schema};
@@ -163,11 +163,7 @@ impl Editor {
             let permit = compiler.lock_arc().await;
             smol::unblock(move || {
                 let _permit = permit;
-                let check = service
-                    .packages
-                    .lock()
-                    .unwrap()
-                    .prepare_revision(&base, source)?;
+                let check = service.packages.read().prepare_revision(&base, source)?;
                 check()
             })
             .await
@@ -193,10 +189,9 @@ impl Editor {
             let service = self.runtime.clone();
             *slot = Some(
                 smol::unblock(move || {
-                    let registry = service.packages.lock().unwrap();
+                    let registry = service.packages.read();
                     let source = registry.revision(&name, &base, &next)?;
                     let read_only = registry.writable(&name).err();
-                    drop(registry);
                     guard_size(&source)?;
                     if source.modules.keys().any(|k| k.chars().count() > 256)
                         || serde_json::to_vec(&source.modules.keys().collect::<Vec<_>>())
@@ -303,12 +298,10 @@ impl Editor {
                     .checked
                     .take()
                     .ok_or("Check the current revision before publishing")?;
-                let service = self.runtime.clone();
                 let actor = self.actor.clone();
                 let owner = message.from.clone();
                 let note = p["note"].as_str().map(str::to_owned);
-                smol::unblock(move || {
-                    let mut registry = service.packages.lock().unwrap();
+                let publish = move |registry: &mut Packages| {
                     let auth = &actor.host.authorization;
                     let resource = auth.resource(&actor.actor);
                     for action in ["typescript.draft", "typescript.publish"] {
@@ -318,8 +311,8 @@ impl Editor {
                         return Err("Draft owner has gone".into());
                     }
                     registry.publish_revision(checked, note.as_deref())
-                })
-                .await?
+                };
+                self.runtime.packages.change(publish).await?
             }
             "close" => json!({"status":"closed"}),
             _ => return Err("Unknown editor operation".into()),

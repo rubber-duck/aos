@@ -73,7 +73,11 @@ export async function startActor({
   const worker = await createWorker(`
     globalThis.__aosWake = () => {
       try {
-        for (const value of __aosDrain()) postMessage({kind:'operation', value});
+        for (const value of __aosDrain()) {
+          // An operation with a value that cannot be copied fails alone.
+          try { postMessage({kind:'operation', value}); }
+          catch(error) { __aosComplete({id:value.id, error:String(error)}); }
+        }
       } catch(error) {postMessage({kind:'failed',error:String(error)});}
     };
     ${bridge}\n

@@ -60,6 +60,26 @@ The eye that shows an assistant is reading your screen stays visible at all time
 
 **An assistant can do the same, with its own permissions.** Each operation is a Shell message, so voice needs no second design. Listing agents gets a role of its own, because it reveals what all of them work on. An assistant that tells another agent something sends it under its own name and never under yours.
 
+## When something breaks
+
+This is built. It holds in the browser and in the native client, which run the same code.
+
+**An error stays where it happens.** If one application or one Stage cannot open, draw, resize or take an input, the others and the Shell go on. The [part that calls applications](../../apps/ipp/web/apps.mjs) contains the error.
+
+- **An application** gets a notice with its name that says what did not work. One whose worker broke down can still be closed from the list of agents, and its floor goes with it.
+- **A Stage** gets a card in the Shell's own frame that says "This could not be drawn." and why. The card has the title, the agent and the close button of every other card, and nothing that the agent wrote in its content. The floor of the Stage is empty and red. Its next change is drawn again. The viewer draws one Stage per message, so a large one does not take the others with it. The camera and the rest of the Shell never wait for a Stage that takes long to lay out.
+
+**A lost link does not end the Shell.** Its windows stay where they are, and you can still look around. The [link](../../apps/ipp/web/server-link.mjs) counts as lost when it closes, or when the server was silent for 15 seconds although it signs a snapshot every two. The same controller then connects again:
+
+- It waits half a second before the first try and twice as long before each later one, up to 30 seconds. It tries at once when the page becomes visible or the network returns.
+- Afterwards every service runs the same routine as at the start. The feeds of agents and Stages send everything again, followed conversations go on from their last cursor, and a layout that changed meanwhile is saved. An agent that is still working on your message can use this screen again.
+- Nothing you do meanwhile counts as sent. A message stays in the line and what you typed on a Stage stays in its field. When the link is lost while something is on its way, the Shell says that it may not have arrived.
+- A login that has ended needs a new one, and an updated server needs a reload. The Shell says which and does not try again.
+
+[`connection`](../../apps/ipp/web/connection.mjs) holds the state for everything that shows it.
+
+**A client that comes back finds its conversations.** The server gives each client a selector for its workspace. A client that signs in with it while its earlier login has no link left takes that login over. It does not matter whether it quit or crashed. Its agents never stopped, and the session token from before ends. A client that starts while another one runs gets a workspace of its own. The browser keeps the selector in a cookie, and the native client keeps the ones it has used in a file. A selector grants nothing without the access code, and the native client never writes its session token to disk.
+
 ## Order of work
 
 1. **Agents and Waiting**, with the feed and who opened each window. This replaces both menus. Built.

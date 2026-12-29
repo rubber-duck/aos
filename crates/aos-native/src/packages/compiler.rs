@@ -63,19 +63,62 @@ impl Inputs {
     }
 }
 
-// V8 stays on the calling worker and is discarded on any batch failure.
+/// Why a version did not pass its check.
+pub(super) enum Failure {
+    Types { root: String, diagnostics: Value },
+    Other(String),
+}
+impl Failure {
+    /// One line for the package report and the package list. The complete
+    /// diagnostics can be longer than a control message.
+    pub(super) fn brief(&self) -> String {
+        let Self::Types { diagnostics, .. } = self else {
+            return String::from(self);
+        };
+        let first = &diagnostics[0];
+        let text = |name: &str| first[name].as_str().unwrap_or_default();
+        let message = text("message").lines().next().unwrap_or_default();
+        let more = match diagnostics.as_array().map_or(0, Vec::len) {
+            0 | 1 => String::new(),
+            2 => " (and 1 more error)".into(),
+            n => format!(" (and {} more errors)", n - 1),
+        };
+        format!("{}: {message}{more}", text("file"))
+    }
+}
+impl From<&Failure> for String {
+    fn from(failure: &Failure) -> Self {
+        match failure {
+            Failure::Types { root, diagnostics } => format!("{root}: {diagnostics}"),
+            Failure::Other(text) => text.clone(),
+        }
+    }
+}
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        Self::from(&failure)
+    }
+}
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
+}
+
+// V8 stays on the calling worker and is discarded when an evaluation fails.
 // Only the immutable compiler sources are shared with other workers.
 pub(super) struct Compiler<'a> {
     toolchain: &'a Toolchain,
     vm: Option<Vm>,
-    offline_build: bool,
+    /// No request waits for the result.
+    pub(super) unattended: bool,
 }
 impl<'a> Compiler<'a> {
-    pub(super) fn new(toolchain: &'a Toolchain, offline_build: bool) -> Self {
+    pub(super) fn new(toolchain: &'a Toolchain, unattended: bool) -> Self {
         Self {
             toolchain,
             vm: None,
-            offline_build,
+            unattended,
         }
     }
 
@@ -99,7 +142,7 @@ impl<'a> Compiler<'a> {
         graph: &Graph,
         inputs: &Inputs,
         only: Option<&str>,
-    ) -> Result<Vec<CheckedBuild>> {
+    ) -> std::result::Result<Vec<CheckedBuild>, Failure> {
         let package = &catalog.packages[root];
         let selections = |platform: &str| {
             graph
@@ -148,7 +191,7 @@ impl<'a> Compiler<'a> {
         root: &str,
         graph: &Graph,
         platform: &str,
-    ) -> Result<CompiledGraph> {
+    ) -> std::result::Result<CompiledGraph, Failure> {
         #[cfg(test)]
         self.toolchain
             .programs
@@ -160,9 +203,9 @@ impl<'a> Compiler<'a> {
                 files.insert(module_path(id, member), text.clone());
             }
         }
-        let vm = match &mut self.vm {
+        let mut vm = match self.vm.take() {
             Some(vm) => vm,
-            slot => {
+            None => {
                 let mut vm = Vm::new();
                 vm.eval(&self.toolchain.typescript)?;
                 vm.eval(&self.toolchain.bridge)?;
@@ -170,7 +213,7 @@ impl<'a> Compiler<'a> {
                 let libs =
                     serde_json::to_string(&self.toolchain.libraries).map_err(|e| e.to_string())?;
                 vm.eval(&format!("const aosLibraries = {libs};"))?;
-                slot.insert(vm)
+                vm
             }
         };
         let references: BTreeMap<String, Vec<String>> = serde_json::from_str(
@@ -222,20 +265,25 @@ impl<'a> Compiler<'a> {
         }
         let input = json!({"files":files,"imports":imports,"roots":roots});
         let script = format!("JSON.stringify(aosCompile({input}, aosLibraries))");
-        // Offline packaging checks several complete SDK graphs in parallel.
-        // Keep the normal watchdog for actors and live registry requests.
-        let compiled = if self.offline_build {
+        // Offline packaging checks several complete SDK graphs in parallel, and
+        // a slow start must not hold back a version that is fine. Keep the
+        // normal watchdog for actors and live registry requests.
+        let compiled = if self.unattended {
             vm.eval_with_timeout(&script, std::time::Duration::from_secs(60))
                 .map_err(|error| format!("Compiling {root}: {error}"))?
         } else {
             vm.eval(&script)?
         };
+        self.vm = Some(vm);
         let result: Value = serde_json::from_str(&compiled).map_err(|e| e.to_string())?;
         if result["diagnostics"]
             .as_array()
             .is_none_or(|d| !d.is_empty())
         {
-            return Err(format!("{root}: {}", result["diagnostics"]));
+            return Err(Failure::Types {
+                root: root.into(),
+                diagnostics: result["diagnostics"].clone(),
+            });
         }
         let output: BTreeMap<String, String> =
             serde_json::from_value(result["output"].clone()).map_err(|e| e.to_string())?;

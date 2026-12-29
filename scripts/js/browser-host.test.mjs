@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { chromium } from "@playwright/test";
+import { build as bundle } from "esbuild";
 import { browserServer } from "./browser-server.mjs";
 import { connect, host } from "./semantic-transport.mjs";
 
@@ -1036,4 +1037,156 @@ test("revocation during a checkpoint preserves the committed version and denies 
   assert.match(result.error, /DeliveryCancelled/);
   assert.equal(result.version, 1);
   assert.match(result.after, /DeliveryCancelled/);
+});
+
+test("a failed report ends one delivery and leaves the actor's mailbox and stop hook working", async (t) => {
+  const compile = async (options) => {
+    const { outputFiles } = await bundle({
+      ...options,
+      bundle: true,
+      external: ["@aos"],
+      format: "cjs",
+      write: false,
+    });
+    return outputFiles[0].text;
+  };
+  const probe = {
+    id: "probe",
+    package: "@test/probe",
+    version: "1.0.0",
+    platform: "browser",
+    entry: "/probe.ts",
+    files: {
+      "/aos.js": await compile({ entryPoints: ["packages/aos/index.ts"] }),
+      "/probe.js": await compile({
+        stdin: {
+          contents: `
+            import {defineActor, message} from "@aos";
+            export default defineActor({
+              description: {actorType: "probe", description: "Probe", messages: {
+                work: message(["incoming"], "Work for a moment or until cancelled"),
+                echo: message(["incoming"], "Answer"),
+                unsendable: message(["incoming"], "Fail to answer"),
+                result: message(["outgoing"], "Answer"),
+                stopped: message(["outgoing"], "The stop hook ran"),
+              }},
+              initialState: {},
+              async receive(m, ctx) {
+                if (m.message.type === "work") {
+                  await ctx.send("/web/witness", "stopped", {phase: "working"});
+                  if (m.message.payload.cancel) {
+                    await ctx.cancellation.wait();
+                    await ctx.sleep(1);
+                  } else await ctx.sleep(300);
+                }
+                const ok = m.message.type === "unsendable" ? () => {} : true;
+                await ctx.reply(m, "result", {ok: ok as never});
+              },
+              async stop(ctx) {
+                await ctx.send("/web/witness", "stopped", {phase: "stopped"});
+              },
+            });`,
+          loader: "ts",
+          resolveDir: process.cwd(),
+        },
+      }),
+    },
+    imports: { "/probe.ts": { "@aos": "/aos.ts" }, "/aos.ts": {} },
+  };
+  const server = await browserServer();
+  const browser = await chromium.launch();
+  t.after(async () => {
+    // The server waits for every connection, also one the browser never used.
+    await browser.close();
+    await new Promise((r) => server.close(r));
+  });
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const results = await page.evaluate(
+    async ({ probe, bridge }) => {
+      const { BrowserHost } = await import("/runtime/browser/host.mjs");
+      const h = await BrowserHost.create({
+        wasmModule: "/work/browser/aos_browser.js",
+        bridge,
+      });
+      const auth = (op, args) => h.call("/web/_auth", "auth." + op, args);
+      const plain = { actorType: "plain", description: "Plain", messages: {} };
+      const results = {};
+      for (const how of ["caller removed", "work cancelled"]) {
+        const cancel = how === "work cancelled";
+        const phases = [];
+        let working;
+        const began = new Promise((r) => (working = r));
+        const witness = h.register(
+          "/web/witness",
+          { ...plain, messages: probe.accepts },
+          (e) => {
+            phases.push(e.message.payload.phase);
+            working();
+          },
+          true,
+        );
+        const actor = await h.spawn("/web/probe", probe, {}, { trusted: true });
+        const caller = h.register("/web/caller", plain, () => {}, false);
+        const { authorization } = await h.call(
+          "/web/_registry",
+          "registry.describe",
+          { address: actor.actor.address },
+        );
+        const { resource } = authorization;
+        const role = await auth("roles.publish", {
+          name: cancel ? "cancelled-work" : "orphaned-work",
+          expectedRevision: 0,
+          permissions: [
+            { resourceType: resource.resourceType, action: "work" },
+          ],
+        });
+        await auth("roles.activate", { role: role.id, revision: 1 });
+        const binding = await auth("roles.assign", {
+          role: role.id,
+          expectedRevision: 1,
+          subject: caller.actor.id,
+          scope: { kind: "resource", id: resource.id, descendants: false },
+        });
+        h.rpc(caller, actor.actor, "work", { cancel }).catch(() => {});
+        await began;
+        if (cancel)
+          await auth("roles.revoke", { binding: binding.id, mode: "running" });
+        else h.remove(caller);
+        const ask = (type) =>
+          h.rpc(h.driver, actor.actor, type, {}, undefined, 5000).catch(String);
+        const unsendable = (await ask("unsendable")).includes("cloned");
+        const answer = await ask("echo");
+        const stop = await h.stop(actor).then(() => "stopped", String);
+        results[how] = { unsendable, answer, stop, phases };
+        if (cancel) h.remove(caller);
+        h.remove(witness);
+      }
+      await h.close();
+      return results;
+    },
+    {
+      probe: {
+        ...probe,
+        accepts: {
+          stopped: {
+            directions: ["incoming"],
+            description: "Progress of the probe",
+            schema: { type: "object" },
+          },
+        },
+      },
+      bridge: await readFile("runtime/js/actor.js", "utf8"),
+    },
+  );
+  const working = {
+    unsendable: true,
+    answer: { ok: true },
+    stop: "stopped",
+    phases: ["working", "stopped"],
+  };
+  assert.deepEqual(results, {
+    "caller removed": working,
+    "work cancelled": working,
+  });
 });

@@ -13,7 +13,7 @@ const operations = {
 
 // The controller owns the only administrative channel. The ordinary AOS
 // mailbox has no decision, assignment or arbitrary policy operation.
-export async function startAccess(host, port, invalidate, onRequests, peer) {
+export async function startAccess(host, port, invalidate, onRequests, link) {
   const address = `${host.namespace}/access`;
   const counts = { [host.namespace]: 0 };
   const versions = new Map();
@@ -82,13 +82,16 @@ export async function startAccess(host, port, invalidate, onRequests, peer) {
     host.core({ op: "description", address }),
     Object.keys(operations),
   );
+  const store = host.peers.get(link.alias)?.operator
+    ? await accessStore(host, link.alias)
+    : null;
   host.auth.access = localAccessPolicy(
     host,
     service.actor,
     requests,
     invalidate,
     (count, version) => publishCount(host.namespace, count, version),
-    host.peers.get(peer)?.operator ? await accessStore(host, peer) : null,
+    store,
   );
 
   host.auth.access.restore();
@@ -133,10 +136,15 @@ export async function startAccess(host, port, invalidate, onRequests, peer) {
     for (const scope of peers) {
       const subject = host.peers.get(scope).accessSource;
       await host.call(authority, "auth.roles.assign", { ...deliver, subject });
-      // A fresh attachment always returns the complete count and version.
-      const { count, version } = await operate(scope, "subscribe");
-      publishCount(scope, count, version);
     }
+    await link.follow(async () => {
+      await store?.load();
+      for (const scope of peers) {
+        // A fresh attachment always returns the complete count and version.
+        const { count, version } = await operate(scope, "subscribe");
+        publishCount(scope, count, version);
+      }
+    });
   }
 
   async function snapshot(scope) {

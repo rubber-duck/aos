@@ -1,6 +1,6 @@
 # @ipp/graph
 
-Embed graph views in an AOS Web world. Add `"@ipp/graph": "3.2.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
+Embed graph views in an AOS Web world. Add `"@ipp/graph": "3.3.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
 
 ## Render and interact
 
@@ -24,6 +24,8 @@ await scene.render(font, [
 Include `volumes: scene.volumes` in the app's existing `surface` reply alongside its address, its place in the Area and any window `planes`. On `app.press`, call `scene.pick(payload.action)`. A hit gives `viewId` and `nodeId`. Update your own state, render the next view list and return the updated volumes. An unmatched action can be handled by another component. The viewer sends only hit metadata to the Shell. Keep meshes and IPP handles local.
 
 To light up a node and its links under the pointer, set `touch: true` in the `surface` reply and pass the payload of `app.touch` to `scene.touch(payload)`. Cyan light marks the node in `focus` and fades over when the focus changes.
+
+**Pass the last view of a graph that changes**, as in `graphView(jobs, options, last)`. Nodes and links then [stay where they are](#on-the-grid) as far as possible, and a changed text costs next to nothing.
 
 Each render replaces the list. Reuse prepared views for unchanged data. Omit a view to remove it or pass an empty list to clear the scene. View IDs must be unique within the scene and use ASCII letters, digits, underscores or hyphens. Node IDs are local to the graph and survive reordering. Close the scene before releasing the Area and host.
 
@@ -107,6 +109,12 @@ Boxes, stores, rounded blocks for circles and pointed blocks for diamonds have t
 4. Lower steps and narrower streets.
 
 If nothing fits, the unit is halved. If links would lie on each other, the next smaller unit is tried too, and the layout with the fewest of them is used. Nodes and platforms never overlap or leave `size`. `view.step` tells you the unit. When the World opens, names can be read on a desktop from a unit of half a cell, and on a phone from a whole cell. Below that people have to zoom in.
+
+**A graph that changes keeps its picture.** With the last view, the library first tries the same unit, the same gaps and the same order:
+
+- If no box or text on a link has become wider, everything stays. A box does not become smaller either, or a number that goes up and down would move its neighbors each time.
+- If a box grows, or a node or link is new, only what has to move does. A new node goes in front or behind, wherever fewer others move. Links between boxes that stayed keep their way, unless something is in it now.
+- If there is no space for it, or more links would lie on each other than before, the graph is laid out from the start. The same happens when you change the direction, the [annotations](#layout-annotations) or the size.
 
 A text on a link is left out where it would cover something. It stays in the data, in `connections` and in the Mermaid that an assistant reads.
 

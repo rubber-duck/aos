@@ -5,7 +5,7 @@ use crate::{
 };
 use aos_core::schema;
 use cap_std::fs::{Dir, OpenOptions};
-use globset::GlobBuilder;
+use globset::{GlobBuilder, GlobMatcher};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -73,15 +73,15 @@ pub fn definitions() -> BTreeMap<String, Value> {
         ),
         (
             "glob",
-            json!({"pattern":{"type":"string","maxLength":512},"directory":folder,"limit":n}),
+            json!({"pattern":{"type":"string","maxLength":512},"directory":folder,"limit":n,"after":path}),
             vec!["pattern"],
-            "Sorted root-relative file matches. * stays within a path segment; ** traverses directories. Default limit 200. Skips .git, .worktrees, target and node_modules",
+            "Sorted root-relative file matches. * stays within a path segment; ** traverses directories. Default limit 200. A truncated reply has next; pass it as after to continue. Skips .git, .worktrees, target and node_modules",
         ),
         (
             "grep",
-            json!({"pattern":{"type":"string","maxLength":1024},"directory":folder,"entry":path,"include":{"type":"string","maxLength":512},"limit":n,"caseSensitive":{"type":"boolean"},"contextLines":{"type":"integer","minimum":0,"maximum":10},"output":{"enum":["content","files"]}}),
+            json!({"pattern":{"type":"string","maxLength":1024},"directory":folder,"entry":path,"include":{"type":"string","maxLength":512},"limit":n,"caseSensitive":{"type":"boolean"},"contextLines":{"type":"integer","minimum":0,"maximum":10},"output":{"enum":["content","files"]},"after":path}),
             vec!["pattern"],
-            "Rust regex search of UTF-8 files; bounded path:line:text results. Scope to a directory or a single entry, not both. Optional include glob; metadata reports truncation/skips",
+            "Rust regex search of UTF-8 files; bounded path:line:text results. Scope to a directory or a single entry, not both. Optional include glob; metadata reports truncation/skips. With output files, a truncated reply has next, to pass as after, and skipped names what could not be read",
         ),
         (
             "mkdir",
@@ -464,76 +464,65 @@ fn search(root: &Dir, op: &str, p: &Value) -> Result<Outcome> {
     if limit == 0 {
         return Err("limit must be positive".into());
     }
-    let mut folders = if single.is_none() {
-        vec![folder.to_owned()]
-    } else {
-        vec![]
+    let files_only = p["output"] == "files";
+    let paged = op == "glob" || files_only;
+    let after = match p["after"].as_str() {
+        Some(_) if !paged => return Err("after needs glob, or grep with output files".into()),
+        after => after.unwrap_or(""),
     };
-    let mut files = single
-        .filter(|entry| glob.is_match(entry))
-        .map(|entry| vec![entry.to_owned()])
-        .unwrap_or_default();
+    // Paths are taken in output order. A page that ends early names the last
+    // one it finished, and `after` continues from there. Folders end in "/".
+    let mut pending = match single {
+        Some(entry) => Vec::from_iter(glob.is_match(entry).then(|| entry.to_owned())),
+        None if folder.is_empty() => vec![String::new()],
+        None => vec![format!("{folder}/")],
+    };
+    let mut finished: Option<String> = None;
     let mut visited = 0;
     let mut truncated = false;
-    while let Some(folder) = folders.pop() {
-        let dir = directory(root, &folder)?;
-        for entry in dir.entries().map_err(|e| e.to_string())? {
-            visited += 1;
-            if visited > 10000 {
-                truncated = true;
-                break;
-            }
-            let entry = entry.map_err(|e| e.to_string())?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if [".git", ".worktrees", "target", "node_modules"].contains(&name.as_str()) {
-                continue;
-            }
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            let path = if folder.is_empty() {
-                name
-            } else {
-                format!("{folder}/{name}")
-            };
-            if kind.is_dir() {
-                folders.push(path)
-            } else if kind.is_file() && glob.is_match(&path) {
-                files.push(path)
-            }
-        }
-        if truncated {
-            break;
-        }
-    }
-    files.sort();
     let mut output = String::new();
     let mut matches = 0;
-    let mut skipped = 0;
+    let mut skipped = Vec::new();
+    let mut named = 0;
     let mut scanned = 0;
     let context = number(p, "contextLines", 0, 10)?;
-    let files_only = p["output"] == "files";
-    'files: for path in files {
-        if let Some(regex) = &regex {
-            let bytes = match read(root, &path, TEXT_LIMIT) {
-                Ok(b) => b,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
+    'paths: while let Some(path) = pending.pop() {
+        // Other requests wait for this one, and its reply names what it skipped.
+        // These bounds end a page, not the search.
+        let folder = path.is_empty() || path.ends_with('/');
+        if finished.is_some() && (folder && visited > 10000 || paged && named > OUTPUT_LIMIT / 2) {
+            truncated = true;
+            break;
+        }
+        let mut unreadable = None;
+        if folder {
+            match children(root, &path, &glob) {
+                Ok((entries, mut found)) => {
+                    if path.as_str() > after {
+                        visited += entries;
+                    }
+                    found
+                        .retain(|p| p.as_str() > after || p.ends_with('/') && after.starts_with(p));
+                    pending.append(&mut found);
                 }
-            };
-            scanned += bytes.len();
+                Err(error) => unreadable = Some(error),
+            }
+        } else if let Some(regex) = &regex {
+            let source = read(root, &path, TEXT_LIMIT).and_then(|bytes| {
+                scanned += bytes.len();
+                String::from_utf8(bytes)
+                    .ok()
+                    .filter(|text| !text.contains('\0'))
+                    .ok_or_else(|| "file is not UTF-8 text".into())
+            });
             if scanned > 32 * 1024 * 1024 {
                 truncated = true;
                 break;
             }
-            let source = match std::str::from_utf8(&bytes) {
-                Ok(t) if !t.contains('\0') => t,
-                _ => {
-                    skipped += 1;
-                    continue;
-                }
-            };
+            let source = source.unwrap_or_else(|error| {
+                unreadable = Some(error);
+                String::new()
+            });
             let lines: Vec<_> = source.lines().collect();
             let mut emitted_end = 0;
             for (line, text) in lines.iter().enumerate() {
@@ -549,7 +538,7 @@ fn search(root: &Dir, op: &str, p: &Value) -> Result<Outcome> {
                     };
                     if matches == limit || output.len() + hit.len() > OUTPUT_LIMIT {
                         truncated = true;
-                        break 'files;
+                        break 'paths;
                     }
                     output.push_str(&hit);
                     matches += 1;
@@ -568,12 +557,45 @@ fn search(root: &Dir, op: &str, p: &Value) -> Result<Outcome> {
             output.push_str(&hit);
             matches += 1;
         }
+        if let Some(error) = unreadable {
+            named += path.len() + error.len();
+            skipped.push(json!({"entry":path.trim_end_matches('/'),"error":error}));
+        }
+        if path.as_str() > after {
+            finished = Some(path);
+        }
     }
-    result(
-        json!({"matches":matches,"truncated":truncated,"skippedFiles":skipped,"visitedEntries":visited,"scannedBytes":scanned}),
-        Some(output.into_bytes()),
-        false,
-    )
+    let mut data = json!({"matches":matches,"truncated":truncated,"skippedFiles":skipped.len(),"visitedEntries":visited,"scannedBytes":scanned});
+    if paged {
+        data["next"] = json!(finished.filter(|_| truncated));
+        data["skipped"] = skipped.into();
+    }
+    result(data, Some(output.into_bytes()), false)
+}
+/// The number of entries in a folder, and those to search in reverse output order.
+fn children(root: &Dir, folder: &str, glob: &GlobMatcher) -> Result<(usize, Vec<String>)> {
+    let dir = directory(root, folder.trim_end_matches('/'))?;
+    let mut entries = 0;
+    let mut found = Vec::new();
+    for entry in dir.entries().map_err(|e| e.to_string())? {
+        entries += 1;
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if [".git", ".worktrees", "target", "node_modules"].contains(&name.as_str()) {
+            continue;
+        }
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let path = format!("{folder}{name}");
+        if kind.is_dir() {
+            found.push(path + "/");
+        } else if kind.is_file() && glob.is_match(&path) {
+            found.push(path);
+        }
+    }
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    Ok((entries, found))
 }
 
 #[cfg(test)]
@@ -865,5 +887,58 @@ mod tests {
                 .contains("nested/b.rs:1:pub fn beta")
         );
         assert!(run(&dir, "grep", &json!({"pattern":"["}), None, false).is_err());
+    }
+    #[test]
+    fn whole_file_searches_continue_and_name_what_they_could_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut expected = vec!["a-b/z.rs".to_owned(), "a.rs".into(), "a/b/c.rs".into()];
+        // One page visits no further folder after this many entries.
+        expected.push("z/last.rs".into());
+        std::fs::create_dir(temp.path().join("many")).unwrap();
+        for n in 0..=10000 {
+            std::fs::write(temp.path().join(format!("many/{n}")), "").unwrap();
+        }
+        expected.extend((0..700).map(|n| format!("a/m{n}.rs")));
+        expected.sort();
+        for path in &expected {
+            let file = temp.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "wanted\n").unwrap();
+        }
+        std::fs::write(temp.path().join("a/large.rs"), vec![b' '; TEXT_LIMIT + 1]).unwrap();
+        std::fs::write(temp.path().join("a/latin.rs"), b"wanted \xe9\n").unwrap();
+        // Scoped paths cannot name this folder, so it stands in for an unreadable one.
+        std::fs::create_dir(temp.path().join("a/12:30")).unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        for (op, request, unreadable) in [
+            ("glob", json!({"pattern":"**/*.rs","limit":500}), 1),
+            (
+                "grep",
+                json!({"pattern":"wanted","output":"files","limit":2}),
+                3,
+            ),
+        ] {
+            let mut request = request;
+            let mut found = Vec::new();
+            let mut skipped = std::collections::BTreeSet::new();
+            loop {
+                let page = run(&dir, op, &request, None, false).unwrap();
+                let text = String::from_utf8(page.content.unwrap()).unwrap();
+                found.extend(text.lines().map(str::to_owned));
+                for item in page.data["skipped"].as_array().unwrap() {
+                    skipped.insert(item["entry"].as_str().unwrap().to_owned());
+                }
+                assert_eq!(page.data["truncated"], !page.data["next"].is_null());
+                if page.data["next"].is_null() {
+                    break;
+                }
+                request["after"] = page.data["next"].clone();
+            }
+            assert_eq!(skipped.len(), unreadable, "{skipped:?}");
+            found.retain(|path| !["a/large.rs", "a/latin.rs"].contains(&path.as_str()));
+            assert_eq!(found, expected);
+        }
+        let content = json!({"pattern":"wanted","after":"a.rs"});
+        assert!(run(&dir, "grep", &content, None, false).is_err());
     }
 }

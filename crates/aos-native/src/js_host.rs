@@ -3,7 +3,7 @@
 use crate::{
     actors,
     js_vm::Vm,
-    packages::{Build, Package, Packages},
+    packages::{Build, Package, Packages, Shared},
     process_actor::Processes,
     runtime::{Context, Host, Outbound, Result, deadline},
     transport,
@@ -157,7 +157,7 @@ pub struct JavaScript {
     provider_dir: std::path::PathBuf,
     pub audio: Arc<crate::audio::Audio>,
     pub host: Arc<Host>,
-    pub packages: Mutex<Packages>,
+    pub packages: Arc<Shared>,
     pub processes: Arc<Processes>,
     pub streams: Arc<crate::filesystem::Streams>,
     bridge: String,
@@ -189,7 +189,7 @@ impl JavaScript {
             provider_dir: state.join("providers"),
             audio,
             host,
-            packages: Mutex::new(packages),
+            packages: Shared::new(packages),
             processes,
             streams,
             bridge: std::fs::read_to_string(repository.join("runtime/js/actor.js"))
@@ -204,15 +204,9 @@ impl JavaScript {
         version: String,
         export: String,
     ) -> Result<Build> {
-        let service = self.clone();
-        smol::unblock(move || {
-            service
-                .packages
-                .lock()
-                .unwrap()
-                .build(&name, &version, &export, "native")
-        })
-        .await
+        self.packages
+            .build(name, version, export, "native".into())
+            .await
     }
     pub async fn spawn(
         self: &Arc<Self>,
@@ -286,13 +280,13 @@ impl JavaScript {
         let (stop, stopping) = bounded(1);
         let (done, finished) = bounded(1);
         let service = self.clone();
-        let target = address.clone();
+        let name = format!("aos-js-{address}");
         let cancel_start = stop.clone();
         std::thread::Builder::new()
-            .name(format!("aos-js-{address}"))
+            .name(name)
             .spawn(move || {
                 let result = smol::block_on(service.run(
-                    target,
+                    address.clone(),
                     build,
                     options,
                     authority,
@@ -304,7 +298,7 @@ impl JavaScript {
                 ));
                 if let Err(error) = result {
                     let _ = ready.try_send(Err(error.clone()));
-                    eprintln!("JavaScript actor ended: {error}");
+                    eprintln!("JavaScript actor {address} ended: {error}");
                 }
                 let _ = done.try_send(());
             })
@@ -450,7 +444,7 @@ impl JavaScript {
             }
             vm.eval(&format!("__aosStart({},{});'ok'",json!(address),options))?;
             loop {
-                let operations:Vec<Value>=serde_json::from_str(&vm.eval("JSON.stringify(__aosDrain())")?).map_err(|e|e.to_string())?;
+                let operations:Vec<Value>=serde_json::from_str(&vm.eval("__aosDrainText()")?).map_err(|e|e.to_string())?;
                 for operation in operations {
                     let cause=if let Some(id)=operation["cause"].as_str(){match causes.get(id){Some(cause)=>cause.clone(),None=>{vm.eval(&format!("__aosComplete({});'ok'",json!({"id":operation["id"],"error":"Causal context expired; retain it for background work"})))?;continue;}}}else{init.clone()};
                     let id=operation["id"].clone();let op=operation["op"].as_str().ok_or("invalid host operation")?;
@@ -497,7 +491,7 @@ impl JavaScript {
                                 vm.eval(&format!("__aosComplete({});'ok'", json!({"id":id,"error":error})))?;
                                 continue;
                             }
-                            let candidate=if let Some(id)=operation["args"]["build"].as_str(){self.packages.lock().unwrap().artifact(id)}else{Ok(build.clone())};
+                            let candidate=if let Some(id)=operation["args"]["build"].as_str(){self.packages.read().artifact(id)}else{Ok(build.clone())};
                             let candidate=match candidate {
                                 Ok(candidate) if candidate.package==build.package && candidate.platform=="native" => candidate,
                                 result => {
@@ -1098,8 +1092,8 @@ impl JavaScript {
                         let p = &message.message.payload;
                         match message.message.kind.as_str() {
                             "packages.list" => {
-                                let service = service.clone();
-                                let list=smol::unblock(move || service.packages.lock().unwrap().list()).await;
+                                let packages = service.packages.read();
+                                let list=smol::unblock(move || packages.list()).await;
                                 match p.get("search") {
                                     Some(query)=>pages.lock().unwrap().packages(&message.from.id,query,&list),
                                     None=>Ok(json!({"packages":list})),
@@ -1147,28 +1141,28 @@ impl JavaScript {
                                     return Err("@aos is supplied by the host".into());
                                 }
                                 let note = p["note"].as_str().map(str::to_owned);
-                                let service = service.clone();
-                                smol::unblock(move || {
-                                    service.packages.lock().unwrap().publish_together(packages, note.as_deref())
-                                })
-                                .await
+                                service
+                                    .packages
+                                    .change(move |registry| registry.publish_together(packages, note.as_deref()))
+                                    .await
                             }
                             "packages.launch" => {
                                 let launches = launches.ok_or("No browser package destination")?;
                                 let name = p["name"].as_str().ok_or("package name required")?.to_owned();
                                 let version = p["version"].as_str().ok_or("version required")?.to_owned();
-                                let build = smol::unblock(move || service.packages.lock().unwrap().published_browser(&name, &version)).await?;
+                                let packages = service.packages.read();
+                                let build = smol::unblock(move || packages.published_browser(&name, &version)).await?;
                                 launches.deliver(&actor,&message,build).await
                             }
                             "packages.artifact" => {
-                                let build = service.packages.lock().unwrap().artifact(p["build"].as_str().ok_or("build required")?)?;
+                                let build = service.packages.read().artifact(p["build"].as_str().ok_or("build required")?)?;
                                 let bytes = serde_json::to_vec(&build).map_err(|e|e.to_string())?;
                                 let stream = service.streams.register_bytes_for(bytes, &message, "package-build", actor.clone())?;
                                 Ok(json!({"stream":stream,"build":build.id}))
                             }
                             "packages.build" | "packages.spawn" => {
                                 let build = if let Some(id) = p["build"].as_str() {
-                                    service.packages.lock().unwrap().artifact(id)?
+                                    service.packages.read().artifact(id)?
                                 } else {
                                     let name=p["name"].as_str().ok_or("package name required")?.to_owned();
                                     let version=p["version"].as_str().ok_or("version required")?.to_owned();
@@ -1176,8 +1170,7 @@ impl JavaScript {
                                     let platform=p["platform"].as_str().unwrap_or("native").to_owned();
                                     if !matches!(platform.as_str(),"native"|"browser") {return Err("unsupported package platform".into());}
                                     if message.message.kind=="packages.spawn" && platform!="native" {return Err("native host cannot launch a browser build".into());}
-                                    let builder=service.clone();
-                                    smol::unblock(move||builder.packages.lock().unwrap().build(&name,&version,&export,&platform)).await?
+                                    service.packages.build(name,version,export,platform).await?
                                 };
                                 if message.message.kind == "packages.spawn" {
                                     if !service.host.authorization.policy.lock().unwrap().is_admin(&message.from.id) {

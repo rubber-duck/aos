@@ -106,6 +106,16 @@ An `ActorRef` addresses one registration by address and host-issued registration
 
 Core sends remain asynchronous. They enqueue/forward without collecting replies, inferring membership from responses or waiting for recipients to complete. Replies are ordinary optional messages. A separate exact-target request helper may await one correlated response; wildcard sends do not use it. Selection and enqueueing do not promise atomic delivery across a set, retries or durable acceptance.
 
+### Order and loss on a link
+
+Messages from one sender to one exact target are accepted in the order they were sent. Messages of different senders or targets do not wait for each other. A host sends without waiting for receipts, and a tracked send still completes only on its own receipt. A pattern keeps its place before and after the sender’s other messages until the peer has named the recipients.
+
+A policy change can revoke a credential while its message is on the way. The peer then refuses that message and everything after it from the same sender to the same target. The sender returns with the refused messages in their order, each with a new credential, so nothing overtakes them. It gives up on a message, and reports the refusal to the actor that sent it, when policy changes keep revoking its credentials: a native host after ten seconds, a browser host after five attempts. Every other refusal is final. It reaches the sender of that message, and the messages behind it proceed. A message to a full mailbox is refused in this way, so a sender that needs every message accepted must wait for receipts.
+
+A native host takes at most 128 messages off a link’s queue before they are settled. This is the size of the mailbox that receives them, if they all go to one actor. The queue holds 128 more and then refuses sends. State observations resume when it has room again.
+
+A native host unmounts a peer that sends nothing for 15 seconds, even if the connection stays open. This is the [freshness window](authorization.md#token-store-lifecycle) after which the peer’s credentials are unusable anyway. An idle peer stays mounted, because hosts send a revocation snapshot every two seconds. On a link without credentials the native host sends WebSocket pings instead, and the answers count. A stopped process, a sleeping laptop or a frozen tab does not. It finds its connection closed when it resumes and must connect again. Loss by silence has the same effects as a closed connection, and the host reports the reason in its log. The [ordering rule](../../crates/aos-native/src/transport/lanes.rs) and the [link](../../crates/aos-native/src/transport.rs) are implemented for native hosts, and [browser hosts](../../runtime/browser/token-link.mjs) keep the same order.
+
 ## Host-owned descriptions and registry
 
 An actor must provide a valid description during registration. The host stores the latest accepted description and exposes an explicit actor-to-host update interface. Invalid registration/update descriptions are rejected; an invalid update preserves the previous record. Host registration and removal maintain those records automatically. The registry is an actor interface over host records, not another lifecycle authority, and actors do not announce their lifecycle separately.

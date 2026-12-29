@@ -7,6 +7,6 @@
     ".": "./index.ts"
   },
   "dependencies": {
-    "@aos": "2.0.0"
+    "@aos": "2.0.1"
   }
 }

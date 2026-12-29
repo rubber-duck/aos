@@ -20,6 +20,8 @@ type Job = {
   target: ActorRef;
   urgent: boolean;
   type: string;
+  /** The agent waits for a reply, so it also hears that none will come. */
+  awaited: boolean;
   timer?: number;
 };
 type Entry = { job: Job; envelope: Message; capture?: boolean };
@@ -206,13 +208,18 @@ export class Conversation {
       if (this.sending && this.early.size < 256) this.early.set(id, m);
       return;
     }
+    // Only the host can send this type. No reply will follow.
+    const ended = m.message.type === "_ended";
     const hostError =
       m.message.type === "error" &&
       m.message.payload.origin === "host" &&
       m.from.address === "/" + job.target.address.split("/")[1] + "/_registry";
-    if (!hostError && !same(job.target, m.from)) return;
+    if (!ended && !hostError && !same(job.target, m.from)) return;
     this.jobs.delete(id);
     if (job.timer !== undefined) clearTimeout(job.timer);
+    // Do not wake the agent for each one-way message that simply completed.
+    if (ended && m.message.payload.outcome === "completed" && !job.awaited)
+      return;
     if (job.type.startsWith("_observe.")) {
       const key = job.target.id + ":" + job.type.slice(9);
       const w = this.watches.get(key);
@@ -264,6 +271,7 @@ export class Conversation {
       target,
       urgent: args.priority === "urgent",
       type: args.type as string,
+      awaited: deadline !== undefined || args.priority === "urgent",
     };
     const watch = args.watch as ObjectValue | undefined;
     let subscription: Watch | undefined;

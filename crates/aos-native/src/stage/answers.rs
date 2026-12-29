@@ -50,9 +50,37 @@ fn buttons(tree: &Tree) -> bool {
     tree.iter().any(|(_, e)| e.kind() == "button")
 }
 
+/// Such a choice is sent when it is picked. Nothing else is.
+fn decides(tree: &Tree, event: &str) -> bool {
+    event == "choose" && !buttons(tree) && !submits(tree)
+}
+
 impl Tree {
     pub fn asks(&self) -> bool {
         self.iter().any(|(_, e)| asks(e) || e.kind() == "button")
+    }
+    /// Whether the last update answered what it changed of the questions, or
+    /// asks something. Nothing if it was not about any of them.
+    pub fn settled(&self, change: &Change) -> Option<bool> {
+        let changed = change.set.keys().filter_map(|id| self.elements.get(id));
+        let questions = changed.filter(|e| asks(e) || e.kind() == "button");
+        questions.fold(None, |settled, element| {
+            // Writing down what the user said answers a question. Anything
+            // else asks it again.
+            let mut written = element
+                .writes
+                .iter()
+                .filter(|(_, w)| w.revision == self.revision)
+                .peekable();
+            if written.peek().is_none() {
+                // It only made room for a neighbour.
+                return settled;
+            }
+            let answers = |(field, _): (&String, &Write)| {
+                matches!(field.as_str(), "selected" | "value") && element.fields.contains_key(field)
+            };
+            Some(settled.unwrap_or(true) && written.all(answers))
+        })
     }
     /// The closest group around a button that asks for something.
     fn form(&self, id: &str) -> Vec<String> {
@@ -64,6 +92,69 @@ impl Tree {
             })
             .find(|questions| !questions.is_empty())
             .unwrap_or_default()
+    }
+    /// Everything on the screen that says what an answer is about: the element
+    /// itself, what stands with it, the questions it sends, and what stands
+    /// around those up to the title of the Stage. Any other group is about
+    /// something else.
+    fn about<'a>(&'a self, id: &'a str) -> Vec<&'a str> {
+        // Buttons in a row of their own belong to what the row stands with.
+        let speaks = |id: &String| {
+            let kind = self.elements[id].kind();
+            !matches!(kind, "button" | "progress" | "group" | ROOT)
+        };
+        let own = self
+            .above(id)
+            .find(|group| self.below(group).iter().any(speaks))
+            .unwrap_or(ROOT);
+        let form = self.form(id);
+        let subjects = form.iter().map(String::as_str).chain([id]);
+        let around: BTreeSet<_> = subjects.flat_map(|id| self.above(id)).collect();
+        let mut found = vec![id];
+        let mut stack = vec![(ROOT, own == ROOT)];
+        while let Some((id, whole)) = stack.pop() {
+            found.push(id);
+            let inside = |child: &String| {
+                let (child, element) = self.elements.get_key_value(child).unwrap();
+                let whole = whole || child == own || element.kind() != "group";
+                (whole || around.contains(child.as_str())).then_some((child.as_str(), whole))
+            };
+            let start = stack.len();
+            stack.extend(self.children(id).filter_map(inside));
+            stack[start..].reverse();
+        }
+        found
+    }
+    /// What the user cannot have seen, although it says what this is about.
+    pub fn unseen(&self, seen: u64, id: &str, event: &str) -> Option<&str> {
+        let (id, _) = self.elements.get_key_value(id)?;
+        if seen > self.revision {
+            return Some(id);
+        }
+        if event != "press" && !decides(self, event) {
+            return self.elements[id].reworded(seen).then_some(id);
+        }
+        let changed = |id: &&str| {
+            let element = &self.elements[*id];
+            element.reworded(seen) || element.lost_words(seen)
+        };
+        self.about(id).into_iter().find(changed)
+    }
+    /// What the user reads to recognise it, in a few words.
+    fn called(&self, id: &str) -> String {
+        let element = &self.elements[id];
+        let cells = element.fields.get("cells").and_then(Value::as_array);
+        let cells = cells.into_iter().flatten().filter_map(Value::as_str);
+        let name = match (element.text("label"), element.text("title")) {
+            ("", "") => cells.collect::<Vec<_>>().join(" · "),
+            ("", title) => title.into(),
+            (label, _) => label.into(),
+        };
+        match name.char_indices().nth(60) {
+            Some((end, _)) => format!("{}…", name[..end].trim_end()),
+            None if name.is_empty() => id.into(),
+            None => name,
+        }
     }
     fn values(&self, questions: &[String]) -> Result<Fields> {
         let mut values = Fields::new();
@@ -182,8 +273,8 @@ impl Tree {
 
     /// Something the user did while looking at revision `seen`.
     pub fn act(&mut self, seen: u64, id: &str, event: &str, value: &Value) -> Result<Answer> {
-        const CHANGED: &str = "This just changed. Check it and try again.";
-        let element = self.elements.get(id).ok_or(CHANGED)?;
+        const GONE: &str = "This just changed, so it did not count. Check it and try again.";
+        let element = self.elements.get(id).ok_or(GONE)?;
         if element.is("disabled") {
             return Err("This is not available right now.".into());
         }
@@ -192,47 +283,28 @@ impl Tree {
         if !allowed {
             return Err(format!("A {} cannot do that", element.kind()));
         }
+        if let Some(changed) = self.unseen(seen, id, event) {
+            return Err(format!(
+                "\"{}\" just changed, so this did not count. Check it and try again.",
+                self.called(changed)
+            ));
+        }
         let mut answer = Answer::new(id, event);
         if event == "press" {
-            // Everything that says what the button is for has to be what the
-            // user saw. What only reports, such as progress, can move on.
-            let around = self.above(id).next().unwrap_or(ROOT);
-            let questions = if id == ROOT {
-                self.below(ROOT)
-                    .into_iter()
-                    .filter(|id| asks(&self.elements[id]))
-                    .collect()
-            } else {
-                self.form(id)
-            };
-            let changed = |id: &String| {
-                matches!(self.elements[id].kind(), "text" | "choice" | "input")
-                    && self.stale(id, seen)
-            };
-            if self.stale(id, seen)
-                || self.children(around).any(changed)
-                || questions.iter().any(changed)
-            {
-                return Err(CHANGED.into());
-            }
-            answer.values = Some(self.values(&questions)?);
+            answer.values = Some(self.values(&self.form(id))?);
             answer.settles = true;
             return Ok(answer);
-        }
-        if self.stale(id, seen) {
-            return Err(CHANGED.into());
         }
         if matches!(event, "choose" | "type") {
             let value = Self::accept(element, value)?;
             let field = if event == "type" { "value" } else { "selected" };
-            answer.settles =
-                event == "choose" && !value.is_null() && !buttons(self) && !submits(self);
+            answer.settles = !value.is_null() && decides(self, event);
             answer.value = Some(value.clone());
             let mut patch = json!({"id":id});
             patch[field] = value;
             match self.update(USER, &json!({"base":self.revision,"set":[patch]}))? {
                 Outcome::Applied(change) => answer.change = change,
-                Outcome::Conflict(_) => return Err(CHANGED.into()),
+                Outcome::Conflict(_) => return Err(GONE.into()),
             }
         }
         Ok(answer)

@@ -94,6 +94,8 @@ export interface Actor<S extends ObjectValue = ObjectValue> {
   migrate?(state: ObjectValue, fromVersion: number): S;
   start?(ctx: Context<S>): Promise<void>;
   receive(message: Message, ctx: Context<S>): Promise<void>;
+  /** One message for each accepted `ctx.dispatch`: the direct reply, or a notice
+   * from the host that no reply will come. */
   receiveReply?(message: Message): void;
   receiveObservation?(message: Observation, ctx: Context<S>): Promise<void>;
   stop?(ctx: Context<S>): Promise<void>;
@@ -841,7 +843,15 @@ export class Context<S extends ObjectValue = ObjectValue> {
     return (await this.op("request", { to, type, payload })) as ActorReply;
   }
   /** Native local dispatch. One authenticated direct reply goes to receiveReply,
-   * independent of the command mailbox and the lifetime of this delivery. */
+   * independent of the command mailbox and the lifetime of this delivery.
+   *
+   * If the delivery ends without a reply, the host sends `_ended` instead. Its
+   * `reply_to` is the returned message ID and its payload is
+   * `{outcome, actor}`. The outcome is `completed`, `failed` or `actor-gone`,
+   * and the actor is the recipient. Retained work and work that a native
+   * service continues belong to the delivery, so a later reply still arrives.
+   * Revoked work ends at once with the host `error` `delivery-cancelled`. No
+   * actor can send a type that starts with an underscore. */
   async dispatch(
     to: ActorRef,
     type: string,

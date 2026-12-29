@@ -2,6 +2,7 @@
 // Shell keeps the connection to the server. It forwards what changed and
 // reports what the user does, so this application needs no permission there.
 import { defineActor, message, type ObjectValue } from "@aos";
+import { messageParts } from "@aos/stage/draw";
 import * as contract from "@ipp/sdk";
 import { IppHostClient, PortTransport } from "@ipp/sdk";
 import { type Screen, StageView } from "./view";
@@ -11,6 +12,8 @@ declare const ippEndpoint: { port: MessagePort; connection: bigint };
 let host: IppHostClient;
 let screen: Screen;
 const views = new Map<string, StageView>();
+/** Nodes of a large graph that did not fit into the last message. */
+let rest: { address: string; volumes: object[]; adds: true }[] = [];
 
 function at(area: unknown) {
   return [...views.values()].find((view) => view.floor === area);
@@ -93,42 +96,82 @@ export default defineActor<ObjectValue>({
     }
     let act: object | undefined;
     let submitted = false;
+    const surfaces = new Map<string, object>();
+    const crowded: string[] = [];
+    const wanted: object[] = [];
+    const failed: object[] = [];
+    // An error in one Stage is about that Stage. The Shell says so in its frame.
+    async function only(view: StageView, work: () => unknown) {
+      try {
+        await work();
+      } catch (error) {
+        failed.push({ stage: view.address, text: String(error) });
+        const floor = await view.clear(ctx, screen);
+        if (!floor) return;
+        surfaces.set(floor.address, floor);
+        rest = rest.filter((part) => part.address !== floor.address);
+      }
+    }
     const view = at(payload.instance ?? payload.address);
-    if (type === "app.press")
-      act = view?.press(
-        String(payload.action),
-        payload.seen as number | undefined,
-      );
-    else if (type === "app.scroll") view?.move(payload);
-    else if (type === "app.input") {
-      const typed = view?.type(String(payload.key), String(payload.text));
-      act = typed?.act;
-      submitted = !!typed;
+    if (type === "app.press" || type === "app.input" || type === "app.scroll") {
+      if (view)
+        await only(view, () => {
+          if (type === "app.press")
+            act = view.press(
+              String(payload.action),
+              payload.seen as number | undefined,
+            );
+          else if (type === "app.scroll") view.move(payload);
+          else {
+            const typed = view.type(String(payload.key), String(payload.text));
+            act = typed?.act;
+            submitted = !!typed;
+          }
+        });
     } else if (type !== "app.refresh" && type !== "app.layout")
       throw Error("Unsupported message");
 
+    // One Stage for each message, as several can be too much for one.
+    const next = [...views.values()].find((view) => view.changed);
+    const [part] = rest;
+    if (part) {
+      surfaces.set(part.address, part);
+      rest = rest.slice(1);
+    }
     // Without a font there is nothing to draw with yet.
-    const surfaces: object[] = [];
-    const crowded: string[] = [];
-    const wanted: object[] = [];
-    if (screen.font)
-      for (const view of views.values()) {
-        if (!view.changed) continue;
-        const surface = await view.draw(ctx, screen);
-        if (surface) surfaces.push(surface);
-        else crowded.push(view.address);
-        wanted.push(...view.wanted());
-      }
-    await answer({
-      surfaces,
+    else if (screen.font && next)
+      await only(next, async () => {
+        const surface = await next.draw(ctx, screen);
+        if (!surface) return crowded.push(next.address);
+        const { address } = surface;
+        const [volumes, ...others] = messageParts(surface.volumes);
+        surfaces.set(address, { ...surface, volumes });
+        rest = others.map((volumes) => ({ address, volumes, adds: true }));
+        wanted.push(...next.wanted());
+      });
+    const result = () => ({
+      surfaces: [...surfaces.values()],
       crowded,
       wanted,
+      failed,
       submitted,
+      more:
+        rest.length > 0 ||
+        (!!screen.font && [...views.values()].some((v) => v.changed)),
       // A pressed field takes the keyboard.
       typing:
         type === "app.press" && String(payload.action).startsWith("edit:"),
       ...(act && view && { act: { stage: view.address, ...act } }),
     });
+    try {
+      await answer(result());
+    } catch (error) {
+      if (!next) throw error;
+      await only(next, () => {
+        throw error;
+      });
+      await answer(result());
+    }
   },
   async stop(ctx) {
     try {

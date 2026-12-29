@@ -7,10 +7,14 @@ export async function accessStore(host, peer) {
       browserPolicy: true,
       ...args,
     });
-  let { version, data } = await request("read");
-  data ??= { roles: [], grants: [] };
-  if (!Object.hasOwn(data, "approvalRoot"))
-    data.approvalRoot = crypto.randomUUID();
+  let version, data;
+  async function load() {
+    ({ version, data } = await request("read"));
+    data ??= { roles: [], grants: [] };
+    if (!Object.hasOwn(data, "approvalRoot"))
+      data.approvalRoot = crypto.randomUUID();
+  }
+  await load();
   const identity = ({ address }) => {
     const entry = host.entries.get(address);
     if (!entry) return;
@@ -42,6 +46,8 @@ export async function accessStore(host, peer) {
     );
   }
   return {
+    /** Read it again. A change can have been under way when the link was lost. */
+    load,
     get approvalRoot() {
       return data.approvalRoot;
     },

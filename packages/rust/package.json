@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@rust",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "Native Rust project tools backed by rust-analyzer",
   "exports": {
     ".": {
@@ -19,7 +19,7 @@
   },
   "dependencies": {
     "@aos": "^2.0.0",
-    "@aos/process": "^2.2.0",
-    "@aos/filesystem": "^1.1.0"
+    "@aos/process": "^2.3.0",
+    "@aos/filesystem": "^1.2.0"
   }
 }

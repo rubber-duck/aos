@@ -380,6 +380,235 @@ fn what_the_user_enters_is_theirs() {
     );
 }
 
+/// Two sections, a warning above both, and a row that holds only buttons.
+fn deployment() -> Tree {
+    open(
+        "/a",
+        json!([
+            {"id":"dry","type":"text","label":"This is a dry run"},
+            {"id":"staging","type":"group","label":"Staging","children":[
+                {"id":"db","type":"item","label":"staging-db","status":"healthy"},
+                {"id":"host","type":"table","label":"Host","columns":["Name"],"select":true,"children":[
+                    {"id":"r1","type":"item","cells":["web-1"]},
+                    {"id":"r2","type":"item","cells":["web-2"]}]},
+                {"id":"about","type":"text","label":"Restarts the service"},
+                {"id":"build","type":"progress","label":"Build","value":0.1},
+                {"id":"keys","type":"group","label":"Actions","children":[
+                    {"id":"go","type":"button","label":"Deploy"},
+                    {"id":"no","type":"button","label":"Cancel"}]}]},
+            {"id":"other","type":"group","label":"Production","children":[
+                {"id":"live","type":"item","label":"production-db"},
+                {"id":"stop","type":"button","label":"Stop"}]}
+        ]),
+    )
+}
+
+#[test]
+fn a_press_counts_only_for_what_the_user_saw() {
+    let mut tree = deployment();
+    tree.act(tree.revision, "host", "choose", &json!("r1"))
+        .unwrap();
+    let seen = tree.revision;
+    let press = |update: Value| {
+        let mut tree = tree.clone();
+        applied(&mut tree, "/b", update);
+        tree.act(seen, "go", "press", &Value::Null)
+    };
+    let base = |mut update: Value| {
+        update["base"] = json!(seen);
+        update
+    };
+    for update in [
+        json!({"set":[{"id":"go","label":"Deploy everywhere"}]}),
+        json!({"set":[{"id":"go","in":"other"}]}),
+        json!({"set":[{"id":"no","label":"Later"}]}),
+        json!({"set":[{"id":"keys","label":"Production"}]}),
+        json!({"set":[{"id":"staging","label":"Production"}]}),
+        json!({"set":[{"id":"stage","title":"Production"}]}),
+        json!({"set":[{"id":"db","label":"production-db"}]}),
+        json!({"set":[{"id":"db","detail":"eu-central-1"}]}),
+        json!({"set":[{"id":"about","label":"Deletes the service"}]}),
+        json!({"set":[{"id":"dry","label":"This is not a dry run"}]}),
+        // The user picked another row than the one this would send.
+        json!({"set":[{"id":"host","selected":"r2"}]}),
+        json!({"set":[{"id":"r1","cells":["web-9"]}]}),
+        json!({"set":[{"id":"new","type":"text","label":"For good","in":"staging"}]}),
+        json!({"remove":["dry"]}),
+        json!({"remove":["about"]}),
+        json!({"remove":["db"]}),
+        json!({"set":[{"id":"about","in":"other"}]}),
+        json!({"replace":[{"id":"about","type":"progress","label":"Restart"}]}),
+    ] {
+        let why = press(base(update.clone())).unwrap_err();
+        assert!(why.contains("just changed"), "{update}: {why}");
+    }
+    for update in [
+        json!({"set":[{"id":"build","value":0.9,"status":"Linking"}]}),
+        json!({"set":[{"id":"build","label":"Step 2 of 3"}]}),
+        json!({"set":[{"id":"tests","type":"progress","label":"Tests","in":"staging"}]}),
+        json!({"remove":["build"]}),
+        json!({"set":[{"id":"db","status":"97% full","attention":true}]}),
+        // Another group is about something else.
+        json!({"set":[{"id":"live","label":"production-db-2"},{"id":"other","label":"Live"}]}),
+        json!({"set":[{"id":"extra","type":"text","label":"x","in":"other"}],"remove":["live"]}),
+        json!({"set":[{"id":"other","after":"dry"}]}),
+    ] {
+        if let Err(why) = press(base(update.clone())) {
+            panic!("{update}: {why}");
+        }
+    }
+
+    // What the user entered since then is known to them.
+    tree.act(seen, "host", "choose", &json!("r2")).unwrap();
+    let sent = tree.act(seen, "go", "press", &Value::Null).unwrap();
+    assert_eq!(json!(sent.values), json!({"host":"r2"}));
+    // Nobody can have seen what is still to come.
+    let next = tree.revision + 1;
+    assert!(tree.act(next, "go", "press", &Value::Null).is_err());
+
+    // The only question is sent when it is picked, so it follows the rule too.
+    let mut tree = open(
+        "/a",
+        json!([{"id":"env","type":"group","label":"Staging","children":[
+            {"id":"ok","type":"choice","label":"Delete it?","options":["Yes","No"]}]}]),
+    );
+    let seen = tree.revision;
+    let label = json!({"set":[{"id":"env","label":"Production"}]});
+    applied(&mut tree, "/a", label);
+    assert!(tree.act(seen, "ok", "choose", &json!("Yes")).is_err());
+    tree.act(tree.revision, "ok", "choose", &json!("Yes"))
+        .unwrap();
+}
+
+#[test]
+fn a_press_is_compared_with_any_older_revision() {
+    let busy = |tree: &mut Tree| {
+        for i in 0_u32..2100 {
+            let mut update = json!({"set":[{"id":format!("p{i}"),"type":"progress","label":"x","in":"staging"}]});
+            if i > 0 {
+                update["remove"] = json!([format!("p{}", i - 1)]);
+            }
+            applied(tree, "/a", update);
+        }
+    };
+    let mut tree = deployment();
+    let seen = tree.revision;
+    // The names of what was removed are forgotten. That something was, is not.
+    busy(&mut tree);
+    assert!(tree.since(seen).is_none());
+    tree.act(seen, "go", "press", &Value::Null).unwrap();
+    applied(&mut tree, "/a", json!({"remove":["dry"]}));
+    let late = tree.revision;
+    busy(&mut tree);
+    assert!(tree.act(seen, "go", "press", &Value::Null).is_err());
+    tree.act(late, "go", "press", &Value::Null).unwrap();
+
+    // An agent that writes everything again has changed nothing.
+    let before = json!(tree);
+    let keys = json!({"id":"other","type":"group","label":"Production","children":[
+        {"id":"live","type":"item","label":"production-db"},
+        {"id":"stop","type":"button","label":"Stop"}]});
+    let again = json!({"remove":["other"],"set":[keys]});
+    assert!(applied(&mut tree, "/a", again).is_empty());
+    assert_eq!(json!(tree), before);
+    tree.act(tree.revision, "stop", "press", &Value::Null)
+        .unwrap();
+
+    // A Stage from before this was kept knows only that something is gone.
+    let mut saved = json!(deployment());
+    for element in saved["elements"].as_object_mut().unwrap().values_mut() {
+        element.as_object_mut().unwrap().remove("silenced");
+    }
+    saved["elements"]["stage"]["lost"] = json!(5);
+    saved["revision"] = json!(9);
+    let mut old: Tree = serde_json::from_value(saved).unwrap();
+    old.index();
+    assert!(old.act(4, "stop", "press", &Value::Null).is_err());
+    old.act(5, "stop", "press", &Value::Null).unwrap();
+}
+
+#[test]
+fn every_field_is_checked_at_any_depth() {
+    let tree = stores();
+    for (link, why) in [
+        (json!({"id":"map/parser","arrow":"back"}), "to/0/arrow"),
+        (json!({"id":"map/parser","arrow":null}), "to/0/arrow"),
+        (json!({"id":"map/parser","label":null}), "to/0/label"),
+        (json!({"id":"map/parser","label":7}), "to/0/label"),
+        (json!({"id":"map/parser","dotted":"yes"}), "to/0/dotted"),
+        (json!({"id":"map/parser","target":"map/db"}), "'target'"),
+        (json!({"arrow":"both"}), "\"id\""),
+        (json!(7), "to/0"),
+    ] {
+        let node = json!({"id":"map/gateway","type":"item","label":"g","to":[link]});
+        let nested = json!({"id":"new","type":"graph","label":"N","children":[
+            {"id":"g","type":"group","label":"G","children":[
+                {"id":"deep","type":"item","label":"d","to":[link]}]}]});
+        for (update, id) in [
+            (
+                json!({"set":[{"id":"map/gateway","to":[link]}]}),
+                "map/gateway",
+            ),
+            (json!({"replace":[node]}), "map/gateway"),
+            (json!({"set":[nested]}), "deep"),
+            (json!({"replace":[nested]}), "deep"),
+        ] {
+            let mut copy = tree.clone();
+            let error = copy.update("/a", &update).unwrap_err();
+            assert!(error.contains(why) && error.contains(id), "{link}: {error}");
+            assert_eq!(json!(copy), json!(tree));
+        }
+    }
+    for (fields, why) in [
+        (json!({"to":"map/parser"}), "to"),
+        (json!({"status":{"a":1}}), "status"),
+        (json!({"attention":"no"}), "attention"),
+        (json!({"shape":"star"}), "shape"),
+        (json!({"cells":["a", 1]}), "cells/1"),
+    ] {
+        let mut node = fields;
+        node["id"] = json!("deep");
+        node["type"] = json!("item");
+        node["label"] = json!("d");
+        let group = json!({"set":[{"id":"g","type":"group","label":"G","children":[node]}]});
+        let error = tree.clone().update("/a", &group).unwrap_err();
+        assert!(error.starts_with(&format!("deep: {why}")), "{error}");
+    }
+    for (layout, why) in [
+        (json!({"rows":[["parser"],[]]}), "layout/rows/1"),
+        (
+            json!({"layers":[{"id":"a","label":5,"members":["parser"]}]}),
+            "layout/layers/0/label",
+        ),
+        (json!({"spacing":0.5}), "layout/spacing"),
+    ] {
+        let update = json!({"set":[{"id":"map","layout":layout}]});
+        let error = tree.clone().update("/a", &update).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+
+    // Only a node can be at the end of a link, whichever of them came first.
+    let mut tree = stores();
+    let group = json!({"id":"map/zone","type":"group","label":"Zone","in":"map"});
+    applied(&mut tree, "/a", json!({"set":[group]}));
+    let link = json!({"set":[{"id":"map/gateway","to":["map/zone"]}]});
+    let error = tree.update("/a", &link).unwrap_err();
+    assert!(error.contains("map/zone, which is a group"), "{error}");
+    let turn = json!({"replace":[{"id":"map/parser","type":"group","label":"Parser"}]});
+    let error = tree.update("/a", &turn).unwrap_err();
+    assert!(error.contains("map/parser, which is a group"), "{error}");
+    let both = json!({"set":[{"id":"map/gateway","to":null}],"replace":turn["replace"]});
+    applied(&mut tree, "/a", both);
+    // Text in a link is cleaned like any other.
+    let link = json!({"id":"map/events-db","label":"rows\n\u{202e}out","arrow":"both"});
+    let set = json!({"set":[{"id":"map/gateway","to":[link]}]});
+    applied(&mut tree, "/a", set);
+    assert_eq!(
+        tree.get("map/gateway").unwrap().fields["to"],
+        json!([{"id":"map/events-db","label":"rows out","arrow":"both"}])
+    );
+}
+
 #[test]
 fn listeners_match_actions_and_can_cover_future_children() {
     let mut tree = stores();

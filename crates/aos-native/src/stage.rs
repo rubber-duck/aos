@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod answers;
+pub mod fields;
 mod mermaid;
 pub use answers::Answer;
 
@@ -36,6 +37,10 @@ pub struct Element {
     /// The last update that took something out of it.
     #[serde(default)]
     lost: u64,
+    /// The last one that took out more than a report. A Stage saved before
+    /// this was kept only has `lost`.
+    #[serde(default)]
+    silenced: Option<u64>,
     /// Who last wrote each field, and when. `in` stands for its position.
     writes: BTreeMap<String, Write>,
 }
@@ -55,11 +60,31 @@ impl Element {
     pub fn author(&self, field: &str) -> Option<&str> {
         self.writes.get(field).map(|w| w.by.as_str())
     }
+    /// The nodes it points to.
+    fn links(&self) -> impl Iterator<Item = &str> {
+        let links = self.fields.get("to").and_then(Value::as_array);
+        links.into_iter().flatten().filter_map(fields::target)
+    }
     fn parent(&self) -> &str {
         match self.text("in") {
             "" => ROOT,
             id => id,
         }
+    }
+    /// Whether it only says how something is going.
+    fn reports(&self) -> bool {
+        self.kind() == "progress"
+    }
+    /// Whether an agent changed what it says after `seen`.
+    fn reworded(&self, seen: u64) -> bool {
+        let says = |(field, w): (&String, &Write)| {
+            w.by != USER && w.revision > seen && !REPORTS.contains(&field.as_str())
+        };
+        !self.reports() && self.writes.iter().any(says)
+    }
+    /// Whether something that said more than a report was taken out of it.
+    fn lost_words(&self, seen: u64) -> bool {
+        self.silenced.unwrap_or(self.lost) > seen
     }
     /// The first change by somebody else after `base`.
     fn news(&self, by: &str, base: u64) -> Option<u64> {
@@ -126,6 +151,7 @@ fn clean(value: &mut Value) {
     match value {
         Value::String(text) => *text = line(text),
         Value::Array(items) => items.iter_mut().for_each(clean),
+        Value::Object(link) => link.values_mut().for_each(clean),
         _ => (),
     }
 }
@@ -190,7 +216,11 @@ const COMMON: [&str; 7] = [
     "size",
 ];
 
-pub fn asks(element: &Element) -> bool {
+/// Fields that only say how something is going. They can change while the user
+/// decides. Every other one says what a button beside it is about.
+const REPORTS: [&str; 2] = ["status", "attention"];
+
+fn asks(element: &Element) -> bool {
     match element.kind() {
         "choice" | "input" => true,
         "table" => element.is("select"),
@@ -321,6 +351,15 @@ impl Edit<'_> {
             self.element(&parent).lost = revision;
         }
     }
+    /// It says nothing in its group from now on.
+    fn silence(&mut self, id: &str) {
+        let element = &self.tree.elements[id];
+        let parent = element.parent().to_owned();
+        if !element.reports() && self.tree.elements.contains_key(&parent) {
+            let revision = self.next();
+            self.element(&parent).silenced = Some(revision);
+        }
+    }
     fn set(&mut self, id: &str, fields: &Fields) {
         for (name, value) in fields {
             if matches!(name.as_str(), "in" | "after" | "graph") {
@@ -402,6 +441,9 @@ impl Edit<'_> {
             (None, Some(high)) => high - STEP,
             (None, None) => 0,
         };
+        if self.tree.elements[id].parent() != parent {
+            self.silence(id);
+        }
         self.detach(id);
         let write = self.write();
         let element = self.element(id);
@@ -437,6 +479,7 @@ impl Edit<'_> {
             order: 0,
             revision: self.next(),
             lost: 0,
+            silenced: Some(0),
             writes: BTreeMap::new(),
         };
         // Not in any list of children until it is placed.
@@ -449,6 +492,7 @@ impl Edit<'_> {
         for field in fields {
             self.clash(id, &field);
         }
+        self.silence(id);
         self.detach(id);
         self.element(id);
         self.tree.elements.remove(id);
@@ -567,6 +611,10 @@ impl Edit<'_> {
                 self.create(id);
                 fresh.insert(id.as_str());
             }
+            let kind = self.tree.elements[id].fields.get("type");
+            if kind.is_some() && kind != fields.get("type") {
+                self.silence(id);
+            }
             let old = &self.tree.elements[id];
             let mut fields = fields.clone();
             for name in old.fields.keys() {
@@ -648,6 +696,7 @@ impl Edit<'_> {
     /// Check what changed, and where something else depends on it.
     fn check(&mut self) -> Result<()> {
         let changed: Vec<_> = self.before.keys().cloned().collect();
+        let mut groups = BTreeSet::new();
         for id in &changed {
             let Some(element) = self.tree.elements.get(id) else {
                 continue;
@@ -691,17 +740,28 @@ impl Edit<'_> {
                 self.conflicts.extend(unseen);
                 continue;
             }
-            if let Some(targets) = element.fields.get("to").and_then(Value::as_array) {
-                let old = self.before[id].as_ref().and_then(|e| e.fields.get("to"));
-                for target in targets {
-                    let other = target["id"]
-                        .as_str()
-                        .or(target.as_str())
-                        .unwrap_or_default();
+            let old = self.before[id].as_ref();
+            if element.kind() == "group" && old.is_none_or(|e| e.kind() != "group") {
+                groups.insert(id.as_str());
+            }
+            let links = element.fields.get("to");
+            if links == old.and_then(|e| e.fields.get("to")) {
+                continue;
+            }
+            for other in element.links() {
+                match self.tree.elements.get(other).map(Element::kind) {
                     // A node can go later. Its links then wait for it.
-                    if !self.tree.elements.contains_key(other) && old != element.fields.get("to") {
-                        return Err(format!("{id} links to {other}, which does not exist"));
-                    }
+                    None => return Err(format!("{id} links to {other}, which does not exist")),
+                    Some("group") => return Err(leads_to_group(id, other)),
+                    _ => (),
+                }
+            }
+        }
+        // A link can also have waited for what is a group now.
+        if !groups.is_empty() {
+            for (id, element) in &self.tree.elements {
+                if let Some(other) = element.links().find(|other| groups.contains(other)) {
+                    return Err(leads_to_group(id, other));
                 }
             }
         }
@@ -718,6 +778,16 @@ impl Edit<'_> {
     }
     fn commit(self) -> Change {
         let mut change = Change::default();
+        // Writing everything again changes nothing, and is no revision that
+        // anybody could have seen.
+        let same = |(id, old): (&String, &Option<Element>)| match (old, self.tree.get(id)) {
+            (Some(old), Some(now)) => old.fields == now.fields && old.order == now.order,
+            (old, now) => old.is_none() && now.is_none(),
+        };
+        if self.before.iter().all(same) {
+            self.undo();
+            return change;
+        }
         let write = self.write();
         for (id, old) in self.before {
             let now = self.tree.elements.get_mut(&id);
@@ -747,6 +817,9 @@ impl Edit<'_> {
     }
 }
 
+fn leads_to_group(id: &str, other: &str) -> String {
+    format!("{id} links to {other}, which is a group. A link leads from one node to another")
+}
 fn check_fields(id: &str, element: &Element) -> Result<()> {
     let fields = &element.fields;
     let kind = element.kind();
@@ -768,18 +841,14 @@ fn check_fields(id: &str, element: &Element) -> Result<()> {
     if named.is_empty() {
         return Err("It needs a label with visible text".into());
     }
+    fields::check(fields)?;
     let one_of = |field: &str, values: &[&str]| match fields.get(field) {
         Some(value) if !value.as_str().is_some_and(|v| values.contains(&v)) => {
             Err(format!("Use {} for {field}", values.join(", ")))
         }
         _ => Ok(()),
     };
-    one_of("emphasis", &["high", "low"])?;
-    one_of("size", &["small", "medium", "large"])?;
-    one_of("arrange", &["column", "row", "grid"])?;
     one_of("place", &["grid", "shell"])?;
-    one_of("direction", &["LR", "RL", "TD", "TB", "BT"])?;
-    one_of("shape", &["box", "round", "diamond", "cylinder", "circle"])?;
     match kind {
         "choice" => {
             let options = fields.get("options").and_then(Value::as_array);
@@ -842,6 +911,7 @@ impl Tree {
             order: 0,
             revision: 1,
             lost: 0,
+            silenced: Some(0),
             writes,
         };
         check_fields(ROOT, &root).map_err(|e| e.replace("a label", "a title"))?;
@@ -853,6 +923,17 @@ impl Tree {
         }
         tree.revision = 1;
         Ok(tree)
+    }
+    /// Bring a Stage up to date that an earlier version accepted and saved.
+    pub fn mend(&mut self) {
+        let groups: BTreeSet<_> = self
+            .iter()
+            .filter(|(_, e)| e.kind() == "group")
+            .map(|(id, _)| id.clone())
+            .collect();
+        for element in self.elements.values_mut() {
+            fields::mend(&mut element.fields, |id| !groups.contains(id));
+        }
     }
     /// Lists of children are not saved.
     pub fn index(&mut self) {
@@ -1145,13 +1226,6 @@ impl Tree {
     /// The whole Stage as one inspection view.
     pub fn view(&self) -> Value {
         Value::Object(self.since(0).unwrap_or_default().set)
-    }
-
-    /// Whether anyone but the user changed it after this revision.
-    pub fn stale(&self, id: &str, seen: u64) -> bool {
-        self.elements
-            .get(id)
-            .is_none_or(|e| e.news(USER, seen).is_some())
     }
 }
 

@@ -3,6 +3,7 @@
 import {
   drawElements,
   type Element,
+  graphViewId,
   type Surface,
   type Weight,
 } from "@aos/semantic-ipp";
@@ -84,6 +85,10 @@ const pointsTo = (value: unknown): Link[] =>
     typeof to === "string" ? { id: to } : (to as Link),
   );
 
+// A direction that is not known here is not shown as another one.
+const arrowOf = (value: unknown): GraphEdge["arrow"] =>
+  value === "forward" || value === "both" ? value : "none";
+
 /**
  * The nodes, groups and links below one graph element, by their short names.
  * A name can carry the state of its node, for a drawing without other text.
@@ -103,7 +108,8 @@ export function graphOf(tree: StageTree, graph: Placed, states = true) {
       const short = e.id.startsWith(`${graph.id}/`)
         ? e.id.slice(graph.id.length + 1)
         : e.id;
-      const id = taken.has(short) ? e.id : short;
+      let id = taken.has(short) ? e.id : short;
+      for (let i = 2; taken.has(id); i++) id = `${e.id}-${i}`;
       taken.add(id);
       names.set(e.id, id);
       const label = text(e.label) || id;
@@ -129,9 +135,15 @@ export function graphOf(tree: StageTree, graph: Placed, states = true) {
     }
   })(graph.id);
   for (const [source, targets] of links)
-    for (const { id, ...link } of targets) {
+    for (const { id, arrow, ...link } of targets) {
       const target = names.get(id);
-      if (target !== undefined) edges.push({ source, target, ...link });
+      if (target !== undefined)
+        edges.push({
+          ...link,
+          source,
+          target,
+          ...(arrow != null && { arrow: arrowOf(arrow) }),
+        });
     }
   const shape = { nodes, groups, edges };
   let layout = graph.layout as Graph["layout"];
@@ -404,6 +416,35 @@ export function nextInput(tree: StageTree, id?: string) {
   )?.id;
 }
 
+// The types of an actor have no TextEncoder.
+function bytesOf(text: string) {
+  let bytes = 0;
+  for (const c of text) {
+    const point = c.codePointAt(0) ?? 0;
+    bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
+/**
+ * Splits a list into parts that each fit into one message of 64 KiB, next to
+ * its envelope. The limit counts bytes, and most scripts need several for a
+ * character.
+ */
+export function messageParts<T>(items: readonly T[], room = 48_000): T[][] {
+  const parts: T[][] = [[]];
+  let used = 0;
+  for (const item of items) {
+    const size = bytesOf(JSON.stringify(item));
+    if (used && used + size > room) {
+      parts.push([]);
+      used = 0;
+    }
+    parts[parts.length - 1].push(item);
+    used += size;
+  }
+  return parts;
+}
+
 export type Scroll = { position: number; max: number; step: number };
 /**
  * Draw as much of the content as fits into `area`, from a position on. What is
@@ -508,7 +549,7 @@ export function drawScrolled(
 }
 
 /** The 3D view of a graph, by the name its volumes carry. */
-export const viewOf = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "_");
+export const viewOf = graphViewId;
 
 /**
  * Everything on the Stage in words, also what is not in the picture. `drawn`

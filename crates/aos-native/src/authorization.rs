@@ -407,8 +407,10 @@ impl Service {
         let policy = self.policy.lock().unwrap();
         w.permitted(&policy, source, &guards)
     }
-    pub fn remove(&self, actor: &ActorRef, continuing: bool) {
-        self.deliveries.remove(actor);
+    /// Returns the queued messages that the actor will not handle any more.
+    #[must_use]
+    pub fn remove(&self, actor: &ActorRef, continuing: bool) -> Vec<aos_core::Envelope> {
+        let dropped = self.deliveries.remove(actor);
         self.guards
             .lock()
             .unwrap()
@@ -419,6 +421,7 @@ impl Service {
         } else {
             self.policy.invalidate();
         }
+        dropped
     }
     pub async fn dispatch(
         &self,

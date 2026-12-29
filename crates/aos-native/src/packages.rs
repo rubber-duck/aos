@@ -6,9 +6,11 @@ use sha2::{Digest, Sha256};
 mod command;
 mod compiler;
 mod git;
+mod shared;
 pub use command::run as command;
-use compiler::{Compiler, Toolchain};
+use compiler::{Compiler, Failure, Toolchain};
 pub use git::Author;
+pub use shared::Shared;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -140,6 +142,14 @@ impl Version {
         }
     }
 }
+/// A version that a newer bundle left behind. It does not check with the newest
+/// versions it accepts, so requests keep the graph that did. A later version
+/// that makes it pass ends this.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Held {
+    graph: Graph,
+    reason: String,
+}
 #[derive(Default, Clone)]
 struct Catalog {
     /// Every version with its source, wherever that is kept. One whose source
@@ -154,6 +164,8 @@ struct Catalog {
     stores: BTreeMap<String, Store>,
     /// Local git repositories and who commits to them.
     repositories: BTreeMap<String, Author>,
+    /// By version.
+    held: BTreeMap<String, Held>,
     /// Why a source cannot be used, by version. Found out at every start.
     unavailable: BTreeMap<String, String>,
 }
@@ -167,6 +179,7 @@ struct Saved<'a> {
     versions: &'a BTreeMap<String, Version>,
     stores: &'a BTreeMap<String, Store>,
     repositories: &'a BTreeMap<String, Author>,
+    held: &'a BTreeMap<String, Held>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -178,6 +191,7 @@ struct Loaded {
     versions: BTreeMap<String, Version>,
     stores: BTreeMap<String, Store>,
     repositories: BTreeMap<String, Author>,
+    held: BTreeMap<String, Held>,
 }
 impl Catalog {
     fn add(&mut self, package: Package, version: Version) -> String {
@@ -199,6 +213,7 @@ impl Catalog {
             versions: self.versions.clone(),
             stores: self.stores.clone(),
             repositories: self.repositories.clone(),
+            held: self.held.clone(),
             unavailable: self.unavailable.clone(),
         }
     }
@@ -215,6 +230,21 @@ impl Catalog {
             && build.platform == platform
             && &build.graph == graph)
             .then_some(build)
+    }
+    /// A checked build of exactly this graph, whichever compiler made it.
+    fn saved(&self, graph: &Graph, entry: &str, platform: &str) -> Option<&Build> {
+        self.builds.values().find(|build| {
+            build.entry == entry && build.platform == platform && &build.graph == graph
+        })
+    }
+    /// The exact versions that a request for this one gets.
+    fn selection(&self, package: &Package) -> Result<Graph> {
+        let id = key(&package.manifest.name, &package.manifest.version);
+        match self.held.get(&id) {
+            Some(held) if held.graph.is_empty() => Err(format!("{id}: {}", held.reason)),
+            Some(held) => Ok(held.graph.clone()),
+            None => Packages::resolve(self, package),
+        }
     }
     fn available(&self, id: &str) -> Result<()> {
         match self.unavailable.get(id) {
@@ -237,7 +267,7 @@ struct Bundle {
 /// them between checking the draft and requesting publication.
 pub(crate) struct CheckedRevision {
     source: Package,
-    builds: Vec<CheckedBuild>,
+    checked: Checked,
     sources: usize,
 }
 
@@ -246,8 +276,17 @@ struct CheckedBuild {
     build: Build,
 }
 
+/// What a check found for every version that would use an added one.
+struct Checked {
+    builds: Vec<CheckedBuild>,
+    /// All versions that are held afterwards.
+    held: BTreeMap<String, Held>,
+}
+
+#[derive(Clone)]
 pub struct Packages {
-    catalog: Catalog,
+    /// Replaced as a whole by each change, so that a copy stays complete.
+    catalog: Arc<Catalog>,
     root: PathBuf,
     repository: PathBuf,
     toolchain: Arc<OnceLock<Toolchain>>,
@@ -375,15 +414,16 @@ impl Packages {
             Loaded::default()
         };
         let mut registry = Self {
-            catalog: Catalog {
+            catalog: Arc::new(Catalog {
                 packages: loaded.packages,
                 builds: loaded.builds,
                 inputs: loaded.inputs,
                 versions: loaded.versions,
                 stores: loaded.stores,
                 repositories: loaded.repositories,
+                held: loaded.held,
                 unavailable: BTreeMap::new(),
-            },
+            }),
             root: root.into(),
             repository: repository.into(),
             toolchain: Arc::default(),
@@ -397,16 +437,18 @@ impl Packages {
             if !registry.catalog.versions.contains_key(&id) {
                 return Err(format!("invalid package catalog: {id} has no source"));
             }
-            let package = registry.load(&id).unwrap_or_else(|reason| {
-                registry.catalog.unavailable.insert(id.clone(), reason);
+            let loaded = registry.load(&id);
+            let catalog = Arc::make_mut(&mut registry.catalog);
+            let package = loaded.unwrap_or_else(|reason| {
+                catalog.unavailable.insert(id.clone(), reason);
                 Package {
                     manifest,
                     modules: BTreeMap::new(),
                 }
             });
-            registry.catalog.packages.insert(id, package);
+            catalog.packages.insert(id, package);
         }
-        let catalog = &mut registry.catalog;
+        let catalog = Arc::make_mut(&mut registry.catalog);
         for (id, package) in &catalog.packages {
             catalog
                 .stores
@@ -490,6 +532,9 @@ impl Packages {
             if let Some(reason) = self.catalog.unavailable.get(id) {
                 entry["source"]["unavailable"] = json!(reason);
             }
+            if let Some(held) = self.catalog.held.get(id) {
+                entry["source"]["held"] = json!(held.reason);
+            }
             entry
         };
         self.catalog.packages.iter().map(entry).collect()
@@ -500,6 +545,26 @@ impl Packages {
         lines.extend(self.catalog.unavailable.iter().map(|(id, reason)| {
             format!("The source of {id} is unavailable: {reason}. Its builds still start, but nothing that uses it can be built or published")
         }));
+        for (id, held) in &self.catalog.held {
+            let manifest = &self.catalog.packages[id].manifest;
+            let version = |m: &Manifest| semver::Version::parse(&m.version).ok();
+            // A newer version that works is the fix.
+            if self.catalog.packages.iter().any(|(other, package)| {
+                package.manifest.name == manifest.name
+                    && version(&package.manifest) > version(manifest)
+                    && !self.catalog.held.contains_key(other)
+            }) {
+                continue;
+            }
+            let until = match self.writable(&manifest.name) {
+                Ok(()) => " until you publish a newer version that does",
+                Err(_) => "",
+            };
+            lines.push(format!(
+                "{id} does not build with the newest versions it accepts. It keeps the ones it was last built with{until}: {}",
+                held.reason
+            ));
+        }
         let mut strangers = Vec::new();
         for (id, version) in &self.catalog.versions {
             let name = &self.catalog.packages[id].manifest.name;
@@ -546,18 +611,9 @@ impl Packages {
             .get(".")
             .ok_or("missing package export")?;
         let entry = module_path(&root, &selected_export(export, "browser")?);
-        let mut graph = BTreeMap::new();
-        Self::graph(&self.catalog, package, &mut graph, &mut Vec::new())?;
+        let graph = self.catalog.selection(package)?;
         self.catalog
-            .builds
-            .values()
-            .find(|build| {
-                build.package == name
-                    && build.version == version
-                    && build.platform == "browser"
-                    && build.entry == entry
-                    && build.graph == graph
-            })
+            .saved(&graph, &entry, "browser")
             .cloned()
             .ok_or_else(|| "no checked browser build for the current graph".into())
     }
@@ -576,6 +632,12 @@ impl Packages {
             .max_by(|a, b| a.0.cmp(&b.0))
             .map(|(_, p)| p)
             .ok_or_else(|| format!("no published {name} matching {requirement}"))
+    }
+    /// The newest versions that a package and its dependencies accept.
+    fn resolve(catalog: &Catalog, package: &Package) -> Result<Graph> {
+        let mut graph = Graph::new();
+        Self::graph(catalog, package, &mut graph, &mut Vec::new())?;
+        Ok(graph)
     }
     fn graph(
         catalog: &Catalog,
@@ -618,13 +680,14 @@ impl Packages {
         Ok(Compiler::new(toolchain, self.offline_build))
     }
 
-    pub fn build(
-        &mut self,
+    /// The version, entry module and graph that a request selects.
+    fn request(
+        &self,
         name: &str,
         requirement: &str,
         export: &str,
         platform: &str,
-    ) -> Result<Build> {
+    ) -> Result<(String, String, Graph)> {
         let package = Self::select(&self.catalog, name, requirement)?;
         if !["native", "browser"].contains(&platform) {
             return Err("unknown package platform".into());
@@ -641,18 +704,48 @@ impl Packages {
                 platform,
             )?,
         );
-        let mut graph = Graph::new();
-        Self::graph(&self.catalog, package, &mut graph, &mut Vec::new())?;
+        Ok((root, entry, self.catalog.selection(package)?))
+    }
+    /// The build that a request selects, if it needs no compiler run. A version
+    /// that is held gets the build it had before, even with a newer compiler or
+    /// without its source.
+    fn ready(
+        &self,
+        name: &str,
+        requirement: &str,
+        export: &str,
+        platform: &str,
+    ) -> Result<Option<Build>> {
+        let (root, entry, graph) = self.request(name, requirement, export, platform)?;
+        if self.catalog.held.contains_key(&root)
+            && let Some(build) = self.catalog.saved(&graph, &entry, platform)
+        {
+            return Ok(Some(build.clone()));
+        }
+        let inputs = self.compiler()?.inputs(&self.catalog, &graph)?;
+        let key = inputs.key(&entry, platform);
+        let build = self.catalog.cached(&key, &graph, &entry, platform);
+        Ok(build.cloned())
+    }
+
+    pub fn build(
+        &mut self,
+        name: &str,
+        requirement: &str,
+        export: &str,
+        platform: &str,
+    ) -> Result<Build> {
+        if let Some(build) = self.ready(name, requirement, export, platform)? {
+            return Ok(build);
+        }
+        let (root, entry, graph) = self.request(name, requirement, export, platform)?;
         let mut compiler = self.compiler()?;
         let inputs = compiler.inputs(&self.catalog, &graph)?;
         let key = inputs.key(&entry, platform);
-        if let Some(build) = self.catalog.cached(&key, &graph, &entry, platform) {
-            return Ok(build.clone());
-        }
         // An older catalog or a changed toolchain needs a fresh check. Index
         // every export emitted by that program, just as on publication.
         let checked = compiler.check(&self.catalog, &root, &graph, &inputs, Some(platform))?;
-        let mut candidate = self.catalog.clone();
+        let mut candidate = Catalog::clone(&self.catalog);
         for build in checked {
             candidate.record(build);
         }
@@ -661,7 +754,7 @@ impl Packages {
             .ok_or("compiler did not produce the requested build")?
             .clone();
         self.save(&candidate)?;
-        self.catalog = candidate;
+        self.catalog = Arc::new(candidate);
         Ok(build)
     }
     #[cfg(test)]
@@ -680,8 +773,8 @@ impl Packages {
     }
     /// Check the final set of bundled packages together, so no intermediate
     /// graphs are compiled or written while installing a distribution.
-    pub fn publish_bundled(&mut self, packages: Vec<Package>) -> Result<Value> {
-        self.add(packages, true, None)
+    pub fn publish_bundled(&mut self, packages: Vec<Package>) -> Result<()> {
+        self.add(packages, true, None).map(drop)
     }
     /// The store for a new version that is published on this host.
     fn store(&self, name: &str) -> Store {
@@ -749,7 +842,8 @@ impl Packages {
         Ok(())
     }
     fn add(&mut self, packages: Vec<Package>, bundled: bool, note: Option<&str>) -> Result<Value> {
-        let mut candidate = self.catalog.clone();
+        let mut candidate = Catalog::clone(&self.catalog);
+        let mut bundle = Catalog::default();
         let mut added = Vec::new();
         let mut ids = Vec::new();
         for package in packages {
@@ -766,6 +860,9 @@ impl Packages {
                 self.store(name)
             };
             let version = Version::new(&package, store.clone());
+            if bundled {
+                bundle.add(package.clone(), version.clone());
+            }
             if let Some(existing) = candidate.versions.get_mut(&id) {
                 if existing.hash != version.hash {
                     return Err(format!("{id}: published source versions are immutable"));
@@ -791,7 +888,11 @@ impl Packages {
             self.update(candidate)?;
             result["unchanged"] = json!(true);
         } else {
-            let checked = self.check_affected(&candidate, &added)?;
+            let checked = if bundled {
+                self.check_bundle(bundle, &mut candidate, &added)?
+            } else {
+                self.check(&candidate, &added)?
+            };
             result["builds"] = json!(self.install(candidate, checked, &added, "Publish", note)?);
         }
         Ok(result)
@@ -843,20 +944,13 @@ impl Packages {
             return Err("Draft has no changes from its base".into());
         }
         let id = key(&source.manifest.name, &source.manifest.version);
-        let mut candidate = Self {
-            catalog: self.catalog.sources(),
-            root: self.root.clone(),
-            repository: self.repository.clone(),
-            toolchain: self.toolchain.clone(),
-            offline_build: self.offline_build,
-            notices: Vec::new(),
-            unrecorded: false,
-        };
-        let sources = candidate.catalog.packages.len();
+        let registry = self.clone();
+        let mut candidate = self.catalog.sources();
+        let sources = candidate.packages.len();
         let version = Version::new(&source, self.store(&source.manifest.name));
-        candidate.catalog.add(source, version);
+        candidate.add(source, version);
         Ok(move || {
-            let builds = candidate.check_affected(&candidate.catalog, std::slice::from_ref(&id))?;
+            let checked = registry.check(&candidate, std::slice::from_ref(&id))?;
             // TypeScript checks the selected export graphs. Changes to a file
             // outside every graph would otherwise skip the compiler entirely.
             for member in changed {
@@ -869,13 +963,14 @@ impl Packages {
                             .ok_or("Expected TypeScript member")?
                     ),
                 );
-                if !builds.iter().any(|b| b.build.files.contains_key(&output)) {
+                let emitted = |b: &CheckedBuild| b.build.files.contains_key(&output);
+                if !checked.builds.iter().any(emitted) {
                     return Err(format!("{member} is not emitted by any export"));
                 }
             }
             Ok(CheckedRevision {
-                source: candidate.catalog.packages.remove(&id).unwrap(),
-                builds,
+                source: candidate.packages.remove(&id).unwrap(),
+                checked,
                 sources,
             })
         })
@@ -898,30 +993,113 @@ impl Packages {
         if self.catalog.packages.len() != revision.sources {
             return Err("Catalog changed, check the revision again".into());
         }
-        let mut candidate = self.catalog.clone();
+        let mut candidate = Catalog::clone(&self.catalog);
         let store = self.store(&revision.source.manifest.name);
         let version = Version::new(&revision.source, store);
         candidate.add(revision.source, version);
         let added = std::slice::from_ref(&id);
-        let builds = self.install(candidate, revision.builds, added, "Publish", note)?;
+        let builds = self.install(candidate, revision.checked, added, "Publish", note)?;
         Ok(json!({"package":id,"builds":builds}))
     }
 
-    fn check_affected(&self, candidate: &Catalog, added: &[String]) -> Result<Vec<CheckedBuild>> {
-        let mut checked = Vec::new();
+    /// Check a publication on this host. It must not break any version that
+    /// checks today. One that is held is broken already, and refuses nothing.
+    fn check(&self, candidate: &Catalog, added: &[String]) -> Result<Checked> {
+        let held = |id: &str| Some(candidate.held.get(id)?.graph.clone());
+        Self::check_affected(&mut self.compiler()?, candidate, added, held)
+    }
+    /// Check a distribution. Its packages must pass on their own, so that what
+    /// else is in this registry cannot refuse them. A version that does not
+    /// pass together with them keeps the graph it has.
+    fn check_bundle(
+        &self,
+        mut bundle: Catalog,
+        candidate: &mut Catalog,
+        added: &[String],
+    ) -> Result<Checked> {
         let mut compiler = self.compiler()?;
-        for (root, p) in &candidate.packages {
-            // Every retained consumer whose selected graph contains a new
-            // source must pass on all its platforms before catalog promotion.
-            let mut graph = Graph::new();
-            Self::graph(candidate, p, &mut graph, &mut Vec::new())?;
-            if !added.iter().any(|id| graph.contains_key(id)) {
-                continue;
+        compiler.unattended = true;
+        let own = Self::check_affected(&mut compiler, &bundle, added, |_| None)?;
+        for build in own.builds {
+            bundle.record(build);
+        }
+        // These builds count here only if all their sources are the ones this
+        // registry has.
+        let same = |id: &String| {
+            let hash = |catalog: &Catalog| Some(catalog.versions.get(id)?.hash.clone());
+            hash(candidate).is_some_and(|saved| hash(&bundle) == Some(saved))
+        };
+        let builds: Vec<_> = bundle
+            .builds
+            .values()
+            .filter(|build| build.graph.keys().all(same))
+            .cloned()
+            .collect();
+        for build in builds {
+            candidate.builds.entry(build.id.clone()).or_insert(build);
+        }
+        for (inputs, id) in &bundle.inputs {
+            if candidate.builds.contains_key(id) {
+                candidate.inputs.entry(inputs.clone()).or_insert(id.clone());
             }
-            let inputs = compiler.inputs(candidate, &graph)?;
-            checked.extend(compiler.check(candidate, root, &graph, &inputs, None)?);
+        }
+        let checked = Self::check_affected(&mut compiler, candidate, added, |id| {
+            let graph = |catalog: &Catalog| catalog.selection(catalog.packages.get(id)?).ok();
+            // Without either, no request for it worked before.
+            Some(
+                graph(&self.catalog)
+                    .or_else(|| graph(&bundle))
+                    .unwrap_or_default(),
+            )
+        })?;
+        // A new version can be held as well, if this registry has other source
+        // for something it needs. Then the bundle has the only build of it.
+        for (id, held) in &checked.held {
+            if !self.catalog.packages.contains_key(id) {
+                for build in bundle.builds.values().filter(|build| {
+                    key(&build.package, &build.version) == *id && build.graph == held.graph
+                }) {
+                    candidate.builds.insert(build.id.clone(), build.clone());
+                }
+            }
         }
         Ok(checked)
+    }
+    /// Check every version whose newest graph contains an added source, on all
+    /// its platforms. One that fails goes back to the graph from `fallback`.
+    /// Without such a graph, the failure is an error.
+    fn check_affected(
+        compiler: &mut Compiler,
+        candidate: &Catalog,
+        added: &[String],
+        fallback: impl Fn(&str) -> Option<Graph>,
+    ) -> Result<Checked> {
+        let mut builds = Vec::new();
+        let mut held = candidate.held.clone();
+        let mut check = |root: &str, package| {
+            let graph = Self::resolve(candidate, package)?;
+            if !added.iter().any(|id| graph.contains_key(id)) {
+                return Ok(None);
+            }
+            let inputs = compiler.inputs(candidate, &graph)?;
+            let builds = compiler.check(candidate, root, &graph, &inputs, None)?;
+            Ok::<_, Failure>(Some(builds))
+        };
+        for (root, package) in &candidate.packages {
+            match check(root, package) {
+                Ok(None) => {}
+                Ok(Some(checked)) => {
+                    builds.extend(checked);
+                    held.remove(root);
+                }
+                Err(failure) => {
+                    let graph = fallback(root).ok_or_else(|| String::from(&failure))?;
+                    let reason = failure.brief();
+                    held.insert(root.clone(), Held { graph, reason });
+                }
+            }
+        }
+        Ok(Checked { builds, held })
     }
 
     /// Make the added versions exist. The source of a linked package goes into
@@ -929,20 +1107,21 @@ impl Packages {
     fn install(
         &mut self,
         mut candidate: Catalog,
-        checked: Vec<CheckedBuild>,
+        checked: Checked,
         added: &[String],
         verb: &str,
         note: Option<&str>,
     ) -> Result<Vec<String>> {
-        let ids = checked.iter().map(|b| b.build.id.clone()).collect();
-        for build in checked {
+        let ids = checked.builds.iter().map(|b| b.build.id.clone()).collect();
+        for build in checked.builds {
             candidate.record(build);
         }
+        candidate.held = checked.held;
         let repositories = self.commit(&mut candidate, added, verb, note)?;
         // If this fails, the commit stays pending until the next publication
         // or start, which asks the catalog again.
         self.save(&candidate)?;
-        self.catalog = candidate;
+        self.catalog = Arc::new(candidate);
         for name in repositories {
             // The versions exist. Only their branch and tags are not in place.
             if let Err(error) = self.repository(&name).finish() {
@@ -1025,8 +1204,7 @@ impl Packages {
     /// The compiler and the exact dependencies of a version, for its tag.
     fn checked_with(catalog: &Catalog, id: &str) -> Result<String> {
         let package = &catalog.packages[id];
-        let mut graph = BTreeMap::new();
-        Self::graph(catalog, package, &mut graph, &mut Vec::new())?;
+        let graph = catalog.selection(package)?;
         let mut text = format!(
             "{} {}\n\nSource: {}\nCompiler: {COMPILER}",
             package.manifest.name, package.manifest.version, catalog.versions[id].hash
@@ -1060,7 +1238,7 @@ impl Packages {
         if self.unrecorded {
             return Err("Start the server with this version of AOS once first, so that the registry knows which packages come with it".into());
         }
-        let mut candidate = self.catalog.clone();
+        let mut candidate = Catalog::clone(&self.catalog);
         if let Some(author) = author {
             author.check()?;
             candidate.repositories.insert(repository.into(), author);
@@ -1110,7 +1288,11 @@ impl Packages {
         std::fs::create_dir_all(self.root.join("repositories")).map_err(|e| e.to_string())?;
         let target = self.repository(repository);
         target.create()?;
-        self.install(candidate, Vec::new(), &added, "Add", None)?;
+        let unchecked = Checked {
+            builds: Vec::new(),
+            held: candidate.held.clone(),
+        };
+        self.install(candidate, unchecked, &added, "Add", None)?;
         let commit = &self.catalog.versions[&added[0]].commit;
         Ok(json!({"repository":target.path(),"commit":commit,"packages":added}))
     }
@@ -1119,67 +1301,57 @@ impl Packages {
         let current = &self.catalog;
         if candidate.versions != current.versions || candidate.stores != current.stores {
             self.save(&candidate)?;
-            self.catalog = candidate;
+            self.catalog = Arc::new(candidate);
         }
         Ok(())
     }
     /// Offer the versions that a newer bundle brings. A saved version never
     /// changes, so applications keep building against the ones they name. If the
     /// bundle has other source for one of them, remember that for the report.
+    /// Only a bundle that does not check on its own is refused.
     pub fn add_bundled(&mut self, path: &Path) -> Result<Vec<String>> {
-        let mut bundled: Bundle =
+        let bundled: Bundle =
             serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("invalid bundled catalog: {e}"))?;
-        let mut candidate = self.catalog.clone();
+        let mut bundle = Catalog {
+            builds: bundled.builds,
+            inputs: bundled.inputs,
+            ..Catalog::default()
+        };
+        bundle.builds.retain(|id, build| build.id == *id);
+        let mut origins = bundled.origins;
+        for (id, package) in bundled.packages {
+            let mut version = Version::new(&package, Store::Bundle);
+            version.origin = origins.remove(&id);
+            bundle.add(package, version);
+        }
+        let mut candidate = Catalog::clone(&self.catalog);
         for version in candidate.versions.values_mut() {
             version.bundled = None;
         }
+        candidate.stores.extend(bundle.stores.clone());
         let mut new = Vec::new();
-        // Bundled builds are checked already. They count here only if all their
-        // sources are the ones this registry has.
-        let mut known = BTreeSet::new();
-        for (id, package) in bundled.packages {
-            let mut version = Version::new(&package, Store::Bundle);
-            version.origin = bundled.origins.remove(&id);
-            candidate
-                .stores
-                .insert(package.manifest.name.clone(), Store::Bundle);
-            match candidate.versions.get_mut(&id) {
-                Some(saved) if saved.hash != version.hash => saved.bundled = Some(version.hash),
-                Some(saved) => {
-                    saved.confirm(version);
-                    known.insert(id);
+        for (id, version) in &bundle.versions {
+            match candidate.versions.get_mut(id) {
+                Some(saved) if saved.hash != version.hash => {
+                    saved.bundled = Some(version.hash.clone());
                 }
-                None => {
-                    known.insert(id);
-                    new.push((package, version));
-                }
+                Some(saved) => saved.confirm(version.clone()),
+                None => new.push(id.clone()),
             }
         }
-        // Keep this even if a new version cannot be added.
+        // Keep this even if the new versions cannot be added.
         self.update(candidate)?;
         if new.is_empty() {
-            return Ok(Vec::new());
+            return Ok(new);
         }
-        let mut candidate = self.catalog.clone();
-        let added: Vec<_> = new
-            .into_iter()
-            .map(|(package, version)| candidate.add(package, version))
-            .collect();
-        bundled
-            .builds
-            .retain(|id, build| build.id == *id && build.graph.keys().all(|id| known.contains(id)));
-        for (inputs, id) in bundled.inputs {
-            if bundled.builds.contains_key(&id) {
-                candidate.inputs.entry(inputs).or_insert(id);
-            }
+        let mut candidate = Catalog::clone(&self.catalog);
+        for id in &new {
+            candidate.add(bundle.packages[id].clone(), bundle.versions[id].clone());
         }
-        for (id, build) in bundled.builds {
-            candidate.builds.entry(id).or_insert(build);
-        }
-        let checked = self.check_affected(&candidate, &added)?;
-        self.install(candidate, checked, &added, "Add", None)?;
-        Ok(added)
+        let checked = self.check_bundle(bundle, &mut candidate, &new)?;
+        self.install(candidate, checked, &new, "Add", None)?;
+        Ok(new)
     }
     fn save(&self, catalog: &Catalog) -> Result<()> {
         let (linked, packages): (Vec<_>, Vec<_>) = catalog
@@ -1197,6 +1369,7 @@ impl Packages {
             versions: &catalog.versions,
             stores: &catalog.stores,
             repositories: &catalog.repositories,
+            held: &catalog.held,
         };
         crate::persistent_files::atomic_write(
             &self.root.join("catalog.json"),
@@ -1348,7 +1521,8 @@ mod tests {
             .publish_bundled(vec![package("@test/new", "1.0.0", "export {};", json!({}))])
             .unwrap();
         let id = pins.keys().next().unwrap();
-        registry.catalog.builds.get_mut(id).unwrap().files.clear();
+        let catalog = Arc::make_mut(&mut registry.catalog);
+        catalog.builds.get_mut(id).unwrap().files.clear();
         registry.save(&registry.catalog).unwrap();
         seeded
             .add_bundled(&root.path().join("catalog.json"))
@@ -1358,7 +1532,7 @@ mod tests {
 
         // A catalog predating the index still has valid pins. The first
         // named request for each program populates its entire set of exports.
-        restored.catalog.inputs.clear();
+        Arc::make_mut(&mut restored.catalog).inputs.clear();
         check(&mut restored);
         check(&mut restored);
         assert_eq!(programs(&restored), 3);
@@ -1696,16 +1870,130 @@ mod tests {
         let old = server.published_browser("@test/base", "1.0.0").unwrap();
         assert!(!old.files.values().any(|text| text.contains("= 7")));
 
-        // It would break an application that accepts it, so nothing changes.
+        // It breaks an application that accepts it. That one keeps its build.
+        let ranged = server.published_browser("@test/ranged", "1.0.0").unwrap();
         let (next, _) = registry(&[base("1.1.0", "export const other: number = 1;")]);
         let next = next.path().join("catalog.json");
-        let failure = server.add_bundled(&next).unwrap_err();
-        assert!(failure.contains("@test/ranged"), "{failure}");
+        assert_eq!(server.add_bundled(&next).unwrap(), ["@test/base@1.1.0"]);
         drop(server);
-        let restored = Packages::new(saved.path(), &repository).unwrap();
-        assert_eq!(restored.list().as_array().unwrap().len(), 4);
+        let mut restored = Packages::new(saved.path(), &repository).unwrap();
+        assert_eq!(restored.list().as_array().unwrap().len(), 5);
         restored.artifact(&app.id).unwrap();
-        restored.published_browser("@test/ranged", "1.0.0").unwrap();
+        let kept = restored.published_browser("@test/ranged", "1.0.0").unwrap();
+        assert_eq!(kept.id, ranged.id);
+        let native = restored
+            .build("@test/ranged", "^1.0.0", ".", "native")
+            .unwrap();
+        assert_eq!(native.graph, ranged.graph);
+        assert_eq!(programs(&restored), 0);
+    }
+
+    #[test]
+    fn a_bundle_is_refused_only_for_its_own_mistakes() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        let base = |version, source| package("@test/base", version, source, json!({}));
+        let uses = |name, version, dependency: &str, source: &str| {
+            let source = format!("import {{x}} from '{dependency}'; {source}");
+            package(name, version, &source, json!({ dependency: "^1.0.0" }))
+        };
+        let number = "const y: number = x; export {y as x};";
+        let text = "const y: string = x; export {y as x};";
+        registry
+            .publish_bundled(vec![base("1.0.0", "export const x: number = 1;")])
+            .unwrap();
+        let own = [
+            uses("@demo/lib", "1.0.0", "@test/base", number),
+            uses("@demo/app", "1.0.0", "@demo/lib", number),
+            package("@demo/text", "1.0.0", "export const x = 'x';", json!({})),
+            uses("@demo/user", "1.0.0", "@demo/text", text),
+        ];
+        for package in own {
+            registry.publish(package).unwrap();
+        }
+        let app = |registry: &mut Packages| {
+            registry
+                .build("@demo/app", "^1.0.0", ".", "native")
+                .unwrap()
+        };
+        let before = app(&mut registry);
+
+        // A bundle that does not check on its own is a broken release.
+        let ui = |source| uses("@test/ui", "1.0.0", "@test/base", source);
+        let changed = base("1.1.0", "export const x: string = 'x';");
+        let error = registry
+            .publish_bundled(vec![changed.clone(), ui(number)])
+            .unwrap_err();
+        assert!(error.contains("@test/ui@1.0.0"), "{error}");
+        assert_eq!(registry.list().as_array().unwrap().len(), 5);
+
+        // Two versions do not check with this one. They stay as they are.
+        registry.publish_bundled(vec![changed, ui(text)]).unwrap();
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        let report = registry.report();
+        assert_eq!(report.len(), 2, "{report:?}");
+        for (line, id) in report.iter().zip(["@demo/app@1.0.0", "@demo/lib@1.0.0"]) {
+            assert!(line.starts_with(&format!("{id} does not build")), "{line}");
+            assert!(line.contains("'string' is not assignable"), "{line}");
+        }
+        assert_eq!(app(&mut registry).id, before.id);
+
+        // A publication on this host must still not break a working version.
+        let error = registry
+            .publish(package(
+                "@demo/text",
+                "1.1.0",
+                "export const x = 1;",
+                json!({}),
+            ))
+            .unwrap_err();
+        assert!(error.contains("@demo/user@1.0.0"), "{error}");
+        // The two refuse nothing. A fix of one lets the other pass as well.
+        let fixed = "const y: number = x.length; export {y as x};";
+        registry
+            .publish(uses("@demo/lib", "1.0.1", "@test/base", fixed))
+            .unwrap();
+        assert_eq!(registry.report(), Vec::<String>::new());
+        let held: Vec<_> = registry.catalog.held.keys().collect();
+        assert_eq!(held, ["@demo/lib@1.0.0"]);
+        let graph = app(&mut registry).graph;
+        assert!(graph.contains_key("@demo/lib@1.0.1") && graph.contains_key("@test/base@1.1.0"));
+    }
+
+    #[test]
+    fn other_source_under_a_bundled_version_does_not_refuse_the_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        let base = |source| package("@test/base", "1.0.0", source, json!({}));
+        registry.publish(base("export const mine = 1;")).unwrap();
+        let ui = package(
+            "@test/ui",
+            "1.0.0",
+            "export { theirs } from '@test/base';",
+            json!({"@test/base":"^1.0.0"}),
+        );
+        let bundle = root.path().join("bundle.json");
+        let packages =
+            json!({"@test/base@1.0.0":base("export const theirs = 2;"),"@test/ui@1.0.0":ui});
+        std::fs::write(
+            &bundle,
+            json!({"packages":packages,"builds":{}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(registry.add_bundled(&bundle).unwrap(), ["@test/ui@1.0.0"]);
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        let report = registry.report();
+        assert_eq!(report.len(), 2, "{report:?}");
+        assert!(report[0].starts_with("@test/ui@1.0.0 does not build"));
+        assert!(report[1].starts_with("@test/base@1.0.0: this bundle has other source"));
+        // It runs with what it was released with, and nothing else does.
+        let output = |build: Build| build.files["/@test/base@1.0.0/index.js"].clone();
+        let ui = registry.published_browser("@test/ui", "1.0.0").unwrap();
+        assert!(output(ui).contains("theirs = 2"));
+        let base = registry.build("@test/base", "1.0.0", ".", "browser");
+        assert!(output(base.unwrap()).contains("mine = 1"));
     }
 
     #[test]
@@ -2156,7 +2444,7 @@ mod tests {
         let tip = linked.git(&["rev-parse", "main"]);
         let id = "@test/base@1.2.0".to_owned();
         let prepare = |linked: &Linked| {
-            let mut candidate = linked.registry.catalog.clone();
+            let mut candidate = Catalog::clone(&linked.registry.catalog);
             let source = Linked::base("1.2.0", 3);
             let store = linked.registry.store("@test/base");
             let version = Version::new(&source, store);
@@ -2203,7 +2491,7 @@ mod tests {
         assert_eq!(linked.registry.report(), Vec::<String>::new());
 
         // The branch moved while the host was down. Nothing is overwritten.
-        let mut candidate = linked.registry.catalog.clone();
+        let mut candidate = Catalog::clone(&linked.registry.catalog);
         let source = Linked::base("1.3.0", 5);
         let version = Version::new(&source, linked.registry.store("@test/base"));
         let id = candidate.add(source, version);
@@ -2260,6 +2548,20 @@ mod tests {
         linked.restart();
         assert_eq!(linked.registry.report(), Vec::<String>::new());
         linked.registry.publish(Linked::base("1.2.0", 3)).unwrap();
+
+        // A bundle does not wait for the source either.
+        let request = |linked: &mut Linked| {
+            linked
+                .registry
+                .build("@test/app", "1.0.0", ".", "native")
+                .unwrap()
+        };
+        let build = request(&mut linked);
+        std::fs::rename(linked.repository(), &away).unwrap();
+        linked.restart();
+        let bundled = Linked::base("1.3.0", 4);
+        linked.registry.publish_bundled(vec![bundled]).unwrap();
+        assert_eq!(request(&mut linked).id, build.id);
     }
 
     #[test]

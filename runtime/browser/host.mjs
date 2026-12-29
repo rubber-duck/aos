@@ -633,6 +633,8 @@ export class BrowserHost {
     const alias = this.core({ op: "alias", preferred });
     const ws = new WebSocket(endpoint);
     const greeted = deferred();
+    // It can fail before anyone waits for it. The caller hears of that too.
+    greeted.promise.catch(() => {});
     const peer = { alias, ws, endpoint };
     this.peers.set(alias, peer);
     const timer = setTimeout(

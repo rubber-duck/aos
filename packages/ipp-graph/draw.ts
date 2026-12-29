@@ -1,6 +1,6 @@
 import { placeCaptions, type Written } from "./captions";
 import type { DepthOptions } from "./depth";
-import { type Point, type Route, settle } from "./layout";
+import { type Memory, type Point, type Route, settle } from "./layout";
 import type { Graph, Links } from "./model";
 import {
   bodyHeight,
@@ -80,6 +80,9 @@ export function graphCenter({
   ];
 }
 
+/** The layout of each view, for the one that follows it. */
+const layouts = new WeakMap<object, Memory>();
+
 const shapes: Record<string, Shape> = {
   round: "round",
   cylinder: "store",
@@ -90,17 +93,24 @@ const shapes: Record<string, Shape> = {
 /**
  * Prepares a graph as plain data. Slabs, blocks, links and labels count in
  * units of `step` cells from `corner`. Volumes are in cells, like the origin.
+ * Pass the last view of a graph that changes as `before`, so that its nodes
+ * stay where they are as far as possible.
  */
-export function graphView(graph: Graph, options: GraphOptions) {
+export function graphView(
+  graph: Graph,
+  options: GraphOptions,
+  before?: object,
+) {
   const { id, origin, size, focus, mode = "spatial" } = options;
   if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id))
     throw Error("Invalid graph view ID");
   if (mode !== "flat" && mode !== "spatial") throw Error("Invalid graph mode");
-  const { plan, step, edges, layers, world, ...layout } = settle(
+  const { plan, step, edges, layers, world, memory, ...layout } = settle(
     graph,
     mode === "spatial",
     options.depth ?? {},
     { origin, size, links: options.links },
+    before && layouts.get(before),
   );
   const touching = edges.flatMap((e, i) =>
     focus !== undefined && (e.source === focus || e.target === focus)
@@ -215,7 +225,7 @@ export function graphView(graph: Graph, options: GraphOptions) {
   });
   for (const caption of placeCaptions(captions, labels, plan))
     if (caption) labels.push({ ...caption, tone: "neutral" });
-  return {
+  const view = {
     id,
     /** The size of a unit in cells: 1, 1/2, 1/4 and so on. */
     step,
@@ -232,6 +242,8 @@ export function graphView(graph: Graph, options: GraphOptions) {
       (c): Route => ({ ...c, path: c.path.map(world) }),
     ),
   };
+  layouts.set(view, memory);
+  return view;
 }
 
 /** What a block fills in the World, without the gap around it. */

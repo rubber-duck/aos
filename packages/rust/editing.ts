@@ -56,7 +56,7 @@ export class RustEditing {
   constructor(
     readonly client: LspClient,
     readonly docs: Documents,
-    readonly incomplete: () => boolean,
+    readonly refusal: () => ObjectValue | undefined,
   ) {}
   private put<T>(
     map: Map<string, T>,
@@ -301,13 +301,13 @@ export class RustEditing {
       kind: node.kind,
       shape,
     };
-    if (this.incomplete())
-      return { status: "incomplete", edit: null, applied: false };
+    let refused = this.refusal();
+    if (refused) return refused;
     const validation = await this.validate(doc, plan);
     if ((await this.docs.hash(doc.file)) !== doc.hash)
       throw new Error("stale: file changed during preview");
-    if (this.incomplete())
-      return { status: "incomplete", edit: null, applied: false };
+    refused = this.refusal();
+    if (refused) return refused;
     const edit = validation.passed
       ? this.put(this.plans, "edit", plan, 16)
       : null;
@@ -372,10 +372,11 @@ export class RustEditing {
     const doc = await this.docs.sync(plan.file);
     if (doc.hash !== plan.hash)
       throw new Error("stale: file changed since preview");
-    if (this.incomplete())
-      return { status: "incomplete", edit: null, applied: false };
+    let refused = this.refusal();
+    if (refused) return refused;
     const validation = await this.validate(doc, plan);
-    if (this.incomplete()) return { status: "incomplete", applied: false };
+    refused = this.refusal();
+    if (refused) return refused;
     if (!validation.passed)
       return { status: "rejected", applied: false, validation };
     const text =

@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { runInThisContext } from "node:vm";
 import { Worker } from "node:worker_threads";
+import { setConnection } from "../connection.mjs";
 import { IppHostClient } from "../ipp/generated.js";
 import { webSocketTransport } from "../ipp/transport.js";
 import { sendScreen } from "../screen-image.mjs";
@@ -22,22 +23,44 @@ const buffer = async (name) => {
   return buffer.slice(byteOffset, byteOffset + length);
 };
 
-/** Sign in as the login page does. Returns cookies for this server only. */
-export async function signIn(server, code, workspace) {
+/**
+ * Sign in as the login page does. Returns cookies for this server only.
+ * `workspaces` are the ones that clients on this machine had, the first one
+ * first. The server picks one that no running client uses, or adds one.
+ */
+export async function signIn(server, code, workspaces = []) {
   const { origin } = new URL(server);
   const response = await fetch(`${origin}/login`, {
     method: "POST",
     body: code,
     redirect: "error",
-    headers: { Origin: origin, ...(workspace && { Cookie: workspace }) },
+    headers: {
+      Origin: origin,
+      ...(workspaces.length && { Cookie: workspaces.join("; ") }),
+    },
   });
   if (!response.ok) throw Error("AOS did not accept this access code");
   const cookies = response.headers.getSetCookie().map((c) => c.split(";")[0]);
   const named = (name) => cookies.find((c) => c.split("=")[0].endsWith(name));
-  return {
-    cookie: named("session"),
-    workspace: named("workspace") ?? workspace,
-  };
+  return { cookie: named("session"), workspace: named("workspace") };
+}
+
+/**
+ * Sign in and come back to the workspace of a client that has ended. `file`
+ * has one line for each workspace of this machine. More than one is there only
+ * if several clients ran at once.
+ */
+export async function signInAgain(server, code, file) {
+  const text = await readFile(file, "utf8").catch(() => "");
+  const known = text.split("\n").filter(Boolean);
+  const { cookie, workspace } = await signIn(server, code, known);
+  if (workspace && !known.includes(workspace)) {
+    await mkdir(dirname(file), { recursive: true });
+    // Another client can add its own at the same time.
+    const end = !text || text.endsWith("\n") ? "" : "\n";
+    await appendFile(file, `${end}${workspace}\n`, { mode: 0o600 });
+  }
+  return { cookie, workspace };
 }
 
 export async function startRenderer(path, { window = false, egl } = {}) {
@@ -223,6 +246,9 @@ export async function openShell({
       case "connected":
         loading.reach(1);
         aos.postMessage({ op: "start", access: access.port2 }, [access.port2]);
+        break;
+      case "connection":
+        setConnection(data.value);
         break;
       case "isolate":
         actors.start(data);

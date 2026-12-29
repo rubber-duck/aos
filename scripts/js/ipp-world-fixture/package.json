@@ -7,7 +7,7 @@
     ".": "./index.ts"
   },
   "dependencies": {
-    "@aos": "2.0.0",
+    "@aos": "2.0.1",
     "@ipp": "2.2.1",
     "@ipp/sdk": "1.1.0"
   }

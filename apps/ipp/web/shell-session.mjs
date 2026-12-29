@@ -1,14 +1,26 @@
 // The Shell records layout intentions. Actor identities, IPP handles, input,
 // and live conversations are reconstructed or remain with their owners.
-export async function shellSession(host, alias, session, preview) {
-  const call = (action, data) =>
-    host.call(alias + "/session", "shell." + action, data ?? {});
+// The server sorts the keys of what it keeps.
+const sorted = (value) =>
+  JSON.stringify(value, (_, v) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(
+          Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)),
+        )
+      : v,
+  );
+
+export async function shellSession(host, link, preview) {
+  const { session } = link;
+  const call = (action, data) => link.call("shell." + action, data ?? {});
   let { version, data } = await call("load");
   if (preview) data = preview;
   if (data && data.format !== 1) throw Error("Unsupported saved Shell layout");
   let previous,
     pending,
-    saving,
+    saving = false,
+    // What went out and has no answer yet.
+    sent,
     opened = false,
     readonly = false;
 
@@ -24,17 +36,37 @@ export async function shellSession(host, alias, session, preview) {
       .catch(() => {});
   }
   async function flush() {
-    while (pending) {
+    saving = true;
+    // Without a link the last layout waits here.
+    while (pending && !link.lost) {
       const current = pending;
       pending = undefined;
+      sent = current;
       try {
         ({ version } = await call("save", { version, data: current }));
       } catch (error) {
+        if (link.lost) {
+          pending ??= current;
+          break;
+        }
         pause("Shell layout saving paused. Reload to reconnect.", error);
       }
+      sent = undefined;
     }
-    saving = undefined;
+    saving = false;
   }
+  const save = () => {
+    if (!saving) void flush();
+  };
+  await link.follow(async () => {
+    if (sent) {
+      // It may have arrived before the link was lost.
+      const now = await call("load");
+      if (sorted(now.data) === sorted(sent)) ({ version } = now);
+      sent = undefined;
+    }
+    if (pending) save();
+  });
 
   return {
     saved: data,
@@ -111,7 +143,7 @@ export async function shellSession(host, alias, session, preview) {
       }
       previous = next;
       pending = current;
-      if (!saving) saving = flush();
+      save();
     },
   };
 }

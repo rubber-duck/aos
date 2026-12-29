@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { crc32, deflateSync } from "node:zlib";
+import { cable } from "./fixtures/cable.mjs";
 import { startAppServer } from "./ipp-app-server.mjs";
 
 const bundle = "../../work/ipp-app/native/shell/native";
 const { actorThreads } = await import(`${bundle}/actors.mjs`);
 const { answers, describeRequest } = await import(`${bundle}/approvals.mjs`);
-const { openShell, signIn, startRenderer } = await import(
+const { openShell, signIn, signInAgain, startRenderer } = await import(
   `${bundle}/client.mjs`
 );
 const { readWindowEvents } = await import(`${bundle}/display.mjs`);
@@ -166,26 +167,14 @@ const png = ({ pixels, viewport: { width, height } }) => {
   ]);
 };
 
-test("the Shell runs without a browser: chat, Stages of an agent, and sign-out", {
-  timeout: 240000,
-}, async (t) => {
-  const historyHome = await mkdtemp(join(tmpdir(), "aos-native-shell-"));
-  t.after(() => rm(historyHome, { recursive: true, force: true }));
-  const server = await startAppServer(undefined, {
-    chatFixture: true,
-    historyHome,
-  });
-  t.after(() => server.close());
-  await assert.rejects(signIn(server.url, "wrong"), /did not accept/);
-  const { cookie } = await signIn(server.url, server.code);
+/** The Shell of a server in a window that only a test looks at. */
+async function openClient(t, { server, cookie }) {
   const renderer = await startRenderer("work/ipp-app/native/gles_host", {
     egl: process.env.EGL_DIR ?? "/lib64",
   });
   t.after(() => renderer.close());
-
   const events = [];
   const asked = [];
-  let decision;
   const loading = [];
   let shellPicture;
   let wake = () => {},
@@ -214,13 +203,13 @@ test("the Shell runs without a browser: chat, Stages of an agent, and sign-out",
     wake();
   };
   const shell = await openShell({
-    server: server.url,
+    server,
     cookie,
     renderer,
     display,
     async ask(request) {
       asked.push(request);
-      return decision;
+      return client.decision;
     },
     onFrame(next) {
       frame = next;
@@ -260,15 +249,54 @@ test("the Shell runs without a browser: chat, Stages of an agent, and sign-out",
     await new Promise((resolve) => setTimeout(resolve, 1500));
     await writeFile(join(pages, `${name}.png`), png(picture));
   };
-
+  const client = {
+    shell,
+    input,
+    until,
+    control,
+    click,
+    press,
+    shot,
+    loading,
+    asked,
+    decision: undefined,
+    get frame() {
+      return frame;
+    },
+    get picture() {
+      return picture;
+    },
+    get shellPicture() {
+      return shellPicture;
+    },
+  };
   input({ type: "resize", width: 960, height: 680 });
+  return client;
+}
+
+test("the Shell runs without a browser: chat, Stages of an agent, and sign-out", {
+  timeout: 240000,
+}, async (t) => {
+  const historyHome = await mkdtemp(join(tmpdir(), "aos-native-shell-"));
+  t.after(() => rm(historyHome, { recursive: true, force: true }));
+  const server = await startAppServer(undefined, {
+    chatFixture: true,
+    historyHome,
+  });
+  t.after(() => server.close());
+  await assert.rejects(signIn(server.url, "wrong"), /did not accept/);
+  const { cookie } = await signIn(server.url, server.code);
+  const client = await openClient(t, { server: server.url, cookie });
+  const { shell, input, until, control, click, press, shot } = client;
+  const { loading, asked } = client;
+
   await press("new");
   await press("create");
   const editor = await until(
     ({ controls }) => controls.find((c) => c.editor && !c.editor.disabled),
     "input line",
   );
-  assert.ok(picture.pixels.byteLength === 960 * 680 * 4);
+  assert.ok(client.picture.pixels.byteLength === 960 * 680 * 4);
 
   // The window showed the mark until then: more of it lit at the end than at
   // the start, and never the red that IPP draws without a shader.
@@ -299,7 +327,7 @@ test("the Shell runs without a browser: chat, Stages of an agent, and sign-out",
       }
     return rows;
   };
-  const drawer = corner(shellPicture);
+  const drawer = corner(client.shellPicture);
   const moved = corner(loading.at(-1)).filter((on, i) => on !== drawer[i]);
   assert.ok(moved.length < 40, `${moved.length} pixels differ`);
 
@@ -331,7 +359,7 @@ test("the Shell runs without a browser: chat, Stages of an agent, and sign-out",
     /^\/server\/codex\/\S+ asks for access to \/server\/stages$/m,
   );
   assert.match(describeRequest(asked[0]), /\(stage\.open\)/);
-  decision = "approve";
+  client.decision = "approve";
   const review = await until(
     ({ controls }) => controls.find((c) => c.action === "press:review"),
     "the request under Waiting",
@@ -415,7 +443,7 @@ test("the Shell runs without a browser: chat, Stages of an agent, and sign-out",
   await shown("stop:", false);
 
   // The wheel zooms over the open grid, beside the window.
-  const distance = frame.scene.grid.pose[5];
+  const distance = client.frame.scene.grid.pose[5];
   input({ type: "wheel", x: 60, y: 300, dx: 0, dy: -300 });
   await until(
     ({ grid }) => grid.pose[5] < distance,
@@ -424,4 +452,99 @@ test("the Shell runs without a browser: chat, Stages of an agent, and sign-out",
   await shot("native-chat");
   input({ type: "close" });
   assert.equal(await shell.closed, undefined);
+});
+
+test("a native client outlives a lost link, and finds its conversations when it starts again", {
+  timeout: 300000,
+}, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "aos-native-home-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const server = await startAppServer(undefined, { chatFixture: true });
+  t.after(() => server.close());
+  const wire = await cable(server.url);
+  t.after(() => wire.close());
+  const file = join(home, "aos/shell/workspace");
+  const start = async () => {
+    const { cookie } = await signInAgain(wire.url, server.code, file);
+    const client = await openClient(t, { server: wire.url, cookie });
+    await client.control("menu:agents");
+    return { ...client, client, cookie };
+  };
+  const conversations = async ({ client }) => {
+    const { until, press } = client;
+    await press("menu:agents");
+    await until(({ overlay }) => overlay.menu, "the list of agents");
+    // Its rows arrive with the first answer of the server.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const found = client.frame.scene.controls
+      .map((c) => c.action)
+      .filter((action) => action.startsWith("agent:"));
+    // Escape would only leave the input line if that has the keyboard.
+    await press("menu:agents");
+    await until(({ overlay }) => !overlay.menu, "a closed list");
+    return found;
+  };
+  const said = ({ client }, text, there = true) =>
+    client.until(
+      ({ overlay }) => overlay.parts.some((p) => p.label === text) === there,
+      `${there ? "" : "no "}${text}`,
+    );
+  const talk = async ({ client }, text) => {
+    await client.press("new");
+    await client.press("create");
+    client.click(
+      await client.until(
+        ({ controls }) => controls.find((c) => c.editor && !c.editor.disabled),
+        "input line",
+      ),
+    );
+    client.input({ type: "text", text }, { type: "key", key: "Enter" });
+    await client.until(
+      ({ controls }) => controls.some((c) => c.action === "transcript"),
+      "an answer",
+    );
+  };
+
+  const first = await start();
+  await talk(first, "Remember me");
+  const mine = await conversations(first);
+  assert.equal(mine.length, 1);
+
+  wire.cut();
+  await said(first, "Connection lost");
+  await first.shot("native-link-lost");
+  wire.plug();
+  await said(first, "Connection lost", false);
+  assert.deepEqual(await conversations(first), mine);
+
+  // One that starts beside it has conversations of its own.
+  const second = await start();
+  assert.deepEqual(await conversations(second), []);
+  await talk(second, "Somebody else");
+  const theirs = await conversations(second);
+  assert.equal(theirs.length, 1);
+  assert.notDeepEqual(theirs, mine);
+
+  first.input({ type: "close" });
+  assert.equal(await first.shell.closed, undefined);
+  const again = await start();
+  assert.deepEqual(await conversations(again), mine);
+  await again.shot("native-again");
+  const known = (await readFile(file, "utf8")).trim().split("\n");
+  assert.equal(new Set(known).size, 2);
+  assert.equal(known.length, 2);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  // What the client had before no longer opens anything.
+  const status = async (cookie) => {
+    const headers = { Cookie: cookie };
+    const url = new URL("/connection.mjs", server.url);
+    return (await fetch(url, { headers })).status;
+  };
+  assert.equal(await status(first.cookie), 401);
+  assert.equal(await status(again.cookie), 200);
+  assert.ok(!known.some((line) => again.cookie.includes(line)));
+  for (const { client } of [again, second]) {
+    client.input({ type: "close" });
+    assert.equal(await client.shell.closed, undefined);
+  }
 });

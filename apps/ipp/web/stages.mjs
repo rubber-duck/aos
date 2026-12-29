@@ -2,6 +2,7 @@ import { role } from "./areas.mjs";
 import { palette } from "./cyber-glass.mjs";
 import {
   drawScrolled,
+  messageParts,
   nextInput,
   pressed,
   sends,
@@ -15,8 +16,10 @@ const advance = 0.54;
 const pageOfRows = 8;
 // A press this soon after a question changed was meant for the previous one.
 const settle = 350;
-/** What fits into one message for the application that draws the grid. */
-const portion = 48_000;
+
+/** The sentence of an error, without the types that carried it here. */
+const reasonOf = (error) =>
+  String(error?.message ?? error).replace(/^((\w*Error|stage): )+/, "");
 
 // Everything an answer depends on. Progress, states and what the user picked
 // are not part of it.
@@ -95,11 +98,11 @@ function requestCard({
  */
 export async function startStages(
   host,
-  alias,
-  session,
+  link,
   repaint,
   { requests, nameOf, review },
 ) {
+  const { alias, session } = link;
   const stages = new Map();
   const tables = new Map();
   const cards = new Map();
@@ -111,6 +114,8 @@ export async function startStages(
   const crowded = new Set();
   const arriving = new Map();
   const floors = new Map();
+  // The ones that the server has not mentioned since the link was lost.
+  let unseen = new Set();
   let editing,
     front,
     asking,
@@ -122,8 +127,19 @@ export async function startStages(
     !stage.hidden &&
     stage.tree.stage.place !== "shell" &&
     !crowded.has(stage.address);
+  // One that could not be drawn waits for its next change. Its floor is empty
+  // meanwhile, and the Shell says why on a card.
+  const standing = (stage) => onGrid(stage) && !stage.failed;
+  const feeds = (stage) =>
+    onGrid(stage) && (!stage.failed || fed.has(stage.address));
 
-  function apply({ stage: head, gone, whole, more, set, remove }) {
+  function apply({ stage: head, gone, all, whole, more, set, remove }) {
+    // That was everything. The others were closed while the link was lost.
+    if (all) {
+      for (const name of unseen) apply({ gone: name });
+      unseen.clear();
+      return;
+    }
     if (gone) {
       stages.delete(gone);
       arriving.delete(gone);
@@ -136,10 +152,11 @@ export async function startStages(
       return;
     }
     const { address } = head;
-    const parts = [...(arriving.get(address) ?? []), { whole, set, remove }];
+    let parts = [...(arriving.get(address) ?? []), { whole, set, remove }];
     // The rest is on its way.
     if (more) return arriving.set(address, parts);
     arriving.delete(address);
+    unseen.delete(address);
     const old = stages.get(address);
     const stage = old ?? {
       tree: new StageTree(),
@@ -147,11 +164,20 @@ export async function startStages(
       refused: new Set(),
       position: 0,
     };
+    // After a lost link all of it comes again, also when nothing is new.
+    if (parts[0].whole && old?.revision === head.revision) parts = [{}];
+    const fields = (id) => JSON.stringify(stage.tree.get(id));
+    const typed = new Map(
+      [...stage.typed.keys()].map((id) => [id, fields(id)]),
+    );
     for (const part of parts) {
       stage.tree.apply(part);
       // What was typed has arrived, or something else has.
       for (const id of Object.keys(part.set ?? {}))
-        if (editing?.stage !== address || editing.element !== id)
+        if (
+          (editing?.stage !== address || editing.element !== id) &&
+          typed.get(id) !== fields(id)
+        )
           stage.typed.delete(id);
     }
     for (const id of stage.typed.keys())
@@ -163,7 +189,9 @@ export async function startStages(
     Object.assign(stage, head, {
       asked,
       sending: false,
-      error: undefined,
+      // It stays while an agent goes on, or nobody could read it.
+      error: head.refusal?.text,
+      failed: undefined,
       changedAt: changed ? performance.now() : stage.changedAt,
       // Counts what the user has to look at again before a press counts.
       version: (stage.version ?? 0) + (changed ? 1 : 0),
@@ -191,6 +219,7 @@ export async function startStages(
       waiting: head.waiting,
       fresh: head.fresh ?? {},
       heard: head.heard ?? [],
+      refusal: head.refusal,
     };
     fed.set(address, head.near);
     parts.forEach((part, i) => {
@@ -200,23 +229,13 @@ export async function startStages(
       });
     });
   }
-  function everything({ tree }) {
-    const parts = [];
-    let set = {},
-      used = 0;
-    for (const e of [{ ...tree.stage, id: "stage" }, ...tree.all()]) {
-      const size = JSON.stringify(e).length;
-      if (used && used + size > portion) {
-        parts.push({ set });
-        [set, used] = [{}, 0];
-      }
-      set[e.id] = e;
-      used += size;
-    }
-    parts.push({ set });
-    parts[0].whole = true;
-    return parts;
-  }
+  const everything = ({ tree }) =>
+    messageParts([{ ...tree.stage, id: "stage" }, ...tree.all()]).map(
+      (part, i) => ({
+        set: Object.fromEntries(part.map((e) => [e.id, e])),
+        ...(!i && { whole: true }),
+      }),
+    );
 
   const address = `${host.namespace}/stages`;
   const entry = host.register(
@@ -240,15 +259,18 @@ export async function startStages(
     false,
   );
   const record = host.core({ op: "description", address });
-  const server = (type, payload) =>
-    host.call(`${alias}/session`, type, payload);
+  const server = link.call;
   if (session.stageSource) {
     const grant = await role(host, "stages", record, ["stages.changed"]);
     await host.call(`${host.namespace}/_auth`, "auth.roles.assign", {
       ...grant,
       subject: session.stageSource,
     });
-    await server("stages.open", { callbackId: entry.actor.id });
+    await link.follow(() => {
+      unseen = new Set(stages.keys());
+      arriving.clear();
+      return server("stages.open", { callbackId: entry.actor.id });
+    });
   }
 
   /** Every Stage that is there, and everything else that waits. */
@@ -281,15 +303,20 @@ export async function startStages(
     const stage = stages.get(address);
     if (!stage) return;
     // The host answers with a sentence for the user.
-    const text = String(error.message ?? error).replace(
-      /^((Error|stage): )+/,
-      "",
-    );
+    const text = reasonOf(error);
     stage.error = text;
     stage.sending = false;
     if (fed.has(address))
       queue.push({ type: "stage.said", payload: { stage: address, text } });
     repaint();
+  }
+  /** This Stage could not be drawn. The others are not affected. */
+  function fail(address, error) {
+    const stage = stages.get(address);
+    if (!stage) return;
+    if (!stage.failed) front = address;
+    stage.failed = reasonOf(error);
+    console.warn(`Could not draw ${address}:`, stage.failed);
   }
   /** Tell the server what the user did. One thing after the other. */
   let work = Promise.resolve();
@@ -303,7 +330,8 @@ export async function startStages(
       return;
     }
     const final = event === "press" || event === "choose";
-    if (final && performance.now() - stage.changedAt < settle) return;
+    if (final && performance.now() - stage.changedAt < settle)
+      return say(address, "This just changed. Check it and try again.");
     const send = async (id, event, value) => {
       const body = { stage: address, revision, id, event, value };
       if (event === "type") stage.refused.add(id);
@@ -417,14 +445,25 @@ export async function startStages(
       });
     }
     const active = editing?.stage === stage.address ? editing.element : null;
-    const { content } = stageContent(stage.tree, {
-      heard: stage.heard,
-      rows: (table) => rowsOf(stage, table),
-      // The live editor sits on top of its field and shows its own text.
-      typed: active ? new Map([...stage.typed, [active, ""]]) : stage.typed,
-      flat: () => true,
-      error: stage.error,
-    });
+    // The frame is the Shell's own, so this can never look like the agent's.
+    const content = stage.failed
+      ? [
+          {
+            type: "text",
+            id: "failed",
+            label: "This could not be drawn.",
+            tone: "error",
+          },
+          { type: "text", id: "reason", label: stage.failed },
+        ]
+      : stageContent(stage.tree, {
+          heard: stage.heard,
+          rows: (table) => rowsOf(stage, table),
+          // The live editor sits on top of its field and shows its own text.
+          typed: active ? new Map([...stage.typed, [active, ""]]) : stage.typed,
+          flat: () => true,
+          error: stage.error,
+        }).content;
     const placeholder = takeHint(content, active);
     const body = drawScrolled(
       surface,
@@ -462,6 +501,29 @@ export async function startStages(
     // The plate itself takes presses, so none reach what is behind it.
     controls.unshift({ x: 0, y: 0, width, height, action: "" });
     return { parts, controls, elements: body.elements, width, height };
+  }
+  /** The card of a Stage, or of the reason why there is none. */
+  function cardOf(stage, ...size) {
+    if (!stage.failed)
+      try {
+        return draw(stage, ...size);
+      } catch (error) {
+        fail(stage.address, error);
+        if (editing?.stage === stage.address) editing = undefined;
+      }
+    return draw(stage, ...size);
+  }
+  /** What is on a Stage in words. Without them an assistant sees less. */
+  function wordsOf(stage, ...drawn) {
+    if (stage.failed) return [];
+    try {
+      return stageNodes(stage.tree, ...drawn);
+    } catch (error) {
+      if (stage.silent !== stage.revision)
+        console.warn(`Could not describe ${stage.address}:`, reasonOf(error));
+      stage.silent = stage.revision;
+      return [];
+    }
   }
   // Nothing can be pressed while an answer is on its way.
   const resting = (e) => ({
@@ -510,7 +572,7 @@ export async function startStages(
           height: 17,
           color: palette.text,
           layer: 4,
-          finish: onGrid(stage) ? "sendIcon" : "expandIcon",
+          finish: standing(stage) ? "sendIcon" : "expandIcon",
         },
       ],
       controls: [{ x: 0, y: 0, width, height, action: "front" }],
@@ -555,7 +617,7 @@ export async function startStages(
    */
   function place({ width, height }, overlay, locate) {
     // On the grid, a Stage only needs a line here while it waits.
-    const list = all().filter((s) => !onGrid(s) || (open && waits(s)));
+    const list = all().filter((s) => !standing(s) || (open && waits(s)));
     if (!list.length) return { parts: [], controls: [], list: [] };
     const compact = width < 680;
     const edge = compact ? 12 : Math.min(28, Math.round(width * 0.021));
@@ -589,13 +651,13 @@ export async function startStages(
 
     const stack = [];
     for (const stage of list) {
-      if (onGrid(stage)) {
+      if (standing(stage)) {
         stack.push({ stage, full: fold(stage, w) });
         continue;
       }
       const rect = !compact && stage.near ? locate(stage.near) : undefined;
-      if (!rect && !open && waits(stage)) continue;
-      const full = draw(stage, w, limit, compact);
+      if (!rect && !open && waits(stage) && !stage.failed) continue;
+      const full = cardOf(stage, w, limit, compact);
       if (!rect) {
         stack.push({ stage, full });
         continue;
@@ -653,15 +715,21 @@ export async function startStages(
           seen: stage.revision,
         })),
       ),
-      // An assistant can read questions, but not what others want to do.
+      // An assistant can read questions, but not what others want to do. What
+      // has a floor is read there, also when that is empty after an error.
       list: placed
-        .filter(({ stage }) => !stage.request && !onGrid(stage))
+        .filter(
+          ({ stage }) =>
+            !stage.request &&
+            (!onGrid(stage) || (stage.failed && !floors.has(stage.address))),
+        )
         .map(({ stage, card: { x, y, width, height, elements } }) => ({
           address: stage.address,
           title: titleOf(stage),
           agent: stage.agent,
+          failed: !!stage.failed,
           rect: { x, y, width, height },
-          elements: stageNodes(stage.tree, elements),
+          elements: wordsOf(stage, elements),
         })),
     };
   }
@@ -694,7 +762,7 @@ export async function startStages(
     }
     const stage = stages.get(name);
     if (!stage) return;
-    if (action === "front" && onGrid(stage)) {
+    if (action === "front" && standing(stage)) {
       open = false;
       return name;
     }
@@ -774,7 +842,7 @@ export async function startStages(
     get busy() {
       return (
         queue.length > 0 ||
-        [...stages.values()].some((s) => onGrid(s) !== fed.has(s.address)) ||
+        [...stages.values()].some((s) => feeds(s) !== fed.has(s.address)) ||
         [...fed.keys()].some((name) => !stages.has(name))
       );
     },
@@ -791,13 +859,13 @@ export async function startStages(
       }
       for (const name of [...fed.keys()]) {
         const stage = stages.get(name);
-        if (stage && onGrid(stage)) continue;
+        if (stage && feeds(stage)) continue;
         fed.delete(name);
         floors.delete(name);
         queue.push({ type: "stage.show", payload: { gone: name } });
       }
       for (const stage of all())
-        if (onGrid(stage) && !fed.has(stage.address)) {
+        if (feeds(stage) && !fed.has(stage.address)) {
           tell(stage, everything(stage));
           queue.at(-1).payload.stage = {
             ...queue.at(-1).payload.stage,
@@ -808,9 +876,30 @@ export async function startStages(
       queue = [];
       return news;
     },
+    /** That application did not get all of this Stage, so it has none of it. */
+    refused(name, error) {
+      fail(name, error);
+      fed.delete(name);
+      floors.delete(name);
+    },
+    /** That application does not work. The next change starts it again. */
+    lost(error) {
+      for (const stage of stages.values())
+        if (onGrid(stage)) fail(stage.address, error);
+      drawer = undefined;
+      fed = new Map();
+      queue = [];
+      floors.clear();
+    },
     /** What that application drew, and the data it still needs. */
-    drew({ surfaces = [], crowded: full = [], wanted = [] }) {
-      for (const { stage, address } of surfaces) floors.set(stage, address);
+    drew({ surfaces = [], crowded: full = [], wanted = [], failed = [] }) {
+      for (const { stage: name, address } of surfaces) {
+        const stage = stages.get(name);
+        if (!stage) continue;
+        floors.set(name, address);
+        if (!failed.some((f) => f.stage === name)) stage.failed = undefined;
+      }
+      for (const { stage, text } of failed) fail(stage, text);
       for (const name of full) {
         crowded.add(name);
         open = true;
@@ -832,6 +921,7 @@ export async function startStages(
           address: stage.address,
           title: titleOf(stage),
           agent: stage.agent,
+          failed: !!stage.failed,
         }
       );
     },
@@ -842,7 +932,7 @@ export async function startStages(
       if (stage.nodes?.drawn !== drawn)
         stage.nodes = {
           drawn,
-          list: stageNodes(stage.tree, drawn, surface?.focus),
+          list: wordsOf(stage, drawn, surface?.focus),
         };
       return stage.nodes.list;
     },

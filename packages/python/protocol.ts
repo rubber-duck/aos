@@ -94,7 +94,7 @@ export const pythonDescription = {
     ),
     sync: request(
       "Synchronize explicitly changed project files after filesystem edits. Other opened files are refreshed before semantic requests.",
-      { files: { type: "array", items: string, maxItems: 128 } },
+      { files: { type: "array", items: string } },
       ["files"],
     ),
     "lsp.request": request(
@@ -102,7 +102,7 @@ export const pythonDescription = {
       {
         method: string,
         params: {},
-        files: { type: "array", items: string, maxItems: 128 },
+        files: { type: "array", items: string },
       },
       ["method"],
     ),

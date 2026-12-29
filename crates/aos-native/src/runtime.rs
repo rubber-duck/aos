@@ -129,7 +129,14 @@ struct Pending {
     target: String,
     target_identity: Option<String>,
     sender: Sender<Result<Envelope>>,
+    /// No waiting future owns a dispatch, so the end of its delivery has to
+    /// free the entry when no reply came.
+    dispatched: bool,
 }
+/// The reply that the host makes for a dispatch when its delivery ended without
+/// one. No actor can send it: `outgoing`, `reply` and the router refuse names
+/// that start with an underscore, also from another host.
+const ENDED: &str = "_ended";
 // Own the waiter for the entire request future, including cancellation at await.
 struct PendingRequest<'a> {
     host: &'a Host,
@@ -196,7 +203,7 @@ impl Host {
             &namespace[1..],
             nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
-        Arc::new(Self {
+        let host = Arc::new(Self {
             routing: OnceLock::new(),
             authorization: crate::authorization::Service::new(),
             trusted_peers: AtomicBool::new(false),
@@ -218,7 +225,10 @@ impl Host {
             sequence: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
-        })
+        });
+        let deliveries = &host.authorization.deliveries;
+        let _ = deliveries.host.set(Arc::downgrade(&host));
+        host
     }
     /// Existing developer scenarios trust the connected peer as an authority.
     /// This is an explicit launcher policy, not authentication of hostile peers.
@@ -412,8 +422,9 @@ impl Host {
         let mut router = self.router.lock().unwrap();
         router.remove(actor)?;
         self.lifetimes.lock().unwrap().remove(actor);
-        self.authorization.remove(actor, continuing);
+        let dropped = self.authorization.remove(actor, continuing);
         drop(router);
+        self.authorization.deliveries.retired(&dropped);
         self.pending
             .lock()
             .unwrap()
@@ -795,15 +806,10 @@ impl Host {
                 {
                     return Err("response does not match request participants".into());
                 }
+                // A local reply needs no credential. The host matched both
+                // registrations to the request it holds.
                 if let Some(token) = token {
                     self.validate_reply_token(&envelope, &request.source, token)?;
-                } else {
-                    self.authorization.tokens.lock().unwrap().issue_reply(
-                        &envelope.from.id,
-                        &request.source.id,
-                        reply,
-                        crate::authorization::token_time(),
-                    )?;
                 }
                 let request = pending.remove(reply).unwrap();
                 let passage = self.passage(&envelope, &envelope.to, None);
@@ -1040,17 +1046,10 @@ impl Host {
                 {
                     return Err("reply authority does not match request".into());
                 }
-                let authority = aos_core::authorization::ResolvedAuthority {
-                    administrator: false,
-                    subject: envelope.from.id.clone(),
-                    policy_version: 0,
-                    grants: BTreeMap::new(),
-                    bindings: vec![],
-                };
-                let token = self.authorization.tokens.lock().unwrap().issue(
+                let token = self.authorization.tokens.lock().unwrap().issue_reply(
+                    &envelope.from.id,
                     &p.source.id,
-                    authority,
-                    Some(reply.clone()),
+                    reply,
                     crate::authorization::token_time(),
                 )?;
                 return Ok(vec![aos_core::tokens::Grant {
@@ -1108,6 +1107,38 @@ impl Host {
             let _ = pending.sender.try_send(Ok(envelope));
         }
     }
+    /// Settles a dispatch whose delivery is over. A reply has already taken the
+    /// entry with it, so the sender gets either that reply or this notice.
+    pub(crate) fn delivery_ended(&self, message: &Envelope, outcome: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        // Another host chooses the IDs of its messages. Compare the participants too.
+        if !pending
+            .get(&message.id)
+            .is_some_and(|p| p.dispatched && p.source == message.from && p.target == message.to)
+        {
+            return;
+        }
+        let dispatch = pending.remove(&message.id).unwrap();
+        let registry = self.address("_registry");
+        let host = self.record(&registry).map_or_else(
+            |_| ActorRef {
+                id: self.instance.clone(),
+                address: registry,
+            },
+            |record| record.actor,
+        );
+        let actor = json!({"address":dispatch.target,"id":dispatch.target_identity});
+        let notice = self.envelope(
+            &host,
+            &dispatch.source,
+            ENDED,
+            json!({"outcome":outcome,"actor":actor}),
+            Some(message),
+            true,
+        );
+        // The dispatch reserved this place. Only a sender that is gone refuses it.
+        let _ = dispatch.sender.try_send(Ok(notice));
+    }
     pub fn report_cancellations(&self) {
         for message in self.authorization.deliveries.take_cancellations() {
             if message.reply_to.is_some() {
@@ -1145,6 +1176,7 @@ impl Host {
                     .clone()
                     .or_else(|| self.record(&to).ok().map(|r| r.actor.id)),
                 sender,
+                dispatched: false,
             },
         );
         let _pending = PendingRequest { host: self, id };
@@ -1251,6 +1283,7 @@ impl Context {
                     target: target.address,
                     target_identity: Some(target.id),
                     sender: replies.clone(),
+                    dispatched: true,
                 },
             );
         }
@@ -1541,6 +1574,108 @@ mod tests {
         );
         assert!(fresh.try_recv().is_err());
         host.remove(&caller.actor).unwrap();
+        assert!(host.pending.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn a_dispatch_without_a_reply_reports_how_its_delivery_ended() {
+        let host = Host::new_trusted("/test");
+        let register = |name: &str| {
+            host.register(
+                name,
+                name.contains("/_"),
+                schema::description("test", "Dispatch participant", Default::default()),
+                json!({}),
+            )
+            .unwrap()
+        };
+        let (registry, _registry_inbox) = register("/test/_registry");
+        let (caller, _caller_inbox) = register("/test/sender");
+        let (worker, requests) = register("/test/worker");
+        let (other, other_requests) = register("/test/other");
+        let (send, recv) = bounded(256);
+        let cause = host.envelope(
+            &caller.actor,
+            &caller.actor,
+            "review",
+            json!({}),
+            None,
+            false,
+        );
+        let dispatch = |to: &Context| {
+            let args = json!({"to":to.actor,"type":"health","payload":{}});
+            caller.dispatch(&args, &cause, &send).unwrap()
+        };
+        let ended = |id: &str, actor: &Context, outcome: &str| {
+            let notice = recv.try_recv().unwrap().unwrap();
+            assert_eq!(notice.reply_to.as_deref(), Some(id));
+            assert_eq!(notice.from, registry.actor);
+            assert_eq!(notice.message.kind, "_ended");
+            assert_eq!(
+                notice.message.payload,
+                json!({"outcome":outcome,"actor":actor.actor})
+            );
+            assert!(recv.try_recv().is_err());
+        };
+        // More than the reply inbox holds.
+        for _ in 0..300 {
+            let id = dispatch(&worker);
+            drop(requests.try_recv().unwrap());
+            ended(&id, &worker, "completed");
+        }
+        let id = dispatch(&worker);
+        let request = requests.try_recv().unwrap();
+        host.authorization
+            .deliveries
+            .failed(&worker.actor, &request);
+        drop(request);
+        ended(&id, &worker, "failed");
+
+        // The handler returns, but work that it started still holds the delivery.
+        let id = dispatch(&worker);
+        let request = requests.try_recv().unwrap();
+        let later = request.clone();
+        drop(request);
+        assert!(recv.try_recv().is_err());
+        worker.reply(&later, "healthy", json!({})).unwrap();
+        drop(later);
+        let reply = recv.try_recv().unwrap().unwrap();
+        assert_eq!(reply.reply_to, Some(id));
+        assert_eq!(reply.message.kind, "healthy");
+        assert!(recv.try_recv().is_err());
+
+        // Neither an actor nor another delivery with the same ID can end it.
+        let id = dispatch(&worker);
+        let request = requests.try_recv().unwrap();
+        assert!(worker.reply(&request, "_ended", json!({})).is_err());
+        assert!(
+            worker
+                .send(&caller.actor.address, "_ended", json!({}), None)
+                .is_err()
+        );
+        let mut forged = host.envelope(
+            &worker.actor,
+            &caller.actor,
+            "_ended",
+            json!({"outcome":"completed"}),
+            Some(&request),
+            true,
+        );
+        assert!(host.route(forged.clone(), None).is_err());
+        forged.id = id.clone();
+        forged.reply_to = None;
+        forged.to = other.actor.address.clone();
+        forged.to_id = Some(other.actor.id.clone());
+        forged.message.kind = "health".into();
+        host.route(forged, None).unwrap();
+        drop(other_requests.try_recv().unwrap());
+        assert!(recv.try_recv().is_err());
+
+        // One delivery runs and one is queued when the actor retires.
+        let queued = dispatch(&worker);
+        host.remove(&worker.actor).unwrap();
+        ended(&queued, &worker, "actor-gone");
+        drop(request);
+        ended(&id, &worker, "actor-gone");
         assert!(host.pending.lock().unwrap().is_empty());
     }
     #[test]

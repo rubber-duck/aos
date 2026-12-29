@@ -162,6 +162,27 @@ test("linked packages are published into a git repository and survive a killed h
   assert.equal(after.ino, before.ino);
   assert.equal(after.mtimeNs, before.mtimeNs);
 
+  // Several programs compile one after another. Meanwhile the host serves a
+  // saved build and answers for other actors.
+  const names = Array.from({ length: 6 }, (_, n) => `@test/program-${n}`);
+  let compiling = true;
+  const publication = host
+    .publish({
+      packages: names.map((name) => source(name, "1.0.0", "export {};\n", {})),
+    })
+    .finally(() => {
+      compiling = false;
+    });
+  for (let n = 0; n < 5; n++) {
+    await host.peer.call("/js/_packages", "packages.artifact", {
+      build: exact.build,
+    });
+    await host.peer.call("/js/_registry", "health");
+    assert.ok(compiling, `answer ${n} came after the compilation`);
+  }
+  for (const build of (await publication).builds)
+    await host.peer.call("/js/_packages", "packages.artifact", { build });
+
   const second = [
     app("2.0.0", "^2.0.0", "string"),
     base("2.0.0", '"password-free"'),

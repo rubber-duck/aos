@@ -1,0 +1,14 @@
+{
+  "manifestVersion": 1,
+  "name": "@test/faulty-app",
+  "version": "1.0.0",
+  "description": "An application that fails in the way its control says",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "2.0.1",
+    "@ipp": "2.2.1",
+    "@ipp/sdk": "1.1.0"
+  }
+}

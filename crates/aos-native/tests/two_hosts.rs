@@ -23,7 +23,16 @@ async fn raw_socket(endpoint: &str) -> RawSocket {
         .0
 }
 async fn raw_next(socket: &mut RawSocket) -> async_tungstenite::tungstenite::Message {
-    smol::future::race(async { socket.next().await.unwrap().unwrap() }, async {
+    let reply = async {
+        loop {
+            // The host pings a link that has no regular frames of its own.
+            let message = socket.next().await.unwrap().unwrap();
+            if !message.is_ping() {
+                return message;
+            }
+        }
+    };
+    smol::future::race(reply, async {
         smol::Timer::after(Duration::from_secs(5)).await;
         panic!("transport did not reply after heartbeat");
     })

@@ -37,7 +37,7 @@ export default defineActor({
     const address = await ctx.spawn({
       name: request.message.payload.name as string,
       package: "@rust",
-      version: "1.0.3",
+      version: "1.1.0",
       stopWithCaller: true,
       export: mode === "raw" ? "./raw" : "./project",
       options: {

@@ -5,6 +5,10 @@ import { formatMermaid, parseMermaid, readNodes } from "./semantics.mjs";
 const budget = 100;
 const history = 200;
 const quote = (label) => JSON.stringify(label);
+const stateOf = ({ agent, failed }) => ({
+  from: agent,
+  ...(failed && { status: "could not be drawn" }),
+});
 // An overview has a short label for each element. Reading one element shows
 // all of it.
 const longest = 200;
@@ -170,7 +174,7 @@ export function screenView(identify) {
         key: stage?.address ?? `${identify(area.address)}`,
         role: stage ? "stage" : "application",
         label: stage?.title || area.title || area.owner,
-        ...(stage && { state: { from: stage.agent } }),
+        ...(stage && { state: stateOf(stage) }),
         area,
         rect: { ...solid, volume: undefined },
         focused: area.address === active,
@@ -200,12 +204,12 @@ export function screenView(identify) {
       report(shown.elements);
     }
     // Cards are drawn by the Shell itself, already in screen coordinates.
-    for (const { address, title, agent, rect, elements } of cards) {
+    for (const { address, title, rect, elements, ...stage } of cards) {
       const card = add({
         key: address,
         role: "stage",
         label: title,
-        state: { from: agent },
+        state: stateOf(stage),
         rect: { ...rect, slope: 0 },
         card: true,
       });

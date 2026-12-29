@@ -318,6 +318,8 @@ export async function createWindow(
         planes: [...first.planes, ...(second?.planes ?? [])],
       };
     },
+    /** Take it off the World. After `close` alone it would stay there. */
+    clear: () => root.clear(),
     close() {
       for (const touch of touches.values()) touch.close();
       return root.unmount();

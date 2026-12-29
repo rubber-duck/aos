@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -602,3 +610,201 @@ test("File-scoped TypeScript search stays usable beside a large workspace symbol
     await rm(state, { recursive: true, force: true });
   }
 });
+
+// A generated project in which far more files use one function than a session
+// used to open, beside files that no edit can include.
+const large = [
+  {
+    language: "typescript",
+    name: "with one configuration",
+    main: "main.ts",
+    configs: {
+      "tsconfig.json": '{"compilerOptions":{"strict":true},"include":["**/*"]}',
+    },
+  },
+  { language: "typescript", name: "without configuration", main: "main.ts" },
+  {
+    language: "typescript",
+    name: "with sibling and broken configurations",
+    main: "core/main.ts",
+    configs: {
+      "core/tsconfig.json": "{}",
+      "users/tsconfig.json": "{}",
+      "broken/tsconfig.json": '{"extends":"./missing.json","include":',
+    },
+  },
+  { language: "python", name: "", main: "main.py" },
+];
+for (const { language, name, main, configs = {} } of large)
+  test(`${language} edits reach every file of a large project ${name}`.trim(), {
+    timeout: 180000,
+  }, async (t) => {
+    const python = language === "python";
+    const suffix = python ? "py" : "ts";
+    const dir = await mkdtemp(join(tmpdir(), "aos-large-"));
+    const root = join(dir, "root");
+    const write = async (file, text) => {
+      await mkdir(join(root, file, ".."), { recursive: true });
+      await writeFile(join(root, file), text);
+    };
+    const from = main.includes("/") ? "../core/main" : "../main";
+    const use = (i) =>
+      python
+        ? `from main import shared_value\n\nresult_${i} = shared_value(${i})\n`
+        : `import { shared_value } from "${from}";\nexport const result_${i} = shared_value(${i});\n`;
+    for (const [file, text] of Object.entries(configs)) await write(file, text);
+    await write(
+      main,
+      python
+        ? "def shared_value(n: int) -> int:\n    return n\n"
+        : "export function shared_value(n: number): number { return n; }\n",
+    );
+    const users = Array.from(
+      { length: 300 },
+      (_, i) => `users/user_${i}.${suffix}`,
+    );
+    for (const [i, file] of users.entries()) await write(file, use(i));
+    if (configs["broken/tsconfig.json"]) {
+      users.push("broken/user.ts");
+      await write("broken/user.ts", use(300));
+    }
+    for (let i = 0; i < 50; i++)
+      await write(`users/other_${i}.${suffix}`, `other_${i} = ${i}\n`);
+    const unreadable = [
+      `users/huge.${suffix}`,
+      `users/latin.${suffix}`,
+      `users/windows.${suffix}`,
+    ];
+    await write(unreadable[0], use(0) + "\n".repeat(1024 * 1024));
+    await write(unreadable[1], Buffer.from(`${use(0)}# \xe9\n`, "latin1"));
+    await write(unreadable[2], use(0).replaceAll("\n", "\r\n"));
+    // An administrator can read every file.
+    if (process.getuid() !== 0) {
+      unreadable.push(`users/locked.${suffix}`);
+      await write(unreadable[3], use(0));
+      await chmod(join(root, unreadable[3]), 0);
+    }
+    const runtime = await host([
+      "js",
+      "--root",
+      root,
+      "--state",
+      join(dir, "state"),
+      "--mode",
+      "serve",
+    ]);
+    const client = await connect(runtime.endpoint);
+    t.after(async () => {
+      client.close();
+      await runtime.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    await client.call("/js/_packages", "packages.spawn", {
+      name: `@${language}`,
+      version: "^1.0.0",
+      address: `/js/${language}`,
+      options: {
+        processService: "/js/os/process",
+        filesystem: "/js/filesystem",
+      },
+    });
+    const { address } = await client.call(`/js/${language}`, "project.open", {
+      name: "large",
+    });
+    const call = async (type, args = {}) => {
+      const reply = await client.call(address, type, args);
+      return reply.stream && !reply.files
+        ? JSON.parse(await client.stream(reply.stream))
+        : reply;
+    };
+    const target = { file: main, line: 1, column: python ? 5 : 17 };
+    // The server has only just started. It must not answer from what it has
+    // noticed so far.
+    const renamed = await call("rename", { ...target, newName: "renamed" });
+    assert.equal(renamed.status, "incomplete", JSON.stringify(renamed));
+    assert.deepEqual(
+      renamed.skipped.map((item) => item.file).sort(),
+      [...unreadable].sort(),
+    );
+    for (const item of renamed.skipped) assert.ok(item.error);
+    const edit = JSON.parse(await client.stream(renamed.stream));
+    assert.deepEqual(
+      edit.files.map((item) => item.file).sort(),
+      [main, ...users].sort(),
+    );
+    assert.deepEqual(edit.skipped, renamed.skipped);
+    for (const item of edit.files) {
+      const text = await readFile(join(root, item.file), "utf8");
+      assert.equal(
+        item.expectedSha256,
+        createHash("sha256").update(text).digest("hex"),
+      );
+      const lines = text.split("\n");
+      for (const { range, text } of [...item.edits].reverse()) {
+        const line = lines[range.start.line - 1];
+        lines[range.start.line - 1] =
+          line.slice(0, range.start.column - 1) +
+          text +
+          line.slice(range.end.column - 1);
+      }
+      assert.doesNotMatch(lines.join("\n"), /shared_value/);
+    }
+    // The session keeps only its own document open and sees later changes.
+    assert.equal((await client.call(address, "get-state")).state.documents, 1);
+    if (name === "with one configuration") {
+      const found = new Map();
+      let page = await call("find-references", { ...target, limit: 100 });
+      const first = page;
+      for (;;) {
+        assert.equal(page.status, "ok", JSON.stringify(page));
+        for (const item of page.items) found.set(item.file, item);
+        if (!page.nextCursor) break;
+        page = await call("find-references", { cursor: page.nextCursor });
+      }
+      for (const file of users) assert.ok(found.get(file).symbol, file);
+      const windows = found.get(unreadable[2]);
+      assert.match(windows.error, /LF line endings/);
+      assert.equal(windows.symbol, undefined);
+      assert.ok(windows.range.start.line);
+      assert.ok(first.items.length < found.size);
+    }
+    await rm(join(root, users[0]));
+    await write(users[1], `\n${use(1)}`);
+    await write(`users/added.${suffix}`, use(301));
+    for (const file of unreadable) await rm(join(root, file), { force: true });
+    const again = await call("rename", { ...target, newName: "renamed" });
+    assert.equal(again.status, "ok", JSON.stringify(again));
+    const changed = JSON.parse(await client.stream(again.stream));
+    assert.deepEqual(
+      changed.files.map((item) => item.file).sort(),
+      [main, ...users.slice(1), `users/added.${suffix}`].sort(),
+    );
+    assert.equal(
+      changed.files.find((item) => item.file === users[1]).edits[0].range.start
+        .line,
+      2,
+    );
+    if (!python) {
+      await write("users/needs.ts", "export const value = shared_value(1);\n");
+      const menu = await call("code-actions", {
+        file: "users/needs.ts",
+        line: 1,
+        column: 22,
+      });
+      const add = menu.items.find((item) => /^Add import/.test(item.title));
+      assert.ok(add, JSON.stringify(menu));
+      // The server wraps this fix in a command, which the caller must run.
+      const fix = await call("code-actions", { action: add.action });
+      assert.equal(fix.status, "unsupported", JSON.stringify(fix));
+      assert.ok(
+        fix.command.arguments[0].action.changes[0].textChanges[0].newText.includes(
+          `from "${from}"`,
+        ),
+      );
+    }
+    const actions = await call("code-actions", target);
+    assert.ok(
+      ["ok", "empty"].includes(actions.status),
+      JSON.stringify(actions),
+    );
+  });

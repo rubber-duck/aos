@@ -1,11 +1,10 @@
 // Sign in to an AOS server and show its Shell in a native window.
-import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { terminalPrompt } from "./approvals.mjs";
-import { openShell, signIn, startRenderer } from "./client.mjs";
+import { openShell, signInAgain, startRenderer } from "./client.mjs";
 import { helperWindow, rendererWindow } from "./display.mjs";
 
 const { values, positionals } = parseArgs({
@@ -41,23 +40,14 @@ async function accessCode() {
   }
 }
 
-// This only tells one client's conversations from another's. It grants
-// nothing without the access code.
+// These only tell one client's conversations from another's. They grant
+// nothing without the access code. The session itself stays in memory.
 const folder = join(
   process.env.XDG_STATE_HOME ?? join(homedir(), ".local/state"),
   "aos/shell",
 );
 const saved = join(folder, `${server.host.replace(":", "-")}.workspace`);
-const previous = await readFile(saved, "utf8").catch(() => undefined);
-const { cookie, workspace } = await signIn(
-  server,
-  await accessCode(),
-  previous,
-);
-if (workspace && workspace !== previous) {
-  await mkdir(folder, { recursive: true });
-  await writeFile(saved, workspace, { mode: 0o600 });
-}
+const { cookie } = await signInAgain(server, await accessCode(), saved);
 
 const renderer = await startRenderer(join(bin, "gles_host"), {
   window: mac,

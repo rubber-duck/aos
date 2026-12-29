@@ -95,16 +95,17 @@ test("draining a saturated control link repairs the final state without another 
   clients.push(caller);
   const observer = await connect(runtime.endpoint, {
     peer: "observer",
-    firstObservationAck: gate.promise,
+    observationAcks: gate.promise,
   });
   clients.push(observer);
   const path = "/source/filesystem";
   await observer.call(path, "_observe.state");
-  // Hold one receipt while the independent caller fills the 128-slot link.
-  for (let i = 0; i < 256; i++) await caller.call(path, "list");
+  // Hold every receipt while the independent caller fills the link. It sends
+  // 128 notices ahead of their receipts and keeps 128 more in its queue.
+  for (let i = 0; i < 300; i++) await caller.call(path, "list");
   const snapshot = await caller.call(path, "get-state");
   assert.ok(snapshot.observation.dropped.state > 0);
-  assert.equal(observer.events.length, 1);
+  assert.equal(observer.events.length, 128);
   gate.resolve();
   const notice = await observer.waitForEvent(
     (e) => e.observation?.record.type === "state.resync",

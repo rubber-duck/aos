@@ -23,7 +23,7 @@ export class LspClient {
       (ctx.options.profile as string) || "typescript-language-server",
       [],
       (ctx.options.project as string) || ".",
-      "lsp",
+      "lsp-stream",
     );
     const state = object((await ctx.call(process.address, "get-state")).state);
     return new LspClient(
@@ -47,6 +47,74 @@ export class LspClient {
       },
       tsserver: { useSyntaxServer: "never" },
     };
+  }
+  /** The path tsserver uses for a project file. */
+  native(file: string): string {
+    return decodeURIComponent(this.rootUri.slice("file://".length)) + file;
+  }
+  async tsserver(command: string, args: ObjectValue): Promise<ObjectValue> {
+    const report = object(
+      await this.request("workspace/executeCommand", {
+        command: "typescript.tsserverRequest",
+        arguments: [
+          command,
+          args,
+          { executionTarget: 0, expectsResult: true, isAsync: false },
+        ],
+      }),
+    );
+    if (report.success !== true)
+      throw new Error(`Incomplete TypeScript ${command} response`);
+    return object(report.body);
+  }
+  /** The project tsserver uses for a document, or that of a configuration file. */
+  async project(
+    doc: Document,
+    config?: string,
+  ): Promise<{ configured: boolean; files: Set<string> }> {
+    const info = await this.tsserver("projectInfo", {
+      file: doc.uri,
+      needFileNameList: true,
+      ...(config ? { projectFileName: this.native(config) } : {}),
+    });
+    return {
+      configured: /[jt]sconfig\.json$/.test(String(info.configFileName)),
+      files: new Set((info.fileNames ?? []) as string[]),
+    };
+  }
+  private readonly projects = new Set<string>();
+  /** Load files, or the projects of configuration files, until closeProjects. */
+  async openProject(name: string, files: string[]): Promise<void> {
+    const projectFileName = this.native(`.aos-${name}`);
+    this.projects.add(projectFileName);
+    await this.tsserver("openExternalProject", {
+      projectFileName,
+      rootFiles: files.map((file) => ({ fileName: this.native(file) })),
+      // As the language server sets for files without a configuration.
+      options: {
+        module: "preserve",
+        moduleResolution: "bundler",
+        target: "es2022",
+        jsx: "react-jsx",
+        allowJs: true,
+        allowImportingTsExtensions: true,
+        allowNonTsExtensions: true,
+        allowSyntheticDefaultImports: true,
+        resolveJsonModule: true,
+        noEmit: true,
+        disableSizeLimit: true,
+      },
+      typeAcquisition: { enable: false },
+    });
+  }
+  async closeProjects(): Promise<void> {
+    const projects = [...this.projects];
+    this.projects.clear();
+    await Promise.all(
+      projects.map((projectFileName) =>
+        this.tsserver("closeExternalProject", { projectFileName }),
+      ),
+    );
   }
   async diagnostics(doc: Document): Promise<ObjectValue[]> {
     const items: ObjectValue[] = [];

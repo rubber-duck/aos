@@ -478,6 +478,16 @@ impl Rtc {
     pub async fn wait_disconnected(&self) {
         smol::future::race(self.ready.wait(false), self.wait_closed()).await;
     }
+    /// Why the session ended, if an attached stream or the peer failed. An
+    /// attached stream comes first, since its failure also closes the peer.
+    pub fn failure(&self) -> Option<String> {
+        [&self.outgoing, &self.incoming]
+            .into_iter()
+            .find_map(|queue| match queue.terminal()? {
+                End::Failed(reason) => Some(reason),
+                _ => None,
+            })
+    }
     pub async fn close(&self) -> Result<()> {
         self.incoming.end(End::Closed);
         self.outgoing.end(End::Closed);

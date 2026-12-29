@@ -4,6 +4,7 @@ export { formatMermaid, parseMermaid } from "../../packages/ipp-graph/mermaid";
 export { StageTree } from "../../packages/stage/index";
 export {
   drawScrolled,
+  messageParts,
   nextInput,
   pressed,
   sends,

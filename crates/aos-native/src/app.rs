@@ -243,7 +243,8 @@ pub(super) async fn start_local(
     let packages = dir.join("packages");
     let mut catalog = Packages::new(&packages, bundle)?;
     // Only the trusted native bundle can add to this private registry by
-    // itself. Without its new versions the saved ones still work.
+    // itself. It is refused if it does not check on its own. Without its new
+    // versions the saved ones still work.
     if let Some(seed) = seed
         && let Err(error) = catalog.add_bundled(seed)
     {

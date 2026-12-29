@@ -43,7 +43,7 @@ webrtc = { version = "=0.21.1", default-features = false, features = ["runtime-s
 rtc = { version = "=0.21.1", default-features = false, features = ["crypto-ring"] }
 async-trait = "0.1"
 bytes = "1"
-cpal = "=0.18.2"
+cpal = { version = "=0.18.2", features = ["custom"] }
 opus = "0.4"
 rtrb = "0.3"
 minifb = { version = "0.28", default-features = false, features = ["x11"], optional = true }

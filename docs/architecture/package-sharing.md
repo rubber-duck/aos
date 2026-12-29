@@ -102,7 +102,7 @@ If the host stops partway, the next start finishes step 4, or drops a commit tha
 - **Publishing never waits for GitHub.** Pushing is a separate step.
 - **The local branch gets package changes only through publishing.** Changes from GitHub wait beside it until you take them in.
 
-The registry checks the source hash whenever it loads a version from git. If the repository is missing or damaged, the registry names the affected versions. Their compiled builds still start. Publishing anything they depend on waits until the source is back, because the registry could not check them. Fetching from GitHub brings back what was pushed.
+The registry checks the source hash whenever it loads a version from git. If the repository is missing or damaged, the registry names the affected versions. Their compiled builds still start. Publishing anything they depend on waits until the source is back, because the registry could not check them. A new AOS bundle does not wait. It [holds them on the builds they have](packages.md#packages-that-come-with-the-host). Fetching from GitHub brings back what was pushed.
 
 ## The repository actor
 
@@ -195,7 +195,7 @@ aos-native packages link --repository apps --author-name NAME --author-email EMA
 
 **Several packages can be published together** through `packages.publish`. The TypeScript editor still publishes one draft at a time. Both take an optional note for the commit.
 
-**Startup reports problems.** The server prints each version whose source differs from the bundle's, each version of a bundled package that came from elsewhere, and each version whose source is missing or damaged. `packages list` shows the same lines.
+**Startup reports problems.** The server prints each version whose source differs from the bundle's, each version of a bundled package that came from elsewhere, each version whose source is missing or damaged, and each package whose newest version [does not build with the current bundle](packages.md#packages-that-come-with-the-host). `packages list` shows the same lines.
 
 **`npm run check` fails when a package's source changes without a new version.** It compares each package with the first commit on `main` that has its version, starting at `ccc53d0` in the AOS repository. A version that is not on `main` yet can still change. The bundle records the commit of each package and whether it was built from uncommitted source.
 

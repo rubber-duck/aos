@@ -1,3 +1,4 @@
+import { connection } from "./connection.mjs";
 import { palette } from "./cyber-glass.mjs";
 import { pickControl } from "./navigation.mjs";
 import { overlayLayout } from "./overlay-layout.mjs";
@@ -45,6 +46,37 @@ function project(scene, area, pane, viewport) {
   ];
 }
 
+const finite = (...values) => values.every(Number.isFinite);
+const point = (at) => Array.isArray(at) && at.length === 3 && finite(...at);
+// Applications are programs of their own. Refuse a surface that the Shell could
+// not place or press, before every later picture has to measure it.
+function checked(surface) {
+  const { volumes = [], view } = surface;
+  const { planes = surface.volumes ? [] : [surface] } = surface;
+  const region = (r) => finite(r?.x, r?.y, r?.width, r?.height);
+  const good =
+    region(surface) &&
+    finite(surface.z) &&
+    Array.isArray(planes) &&
+    planes.every(
+      (p) =>
+        region(p) &&
+        finite(p.z, p.units) &&
+        Array.isArray(p.controls) &&
+        p.controls.every((c) => region(c) && typeof c.action === "string"),
+    ) &&
+    Array.isArray(volumes) &&
+    volumes.every((v) => point(v?.at) && point(v.size)) &&
+    (!view ||
+      (point(view.target) &&
+        finite(view.yaw, view.pitch, view.width, view.height)));
+  if (!good) throw Error("Invalid surface");
+  return surface;
+}
+const unopened = "Could not open",
+  undrawn = "Could not be drawn",
+  undone = "That did not work";
+
 export function applications(
   host,
   manager,
@@ -74,6 +106,41 @@ export function applications(
   function forget(owner) {
     for (const [key] of drawing(owner)) surfaces.delete(key);
   }
+  function report(source, text) {
+    void host
+      .call("/apps/notifications", "notifications.post", { source, text })
+      .catch((error) => console.warn("Could not report", error));
+  }
+  // An error in one application stays with it and is said in a notice. The
+  // World, the others and what the user is writing go on.
+  async function contain(owner, text, work) {
+    try {
+      return await work();
+    } catch (error) {
+      console.warn(`${owner}: ${text}`, error);
+      if (owner === stand) return loseStages(error);
+      // It can have closed meanwhile, and then nothing is missing.
+      if (text === unopened || host.entries.has(owner)) report(owner, text);
+    }
+  }
+  /** Whether the line is for the server, which cannot be reached. */
+  function offline(owner) {
+    const { editor } = scene.controls.find((c) => c.editor) ?? {};
+    const { routes } = session.applications[owner?.split("/")[2]] ?? {};
+    return (
+      connection.current.state === "lost" &&
+      editor?.mode !== "search" &&
+      (owner === stand || !!routes?.length)
+    );
+  }
+  /** Send a message to an application that answers with what it drew. */
+  async function draw(to, type, payload) {
+    const result = await host.call(to, type, payload);
+    await applyAction(to.address ?? to, result);
+    return result;
+  }
+  const ask = (to, type, payload, text = undone) =>
+    contain(to.address ?? to, text, () => draw(to, type, payload));
   let viewport,
     scene,
     phase = voice ? "idle" : "unsupported",
@@ -156,20 +223,41 @@ export function applications(
   async function close(address) {
     forget(address);
     const entry = host.entries.get(address);
-    if (entry) await host.stop(entry);
+    try {
+      if (entry) await host.stop(entry);
+    } finally {
+      // One that broke down leaves its floors behind.
+      for (const { actor, ownerId, state } of [...host.entries.values()])
+        if (ownerId && state.owner === address && !host.entries.has(address))
+          await host.call(actor, "world.release");
+    }
   }
   async function open(name) {
     if (!Object.hasOwn(await loadApps(), name)) return;
-    if (host.entries.has(`${root}/${name}`)) return;
-    const { address } = (await spawn(name)).actor;
+    const address = `${root}/${name}`;
+    if (host.entries.has(address)) return;
+    try {
+      await spawn(name);
+    } catch (error) {
+      // It can have asked for a floor before it failed.
+      if (!host.entries.has(address)) await close(address);
+      throw error;
+    }
     const record = await host.call(
       `${host.namespace}/_registry`,
       "registry.describe",
       { address },
     );
-    if (record.description.messages["app.layout"]) await layout(address);
+    if (record.description.messages["app.layout"])
+      await draw(address, "app.layout", viewport);
     const area = (await snapshot()).areas.find((a) => a.owner === address);
     if (area) await shell.activate(area.address);
+  }
+  /** Open an application, or say that it does not. */
+  async function start(name) {
+    // Without the right files no application can open.
+    await loadApps();
+    await contain(`${root}/${name}`, unopened, () => open(name));
   }
   const launchable = (name) =>
     Object.hasOwn(session.applications, name) || name?.startsWith("app/");
@@ -177,13 +265,13 @@ export function applications(
     if (!launchable(group)) return;
     const name = group.replace(/^app\//, "");
     const address = `${root}/${name}`;
-    if (!host.entries.has(address)) return open(name);
+    if (!host.entries.has(address)) return start(name);
     if (!Object.hasOwn(await loadApps(), name)) return;
     dirty.delete(address);
-    await close(address);
+    await contain(address, "Could not close", () => close(address));
   }
   async function openFirst(name) {
-    await open(name.replace(/^app\//, ""));
+    await start(name.replace(/^app\//, ""));
     // Frame a configured launch once. Activation never moves the camera.
     const frame = session.applications[name]?.frame;
     if (!frame) return;
@@ -236,29 +324,65 @@ export function applications(
     }
     return next;
   }
-  async function layout(address) {
-    await applyAction(
-      address,
-      await host.call(address, "app.layout", viewport),
-    );
-  }
+  const layout = (address) => ask(address, "app.layout", viewport, undrawn);
   // One application of the Shell draws every Stage that stands on the grid. It
   // starts with the first one, after the World has opened.
   const stand = `${root}/stages`;
+  // The one that knows how large the screen is.
+  let fitted;
+  // Laying out a large graph takes a while. The camera and the rest of the
+  // Shell do not wait for it, and the picture follows when it is ready.
+  let placing = false;
   async function placeStages() {
-    if (waiting.length || !(stages.busy || host.entries.has(stand))) return;
+    if (placing || waiting.length) return;
+    if (!stages.busy && !host.entries.has(stand)) return;
+    placing = true;
+    const changed = await contain(stand, undrawn, showStages);
+    placing = false;
+    if (changed || stages.busy) stages.repaint();
+  }
+  /** Whether there was anything new to draw. */
+  async function showStages() {
     if (!host.entries.has(stand)) await spawn("stages", { shell: true });
+    const { id } = host.entries.get(stand).actor;
     const { areas } = await snapshot();
-    const news = stages.news(host.entries.get(stand).actor.id, (near) => {
+    const news = stages.news(id, (near) => {
       const about =
         (near !== undefined && view.locate(near).area) ||
         areas.find((a) => a.address === shell.snapshot().active);
       return about && { x: about.x + about.width + 1, z: about.z };
     });
-    if (!news.length) return;
-    if (!drawing(stand).length) await layout(stand);
-    for (const { type, payload } of news) await host.call(stand, type, payload);
-    await applyAction(stand, await host.call(stand, "app.refresh", {}));
+    if (!news.length) return false;
+    if (fitted !== id) await draw(stand, "app.layout", viewport);
+    fitted = id;
+    const refused = new Set();
+    for (const { type, payload } of news) {
+      const { stage, gone } = payload;
+      const name = gone ?? stage.address ?? stage;
+      if (refused.has(name)) continue;
+      try {
+        await host.call(stand, type, payload);
+      } catch (error) {
+        if (/timed out/.test(error)) throw error;
+        if (gone) console.warn(`Could not put away ${gone}`, error);
+        else {
+          // It may not even fit into a message. The others still arrive.
+          refused.add(name);
+          stages.refused(name, error);
+          await host.call(stand, "stage.show", { gone: name });
+        }
+      }
+    }
+    await draw(stand, "app.refresh", {});
+    return true;
+  }
+  // Without that application no Stage can be drawn. It starts again with the
+  // next change, so do not wait for one that may never answer.
+  async function loseStages(error) {
+    stages.lost(error);
+    host.entries.get(stand)?.worker?.terminate();
+    await close(stand).catch(() => {});
+    return true;
   }
   // The conversation in front. Only the application that has all of them can
   // say so. Any other could claim to show one.
@@ -480,8 +604,9 @@ export function applications(
   }
   /** Bring Chat to the front, on one conversation or one of its pages. */
   async function openChat(payload) {
-    if (!host.entries.has(chat)) await open("chat");
-    await applyAction(chat, await host.call(chat, "app.open", payload));
+    if (!host.entries.has(chat)) await start("chat");
+    if (!host.entries.has(chat)) return;
+    await ask(chat, "app.open", payload);
     const area = (await snapshot()).areas.find((a) => a.owner === chat);
     if (area) return fly(area);
   }
@@ -497,7 +622,8 @@ export function applications(
       const stage = stages.at(name);
       if (stage) return void stages.act(stage.address, { event: "close" });
       const owner = host.entries.get(name)?.state.owner;
-      if (owner && host.entries.get(owner)?.build) await close(owner);
+      if (owner && host.entries.get(owner)?.build)
+        await contain(owner, "Could not close", () => close(owner));
       return;
     }
     shell.dismissMenu();
@@ -523,12 +649,19 @@ export function applications(
     }
   }
   async function applyAction(owner, result) {
-    for (const surface of result?.surfaces ?? [result?.surface])
-      if (surface) surfaces.set(`${owner} ${surface.address}`, surface);
+    for (const surface of result?.surfaces ?? [result?.surface]) {
+      if (!surface) continue;
+      const key = `${owner} ${surface.address}`;
+      // The rest of one that is too large for a message.
+      if (surface.adds)
+        surfaces.get(key)?.volumes.push(...(surface.volumes ?? []));
+      else surfaces.set(key, checked(surface));
+    }
     if (owner !== stand) return;
     stages.drew(result ?? {});
-    const { act } = result ?? {};
+    const { act, more } = result ?? {};
     if (act) stages.act(act.stage, act);
+    if (more) await draw(stand, "app.refresh", {});
   }
   async function toStage(name) {
     const { areas } = await snapshot();
@@ -578,7 +711,17 @@ export function applications(
       .map((name) => `screen.${name}`),
   );
   return async function screen(name, payload) {
-    const result = await run(name, payload);
+    let result;
+    try {
+      result = await run(name, payload);
+    } catch (error) {
+      // Before the first picture there is nothing to go on with. Later the step
+      // is lost, unless the World or the Shell do not answer either.
+      if (!scene) throw error;
+      console.warn(`${name}: ${undone}`, error);
+      report(shell.address, undone);
+      result = await decorate(await snapshot());
+    }
     if (present.has(name)) {
       const current = currentAgent();
       if (current) agents.look(current);
@@ -602,12 +745,11 @@ export function applications(
         target?.application,
       ])) {
         if (!owner) continue;
-        const result = await host.call(
+        await ask(
           owner,
           "app.hover",
           owner === target?.application ? hover : {},
         );
-        await applyAction(owner, result);
       }
       if (previous || target) await decorate(await snapshot());
       const { label, x, y } = payload;
@@ -678,7 +820,7 @@ export function applications(
       // applications follow in the next picture.
       const ahead = stages.takeAsked() && (dirty.size > 0 || stages.busy);
       if (ahead) stages.repaint();
-      else await placeStages();
+      else void placeStages();
       const batch = ahead ? [] : [...dirty];
       if (!ahead) dirty.clear();
       for (const [owner, id] of batch) {
@@ -686,20 +828,14 @@ export function applications(
         if (entry?.actor.id !== id) continue;
         if (entry.rendering) {
           const record = host.core({ op: "description", address: owner });
-          if (record.description.messages["app.layout"]) {
-            try {
-              await layout(owner);
-            } catch (e) {
-              console.warn("Package layout failed", e);
-            }
-          }
+          if (record.description.messages["app.layout"]) await layout(owner);
         } else if (drawing(owner).length) {
           const { active } = shell.snapshot();
-          await applyAction(
-            owner,
-            await host.call(entry.actor, "app.refresh", {
-              active: surfaces.has(`${owner} ${active}`),
-            }),
+          await ask(
+            entry.actor,
+            "app.refresh",
+            { active: surfaces.has(`${owner} ${active}`) },
+            undrawn,
           );
         }
       }
@@ -738,10 +874,7 @@ export function applications(
       if (target?.stage) stages.scroll(payload);
       else if (target && !shell.snapshot().dialog) {
         await shell.activate(target.address);
-        await applyAction(
-          target.application,
-          await host.call(target.application, "app.scroll", payload),
-        );
+        await ask(target.application, "app.scroll", payload);
       }
       return decorate(await snapshot());
     }
@@ -751,12 +884,18 @@ export function applications(
       return decorate(await snapshot());
     }
     if (name === "screen.input" || name === "screen.key") {
-      const response = await shell.input(payload, name === "screen.key");
-      if (response) await applyAction(response.owner, response.result);
-      return {
-        ...(await decorate(await snapshot())),
-        submitted: response?.result.submitted === true,
-      };
+      let submitted = false;
+      const owner = host.entries.get(payload.instance)?.state.owner;
+      if (name === "screen.input" && offline(owner)) {
+        report(owner, "Not sent, no connection");
+        return { ...(await decorate(await snapshot())), submitted };
+      }
+      await contain(owner, undone, async () => {
+        const response = await shell.input(payload, name === "screen.key");
+        submitted = response?.result.submitted === true;
+        if (response) await applyAction(response.owner, response.result);
+      });
+      return { ...(await decorate(await snapshot())), submitted };
     }
     if (name === "world.info") return host.call(manager, name, payload);
     if (name === "screen.open") {
@@ -803,6 +942,8 @@ export function applications(
         }
       } else {
         const owners = [...surfaces.keys()].map((key) => key.split(" ")[0]);
+        // This one also has the Stages that could not be drawn before.
+        if (host.entries.has(stand)) owners.push(stand);
         for (const address of new Set(owners)) await layout(address);
         const area = next.areas.find((a) => a.address === focused?.address);
         if (area)
@@ -889,7 +1030,9 @@ export function applications(
           const next = await shellAction(target.action);
           return decorate(next ?? (await snapshot()));
         }
-        await applyAction(target.owner, await shell.dispatch(target));
+        await contain(target.owner, undone, async () =>
+          applyAction(target.owner, await shell.dispatch(target)),
+        );
         return decorate(await snapshot());
       }
       if (
@@ -901,14 +1044,13 @@ export function applications(
       if ((target?.address ?? null) !== scene.overlay.active)
         await shell.activate(target?.address ?? null);
       if (target?.application && (!target.scroll || target.scroll.click)) {
-        const result = await host.call(target.application, "app.press", {
+        const result = await ask(target.application, "app.press", {
           instance: target.address,
           action: target.action,
           seen: payload.hit?.seen,
         });
-        await applyAction(target.application, result);
         const next = await decorate(await snapshot());
-        if (result.typing) next.overlay.refocus = true;
+        if (result?.typing) next.overlay.refocus = true;
         return next;
       }
       return decorate(await snapshot());

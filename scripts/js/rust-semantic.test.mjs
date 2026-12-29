@@ -803,3 +803,157 @@ export default defineActor({
     false,
   );
 });
+
+test("Rust reports work in progress, carries a lasting warning and refuses a project that did not load", {
+  timeout: 180000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "aos-rust-status-"));
+  const root = join(dir, "root");
+  const text =
+    "pub fn target(n: u32) -> u32 { n }\npub fn caller() -> u32 { target(1) }\n";
+  const manifest = (name) =>
+    `[package]\nname="${name}"\nversion="0.1.0"\nedition="2024"\n`;
+  for (const [file, content] of Object.entries({
+    "rust-toolchain.toml": await readFile("rust-toolchain.toml"),
+    // The build script holds loading open until the test lets it fail.
+    "warned/Cargo.toml": manifest("warned"),
+    "warned/build.rs":
+      'fn main() {\n  while !std::path::Path::new("go").exists() { std::thread::sleep(std::time::Duration::from_millis(50)); }\n  panic!("this script never works");\n}\n',
+    "warned/src/lib.rs": text,
+    "partial/Cargo.toml": `${manifest("partial")}[dependencies]\nabsent={path="../absent"}\n`,
+    "partial/src/lib.rs": `${text}pub mod windows;\n`,
+    "partial/src/windows.rs":
+      "pub fn unreadable() -> u32 { crate::target(2) }\r\n",
+    "broken/Cargo.toml": `${manifest("broken")}[dependencies\n`,
+    "broken/src/lib.rs": text,
+  })) {
+    await mkdir(join(root, file, ".."), { recursive: true });
+    await writeFile(join(root, file), content);
+  }
+  const runtime = await host([
+    "js",
+    "--root",
+    root,
+    "--state",
+    join(dir, "state"),
+    "--mode",
+    "serve",
+    "--writable",
+    ...rustPackages,
+  ]);
+  const client = await connect(runtime.endpoint);
+  t.after(async () => {
+    client.close();
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const { call, stream } = client;
+  await call("/js/_packages", "packages.spawn", {
+    name: "@rust",
+    version: "^1.0.0",
+    address: "/js/rust",
+    options: { processService: "/js/os/process", filesystem: "/js/filesystem" },
+  });
+  const open = async (project) => {
+    const { address } = await call("/js/rust", "project.open", {
+      name: project,
+      project,
+    });
+    await call(address, "_observe.state");
+    return address;
+  };
+  const settled = async (address) => {
+    for (;;) {
+      const since = client.events.length;
+      const { state } = await call(address, "get-state");
+      if (state.analysis.quiescent) return state.analysis;
+      await client.waitForEvent(
+        (event) => event.message.type === "state-changed",
+        { since, timeoutMs: 45000 },
+      );
+    }
+  };
+  const target = { file: "src/lib.rs", line: 1, column: 8 };
+  const requests = [
+    ["find-references", target],
+    ["rename", { ...target, newName: "renamed" }],
+    ["code-actions", target],
+    ["replace-function", { ...target, part: "body", code: "{ n + 1 }" }],
+  ];
+
+  const warned = await open("warned");
+  for (const [operation, args] of requests) {
+    const early = await call(warned, operation, args);
+    assert.equal(early.status, "incomplete", JSON.stringify(early));
+    assert.equal(early.analysis.quiescent, false);
+    assert.match(early.reason, /still loading or indexing/);
+    assert.equal(early.edit, null);
+  }
+  await writeFile(join(root, "warned/go"), "");
+  const full = await settled(warned);
+  assert.equal(full.health, "warning", JSON.stringify(full));
+  const replies = {};
+  for (const [operation, args] of requests) {
+    const reply = await call(warned, operation, args);
+    replies[operation] = reply;
+    assert.equal(reply.status, "ok", JSON.stringify(reply));
+    assert.equal(reply.analysis.health, "warning");
+    assert.match(reply.analysis.message, /^[^\n]*build scripts[^\n]*$/);
+    assert.match(reply.analysis.note, /can hide code/);
+  }
+  assert.equal(replies["find-references"].items.length, 1);
+  assert.equal(
+    JSON.parse(await stream(replies.rename.stream)).files[0].edits.length,
+    2,
+  );
+  const applied = await call(warned, "apply-edit", {
+    edit: replies["replace-function"].edit,
+  });
+  assert.equal(applied.applied, true, JSON.stringify(applied));
+
+  // The server loads this project without its missing dependency.
+  const partial = await open("partial");
+  const missing = await settled(partial);
+  assert.equal(missing.health, "warning", JSON.stringify(missing));
+  assert.match(missing.message, /Failed to read Cargo metadata/);
+  const references = await call(partial, "find-references", target);
+  assert.equal(references.status, "ok", JSON.stringify(references));
+  assert.match(references.analysis.note, /can hide code/);
+  // A file that cannot be read is named and does not block the others.
+  assert.deepEqual(references.items.map((item) => item.file).sort(), [
+    "src/lib.rs",
+    "src/windows.rs",
+  ]);
+  const unreadable = references.items.find((item) => item.error);
+  assert.equal(unreadable.file, "src/windows.rs");
+  assert.match(unreadable.error, /LF line endings/);
+  const rename = await call(partial, "rename", {
+    ...target,
+    newName: "renamed",
+  });
+  assert.equal(rename.status, "incomplete", JSON.stringify(rename));
+  assert.deepEqual(
+    rename.files.map((item) => item.file),
+    ["src/lib.rs"],
+  );
+  assert.deepEqual(
+    rename.skipped.map(({ file, edits }) => ({ file, edits })),
+    [{ file: "src/windows.rs", edits: 1 }],
+  );
+
+  const broken = await open("broken");
+  const failure = await settled(broken);
+  assert.equal(failure.health, "error", JSON.stringify(failure));
+  for (const [operation, args] of requests) {
+    const refused = await call(broken, operation, args);
+    assert.equal(refused.status, "error", JSON.stringify(refused));
+    assert.match(refused.error, /did not load the project/);
+    assert.ok(refused.error.includes(failure.message.slice(0, 200)));
+    assert.equal(refused.edit, null);
+  }
+  // Reading one file needs no project.
+  assert.equal(
+    (await call(broken, "outline", { file: "src/lib.rs" })).items.length,
+    2,
+  );
+});

@@ -1,10 +1,11 @@
 {
   "manifestVersion": 1,
   "name": "@aos/process",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Client for native AOS process actors",
   "exports": {
     ".": "./index.ts",
+    "./edits": "./edits.ts",
     "./lsp": {
       "native": "./lsp.ts"
     }

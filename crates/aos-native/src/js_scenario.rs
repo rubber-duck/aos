@@ -197,11 +197,15 @@ async fn setup(
     }
     let processes = Processes::start(&host, profiles, streams.clone())?;
     crate::websocket::start(&host, streams.clone())?;
-    let audio = crate::audio::Audio::start(
-        &host,
-        streams.clone(),
-        fixture || std::env::var("AOS_AUDIO_VIRTUAL").as_deref() == Ok("1"),
-    )?;
+    let audio = if fixture {
+        crate::audio::Audio::start_fixture(&host, streams.clone())?
+    } else {
+        crate::audio::Audio::start(
+            &host,
+            streams.clone(),
+            std::env::var("AOS_AUDIO_VIRTUAL").as_deref() == Ok("1"),
+        )?
+    };
     let repository = repository.to_owned();
     let state = state.to_owned();
     let state_root = state.canonicalize().map_err(|e| e.to_string())?;
@@ -318,15 +322,11 @@ pub async fn run(
         return Ok(());
     }
     if mode == "browser" {
-        let service2 = service.clone();
-        let build = smol::unblock(move || {
-            service2
-                .packages
-                .lock()
-                .unwrap()
-                .build("@aos/counter", "^1.0.0", ".", "browser")
-        })
-        .await?;
+        let (counter, version) = ("@aos/counter".into(), "^1.0.0".into());
+        let build = service
+            .packages
+            .build(counter, version, ".".into(), "browser".into())
+            .await?;
         std::fs::write(
             state.join("browser-build.json"),
             serde_json::to_vec(&build).unwrap(),

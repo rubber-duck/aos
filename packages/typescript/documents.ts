@@ -1,5 +1,6 @@
 import type { Context, Json, ObjectValue } from "@aos";
 import { Filesystem } from "@aos/filesystem";
+import type { Lender, Loan } from "@aos/process/edits";
 import { object, type LspClient } from "./client";
 export type Position = { line: number; character: number };
 export type Range = { start: Position; end: Position };
@@ -42,7 +43,9 @@ export function publicRange(r: Range): ObjectValue {
     end: { line: r.end.line + 1, column: r.end.character + 1 },
   };
 }
-export class Documents {
+export class Documents implements Lender {
+  readonly pattern = /\.[cm]?[jt]sx?$/;
+  readonly include = "**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
   readonly files = new Map<string, Document>();
   readonly fs: Filesystem;
   readonly project: string;
@@ -225,34 +228,34 @@ export class Documents {
       }
     return { context, truncated: false };
   }
+  private async close(doc: Document): Promise<void> {
+    await this.client.notify("textDocument/didClose", {
+      textDocument: { uri: doc.uri },
+    });
+    this.files.delete(doc.file);
+    this.revision++;
+  }
   async sync(file: string): Promise<Document> {
     relative(file);
     const old = this.files.get(file);
-    let hash: string;
+    let data: { text: string; hash: string };
     try {
-      hash = await this.hash(file);
+      if (old && old.hash === (await this.hash(file))) return old;
+      data = await this.read(file);
     } catch (error) {
-      if (old) {
-        await this.client.notify("textDocument/didClose", {
-          textDocument: { uri: old.uri },
-        });
-        this.files.delete(file);
-        this.revision++;
-      }
+      if (old) await this.close(old);
       throw error;
     }
-    if (old?.hash === hash) return old;
-    if (!old && this.files.size >= 128)
-      throw new Error(
-        "Session document limit reached (128); open another project session",
-      );
-    const data = await this.read(file);
-    const total = [...this.files.values()].reduce(
-      (n, doc) => n + (doc.file === file ? 0 : doc.text.length),
-      data.text.length,
-    );
-    if (total > 16 * 1024 * 1024)
-      throw new Error("Session source cache exceeds 16 MiB");
+    // The cache budget limits open documents, never the project.
+    let total = data.text.length;
+    for (const doc of this.files.values())
+      if (doc !== old) total += doc.text.length;
+    for (const doc of this.files.values()) {
+      if (total <= 16 * 1024 * 1024) break;
+      if (doc === old) continue;
+      await this.close(doc);
+      total -= doc.text.length;
+    }
     const doc = {
       file,
       uri: this.uri(file),
@@ -286,44 +289,65 @@ export class Documents {
     return doc;
   }
   async refresh(): Promise<void> {
-    for (const file of [...this.files.keys()]) await this.sync(file);
+    // A file that cannot be read any more is closed. It must not block requests
+    // about other files, and a request that needs it reports the reason.
+    for (const file of [...this.files.keys()])
+      if (this.files.has(file)) await this.sync(file).catch(() => {});
   }
-  async snapshot(): Promise<Map<string, Document>> {
-    const entries = new Set<string>();
-    for (const pattern of [
-      "**/*.ts",
-      "**/*.tsx",
-      "**/*.mts",
-      "**/*.cts",
-      "**/*.js",
-      "**/*.jsx",
-      "**/*.mjs",
-      "**/*.cjs",
-    ]) {
-      const found = await this.fs.call("glob", {
-        pattern,
+  // tsserver searches the project of each open file. It does not know a sibling
+  // project, nor who imports a file that no configuration names. Load the files
+  // that can use a name and that it lacks. An external project reads them from
+  // disk in one step, where opening each would rebuild the program every time.
+  async load(loan: Loan, doc: Document, names: string[]): Promise<void> {
+    const lacking = (files: string[], known: Set<string>) =>
+      files.filter((file) => !known.has(this.client.native(file)));
+    const own = await this.client.project(doc);
+    let files = lacking(await loan.mentions(names), own.files);
+    if (!files.length) return;
+    const configs = (
+      await this.fs.files("glob", {
+        pattern: "**/{tsconfig,jsconfig}.json",
         directory: this.project,
-        limit: 129,
-      });
-      for (const entry of String(found.text ?? "")
-        .split("\n")
-        .filter(Boolean))
-        entries.add(entry);
-      if (found.truncated || entries.size > 128)
-        throw new Error(
-          "Edit preview exceeds 128 documents; narrow the project root",
-        );
-    }
-    for (const entry of entries)
-      await this.sync(
+      })
+    ).files
+      .map((entry) =>
         this.project ? entry.slice(this.project.length + 1) : entry,
+      )
+      .filter((config) => {
+        const folder = config.slice(0, config.lastIndexOf("/") + 1);
+        return files.some((file) => file.startsWith(folder));
+      });
+    if (configs.length) {
+      await this.client.openProject("configured", configs);
+      for (const config of configs)
+        files = lacking(files, (await this.client.project(doc, config)).files);
+    }
+    // Without a configuration the document joins them, so that the server can
+    // offer it what they declare.
+    if (files.length)
+      await this.client.openProject(
+        "loose",
+        own.configured ? files : [doc.file, ...files],
       );
-    return new Map([...this.files].map(([file, doc]) => [file, { ...doc }]));
   }
-  async assertCurrent(snapshot: Map<string, Document>): Promise<void> {
-    for (const [file, doc] of snapshot)
-      if ((await this.hash(file)) !== doc.hash)
-        throw new Error("stale: source changed during operation; retry");
+  async open(files: { file: string; text: string }[]): Promise<void> {
+    await this.client.tsserver("updateOpen", {
+      openFiles: files.map(({ file, text }) => ({
+        file: this.client.native(file),
+        fileContent: text,
+        projectRootPath: this.client.native("").replace(/\/$/, ""),
+      })),
+    });
+  }
+  async release(files: string[]): Promise<void> {
+    await Promise.all([
+      files.length
+        ? this.client.tsserver("updateOpen", {
+            closedFiles: files.map((file) => this.client.native(file)),
+          })
+        : null,
+      this.client.closeProjects(),
+    ]);
   }
   position(doc: Document, line: number, column: number): Position {
     const lines = doc.text.split("\n"),

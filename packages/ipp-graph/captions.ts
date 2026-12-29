@@ -62,7 +62,8 @@ export function placeCaptions(
   links: readonly { text: string; path: Point[] }[],
   names: readonly Written[],
   { blocks, width }: Plan,
-) {
+): (Written | undefined)[] {
+  if (!links.some(({ text }) => text)) return [];
   const lines = links.map(({ path }) => pieces(path));
   const solid = blocks.map(({ x, y, z, w, h }): Point[] => [
     [x + inset, y, z + 1 - inset],

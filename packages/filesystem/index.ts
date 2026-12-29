@@ -22,6 +22,30 @@ export class Filesystem {
     }
     return result;
   }
+  /** Search for whole files, following every page. Names what could not be read. */
+  async files(
+    type: "glob" | "grep",
+    payload: ObjectValue,
+  ): Promise<{ files: string[]; skipped: Map<string, string> }> {
+    const files: string[] = [];
+    const skipped = new Map<string, string>();
+    let after: string | null = null;
+    do {
+      const page: ObjectValue = await this.call(type, {
+        ...payload,
+        limit: 500,
+        ...(after === null ? {} : { after }),
+      });
+      for (const file of String(page.text ?? "").split("\n"))
+        if (file) files.push(file);
+      for (const item of (page.skipped ?? []) as ObjectValue[])
+        skipped.set(String(item.entry), String(item.error));
+      after = (page.next ?? null) as string | null;
+      if (page.truncated && after === null)
+        throw new Error("This filesystem host cannot continue a long search");
+    } while (after !== null);
+    return { files, skipped };
+  }
   async write(
     type: "write" | "edit-lines",
     payload: ObjectValue,

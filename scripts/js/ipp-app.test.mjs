@@ -24,6 +24,7 @@ import {
   verifyAccessWorld,
   verifyReview,
 } from "./ipp-access-world.mjs";
+import { cable } from "./fixtures/cable.mjs";
 import { startAppServer } from "./ipp-app-server.mjs";
 
 function center(scene, action) {
@@ -873,14 +874,16 @@ test("access links sign in once, clean the fragment and keep the requested world
   await desk.refresh();
   emptyShell(desk.current);
   assert.equal(page.url(), clean);
-  const [cookie] = await page.context().cookies();
+  const session = async () =>
+    (await page.context().cookies()).find((c) => c.name === "aos_session");
+  const cookie = await session();
   assert.ok(cookie.httpOnly && cookie.sameSite === "Strict");
   // A new document with a valid cookie must also remove the code, without
   // creating a second session or forwarding it as a launch instruction.
   await page.goto(server.url + "#code=" + encodeURIComponent(server.code));
   await desk.refresh();
   assert.equal(page.url(), server.url);
-  assert.equal((await page.context().cookies())[0].value, cookie.value);
+  assert.equal((await session()).value, cookie.value);
   assert.deepEqual(desk.failures, []);
 });
 
@@ -990,7 +993,7 @@ test("server login, authenticated AOS session, IPP motion, reconnect and disconn
     await stale.waitForSelector("#status a:visible");
     assert.match(
       await stale.locator("#status").textContent(),
-      /authorize this build/,
+      /AOS was updated\. Reload/,
     );
     assert.equal(await stale.locator(shellCanvas).count(), 0);
     if (file !== "apps.json")
@@ -1006,12 +1009,19 @@ test("server login, authenticated AOS session, IPP motion, reconnect and disconn
   await checkMotion(false);
   assert.equal(await page.locator("canvas").count(), 1);
   await server.close();
-  await page.waitForSelector("#status a:visible");
-  assert.equal(await page.locator(shellCanvas).count(), 0);
+  // The Shell stays, says so once and still follows the camera.
+  await page.waitForFunction(() =>
+    window.frame.scene.overlay.parts.some((p) => p.label === "Connection lost"),
+  );
+  await desk.refresh();
+  const { view } = desk.current.scene;
+  await desk.key("ArrowLeft");
+  assert.notDeepEqual(desk.current.scene.view, view);
+  assert.equal(await page.locator("#status a:visible").count(), 0);
   assert.deepEqual(failures, []);
 });
 
-test("a silent authorization peer retires the browser session without a build poll", {
+test("a silent authorization peer is connected again without a build poll", {
   timeout: 60000,
 }, async (t) => {
   const desk = await room(t);
@@ -1019,9 +1029,9 @@ test("a silent authorization peer retires the browser session without a build po
   await desk.worker().evaluate(() => {
     const host = globalThis.testHost;
     const call = host.call.bind(host);
+    globalThis.polls = 0;
     host.call = (to, type, ...args) => {
-      if (to === "/server/session" && type === "get-state")
-        throw Error("Unexpected session poll");
+      if (to === "/server/session" && type === "get-state") globalThis.polls++;
       return call(to, type, ...args);
     };
     // Simulate a half-open connection. No packets reach the receiver, but
@@ -1029,12 +1039,18 @@ test("a silent authorization peer retires the browser session without a build po
     host.peers.get("/server").ws.onmessage = null;
   });
   const { page } = desk;
-  await page.waitForSelector("#status a:visible");
-  assert.match(
-    await page.locator("#status").textContent(),
-    /Lost contact with AOS/,
+  await page.waitForFunction(() =>
+    window.frame.scene.overlay.parts.some((p) => p.label === "Connection lost"),
   );
-  assert.equal(await page.locator(shellCanvas).count(), 0);
+  await page.waitForFunction(
+    () =>
+      !window.frame.scene.overlay.parts.some(
+        (p) => p.label === "Connection lost",
+      ),
+  );
+  assert.equal(await page.locator("#status a:visible").count(), 0);
+  // Once, for the link that was opened again.
+  assert.equal(await desk.worker().evaluate(() => globalThis.polls), 1);
 });
 
 test("the empty Shell has one list, which opens, pages and leads to Access control", {
@@ -3226,6 +3242,29 @@ const serverAccess = (desk, operation = "read", args = {}) =>
     args,
   });
 
+/** Another client of the login of `desk`, with a link of its own to `server`. */
+async function clientWithoutScreen(desk, server) {
+  const page = await desk.page.context().newPage();
+  await page.goto(new URL("/connection.mjs", server.url).href);
+  await page.evaluate(async () => {
+    const { BrowserHost } = await import("/runtime/browser/host.mjs");
+    const host = await BrowserHost.create({
+      namespace: "/local",
+      wasmModule: "/aos_browser.js",
+    });
+    const url = new URL("/aos", location.href.replace("http", "ws"));
+    url.search = `?controller=${host.driver.actor.id}&auth=${host.auth.actor.id}`;
+    await host.connect(url.href, "/server");
+    globalThis.host = host;
+  });
+  return {
+    call: (to, type, payload = {}) =>
+      page.evaluate(
+        ([to, type, payload]) => globalThis.host.call(to, type, payload),
+        [to, type, payload],
+      ),
+  };
+}
 async function fixtureTurn(desk, address, prompt) {
   const ack = await desk.call(address, "chat.send", {
     prompt: "chat-fixture: " + prompt,
@@ -6584,11 +6623,11 @@ test("the authoring catalog offers the graph library and the semantic vocabulary
   const { packages } = JSON.parse(
     await readFile("work/ipp-app/native/authoring.json", "utf8"),
   );
-  assert.ok(packages["@ipp/graph@3.2.0"].modules["./mermaid.ts"]);
-  assert.ok(packages["@aos/semantic-ipp@2.2.0"]);
+  assert.ok(packages["@ipp/graph@3.3.0"].modules["./mermaid.ts"]);
+  assert.ok(packages["@aos/semantic-ipp@2.3.0"]);
   // An application carries only what its own manifest asks for.
   assert.ok(chat.graph["@aos/semantic-vocabulary@1.1.0"]);
-  assert.ok(!chat.graph["@ipp/graph@3.2.0"]);
+  assert.ok(!chat.graph["@ipp/graph@3.3.0"]);
 });
 
 test("an ordinary IPP window embeds two independent graphs from direct data", {
@@ -6597,7 +6636,7 @@ test("an ordinary IPP window embeds two independent graphs from direct data", {
   const panel = JSON.parse(
     await compileUI("browser", "scripts/js/ipp-graph-fixture"),
   );
-  assert.ok(panel.graph["@ipp/graph@3.2.0"]);
+  assert.ok(panel.graph["@ipp/graph@3.3.0"]);
   const root = await mkdtemp(join(tmpdir(), "aos-graph-panel-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await cp("work/ipp-app/browser", root, { recursive: true });
@@ -6649,15 +6688,22 @@ async function semanticDesk(t, options) {
   apps.ops = JSON.parse(
     await compileUI("browser", "scripts/js/fixtures/semantic-panel"),
   );
+  await options?.apps?.(apps);
   await writeFile(join(root, "apps.json"), JSON.stringify(apps));
-  const server = await startAppServer(root, options);
-  t.after(() => server.close());
-  const desk = await room(t, "#app/ops", { server, init: options?.init });
+  let server = await startAppServer(root, options);
+  t.after(server.close);
+  server = (await options?.through?.(server)) ?? server;
+  const desk = await room(t, options?.route ?? "#app/ops", {
+    server,
+    init: options?.init,
+  });
   await desk.page.emulateMedia({ reducedMotion: options?.motion ?? "reduce" });
   await desk.login();
   return desk;
 }
 const shellView = "/local/shell";
+// Drawn without a graphics card, the glow alone can take most of the time.
+const light = "?fx=off#app/ops";
 // The text follows the picture, so it can be behind what an actor just did.
 async function waitForScreen(desk, pattern) {
   const read = async () => (await desk.call(shellView, "shell.read")).text;
@@ -6752,6 +6798,30 @@ test("the Shell reads as text, follows the pointer and highlights without taking
   assert.deepEqual(desk.failures, []);
 });
 
+// How many pixels are at least this bright, and the average.
+async function lightOf(page, clip, level = 150) {
+  return page.evaluate(
+    async ([data, level]) => {
+      const bitmap = await createImageBitmap(
+        new Blob([data], { type: "image/png" }),
+      );
+      const { width, height } = bitmap;
+      const ctx = new OffscreenCanvas(width, height).getContext("2d");
+      ctx.drawImage(bitmap, 0, 0);
+      const { data: rgba } = ctx.getImageData(0, 0, width, height);
+      let bright = 0,
+        sum = 0;
+      for (let i = 0; i < rgba.length; i += 4) {
+        const mean = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
+        sum += mean;
+        if (mean > level) bright++;
+      }
+      return { bright, mean: sum / (width * height) };
+    },
+    [new Uint8Array(await page.screenshot({ clip })), level],
+  );
+}
+
 // Both the Shell and an application light up what is under the pointer.
 async function answersPointer(t, motion) {
   const desk = await semanticDesk(t, { motion });
@@ -6760,28 +6830,7 @@ async function answersPointer(t, motion) {
     window.frame.scene.controls.some((c) => c.action === "clean"),
   );
   await desk.refresh();
-  // How many pixels are at least this bright, and the average.
-  const light = async (clip, level = 150) =>
-    page.evaluate(
-      async ([data, level]) => {
-        const bitmap = await createImageBitmap(
-          new Blob([data], { type: "image/png" }),
-        );
-        const { width, height } = bitmap;
-        const ctx = new OffscreenCanvas(width, height).getContext("2d");
-        ctx.drawImage(bitmap, 0, 0);
-        const { data: rgba } = ctx.getImageData(0, 0, width, height);
-        let bright = 0,
-          sum = 0;
-        for (let i = 0; i < rgba.length; i += 4) {
-          const mean = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
-          sum += mean;
-          if (mean > level) bright++;
-        }
-        return { bright, mean: sum / (width * height) };
-      },
-      [new Uint8Array(await page.screenshot({ clip })), level],
-    );
+  const light = (clip, level) => lightOf(page, clip, level);
   const until = async (what, clip, good) => {
     let last;
     for (let n = 0; n < 40; n++) {
@@ -7275,6 +7324,63 @@ test("an agent asks on a card, and each answer reaches it as the next prompt", {
     `On your Stage "Unhealthy instances" (${table.stage}): sent\nWhich one first?: i-9`,
   );
 
+  // The button is about something else by the time the user presses it.
+  const late = await send(service, "stage.open", {
+    title: "Clean up",
+    place: "shell",
+    elements: [
+      { id: "scan", type: "progress", label: "Scan", value: 0.1 },
+      {
+        id: "env",
+        type: "group",
+        label: "Staging",
+        children: [
+          { id: "what", type: "text", label: "Deletes all logs." },
+          { id: "go", type: "button", label: "Start" },
+        ],
+      },
+    ],
+  });
+  await card(late.stage, "press:go");
+  const showing = (revision) =>
+    page.waitForFunction(
+      ([stage, revision]) =>
+        window.frame.scene.controls.some(
+          (c) =>
+            c.stage === stage && c.action === "press:go" && c.seen === revision,
+        ),
+      [late.stage, revision],
+    );
+  const renamed = await send(late.stage, "stage.update", {
+    set: [{ id: "env", label: "Production" }],
+  });
+  const turns = (await prompts()).length;
+  await assert.rejects(
+    desk.call("/server/session", "stages.act", {
+      stage: late.stage,
+      revision: late.base,
+      id: "go",
+      event: "press",
+    }),
+    /"Production" just changed, so this did not count/,
+  );
+  await labelled('"Production" just changed');
+  // The reason stays while the agent goes on, and progress holds nothing back.
+  const scanned = await send(late.stage, "stage.update", {
+    base: renamed.base,
+    set: [{ id: "scan", value: 0.8 }],
+  });
+  await showing(scanned.base);
+  await labelled('"Production" just changed');
+  await shot("card-refused");
+  assert.equal((await prompts()).length, turns + 1);
+  await press(late.stage, "press:go");
+  await gone(late.stage);
+  assert.equal(
+    await answered(/^On your Stage "Clean up"/),
+    `On your Stage "Clean up" (${late.stage}): pressed "Start"`,
+  );
+
   // On a phone several questions share the screen. Targets stay large enough
   // for a finger, and those that do not fit fold to their title.
   await page.setViewportSize({ width: 390, height: 844 });
@@ -7465,6 +7571,14 @@ test("a Stage stands on the grid, changes in part and reports what the user does
     update.base,
   );
   await shot("stage-changed");
+  // What no screen could draw is refused, and the agent reads which field.
+  const crooked = await send(stage, "stage.update", {
+    set: [{ id: "map/cache", to: [{ id: "map/db", arrow: "back" }] }],
+  });
+  assert.match(
+    JSON.stringify(crooked),
+    /map\/cache: to\/0\/arrow: Use forward, both, none/,
+  );
   await press("graph:map:parser");
   const opened = `On your Stage "Ingest pipeline" (${stage}): open "Priority" [map/parser]`;
   assert.equal(
@@ -7548,6 +7662,28 @@ test("a Stage stands on the grid, changes in part and reports what the user does
   );
   assert.deepEqual(await drawn(), ["close", ...nodes]);
   await shot("stage-map-note");
+  // A question that comes later and inside a group is asked like any other.
+  const waits = (state) =>
+    page.waitForFunction(
+      (state) =>
+        window.frame.scene.areas.find((a) => a.title === "Only a map")
+          ?.state === state,
+      state,
+    );
+  await send(map.stage, "stage.update", {
+    set: [
+      { id: "plan", type: "group", label: "Clean up staging" },
+      { id: "logs", type: "text", in: "plan", label: "Deletes all logs." },
+      { id: "go", type: "button", in: "plan", label: "Start" },
+    ],
+  });
+  await waits("attention");
+  await toFront();
+  await press("press:go");
+  assert.equal(
+    await prompted(/^On your Stage "Only a map" .*: pressed /),
+    `On your Stage "Only a map" (${map.stage}): pressed "Start"`,
+  );
   await send(map.stage, "stage.close");
   await page.waitForFunction(
     () => !window.frame.scene.areas.some((a) => a.title === "Only a map"),
@@ -7555,6 +7691,7 @@ test("a Stage stands on the grid, changes in part and reports what the user does
 
   // Enter goes on to the next field, and no key gets lost on the way there. An
   // "a" that arrives too early would open Access control.
+  let before;
   for (const place of ["grid", "shell"]) {
     const title = `Trip ${place}`;
     const form = await send(service, "stage.open", {
@@ -7578,23 +7715,482 @@ test("a Stage stands on the grid, changes in part and reports what the user does
       }, text);
     await press("edit:where", place === "shell" && form.stage);
     await written("");
-    await page.keyboard.type("Oslo", { delay: 30 });
+    let where = "Oslo";
+    await page.keyboard.type(where, { delay: 30 });
+    if (before) {
+      // The window in front closes while the user types on the card.
+      const gone = send(before, "stage.close")
+        .then(() =>
+          page.waitForFunction(
+            () =>
+              !window.frame.scene.areas.some((a) => a.title === "Trip grid"),
+          ),
+        )
+        .then(() => true);
+      while (!(await Promise.race([gone, page.waitForTimeout(300)]))) {
+        await page.keyboard.type("o");
+        where += "o";
+      }
+      await written(where);
+    }
     await page.keyboard.press("Enter");
     await page.keyboard.type("a fair and a talk", { delay: 40 });
     await written("a fair and a talk");
     // A press takes along what is in the line, and a field starts with its text.
     await press("edit:where", place === "shell" && form.stage);
-    await written("Oslo");
+    await written(where);
     await page.keyboard.type("!");
-    await written("Oslo!");
+    await written(`${where}!`);
     await press("press:book", place === "shell" && form.stage);
     assert.equal(
       await prompted(new RegExp(`^On your Stage "${title}"`)),
-      `On your Stage "${title}" (${form.stage}): pressed "Book"\nWhere?: Oslo!\nWhy?: a fair and a talk`,
+      `On your Stage "${title}" (${form.stage}): pressed "Book"\nWhere?: ${where}!\nWhy?: a fair and a talk`,
     );
-    if (place === "grid") await send(form.stage, "stage.close");
+    before = form.stage;
   }
   assert.deepEqual(desk.failures, []);
+});
+
+test("a Stage that cannot be drawn says so in the frame of the Shell, and nothing else ends", {
+  timeout: 240000,
+}, async (t) => {
+  const historyHome = await mkdtemp(join(tmpdir(), "aos-broken-stage-"));
+  t.after(() => rm(historyHome, { recursive: true, force: true }));
+  const desk = await semanticDesk(t, {
+    route: light,
+    chatFixture: true,
+    historyHome,
+    // No known content fails any more, so let the application that draws the
+    // Stages fail on purpose.
+    apps({ stages }) {
+      const [name] = Object.keys(stages.files).filter((f) =>
+        /@app\/stages@[^/]*\/view\.js$/.test(f),
+      );
+      const draw = "async draw(ctx, screen) {";
+      const source = stages.files[name];
+      assert.equal(source.split(draw).length, 2);
+      stages.files[name] = source.replace(
+        draw,
+        `${draw} if (this.tree.get("fault")) throw Error("A block has no place");
+        if (this.tree.get("slow")) {
+          console.log("A slow layout");
+          for (const end = Date.now() + 10000; Date.now() < end; );
+        }`,
+      );
+    },
+  });
+  const { page } = desk;
+  const pages = process.env.AOS_TEST_SHOTS;
+  const shot = async (name) => {
+    if (!pages) return;
+    // What closes or comes fades for a moment.
+    await page.waitForTimeout(1500);
+    await page.screenshot({ path: join(pages, `${name}.png`) });
+  };
+  await desk.key("c");
+  const address = await startChat(desk);
+  const send = async (to, type, payload = {}) =>
+    fixtureTurn(desk, address, `send ${to} ${type} ${JSON.stringify(payload)}`);
+  await operatorChange(desk, "/server", {
+    op: "approve",
+    id: (await fixtureTurn(desk, address, "request role stage-presenter")).id,
+  });
+  const open = (title, elements) =>
+    send("/local/stages", "stage.open", { title, elements });
+  const text = (id, label) => ({ id, type: "text", label });
+  const labels = (...expected) =>
+    page
+      .waitForFunction(
+        (expected) => {
+          const shown = window.frame.scene.overlay.parts.map((p) => p.label);
+          return expected.every((label) => shown.includes(label));
+        },
+        expected,
+        { timeout: 60000 },
+      )
+      .catch(async (error) => {
+        await desk.refresh();
+        const { overlay, areas } = desk.current.scene;
+        const shown = overlay.parts.flatMap((p) => p.label ?? []);
+        throw Error(JSON.stringify({ shown, areas }), { cause: error });
+      });
+  const floor = (title, state) =>
+    page.waitForFunction(
+      ([title, state]) =>
+        window.frame.scene.areas.find(
+          (a) => a.title === title && a.state === state,
+        ),
+      [title, state],
+      { timeout: 60000 },
+    );
+  const reason = ["This could not be drawn.", "A block has no place"];
+
+  // One that never was on the screen, and one that breaks with a change.
+  await open("Never", [text("fault", "Lost")]);
+  await labels(...reason);
+  const good = await open("Report", [text("note", "All is well.")]);
+  await floor("Report", null);
+  await waitForScreen(desk, /stage "Never" · from [^\n]*could not be drawn/);
+  // The cross in the header of its panel is nearly white. The floor is not.
+  const cross = await (
+    await page.waitForFunction(() => {
+      const { x, y, width, height } =
+        window.frame.scene.controls.find(
+          (c) => c.application === "/apps/stages" && c.action === "close",
+        ) ?? {};
+      return width && { x, y, width, height };
+    })
+  ).jsonValue();
+  const crossed = async (there) => {
+    for (let n = 0; n < 100; n++) {
+      if ((await lightOf(page, cross, 190)).bright > 0 === there) return;
+      await page.waitForTimeout(100);
+    }
+    assert.fail(there ? "Its panel is not there" : "Its panel is still there");
+  };
+  await crossed(true);
+  await send(good.stage, "stage.update", {
+    base: good.base,
+    set: [text("fault", "Lost")],
+  });
+  await floor("Report", "error");
+  await waitForScreen(desk, /stage "Report" · from [^\n]*could not be drawn/);
+  // Its floor is empty, and both have a card of the Shell.
+  await page.waitForFunction((stage) => {
+    const { areas, controls } = window.frame.scene;
+    const { address } = areas.find((a) => a.title === "Report");
+    return (
+      controls.some((c) => c.stage === stage && c.action === "close") &&
+      !controls.some((c) => c.application && c.address === address)
+    );
+  }, good.stage);
+  await crossed(false);
+  await shot("stage-failed");
+
+  // The next change that can be drawn is drawn, on the same floor.
+  const better = await send(good.stage, "stage.update", { remove: ["fault"] });
+  await floor("Report", null);
+  await crossed(true);
+  await shot("stage-restored");
+
+  // Everything else goes on, also after the page is loaded again.
+  await send(good.stage, "stage.update", {
+    base: better.base,
+    set: [text("fault", "Lost")],
+  });
+  await floor("Report", "error");
+  await page.reload();
+  await desk.refresh();
+  await labels(...reason);
+  const read = await send(good.stage, "stage.read", { id: "note" });
+  assert.equal(read.elements[0].label, "All is well.");
+  await send(good.stage, "stage.update", { remove: ["fault"] });
+  await floor("Report", null);
+  await waitForScreen(desk, /text "All is well\."/);
+
+  // One that takes long to lay out does not hold up the camera.
+  const slow = page.waitForEvent("console", {
+    predicate: (message) => message.text() === "A slow layout",
+    timeout: 60000,
+  });
+  await open("Slow", [text("slow", "At last")]);
+  await slow;
+  await desk.refresh();
+  const { view } = desk.current.scene;
+  await desk.key("ArrowLeft");
+  assert.notDeepEqual(desk.current.scene.view, view);
+  assert.ok(!desk.current.scene.areas.some((a) => a.title === "Slow"));
+  await floor("Slow", null);
+  await waitForScreen(desk, /text "At last"/);
+
+  const close = page.waitForFunction(() =>
+    window.frame.scene.controls.find((c) => c.stage && c.action === "close"),
+  );
+  const { x, y, width, height } = await (await close).jsonValue();
+  await page.mouse.click(x + width / 2, y + height / 2);
+  await page.waitForFunction(
+    () => !window.frame.scene.controls.some((c) => c.stage),
+  );
+  assert.deepEqual(desk.failures, []);
+});
+
+test("content that used to end the Shell stands on the grid", {
+  timeout: 240000,
+}, async (t) => {
+  const historyHome = await mkdtemp(join(tmpdir(), "aos-stage-content-"));
+  t.after(() => rm(historyHome, { recursive: true, force: true }));
+  const desk = await semanticDesk(t, {
+    route: light,
+    chatFixture: true,
+    historyHome,
+  });
+  const { page } = desk;
+  await desk.key("c");
+  const address = await startChat(desk);
+  const send = async (to, type, payload = {}) =>
+    fixtureTurn(desk, address, `send ${to} ${type} ${JSON.stringify(payload)}`);
+  await operatorChange(desk, "/server", {
+    op: "approve",
+    id: (await fixtureTurn(desk, address, "request role stage-presenter")).id,
+  });
+  const graph = "flowchart LR\n a --> b";
+  const { stage, base } = await send("/local/stages", "stage.open", {
+    title: "Everything",
+    elements: [
+      { id: "v1.0", type: "graph", label: "Old", graph, size: "small" },
+      { id: "v1_0", type: "graph", label: "New", graph, size: "small" },
+    ],
+  });
+  assert.ok(stage);
+  const change = async (elements) => {
+    const { conflicts } = await send(stage, "stage.update", {
+      base,
+      set: elements,
+    });
+    assert.equal(conflicts, undefined);
+  };
+  await change([{ id: "v1.0/a", label: "C:\\logs\\" }]);
+  const volumes = await (
+    await page.waitForFunction(() => {
+      const found = window.frame.scene.controls.filter(
+        (c) => c.application === "/apps/stages" && c.volume,
+      );
+      return found.length === 4 && found;
+    })
+  ).jsonValue();
+  assert.equal(new Set(volumes.map((c) => c.action)).size, 4);
+  await waitForScreen(desk, /\["C:\\logs#92;"\]/);
+  // More than 64 KiB in bytes and far less in characters. A new screen gets
+  // all of it at once.
+  for (let i = 0; i < 6; i++)
+    await change([
+      { id: `p${i}`, type: "text", label: "パーサー。".repeat(1000) },
+    ]);
+  await page.reload();
+  await desk.refresh();
+  await page.waitForFunction(() => {
+    const { areas, controls } = window.frame.scene;
+    return (
+      areas.some((a) => a.title === "Everything") &&
+      controls.some(
+        (c) => c.application === "/apps/stages" && c.action === "scroll",
+      )
+    );
+  });
+  assert.deepEqual(desk.failures, []);
+});
+
+test("an application that fails is one application that fails", {
+  timeout: 240000,
+}, async (t) => {
+  const faulty = "/apps/faulty";
+  const desk = await semanticDesk(t, {
+    chatFixture: true,
+    route: "#app/faulty",
+    async apps(apps) {
+      apps.faulty = JSON.parse(
+        await compileUI("browser", "scripts/js/fixtures/faulty-app"),
+      );
+    },
+  });
+  const { page } = desk;
+  await desk.key("c");
+  await startChat(desk);
+  const editor = shellEditor(desk);
+  await editor.fill("Not sent yet");
+  const said = (text) =>
+    page.waitForFunction(
+      (text) =>
+        window.frame.scene.overlay.parts.some((p) => p.label === text) &&
+        window.frame.scene.controls.find((c) => c.action.startsWith("clear:")),
+      text,
+      { timeout: 60000 },
+    );
+  const clear = async () => {
+    await desk.refresh();
+    const { action } = desk.current.scene.controls.find((c) =>
+      c.action.startsWith("clear:"),
+    );
+    await desk.press(action);
+  };
+  // Pressing it takes the keyboard from Chat, whose draft has to wait there.
+  for (const fault of ["throw", "large", "surface", "crash", "throw"]) {
+    await desk.refresh();
+    const control = desk.current.scene.controls.find(
+      (c) => c.application === faulty && c.action === fault,
+    );
+    assert.ok(control, fault);
+    await page.mouse.click(
+      control.x + control.width / 2,
+      control.y + control.height / 2,
+    );
+    // The press that breaks the worker still gets its answer.
+    if (fault === "crash") continue;
+    await said("That did not work");
+    await clear();
+  }
+  // Its floor goes with it, although it cannot give that back itself.
+  await desk.press("menu:agents");
+  await desk.refresh();
+  const own = desk.current.scene.areas.find((a) => a.owner === faulty);
+  await desk.press(`close:${own.address}`);
+  await page.waitForFunction(
+    (owner) => !window.frame.scene.areas.some((a) => a.owner === owner),
+    faulty,
+  );
+  await desk.refresh();
+  const { action } = desk.current.scene.controls.find((c) =>
+    c.action.startsWith("agent:"),
+  );
+  await desk.press(action);
+  await desk.refresh();
+  assert.equal(await editor.inputValue(), "Not sent yet");
+  assert.deepEqual(desk.failures, []);
+});
+
+test("the Shell outlives a lost link and takes up what changed meanwhile", {
+  timeout: 300000,
+}, async (t) => {
+  const historyHome = await mkdtemp(join(tmpdir(), "aos-lost-link-"));
+  t.after(() => rm(historyHome, { recursive: true, force: true }));
+  let wire, direct;
+  const desk = await semanticDesk(t, {
+    route: light,
+    chatFixture: true,
+    historyHome,
+    async through(server) {
+      direct = server;
+      wire = await cable(server.url);
+      t.after(wire.close);
+      return { ...server, url: wire.url };
+    },
+  });
+  const { page } = desk;
+  const shot = async (name) => {
+    const pages = process.env.AOS_TEST_SHOTS;
+    if (pages) await page.screenshot({ path: join(pages, `${name}.png`) });
+  };
+  const said = (text, there = true) =>
+    page.waitForFunction(
+      ([text, there]) =>
+        window.frame.scene.overlay.parts.some((p) => p.label === text) ===
+        there,
+      [text, there],
+      { timeout: 60000 },
+    );
+  const back = () =>
+    page.evaluate(() => window.dispatchEvent(new Event("online")));
+  const titles = async () => {
+    await desk.refresh();
+    return desk.current.scene.areas.map((a) => a.title).sort();
+  };
+  const appear = (...expected) =>
+    page.waitForFunction(
+      (expected) =>
+        String(window.frame.scene.areas.map((a) => a.title).sort()) ===
+        expected,
+      String(expected.sort()),
+      { timeout: 60000 },
+    );
+
+  await desk.key("c");
+  const address = await startChat(desk);
+  await operatorChange(desk, "/server", {
+    op: "approve",
+    id: (await fixtureTurn(desk, address, "request role stage-presenter")).id,
+  });
+  // The same agent goes on for another client, which keeps its link.
+  const other = await clientWithoutScreen(desk, direct);
+  const send = (to, type, payload) =>
+    fixtureTurn(
+      other,
+      address,
+      `send ${to} ${type} ${JSON.stringify(payload)}`,
+    );
+  const open = (title, label) =>
+    send("/local/stages", "stage.open", {
+      title,
+      elements: [{ id: "note", type: "text", label }],
+    });
+  const report = await open("Report", "Before");
+  const gone = await open("Gone", "Not for long");
+  await appear("Chat", "Gone", "Ingest", "Report");
+  const editor = shellEditor(desk);
+  await desk.refresh();
+  await editor.fill("Still there?");
+
+  wire.cut();
+  await said("Connection lost");
+  // Everything is still there, and nobody hears that a message was sent.
+  assert.deepEqual(await titles(), ["Chat", "Gone", "Ingest", "Report"]);
+  await editor.press("Enter");
+  await said("Not sent, no connection");
+  await editor.wait("Still there?");
+  await shot("link-lost");
+  const { view } = desk.current.scene;
+  await page.mouse.move(60, 300);
+  await page.mouse.wheel(0, -300);
+  await page.waitForFunction(
+    (view) => String(window.frame.scene.view) !== view,
+    String(view),
+  );
+
+  await send(report.stage, "stage.update", {
+    base: report.base,
+    set: [{ id: "note", type: "text", label: "After" }],
+  });
+  await send(gone.stage, "stage.close", {});
+  await open("New", "While you were away");
+
+  wire.plug();
+  await back();
+  await said("Connection lost", false);
+  await appear("Chat", "Ingest", "New", "Report");
+  await waitForScreen(desk, /text "After"/);
+  await waitForScreen(desk, /text "While you were away"/);
+  await shot("link-restored");
+  await editor.press("Enter");
+  await editor.wait("");
+  await waitForScreen(
+    desk,
+    /message from the user "Still there\?"\n[^\n]* reply from Codex/,
+  );
+  const { messages } = await desk.call(address, "chat.history");
+  assert.equal(messages.filter((m) => m.prompt === "Still there?").length, 1);
+  // One subscription, so one of everything that arrives from now on.
+  const last = await open("Last", "Only once");
+  await appear("Chat", "Ingest", "Last", "New", "Report");
+  await send(last.stage, "stage.update", {
+    base: last.base,
+    set: [{ id: "note", type: "text", label: "Changed once" }],
+  });
+  const now = await waitForScreen(desk, /text "Changed once"/);
+  assert.equal(now.match(/text "Changed once"/g).length, 1);
+
+  // Nothing arrives, and nobody says that the link is gone. The page notices
+  // by itself. The cut stands for the server, which has to notice as well: it
+  // admits the same page only once.
+  wire.silence();
+  await said("Connection lost");
+  wire.cut();
+  wire.plug();
+  await back();
+  await said("Connection lost", false);
+  assert.deepEqual(await titles(), ["Chat", "Ingest", "Last", "New", "Report"]);
+  assert.deepEqual(desk.failures, []);
+
+  // Another server does not know this login.
+  const stranger = await startAppServer();
+  t.after(stranger.close);
+  wire.cut();
+  await said("Connection lost");
+  wire.plug(stranger.url);
+  await back();
+  await page.waitForSelector("#status a:visible");
+  assert.match(
+    await page.locator("#status").textContent(),
+    /Your login has ended\. Sign in again\./,
+  );
 });
 
 test("a voice conversation sees, marks and asks on its caller's screen, and forgets it afterwards", {

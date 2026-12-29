@@ -53,6 +53,8 @@ pointed at: 12 item "Parser" in 8 graph "Ingest pipeline"
 
 **A graph reads as [Mermaid](diagram-layout.md#layout-annotations)**, with element numbers as its node IDs. Models already know the format, and it says what connects to what in far fewer words than a list of nodes and links.
 
+**A Stage that [could not be drawn](shell.md#when-something-breaks) says so** after its title. It lists no elements, because the user sees none either. A change to the Stage draws it again.
+
 The assistant refers to an element by its number:
 
 ```json
@@ -227,6 +229,7 @@ A line between two elements, `shell.connect`, is proposed and not built.
 
 `npm run app:shell` opens the Shell without a browser. [`attachShell`](../../apps/ipp/web/shell-client.mjs) holds the drawing and input that both clients share. The [native part](../../apps/ipp/shell-native/client.mjs) adds IPP's own renderer, its window and the keyboard. It signs in to an AOS server on this machine or through an SSH tunnel.
 
+- **It finds its conversations again** after you quit it or it crashed, also while the server still has the earlier login. See [when something breaks](shell.md#when-something-breaks). When its login has ended, the window closes and says so in the terminal.
 - **Access requests are answered in the terminal** that started the client, where nothing in the Shell can draw. Type `yes` or `no`, or press Enter to decide later. **Review** under **Waiting** asks again.
 - **Only the installed applications run**, which today means Chat and the viewer for Stages. A browser confines each application to its own worker. Node offers no such boundary, so an application that an agent built opens in a browser until AOS can sandbox it here.
 - **Voice, attaching files and the clipboard are missing.** There is no microphone button, and attaching a file points you to a browser.

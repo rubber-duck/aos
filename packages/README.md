@@ -5,8 +5,8 @@ AOS loads TypeScript packages, checks and emits them with official TypeScript 6,
 | Package | Purpose |
 | --- | --- |
 | `@aos` | Actor definitions, messaging, state, observation, async authorization, named streams, package publication/spawning and restart |
-| `@aos/process` | Raw process stdin/stdout/stderr plus separate JSONL/LSP framing and JSON-RPC helpers |
-| `@aos/filesystem` | Scoped filesystem messages and named stream transfers |
+| `@aos/process` | Raw process stdin/stdout/stderr plus separate JSONL/LSP framing and JSON-RPC helpers. `./edits` holds the multi-file edit proposals shared by the language packages |
+| `@aos/filesystem` | Scoped filesystem messages and named stream transfers. `files()` follows every page of a file search |
 | `@aos/agent-tools` | Familiar text-file tools, batching, ranges, search and optional language project bindings |
 | [`@aos/agent-runtime`](agent-runtime/README.md) | Native text sessions, asynchronous worker inbox and optional Opus/WebRTC voice |
 | `@aos/codex` | Subscription-backed Codex text actor with discovery, prebound file tools and optional language tools |
@@ -120,13 +120,13 @@ The package actor accepts these messages:
 
 | Message | Payload/result |
 | --- | --- |
-| `packages.list` | `{}` → `{packages: [manifest, ...]}`. Each has a `source` with its hash, [store](../docs/architecture/package-sharing.md#where-source-is-kept) and commit |
+| `packages.list` | `{}` → `{packages: [manifest, ...]}`. Each has a `source` with its hash, [store](../docs/architecture/package-sharing.md#where-source-is-kept) and commit. `source.held` says why a version [stays on an older graph](../docs/architecture/packages.md#packages-that-come-with-the-host) |
 | `packages.publish` | `{package: {manifest, modules}}`, `{packages: [...]}` for several that need each other, or `{stream: {name}}` with one or a list → checked publication result. An optional `note` goes into the commit of packages [kept in git](../docs/architecture/package-sharing.md) |
 | `packages.build` | `{name, version, export?}` → immutable `build` ID and dependency `graph` |
 | `packages.launch` ([Web Chat](../apps/ipp/ACCESS.md#run-a-published-browser-actor)) | `{name, version}` with an exact version → `{browserAddress, id, build, status}` for a scoped browser actor in the requesting tab |
 | `packages.spawn` | `{name, version, export?, address, options?, authority?, grants?}` or `{build, address, options?, authority?, grants?}` → actor `address`, `build`, identity and authorization resource |
 
-The SDK sends large publication source through a named stream. Compilation failure rejects the candidate without publishing it. Exact, caret and tilde versions require all three numeric components. All retained affected downstream source versions are checked before publication; cycles are rejected. The first catalog keeps all source versions and build artifacts.
+The SDK sends large publication source through a named stream. Compilation failure rejects the candidate without publishing it. Exact, caret and tilde versions require all three numeric components. All retained affected downstream source versions are checked before publication; cycles are rejected. A newer AOS does not wait for them: a version that does not build with it [keeps its last good build](../docs/architecture/packages.md#packages-that-come-with-the-host). The first catalog keeps all source versions and build artifacts.
 
 A running actor can request `await ctx.restart(buildId)` after selecting a new build, or `await ctx.restart()` to use the same artifact. The framework waits for pending managed-state updates, runs the stop hook and starts a new instance with restored state. No publication changes a running isolate's modules. New instances have new identities and observation revisions. There is no durable mailbox handoff, automatic upgrade, rollback or restart of external sessions.
 

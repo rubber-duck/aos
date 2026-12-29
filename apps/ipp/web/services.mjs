@@ -19,7 +19,8 @@ function allowed(routes, path, action, subscription = false) {
         : (child ? r.childActions : r.actions)?.includes(action)),
   );
 }
-export async function startServices(host, alias, session, repaint) {
+export async function startServices(host, link, repaint) {
+  const { alias, session } = link;
   const address = host.namespace + "/services";
   const dirty = new Map();
   function invalidate(actor) {
@@ -38,6 +39,8 @@ export async function startServices(host, alias, session, repaint) {
     if (notify) repaint();
   }
   let events;
+  // Which application follows what on the server.
+  const followed = new Map();
   const service = host.register(
     address,
     {
@@ -93,6 +96,12 @@ export async function startServices(host, alias, session, repaint) {
             : data,
           request,
         );
+        if (subscription) {
+          const { id } = from;
+          if (action.endsWith(".subscribe"))
+            followed.set(`${id} ${path}`, { id, name, path, action });
+          else followed.delete(`${id} ${path}`);
+        }
       }
       await host.reply(service, request, "app.result", result);
     },
@@ -146,6 +155,24 @@ export async function startServices(host, alias, session, repaint) {
       subject: session.eventSource,
     });
   }
+  // The server forgot who follows what. The application knows where it was, so
+  // it subscribes again itself.
+  await link.follow(async () => {
+    for (const [key, { id, name, path, action }] of [...followed]) {
+      const entry = host.entries.get(`/apps/${name}`);
+      if (entry?.actor.id !== id) {
+        followed.delete(key);
+        continue;
+      }
+      const data = { resume: action };
+      await host
+        .call(entry.actor, "app.event", { path, data })
+        .catch((error) => {
+          if (link.lost) throw error;
+          console.warn(`${name} does not follow ${path} any more`, error);
+        });
+    }
+  });
   const record = await host.call(
     host.namespace + "/_registry",
     "registry.describe",

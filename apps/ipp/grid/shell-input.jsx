@@ -254,7 +254,8 @@ export function createShellInput(
       } else if (!sent.stage) await restore(sent);
     }
     const bounds = scene.overlay.controls.find((c) => c.editor);
-    const instance = scene.overlay.active;
+    // A card belongs to no window, so its field stays when one closes.
+    const instance = bounds?.stage ? null : scene.overlay.active;
     const destination =
       bounds &&
       JSON.stringify([

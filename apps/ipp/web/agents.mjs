@@ -82,7 +82,8 @@ export function agentList(rows, { windows, asks, current, labels, now }) {
  * the ones that change, so a new screen and an open one work the same way.
  * `onMessages` gets who exchanged messages with them on the server.
  */
-export async function startAgents(host, alias, session, repaint, onMessages) {
+export async function startAgents(host, link, repaint, onMessages) {
+  const { alias, session } = link;
   const rows = new Map();
   const labels = new Map(
     (session.applications?.chat?.options?.agents ?? []).map((a) => [
@@ -91,8 +92,6 @@ export async function startAgents(host, alias, session, repaint, onMessages) {
     ]),
   );
   const source = session.eventSource;
-  const server = (type, payload) =>
-    host.call(`${alias}/session`, type, payload);
   if (source) {
     const address = `${host.namespace}/agents`;
     const entry = host.register(
@@ -129,7 +128,11 @@ export async function startAgents(host, alias, session, repaint, onMessages) {
       ...grant,
       subject: source,
     });
-    await server("agents.open", { callbackId: entry.actor.id });
+    await link.follow(() => {
+      // It sends all of them again. One that is gone by now is not among them.
+      rows.clear();
+      return link.call("agents.open", { callbackId: entry.actor.id });
+    });
   }
   const find = (path) => [...rows.values()].find((row) => row.path === path);
   let ticking, held;
@@ -171,9 +174,11 @@ export async function startAgents(host, alias, session, repaint, onMessages) {
       const row = find(path);
       if (!row?.unseen || working(row)) return;
       row.unseen = false;
-      server("agents.seen", { id: row.id, ended: row.ended }).catch((error) =>
-        console.warn("Could not note that a result was seen", error),
-      );
+      link
+        .call("agents.seen", { id: row.id, ended: row.ended })
+        .catch((error) =>
+          console.warn("Could not note that a result was seen", error),
+        );
       repaint();
     },
   };

@@ -67,7 +67,7 @@ The elements are those of the [semantic vocabulary](semantic-view.md#the-semanti
 
 `in` names the group an element belongs to and `after` its neighbour, or `null` for the first place. Setting either one moves the element. Without `after` a new element goes to the end. Together they count as one field, `in`.
 
-**An update applies as a whole or not at all.** It is refused if the result would not be a valid tree: a missing group, a group inside itself or a choice whose selected option is gone.
+**An update applies as a whole or not at all.** It is refused if the result would not be a valid tree: a missing group, a group inside itself or a choice whose selected option is gone. It is also refused if a field holds something no screen could draw. The Stage checks each element, however deep it is nested, against the rules it [publishes](../../crates/aos-native/src/stage/fields.rs) with its messages, and the error names the element, the field and what it takes, as in `map/cache: to/0/arrow: Use forward, both, none`.
 
 **A graph can be changed node by node.** Mermaid is a short way to write one. The Stage turns it into elements that belong to the graph and are addressed as `graph/node`:
 
@@ -83,7 +83,7 @@ The elements are those of the [semantic vocabulary](semantic-view.md#the-semanti
 }
 ```
 
-A connection belongs to the node it starts from. Setting `graph` again replaces all nodes, under the same rules as `replace`.
+A connection belongs to the node it starts from. `to` lists the nodes it leads to, each as an ID or as `{id, label, dotted, arrow}`, where `arrow` is `forward`, `both` or `none`. It cannot lead to a group. Setting `graph` again replaces all nodes, under the same rules as `replace`.
 
 ## Editing together
 
@@ -171,8 +171,23 @@ An agent asks for anything else with `stage.listen`, and so does any other agent
 - **A successful request replaces all your listeners.** Use `events: []` to clear them. If any binding fails, the Stage keeps the previous set and reports which element and events to check.
 - **Each event has the revision of the Stage after it.** It is not a new `base`, because the agent may not know everything you saw.
 - **For Chat, the Stage sends structured events through the trusted conversation client.** The readable sentence appears once in history alongside `inbox.events`. The provider receives the sender, message ID, cause and payload as data. The label cannot load a skill or set priority. For a click, `observedRevision` is the frame the user acted on. Events that arrive while the agent works wait with [other messages](../../apps/ipp/README.md#stop-wait-and-send-now) and can share one turn.
-- **A press on something that has just changed is refused**, so you never confirm something you did not see. Text the Stage refused holds a press back too, so the agent never gets an answer without it.
+- **Text the Stage refused holds a press back**, so the agent never gets an answer without it.
 - **Closing is not an answer.** It starts no turn unless the agent listens for `closed`.
+- **A question at any depth waits for you**, whether it came with `stage.open` or later. It stops waiting when you answer or when an agent writes your answer down in `selected` or `value`. Any other change to a question or a button asks again.
+
+### You confirm only what you saw
+
+**A press carries the revision on your screen, and counts only if what the button is about is still the same.** That is what you read to decide:
+
+- the button, and everything in the group it stands in. Buttons in a row of their own belong to what the row stands with
+- the questions it sends, with their options and what is selected
+- the titles of the groups around these, the title of the Stage, and what stands directly in those groups
+
+If an agent has since changed, added, moved or removed any of it, the press is refused. The same goes for a choice that is sent when you pick it. The fields `status` and `attention` and `progress` elements only report how something is going, so they can change while you decide, and so can other groups. What you entered yourself does not count as a change either. The rows of a [live table](#live-data) come from its source and are not compared. An agent whose text changes all the time puts it in a group of its own or in a `status`, or its buttons cannot be pressed.
+
+**The Stage says that the press did not count, and what changed**, as in `"Production" just changed, so this did not count. Check it and try again.` The sentence stays on the screen where you pressed, also while the agent goes on, until you do something else there or the question is answered. The agent hears nothing. Screens get it as `refusal` with the Stage, with the element, both revisions and what changed.
+
+The Stage can compare with any earlier revision. Each element keeps the revision at which each of its fields was last written and at which something was last taken out of it, for as long as the element exists. A Stage saved by an earlier version knows only that something was taken out, not what, and then refuses.
 
 ## Where it stands and how it looks
 
@@ -213,7 +228,7 @@ On the grid, a graph's `size` sets the space available to the whole diagram. On 
 
 - **The source** is any actor that answers `table.read` with `table.rows`. If it has a [state feed](codex-actor.md#independent-observation-feeds), the table follows its changes. Without one it shows the rows as they were read.
 - **The Stage** reads the eight rows you are looking at and passes them to the screen. The next page is read when you ask for it.
-- **The agent that set `source`** must hold `table.read` on it. The host checks that before and after every read, so a Stage never shows data that agent may not read. The Stage reads with a narrow grant of its own.
+- **The agent that set `source`** must hold `table.read` on it. The host checks that before and after every read, so a Stage never shows data that agent may not read. The Stage reads with a narrow grant of its own. It holds one for each source, from the first table that uses it until the last one is gone or the Stage closes. A source that ended and came back under the same address is another actor, so the Stage asks for a new grant the next time it changes or its rows are read.
 
 A small table can carry its rows itself, as `item` elements with `cells`.
 
@@ -239,6 +254,7 @@ There is one difference to know: `stage.update` sends single fields, while the f
 - **`stage.read`** returns the Stage, one subtree or only what changed since a revision. While the reply has `next`, there is another page. Only the last one gives a `base`.
 - **Every signed-in screen of the workspace shows the Stage** and builds its own picture from the same elements. If a screen goes away, only a picture is lost.
 - **A gap in the revisions** means reading again, as for any other actor. A change too large for the feed is announced as a gap.
+- **A Stage saved by an earlier version still opens.** What the Stage would refuse today is left out when it is read, such as an unknown arrow or a link to a group. The rest of the link and the element stays.
 - **Fast changes** such as progress reach the screen at once and are saved within a quarter of a second. What you enter is saved before the agent hears of it.
 
 ## Permissions

@@ -85,7 +85,24 @@ A dependency pinned to an older version of the package being published does not 
 
 **A minor version bump must not publish if it breaks an affected downstream package's build.** The candidate's own build and all required affected downstream builds must pass before that version becomes available through normal resolution. Failed or incomplete validation is not a successful publication. Report the affected packages and diagnostics; preserve the previously published versions and their usable resolution state. A publisher can revise the candidate or choose a different versioning approach, subject to the policies still to be defined below.
 
+This rule is for publications on a host. [Packages that come with the host](#packages-that-come-with-the-host) follow another one.
+
 This gate checks build compatibility within the managed graph. It does not prove behavioral compatibility, successful external effects or compatibility with consumers outside that graph. Successful publication makes a new build available without upgrading running actors.
+
+### Packages that come with the host
+
+At startup the host adds the package versions that its bundle brings and the registry does not have. **No package outside the bundle can refuse them.** The bundled packages must resolve and compile on their own. If they do not, the release is broken: the host adds none of them, says so on stderr and starts with the versions it has.
+
+The registry then checks every retained version whose newest graph contains a new one. A version that no longer resolves or compiles stays in the registry and is held on the graph it had before the upgrade. This covers a range that now selects an incompatible version, and an exact pin beside a dependency that moved on.
+
+- **A named request for a held version returns the build it had.** That includes a range that selects this version. The registry does not go down to an older version, or use a newer dependency that fails the check. The reply names the graph as always. This build needs neither the compiler nor the source.
+- **Its existing build IDs work as before.** Whether an old build still runs on a newer host is decided by the [bridge version](#compatibility-between-aos-and-the-host).
+- **The startup report and `packages list` name it with the reason,** until a newer version of the package works. `packages.list` has the reason in `source.held`.
+- **It refuses nothing.** A publication on this host still must not break a version that works. One that is held is checked again when a publication or a bundle would change its graph, and is released if it passes.
+
+A new package needs a graph that passes, so it cannot depend on a held version. The owner publishes a fixed version first.
+
+A bundled version is held in the same way if it passes on its own but not with what this registry has, such as other source saved under the same version. It then uses the build from the bundle.
 
 ## Running actor versions
 
@@ -220,7 +237,7 @@ For a fresh resolution, select the highest published version satisfying each dep
 
 Keep published source versions immutable. Store the exact resolved dependency graph, selected exports, source identity, compiler version/options and target platform in an immutable build record with its own build identifier. This preserves each dependency edge, rather than flattening several versions of a package into one name-to-version map. Execution takes a successful build record; it does not re-resolve ranges on every import. Missing pinned artifacts must fail explicitly rather than silently substituting newer code. An explicit build identifier reuses that graph; a fresh package/range request can select a newer successful graph.
 
-The native registry keeps a private input index alongside its immutable builds. Each version request resolves the graph again and checks the availability of every source in the registry snapshot. The lookup covers every dependency edge, the manifest and module hashes, the selected entry and platform, the native resolver revision and the compiler inputs. On a hit the registry returns the existing artifact without starting V8 or saving the catalog. A catalog without this index can still serve pins. Its first named request checks the program and indexes all exports with the same platform selections.
+The native registry keeps a private input index alongside its immutable builds. Each version request resolves the graph again and checks the availability of every source in the registry snapshot. Only a [held version](#packages-that-come-with-the-host) keeps the graph recorded for it. The lookup covers every dependency edge, the manifest and module hashes, the selected entry and platform, the native resolver revision and the compiler inputs. On a hit the registry returns the existing artifact without starting V8 or saving the catalog. A catalog without this index can still serve pins. Its first named request checks the program and indexes all exports with the same platform selections.
 
 The registry snapshots TypeScript, its library declarations and the compiler bridge (including options) on first compiler use. Restart the host after changing those files. A new snapshot with different contents forces a fresh check on the next named request. Reading a pinned artifact requires neither the compiler nor the source repository.
 
@@ -232,9 +249,9 @@ For an actor choosing to restart into updated code, the recommended flow is to r
 
 ## Initial publication policy and remaining work
 
-The first service rejects dependency cycles and serializes candidate publication within one host. It checks every retained downstream source version whose newly resolved graph contains the candidate, on each available native/browser export, and promotes the candidate catalog only after all checks pass. The same conservative gate applies to patch, minor and major publications. A major version outside a consumer's declared range does not affect that consumer. Failure preserves the previously published catalog. Published source versions and SHA-256 build artifacts are immutable; the catalog retains all versions/builds for now.
+The first service rejects dependency cycles and serializes candidate publication within one host. It checks every retained downstream source version whose newly resolved graph contains the candidate, on each available native/browser export, and promotes the candidate catalog only after all checks pass. A [bundle at startup](#packages-that-come-with-the-host) is promoted once its own packages pass. The same conservative gate applies to patch, minor and major publications. A major version outside a consumer's declared range does not affect that consumer. Failure preserves the previously published catalog. Published source versions and SHA-256 build artifacts are immutable; the catalog retains all versions/builds for now.
 
-Stock package installation and offline application packaging check the full set of sources in one publication. Compilation runs off the async executor. A single worker owns one lazy V8 isolate for each batch, checks each distinct program once and discards the isolate when the batch completes or fails. Exports with identical program inputs share the check and retain their individual build identities. Health/inspection of the package actor remain responsive, while competing package operations may wait on its serialized catalog. Static imports are discovered with TypeScript's parser. Runtime imports use the pinned per-module import table, including declared package exports selected at build time. Unlisted modules fail rather than using network or filesystem fallback.
+Stock package installation and offline application packaging check the full set of sources in one publication. Compilation runs off the async executor. A single worker owns one lazy V8 isolate for each batch, checks each distinct program once and discards the isolate when the batch completes or fails. Exports with identical program inputs share the check and retain their individual build identities. A change replaces the catalog as a whole when it completes. Reading uses the last complete catalog and never waits for a compilation: this covers the list, a pinned build, a browser launch, a layout restore and a named build that exists already. A publication or a build that has to be compiled waits for its turn, away from the async executor. The builds that a publication returns can be read as soon as it answers. Static imports are discovered with TypeScript's parser. Runtime imports use the pinned per-module import table, including declared package exports selected at build time. Unlisted modules fail rather than using network or filesystem fallback.
 
 The remaining work includes catalog garbage collection and quotas, package removal, cross-host package transfer, a browser-host package service/storage adapter, richer range syntax, cycle policy beyond rejection, bounded build scheduling, and broader restart/work handoff. No registry replication, distributed consensus or automatic upgrades are implied. Build compatibility does not establish behavior or state migration compatibility.
 

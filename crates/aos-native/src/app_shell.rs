@@ -129,7 +129,7 @@ impl Shell {
                     .ok_or("No such saved launch")?;
                 let service = self.service.as_ref().ok_or("No registry")?;
                 let registry = self.registry.as_ref().ok_or("Registry unavailable")?;
-                let build = service.packages.lock().unwrap().artifact(id)?;
+                let build = service.packages.read().artifact(id)?;
                 self.launches
                     .restore(registry, subject, build, app.agent)
                     .await

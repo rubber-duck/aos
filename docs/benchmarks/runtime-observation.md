@@ -80,7 +80,7 @@ The [trace implementation](../../crates/aos-core/src/observation.rs) hashes ID c
 
 ### Outbound link pressure
 
-The [native control transport](../../crates/aos-native/src/transport.rs) sends small frames for registration lifetime tracking and state observations in close succession. It waits for the recipient to acknowledge a pinned publication before sending the next one. Nagle's algorithm and delayed TCP acknowledgements could hold back the first notice for about 40 ms. At 5,800 updates/s the producer can generate over 230 changes in that interval, exceeding the 128-slot link queue even with a responsive observer.
+The [native control transport](../../crates/aos-native/src/transport.rs) sends small frames for registration lifetime tracking and state observations in close succession. When these measurements were taken, it waited for the recipient to acknowledge a pinned publication before sending the next one. It now [sends ahead of the receipts](../architecture/routing-discovery.md#order-and-loss-on-a-link). Nagle's algorithm and delayed TCP acknowledgements could hold back the first notice for about 40 ms. At 5,800 updates/s the producer can generate over 230 changes in that interval, exceeding the 128-slot link queue even with a responsive observer.
 
 To isolate the socket setting, each release variant ran five trials with one observer and five with three, using 1,000 calls after 15 warmup calls. The clock starts just before the first warmup request. Each of the 20 observer connections acknowledges immediately.
 
@@ -89,7 +89,7 @@ To isolate the socket setting, each release variant ran five trials with one obs
 | Default TCP buffering | 41.11 ms | 39.42 ms | 10 of 10 |
 | `TCP_NODELAY` on control links | 0.41 ms | 0.44 ms | 0 of 10 |
 
-The final build also delivered all 80,240 notices across 16 observer streams in eight longer trials, each with 5,000 measured calls and 15 warmup calls. No drops or resync notices occurred. The link still handles one acknowledgement at a time. Higher network latency or a slow receiver can still cause pressure.
+The final build also delivered all 80,240 notices across 16 observer streams in eight longer trials, each with 5,000 measured calls and 15 warmup calls. No drops or resync notices occurred. Higher network latency or a slow receiver can still cause pressure.
 
 A separate test held the first acknowledgement for 350 ms. Previously the observer could stop at revision 129 of 315 because the rejected update never reached the remote inbox. That inbox could not signal readiness. Each full link now retains one weak wakeup per blocked source. When a slot opens, the source rechecks the live watch and permissions before sending `state.resync`. Across 12 delayed observer streams, each received one resync for revision 315 after the first 129 deltas. The [regression test](../../scripts/js/observation.test.mjs) exercises this without relying on a delay timer or another state change. Observers still need to read a fresh snapshot after a gap.
 

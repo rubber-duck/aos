@@ -529,6 +529,16 @@ export function drawElements(
   return { elements, height: Math.max(0, y - gap - area.y), left, stops };
 }
 
+/**
+ * The name of a graph in its drawing, which has only plain characters. Every
+ * other one is written as its code, so two IDs never get the same name.
+ */
+export const graphViewId = (id: string) =>
+  id.replace(
+    /[^a-zA-Z0-9-]/gu,
+    (c) => `_${(c.codePointAt(0) ?? 0).toString(16)}_`,
+  );
+
 export type GraphElement = { id: string; label: string } & {
   /** Mermaid, with optional layout annotations, or graph data. */
   graph: string | Graph;
@@ -538,26 +548,26 @@ export type GraphElement = { id: string; label: string } & {
  * Prepare a graph for `createGraphScene` in 3D. Put `node` in the surface's
  * `elements`. An assistant reads it as Mermaid.
  */
-export function graphElement({
-  id,
-  label,
-  graph: input,
-  focus,
-  attention = [],
-  ...options
-}: GraphElement) {
+export function graphElement(
+  { id, label, graph: input, focus, attention = [], ...options }: GraphElement,
+  before?: { view: object },
+) {
   const graph = typeof input === "string" ? parseMermaid(input) : input;
   const names = mermaidNames(graph);
   const originals = new Map([...names].map(([from, to]) => [to, from]));
   const name = (value: string) => names.get(value) ?? value;
   const source = formatMermaid(graph);
   // Give the drawing the names used in the text, so both find the same node.
-  const view = graphView(parseMermaid(source), {
-    ...options,
-    id: id.replace(/[^a-zA-Z0-9_-]/g, "_"),
-    ...(focus !== undefined && { focus: name(focus) }),
-    attention: attention.map(name),
-  });
+  const view = graphView(
+    parseMermaid(source),
+    {
+      ...options,
+      id: graphViewId(id),
+      ...(focus !== undefined && { focus: name(focus) }),
+      attention: attention.map(name),
+    },
+    before?.view,
+  );
   return {
     view,
     node: {

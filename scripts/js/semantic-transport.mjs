@@ -54,6 +54,9 @@ export async function host(
   return {
     pid: process.pid,
     endpoint,
+    get errors() {
+      return errors;
+    },
     async close() {
       if (process.exitCode === null) {
         const exit = new Promise((r) => process.once("exit", r));
@@ -70,7 +73,7 @@ export async function host(
 }
 export async function connect(
   endpoint,
-  { onEvent, peer = "", rejectAfterMs, firstObservationAck } = {},
+  { onEvent, peer = "", rejectAfterMs, observationAcks } = {},
 ) {
   const instance = "semantic-test" + peer,
     namespace = "/tester" + peer;
@@ -156,16 +159,9 @@ export async function connect(
             }),
           );
       };
-      if (
-        known &&
-        firstObservationAck &&
-        value.message?.type === "_observation"
-      ) {
-        firstObservationAck.then(acknowledge);
-        firstObservationAck = undefined;
-      } else {
-        acknowledge();
-      }
+      if (known && observationAcks && value.message?.type === "_observation")
+        observationAcks.then(acknowledge);
+      else acknowledge();
       if (!known) return;
     }
     if (value.channel) greet(value);

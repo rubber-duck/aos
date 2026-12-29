@@ -1,7 +1,7 @@
 //! In-memory accepted deliveries. A queue entry and a handler lease refer to
 //! the same host-owned record; the final lease release records completion.
 use crate::observation::Probe;
-use crate::runtime::Result;
+use crate::runtime::{Host, Result};
 use aos_core::{ActorRef, Envelope, MAILBOX_CAPACITY, tokens::Token};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ops::Deref,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -35,6 +35,8 @@ struct Record {
     authority: Arc<Token>,
     status: Mutex<Status>,
     cancelled: AtomicBool,
+    /// The sender hears of a revocation at once, through `cancellations`.
+    revoked: AtomicBool,
     cancel_tx: Sender<()>,
     cancel_rx: Receiver<()>,
 }
@@ -69,6 +71,8 @@ struct State {
 #[derive(Default)]
 pub struct Deliveries {
     state: Mutex<State>,
+    /// Told when a delivery ends. A dispatch may still wait for its reply.
+    pub(crate) host: OnceLock<Weak<Host>>,
 }
 impl Deliveries {
     pub fn open(self: &Arc<Self>, actor: ActorRef) -> Inbox {
@@ -182,6 +186,7 @@ impl Deliveries {
                 authority,
                 status: Mutex::new(Status::Queued),
                 cancelled: AtomicBool::new(false),
+                revoked: AtomicBool::new(false),
                 cancel_tx,
                 cancel_rx,
             }),
@@ -296,21 +301,42 @@ impl Deliveries {
         state.history.push_back(record.summary());
     }
     fn finish(&self, record: &Record) {
-        let mut state = self.state.lock().unwrap();
-        if state.records.remove(&record.key()).is_none() {
-            return;
-        }
-        let mut status = record.status.lock().unwrap();
-        *status = if record.cancelled.load(Ordering::Acquire) {
-            Status::Cancelled
-        } else if *status == Status::Failed || std::thread::panicking() {
-            Status::Failed
-        } else {
-            Status::Completed
+        let outcome = {
+            let mut state = self.state.lock().unwrap();
+            if state.records.remove(&record.key()).is_none() {
+                return;
+            }
+            let mut status = record.status.lock().unwrap();
+            *status = if record.cancelled.load(Ordering::Acquire) {
+                Status::Cancelled
+            } else if *status == Status::Failed || std::thread::panicking() {
+                Status::Failed
+            } else {
+                Status::Completed
+            };
+            // Only a revocation or a retired actor cancels work.
+            let outcome = if !state.queues.contains_key(&record.target.id) {
+                "actor-gone"
+            } else if *status == Status::Failed {
+                "failed"
+            } else {
+                "completed"
+            };
+            drop(status);
+            Self::release(&mut state, record);
+            Self::remember(&mut state, record);
+            if record.revoked.load(Ordering::Relaxed) {
+                return;
+            }
+            outcome
         };
-        drop(status);
-        Self::release(&mut state, record);
-        Self::remember(&mut state, record);
+        self.ended(&record.envelope, outcome);
+    }
+    /// Call this without a lock on the state or the router. The host takes its own.
+    fn ended(&self, message: &Envelope, outcome: &str) {
+        if let Some(host) = self.host.get().and_then(Weak::upgrade) {
+            host.delivery_ended(message, outcome);
+        }
     }
     /// Called while the policy lock is held, serializing revocation with acceptance.
     pub fn revoke(&self, binding: &str, mode: RevokeMode) -> Value {
@@ -328,11 +354,13 @@ impl Deliveries {
                 let mut status = record.status.lock().unwrap();
                 if *status == Status::Queued {
                     record.cancel();
+                    record.revoked.store(true, Ordering::Relaxed);
                     *status = Status::Cancelled;
                     dropped.push(record.key());
                     state.cancellations.push(record.envelope.clone());
                 } else if mode == RevokeMode::Running && *status == Status::Processing {
                     record.cancel();
+                    record.revoked.store(true, Ordering::Relaxed);
                     *status = Status::CancellationRequested;
                     running.push(record.key());
                     state.cancellations.push(record.envelope.clone());
@@ -350,7 +378,12 @@ impl Deliveries {
         }
         json!({"mode":mode,"dropped":dropped.len(),"cancellationRequested":running.len()})
     }
-    pub fn remove(&self, actor: &ActorRef) {
+    /// Drops the queued work of a retired actor and returns it, so that the
+    /// caller can report the end with `retired`. Work that already runs ends
+    /// with its last lease.
+    #[must_use]
+    pub fn remove(&self, actor: &ActorRef) -> Vec<Envelope> {
+        let mut dropped = Vec::new();
         let mut state = self.state.lock().unwrap();
         state.queues.remove(&actor.id);
         let keys: Vec<_> = state
@@ -369,10 +402,17 @@ impl Deliveries {
                     state.records.remove(&key);
                     Self::release(&mut state, &record);
                     Self::remember(&mut state, &record);
+                    dropped.push(record.envelope.clone());
                 } else {
                     *status = Status::CancellationRequested;
                 }
             }
+        }
+        dropped
+    }
+    pub fn retired(&self, dropped: &[Envelope]) {
+        for message in dropped {
+            self.ended(message, "actor-gone");
         }
     }
     pub fn inspect(&self, actor: Option<&str>) -> Value {
@@ -477,7 +517,8 @@ pub struct Inbox {
 }
 impl Drop for Inbox {
     fn drop(&mut self) {
-        self.store.remove(&self.actor);
+        let dropped = self.store.remove(&self.actor);
+        self.store.retired(&dropped);
     }
 }
 impl Inbox {
@@ -649,6 +690,56 @@ mod tests {
         );
     }
     #[test]
+    fn unfinished_work_leaves_room_for_other_messages_and_stays_revocable() {
+        let f = fixture();
+        f.send();
+        let running = f.inbox.try_recv().unwrap();
+        let token = f.outstanding()[0]["token"].clone();
+        let slow: Vec<_> = (0..9)
+            .map(|i| {
+                let description = schema::description("test", "Slow", Default::default());
+                f.host
+                    .register(&format!("/test/slow{i}"), false, description, json!({}))
+                    .unwrap()
+            })
+            .collect();
+        // Each policy change makes the next delivery use a token of its own.
+        for n in 0..MAILBOX_CAPACITY {
+            for (i, (actor, _)) in slow.iter().enumerate() {
+                smol::block_on(f.host.authorization.dispatch(
+                    &f.caller.actor,
+                    &f.caller.actor.id,
+                    "types.define",
+                    &json!({"name":"mine","version":format!("{n}.{i}"),"actions":["x"]}),
+                ))
+                .unwrap();
+                f.admin
+                    .send(&actor.actor.address, "health", json!({}), None)
+                    .unwrap();
+            }
+        }
+        f.send();
+        assert_eq!(f.outstanding().len(), 2);
+        // The first token has left the cache. Its delivery still runs.
+        let inspect = || {
+            let tokens = f.host.authorization.tokens.lock().unwrap();
+            tokens.inspect(&json!({"token":token}))
+        };
+        assert_eq!(inspect()["total"], 1);
+        assert_eq!(inspect()["entries"][0]["revocation"]["mode"], "future");
+        let result = f.revoke("running");
+        assert_eq!(result["dropped"], 1);
+        assert_eq!(result["cancellationRequested"], 1);
+        assert!(running.is_cancelled());
+        assert_eq!(inspect()["entries"][0]["revocation"]["mode"], "running");
+        drop(running);
+        assert_eq!(inspect()["total"], 0);
+        assert!(
+            slow.iter()
+                .all(|(_, inbox)| inbox.len() == MAILBOX_CAPACITY)
+        );
+    }
+    #[test]
     fn queued_revocation_removes_scheduled_work_and_releases_capacity() {
         let f = fixture();
         f.send();
@@ -672,6 +763,41 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(f.inbox.len(), MAILBOX_CAPACITY);
+    }
+    #[test]
+    fn a_cancelled_dispatch_reports_its_cancellation_once() {
+        let f = fixture();
+        let (send, recv) = bounded(256);
+        let cause = f.host.envelope(
+            &f.caller.actor,
+            &f.caller.actor,
+            "review",
+            json!({}),
+            None,
+            false,
+        );
+        let args = json!({"to":f.target.actor,"type":"health","payload":{}});
+        let ids = [(); 2].map(|()| f.caller.dispatch(&args, &cause, &send).unwrap());
+        let running = f.inbox.try_recv().unwrap();
+        // The work can end before the host has sent its report.
+        let mut policy = f.host.authorization.policy.lock().unwrap();
+        policy.revoke(&f.admin.actor.id, &f.binding).unwrap();
+        f.host
+            .authorization
+            .deliveries
+            .revoke(&f.binding, RevokeMode::Running);
+        drop(policy);
+        drop(running);
+        assert!(recv.try_recv().is_err());
+        f.host.report_cancellations();
+        let mut told = Vec::new();
+        while let Ok(reply) = recv.try_recv() {
+            let reply = reply.unwrap();
+            assert_eq!(reply.message.payload["code"], "delivery-cancelled");
+            told.push(reply.reply_to.unwrap());
+        }
+        told.sort();
+        assert_eq!(told, ids);
     }
     #[test]
     fn cancellation_subscription_does_not_retain_finished_work() {

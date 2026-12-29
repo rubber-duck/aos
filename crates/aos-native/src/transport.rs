@@ -1,6 +1,10 @@
+mod lanes;
+#[cfg(test)]
+mod tests;
+
 use crate::{
     filesystem::Streams,
-    runtime::{Host, Result, deadline},
+    runtime::{Host, Outbound, Result, deadline},
 };
 use aos_core::{Envelope, MAILBOX_CAPACITY, PROTOCOL_VERSION, Peer};
 use async_tungstenite::{
@@ -8,6 +12,7 @@ use async_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use futures_util::StreamExt;
+use lanes::{Lanes, Refusals};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smol::{
@@ -16,10 +21,16 @@ use smol::{
     net::{TcpListener, TcpStream},
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Socket = WebSocketStream<TcpStream>;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Each side sends a regular frame: its revocation snapshot on a control link,
+/// or a ping where the protocol has nothing to say.
+const HEARTBEAT: Duration = Duration::from_secs(2);
+/// A peer's credentials are unusable once its last snapshot is this old. One
+/// that sends no frame at all for as long is gone, even if its sockets are open.
+const SILENCE: Duration = Duration::from_secs(aos_core::tokens::FRESHNESS);
 pub const CHUNK_BYTES: usize = 32 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +103,43 @@ async fn next_frame(socket: &mut Socket) -> Result<Message> {
         }
     }
 }
+/// Wait for a peer that may have nothing to send for as long as it likes.
+/// Pings tell it from a lost one: whoever reads the socket answers them, a
+/// browser included.
+async fn next_unhurried(socket: &mut Socket) -> Result<Message> {
+    let mut heard = Instant::now();
+    loop {
+        let frame = smol::future::or(async { Some(socket.next().await) }, async {
+            smol::Timer::after(HEARTBEAT).await;
+            None
+        })
+        .await;
+        match frame {
+            Some(frame) => {
+                heard = Instant::now();
+                match frame
+                    .ok_or("stream interrupted before explicit end")?
+                    .map_err(|e| format!("stream interrupted: {e}"))?
+                {
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    message => return Ok(message),
+                }
+            }
+            None if heard.elapsed() >= SILENCE => {
+                return Err("stream interrupted: peer sent nothing".into());
+            }
+            None => {
+                deadline(IO_TIMEOUT, async {
+                    socket
+                        .send(Message::Ping(Default::default()))
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await?;
+            }
+        }
+    }
+}
 fn parse_text<T: for<'de> Deserialize<'de>>(message: Message) -> Result<T> {
     match message {
         Message::Text(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
@@ -149,13 +197,12 @@ fn start_control(
         return Err("unsupported protocol version".into());
     }
     // Consecutive control frames (e.g. a lifetime watch and the first state
-    // delta) must not wait for the peer's delayed TCP acknowledgement. The
-    // delivery writer already waits for an application-level receipt.
+    // delta) must not wait for the peer's delayed TCP acknowledgement.
     socket
         .get_ref()
         .set_nodelay(true)
         .map_err(|e| e.to_string())?;
-    let (sender, receiver) = bounded::<crate::runtime::Outbound>(MAILBOX_CAPACITY);
+    let (sender, receiver) = bounded::<Outbound>(MAILBOX_CAPACITY);
     let peer = Peer {
         alias: alias.clone(),
         namespace,
@@ -176,236 +223,121 @@ fn start_control(
         })
         .transpose()
         .inspect_err(|_| host.disconnect(&alias))?;
-    let (wire_tx, wire_rx) = bounded::<String>(MAILBOX_CAPACITY);
+    // The peer leaves at most MAILBOX_CAPACITY frames unanswered, so reading
+    // never waits for our answers to be written. Two full links cannot block
+    // each other.
+    let (replies_tx, replies) = bounded::<String>(MAILBOX_CAPACITY);
+    let (answers_tx, answers) = bounded::<aos_core::tokens::Frame>(MAILBOX_CAPACITY);
     let (ready_tx, ready_rx) = bounded(1);
-    if issuer.is_some() {
-        wire_tx
-            .try_send(
-                serde_json::to_string(&aos_core::tokens::Frame::Ready)
-                    .map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-    } else {
+    if issuer.is_none() {
         let _ = ready_tx.try_send(());
     }
-    let waiting = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
-        String,
-        smol::channel::Sender<aos_core::tokens::Frame>,
-    >::new()));
     let (mut sink, mut source) = socket.split();
     smol::spawn(async move {
-        use aos_core::tokens::{Frame, Grant};
+        use aos_core::tokens::Frame;
         let write = async {
-            while let Ok(text) = wire_rx.recv().await {
-                if text.len() > aos_core::tokens::MAX_FRAME {
+            enum Event {
+                Answer(Frame),
+                Reply(String),
+                Outbound(Option<Outbound>),
+                Due,
+            }
+            let mut put = async |message: Message| {
+                if message.len() > aos_core::tokens::MAX_FRAME {
                     return Err("token control frame exceeds bound".into());
                 }
                 deadline(IO_TIMEOUT, async {
-                    sink.send(Message::Text(text.into()))
-                        .await
-                        .map_err(|e| e.to_string())
+                    sink.send(message).await.map_err(|e| e.to_string())
                 })
-                .await?;
-            }
-            Ok::<_, String>(())
-        };
-        let send = async {
-            let mut cache = std::collections::BTreeMap::<_, Grant>::new();
-            let exchange = |frame: String, key: String| {
-                let wire = &wire_tx;
-                let waiting = &waiting;
-                async move {
-                    let (tx, rx) = bounded(1);
-                    waiting.lock().unwrap().insert(key.clone(), tx);
-                    let result = async {
-                        wire.send(frame).await.map_err(|e| e.to_string())?;
-                        deadline(IO_TIMEOUT, async {
-                            rx.recv().await.map_err(|e| e.to_string())
-                        })
-                        .await
-                    }
-                    .await;
-                    waiting.lock().unwrap().remove(&key);
-                    result
-                }
+                .await
             };
-            let acquire = async |outbound: &crate::wire::OutboundFrame| {
-                let envelope = &outbound.envelope;
-                let frame = exchange(outbound.acquire(), envelope.id.clone()).await?;
-                let Frame::Granted { grants, error, .. } = frame else {
-                    return Err("invalid acquisition response".into());
-                };
-                let mut tokens = host.authorization.tokens.lock().unwrap();
-                let issuer = issuer.as_deref().ok_or("missing issuer")?;
-                if let Some(error) = error {
-                    return Err(error);
-                }
-                if let Some(id) = &envelope.to_id
-                    && envelope.reply_to.is_none()
-                    && (grants.len() != 1 || &grants[0].actor.id != id || grants[0].actor.address != envelope.to)
-                {
-                    return Err("invalid grant for ActorRef".into());
-                }
-                for grant in &grants {
-                    tokens.import(
-                        &grant.token,
-                        issuer,
-                        &envelope.from.id,
-                        &grant.actor.id,
-                        envelope.reply_to.as_deref(),
-                        crate::authorization::token_time(),
-                    )?;
-                }
-                Ok::<_, String>(grants)
-            };
-            while let Ok(crate::runtime::Outbound { frame, accepted }) = receiver.recv().await {
-                let envelope = &frame.envelope;
-                // This is the sole consumer. Only a dequeue from a full
-                // channel can unblock a state producer. Concurrent senders
-                // may already have filled the slot again.
-                if receiver.len() >= MAILBOX_CAPACITY - 1 {
-                    host.link_writable(&alias);
-                }
-                let finish = |result:Result<()>| {
-                    if let Some(tx) = &accepted {
-                        let _ = tx.try_send(result);
-                    } else if let Err(error) = result {
-                        host.transport_error(envelope, &alias, error);
-                    }
-                };
-                let Some(issuer) = issuer.as_deref() else {
-                    // Explicitly trusted fixture links use raw envelopes.
-                    // They still confirm pinned publications by ID and path.
-                    if accepted.is_some() {
-                        let key = format!("{}|{}",envelope.id,envelope.to);
-                        finish(match exchange(frame.text,key).await {
-                            Ok(Frame::Accepted {error,..}) => error.map_or(Ok(()),Err),
-                            Ok(_) => Err("invalid acceptance response".into()),
-                            Err(e) => Err(e),
-                        });
-                        continue;
-                    }
-                    wire_tx
-                        .send(frame.text)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    continue;
-                };
-                let cache_key = (envelope.from.id.clone(), envelope.to.clone(), envelope.to_id.clone(), envelope.message.kind.clone());
-                let exact = !envelope.to.contains('*') && envelope.reply_to.is_none();
-                let cached = if exact {
-                    cache
-                        .get(&cache_key)
-                        .filter(|g| {
-                            host.authorization
-                                .tokens
-                                .lock()
-                                .unwrap()
-                                .import(
-                                    &g.token,
-                                    issuer,
-                                    &envelope.from.id,
-                                    &g.actor.id,
-                                    None,
-                                    crate::authorization::token_time(),
-                                )
-                                .is_ok()
-                        })
-                        .cloned()
-                } else {
-                    None
-                };
-                let grants = if let Some(g) = cached {
-                    vec![g]
-                } else {
-                    match acquire(&frame).await {
-                        Ok(g) => g,
-                        Err(e) => {
-                            finish(Err(e));
-                            continue;
-                        }
-                    }
-                };
-                let mut failure = None;
-                for mut grant in grants {
-                    let delivery = match frame.for_target(&grant.actor.address) {
-                        Ok(delivery) => delivery,
-                        Err(error) => {
-                            failure = Some(error);
-                            break;
-                        }
-                    };
-                    for attempt in 0..2 {
-                        let key = format!("{}|{}", delivery.envelope.id, delivery.envelope.to);
-                        let result = exchange(delivery.delivery(&grant.token), key).await;
-                        match result {
-                            Ok(Frame::Accepted { error: None, .. }) => {
-                                if exact {
-                                    if cache.len() >= 1024 {
-                                        cache.clear();
-                                    }
-                                    cache.insert(cache_key.clone(), grant);
-                                }
-                                break;
-                            }
-                            Ok(Frame::Accepted {
-                                error: Some(_),
-                                retry: true,
-                                ..
-                            }) if attempt == 0 => {
-                                cache.remove(&cache_key);
-                                match acquire(&delivery).await {
-                                    Ok(mut g) if g.len() == 1 && g[0].actor == grant.actor => grant = g.remove(0),
-                                    Ok(_) => {
-                                        failure = Some("recipient changed during token renewal".into());
-                                        break;
-                                    },
-                                    Err(e) => {
-                                        failure = Some(e);
-                                        break;
-                                    }
-                                }
-                            }
-                            Ok(Frame::Accepted { error: Some(e), .. }) | Err(e) => {
-                                failure = Some(e);
-                                break;
-                            }
-                            _ => return Err("invalid acceptance response".into()),
-                        }
-                    }
-                }
-                finish(failure.map_or(Ok(()), Err));
+            if issuer.is_some() {
+                let ready = serde_json::to_string(&Frame::Ready).map_err(|e| e.to_string())?;
+                put(Message::Text(ready.into())).await?;
             }
-            Ok::<_, String>(())
-        };
-        let heartbeat = async {
-            if issuer.is_none() {
-                return std::future::pending().await;
-            }
+            let mut lanes = Lanes::new(host.clone(), alias.clone(), issuer.clone());
+            let mut open = true;
+            let mut beat = Instant::now();
+            let mut reply = None;
             loop {
-                wire_tx
-                    .send(serde_json::to_string(&Frame::Snapshot {
-                        snapshot: host.authorization.token_snapshot()?
-                    }).map_err(|e| e.to_string())?)
+                // Answers and the heartbeat go first. A long queue of messages
+                // must not make this host look silent or its snapshot stale.
+                let message = if let Some(reply) = reply.take().or_else(|| replies.try_recv().ok())
+                {
+                    Message::Text(reply.into())
+                } else if beat <= Instant::now() {
+                    beat = Instant::now() + HEARTBEAT;
+                    if issuer.is_some() {
+                        let snapshot = host.authorization.token_snapshot()?;
+                        serde_json::to_string(&Frame::Snapshot { snapshot })
+                            .map(|text| Message::Text(text.into()))
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        Message::Ping(Default::default())
+                    }
+                } else if let Some(text) = lanes.next() {
+                    Message::Text(text.into())
+                } else if !open && lanes.is_empty() {
+                    return Ok(());
+                } else {
+                    let due = lanes.deadline().map_or(beat, |due| due.min(beat));
+                    let event = smol::future::or(
+                        async { answers.recv().await.map(Event::Answer) },
+                        smol::future::or(
+                            async { replies.recv().await.map(Event::Reply) },
+                            smol::future::or(
+                                async {
+                                    if !open || !lanes.has_room() {
+                                        return std::future::pending().await;
+                                    }
+                                    Ok(Event::Outbound(receiver.recv().await.ok()))
+                                },
+                                async {
+                                    smol::Timer::at(due).await;
+                                    Ok(Event::Due)
+                                },
+                            ),
+                        ),
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
-                smol::Timer::after(Duration::from_secs(2)).await;
+                    match event {
+                        Event::Answer(frame) => lanes.answer(frame),
+                        Event::Reply(text) => reply = Some(text),
+                        Event::Outbound(Some(outbound)) => {
+                            // This is the sole consumer. Only a dequeue from a
+                            // full channel can unblock a state producer.
+                            // Concurrent senders may already have filled the
+                            // slot again.
+                            if receiver.len() >= MAILBOX_CAPACITY - 1 {
+                                host.link_writable(&alias);
+                            }
+                            lanes.push(outbound);
+                        }
+                        Event::Outbound(None) => open = false,
+                        Event::Due => lanes.expire(Instant::now()),
+                    }
+                    continue;
+                };
+                put(message).await?;
             }
-            #[allow(unreachable_code)]
-            Ok::<_, String>(())
         };
         let read = async {
-            while let Some(message) = source.next().await {
+            let mut refusals = Refusals::default();
+            loop {
+                let message = smol::future::or(async { Ok(source.next().await) }, async {
+                    smol::Timer::after(SILENCE).await;
+                    Err(format!("{alias} sent nothing for {} seconds", SILENCE.as_secs()))
+                })
+                .await?;
+                let Some(message) = message else { break };
                 match message.map_err(|e| e.to_string())? {
                     Message::Text(text) => {
                         let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
                         if value.get("auth").is_some() {
                             let frame = serde_json::from_value::<Frame>(value).map_err(|e| e.to_string())?;
-                            if let Frame::Accepted {id, target, ..} = &frame {
-                                let waiter = waiting.lock().unwrap().remove(&format!("{id}|{target}"));
-                                if let Some(waiter) = waiter {
-                                    let _ = waiter.try_send(frame);
-                                }
+                            if let Frame::Accepted { .. } = &frame {
+                                answers_tx.send(frame).await.map_err(|e| e.to_string())?;
                                 continue;
                             }
                             let issuer = issuer
@@ -414,6 +346,7 @@ fn start_control(
                             match frame {
                                 Frame::Ready => { let _=ready_tx.try_send(()); },
                                 Frame::Acquire { id, envelope } => {
+                                    refusals.hold(&envelope);
                                     let result = host.acquire_tokens(&envelope, &alias);
                                     let (grants, error) = match result {
                                         Ok(grants) => (grants, None),
@@ -433,36 +366,30 @@ fn start_control(
                                             snapshot,
                                         }).map_err(|e| e.to_string())?;
                                     }
-                                    wire_tx.send(reply).await.map_err(|e| e.to_string())?;
+                                    replies_tx.send(reply).await.map_err(|e| e.to_string())?;
                                 }
-                                frame @ Frame::Granted { .. } => {
-                                    let Frame::Granted {
-                                        ref id,
-                                        ref snapshot,
-                                        ..
-                                    } = frame
-                                    else {
-                                        unreachable!()
-                                    };
+                                Frame::Granted { ref snapshot, .. } => {
                                     host.authorization.tokens.lock().unwrap().apply_snapshot(
                                         snapshot,
                                         issuer,
                                         crate::authorization::token_time(),
                                     )?;
-                                    let waiter = waiting.lock().unwrap().remove(id);
-                                    if let Some(waiter) = waiter {
-                                        let _ = waiter.try_send(frame);
-                                    }
+                                    answers_tx.send(frame).await.map_err(|e| e.to_string())?;
                                 }
                                 Frame::Delivery { envelope, token } => {
                                     let id = envelope.id.clone();
                                     let target = envelope.to.clone();
-                                    let error =
-                                        host.accept_remote_token(envelope, &alias, &token).err();
-                                    let retry = error.as_ref().is_some_and(|e| {
-                                        e.contains("token revoked") || e.contains("token expired")
-                                    });
-                                    wire_tx
+                                    let sender = envelope.from.id.clone();
+                                    let error = if refusals.hold(&envelope) {
+                                        Some("PermissionDenied: token revoked for an earlier message".into())
+                                    } else {
+                                        host.accept_remote_token(envelope, &alias, &token).err()
+                                    };
+                                    let retry = error.as_deref().is_some_and(lanes::renewable);
+                                    if retry {
+                                        refusals.refused(sender, target.clone(), id.clone());
+                                    }
+                                    replies_tx
                                         .send(serde_json::to_string(&Frame::Accepted {
                                             id,
                                             target,
@@ -501,11 +428,7 @@ fn start_control(
             }
             Ok::<_, String>(())
         };
-        let result = smol::future::race(
-            smol::future::race(write, send),
-            smol::future::race(read, heartbeat),
-        )
-        .await;
+        let result = smol::future::race(write, read).await;
         if let Some(issuer) = issuer {
             host.authorization
                 .tokens
@@ -513,7 +436,6 @@ fn start_control(
                 .unwrap()
                 .disconnect(&issuer);
         }
-        waiting.lock().unwrap().clear();
         host.disconnect(&alias);
         if let Err(error) = result {
             eprintln!("control link ended: {error}");
@@ -1100,7 +1022,7 @@ async fn pipe_operation(
                     }
                 };
                 smol::future::race(smol::future::race(pipe.read(), revoked), async {
-                    next_frame(socket).await?;
+                    next_unhurried(socket).await?;
                     Err("pipe read interrupted by consumer".into())
                 })
                 .await?
@@ -1186,7 +1108,7 @@ pub async fn pipe_io_authorized(
         if ready["ready"] != true {
             return Err(ready.to_string());
         }
-        next_frame(&mut socket).await?
+        next_unhurried(&mut socket).await?
     } else {
         next(&mut socket).await?
     };

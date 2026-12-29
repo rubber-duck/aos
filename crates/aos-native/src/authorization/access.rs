@@ -376,6 +376,8 @@ impl Manager {
         if space.profile != profile {
             return Err("Invalid principal".into());
         }
+        // The user may have signed in to the same login again since.
+        space.expires = space.expires.max(expires);
         let approval = space
             .saved
             .approval_root

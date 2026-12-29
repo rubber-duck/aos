@@ -26,12 +26,92 @@ use std::{
 use subtle::ConstantTimeEq;
 
 const LIFETIME: Duration = Duration::from_secs(8 * 3600);
+/// A client signs in before it opens its link. Without a graphics card its
+/// start alone takes up to 20 seconds.
+const START: Duration = Duration::from_secs(60);
+/// A selector that starts with this leads to the first workspace of a profile.
+/// The rest of it tells the clients apart that were there.
+const FIRST: &str = "000000000000000000000000";
 #[derive(Clone)]
 struct Login {
     expiry: Instant,
     login: String,
     profile: String,
     workspace: String,
+    /// What the client sends to come back to its workspace. It grants nothing
+    /// without the access code.
+    selector: String,
+    /// When the client signed in, until it has opened a link.
+    starting: Option<Instant>,
+}
+impl Login {
+    /// Whether its client has gone. A crash closes the link like a good end.
+    fn left(&self, launches: &Launches) -> bool {
+        self.starting.is_none_or(|at| at.elapsed() > START) && !launches.online(&self.login)
+    }
+}
+
+/// The workspace of a selector, which only has meaning under its profile.
+fn workspace(profile: &str, selector: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let suffix = if selector.starts_with(FIRST) {
+        ""
+    } else {
+        selector
+    };
+    format!(
+        "{:x}",
+        Sha256::digest(format!("chat/v1/{profile}/{suffix}").as_bytes())
+    )
+}
+/// Sign in with the selectors a client has, the one it prefers first. Returns
+/// the login, and whether it is a new one.
+fn admit(
+    sessions: &mut BTreeMap<String, Login>,
+    launches: &Launches,
+    profile: String,
+    mut selectors: Vec<String>,
+    token: &str,
+) -> Result<(Login, bool)> {
+    sessions.retain(|_, session| session.expiry > Instant::now());
+    if selectors.is_empty() {
+        selectors.push(format!("{FIRST}{}", &secret()?[FIRST.len()..]));
+    }
+    // Independent, simultaneous logins keep separate conversations.
+    selectors.push(secret()?);
+    for selector in selectors {
+        let workspace = workspace(&profile, &selector);
+        let used = sessions.iter().find(|(_, s)| s.workspace == workspace);
+        let own = |s: &Login| s.selector == selector && s.left(launches);
+        let (mut login, new) = match used {
+            // The same client comes back. Its agents never stopped, and the
+            // token it had before ends here.
+            Some((token, session)) if own(session) => {
+                let token = token.clone();
+                (sessions.remove(&token).ok_or("Missing session")?, false)
+            }
+            Some(_) => continue,
+            None if sessions.len() >= 128 => return Err("Session capacity reached".into()),
+            None => (
+                Login {
+                    expiry: Instant::now(),
+                    // Never use the bearer cookie as an actor address or
+                    // public identifier.
+                    login: secret()?,
+                    profile,
+                    workspace,
+                    selector,
+                    starting: None,
+                },
+                true,
+            ),
+        };
+        login.expiry = Instant::now() + LIFETIME;
+        login.starting = Some(Instant::now());
+        sessions.insert(token.into(), login.clone());
+        return Ok((login, new));
+    }
+    Err("No free workspace".into())
 }
 
 struct Server {
@@ -542,16 +622,16 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
         {
             return deny(tcp).await;
         }
-        let cookie_value = |prefix: &str| {
+        let cookie_values = |prefix: &str| -> Vec<String> {
             header("Cookie")
                 .split(';')
-                .find_map(|s| s.trim().strip_prefix(prefix))
+                .filter_map(|s| s.trim().strip_prefix(prefix))
                 .filter(|s| s.len() == 48 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-                .unwrap_or("")
-                .to_string()
+                .map(str::to_owned)
+                .collect()
         };
-        let mut slot = cookie_value(&workspace_key);
-        let previous = cookie_value(&session_key);
+        let selectors = cookie_values(&workspace_key);
+        let previous = cookie_values(&session_key).into_iter().next();
         tcp.read_exact(&mut buffer[used..header_end + length])
             .await
             .map_err(|e| e.to_string())?;
@@ -572,8 +652,6 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             return deny(tcp).await;
         }
         let token = secret()?;
-        // Never use the bearer cookie as an actor address or public identifier.
-        let login = secret()?;
         // The loopback server has one operator per credential class. A generated
         // access code rotates on boot while the local operator stays the same.
         use sha2::{Digest, Sha256};
@@ -585,76 +663,62 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             digest.update(&buffer[header_end..header_end + length]);
             format!("{:x}", digest.finalize())
         };
-        let expiry = Instant::now() + LIFETIME;
-        let reuse = server
-            .sessions
-            .lock()
-            .unwrap()
-            .get(&previous)
-            .is_some_and(|s| s.profile == profile && s.expiry > Instant::now());
+        let reuse = previous.is_some_and(|previous| {
+            let sessions = server.sessions.lock().unwrap();
+            let session = sessions.get(&previous);
+            session.is_some_and(|s| s.profile == profile && s.expiry > Instant::now())
+        });
         if reuse {
             return respond(tcp, "204 No Content", "text/plain", "", b"").await;
         }
-        let workspace = {
-            let mut sessions = server.sessions.lock().unwrap();
-            sessions.retain(|_, session| session.expiry > Instant::now());
-            if sessions.len() >= 128 {
-                return Err("Session capacity reached".into());
-            }
-            // Independent, simultaneous logins keep separate conversations.
-            // A selector only has meaning under the authenticated profile.
-            let namespace = |suffix: &str| {
-                format!(
-                    "{:x}",
-                    Sha256::digest(format!("chat/v1/{profile}/{suffix}").as_bytes())
-                )
-            };
-            let mut workspace = namespace(&slot);
-            if sessions
-                .values()
-                .any(|session| session.workspace == workspace)
-            {
-                slot = secret()?;
-                workspace = namespace(&slot);
-            }
-            sessions.insert(
-                token.clone(),
-                Login {
-                    expiry,
-                    login: login.clone(),
-                    profile,
-                    workspace: workspace.clone(),
-                },
-            );
-            workspace
-        };
-        if let Some(chat) = server.chat.clone() {
+        let (session, new) = admit(
+            &mut server.sessions.lock().unwrap(),
+            &server.launches,
+            profile,
+            selectors,
+            &token,
+        )?;
+        if new && let Some(chat) = server.chat.clone() {
+            let Login {
+                login,
+                workspace,
+                mut expiry,
+                ..
+            } = session.clone();
             if history {
                 chat.allow_history(&login);
             }
-            let host = server.host.clone();
-            let stages = server.stages.clone();
+            let server = server.clone();
             smol::spawn(async move {
-                smol::Timer::at(expiry).await;
+                // Its client can sign in again before that, which extends it.
+                loop {
+                    smol::Timer::at(expiry).await;
+                    let sessions = server.sessions.lock().unwrap();
+                    let current = sessions.values().find(|s| s.login == login);
+                    match current.filter(|s| s.expiry > expiry) {
+                        Some(session) => expiry = session.expiry,
+                        None => break,
+                    }
+                }
                 // Drop agent memberships and their grants before removing
                 // the workspace that records them.
                 chat.expire(&login);
-                if let Some(stages) = stages {
+                server.launches.expire(&login);
+                if let Some(stages) = &server.stages {
                     stages.expire(&workspace);
                 }
-                if let Some(manager) = host.authorization.access.get() {
-                    manager.expire(&host, &login);
+                if let Some(manager) = server.host.authorization.access.get() {
+                    manager.expire(&server.host, &login);
                 }
             })
             .detach();
         }
-        let mut cookie = format!(
-            "Set-Cookie: {session_key}{token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}\r\n",
-            LIFETIME.as_secs()
+        let cookie = format!(
+            "Set-Cookie: {session_key}{token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}\r\n\
+            Set-Cookie: {workspace_key}{}; HttpOnly; SameSite=Strict; Path=/login; Max-Age=31536000\r\n",
+            LIFETIME.as_secs(),
+            session.selector
         );
-        if !slot.is_empty() {
-            cookie.push_str(&format!("Set-Cookie: {workspace_key}{slot}; HttpOnly; SameSite=Strict; Path=/login; Max-Age=31536000\r\n"));
-        }
         return respond(tcp, "204 No Content", "text/plain", &cookie, b"").await;
     }
     let expiry = header("Cookie")
@@ -709,6 +773,7 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             login,
             profile,
             workspace,
+            ..
         }) = expiry
         else {
             return deny(tcp).await;
@@ -781,6 +846,11 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
         server
             .launches
             .connect(subject, &connection.alias, &login, &workspace);
+        for session in server.sessions.lock().unwrap().values_mut() {
+            if session.login == login {
+                session.starting = None;
+            }
+        }
         let subject = subject.to_owned();
         smol::spawn(async move {
             let closed = async {
@@ -796,7 +866,6 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             if let Some(stages) = &server.stages {
                 stages.disconnect(&subject);
             }
-            drop(operator);
             for id in grants {
                 server.revoke(&id);
             }
@@ -806,6 +875,9 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             if let Some(voice) = &server.voice {
                 voice.disconnect(&subject).await;
             }
+            // The same controller may connect again from here on. Nothing above
+            // can then take away what its new link has.
+            drop(operator);
         })
         .detach();
         return Ok(());
@@ -910,4 +982,100 @@ fn serve_session(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_comes_back_to_its_login_and_two_at_once_stay_apart() {
+        let launches = Launches::default();
+        let mut sessions = BTreeMap::new();
+        let mut sign_in = |token: &str, selectors: &[&str], profile: &str| {
+            let selectors = selectors.iter().map(|s| s.to_string()).collect();
+            let (login, new) =
+                admit(&mut sessions, &launches, profile.into(), selectors, token).unwrap();
+            assert_eq!(sessions[token].login, login.login);
+            (login, new, sessions.clone())
+        };
+        // The first one gets the workspace that this profile always had.
+        let (first, new, _) = sign_in("a", &[], "local");
+        assert!(new && first.workspace == workspace("local", ""));
+        // Another client starts before the first has opened its link.
+        let (second, new, _) = sign_in("b", &[], "local");
+        assert!(new && second.workspace != first.workspace);
+        assert!(!second.selector.starts_with(FIRST));
+
+        let started = |sessions: &mut BTreeMap<String, Login>| {
+            for session in sessions.values_mut() {
+                session.starting = None;
+            }
+        };
+        started(&mut sessions);
+        launches.connect("browser-1:1", "/browser", &first.login, &first.workspace);
+        launches.connect(
+            "browser-2:1",
+            "/browser-2",
+            &second.login,
+            &second.workspace,
+        );
+        let mut sign_in = |token: &str, selectors: &[&str], profile: &str| {
+            let selectors = selectors.iter().map(|s| s.to_string()).collect();
+            admit(&mut sessions, &launches, profile.into(), selectors, token).unwrap()
+        };
+        // A client with the same selector starts while the first one runs.
+        let (third, new) = sign_in("c", &[&first.selector], "local");
+        assert!(new && third.workspace != first.workspace && third.login != first.login);
+
+        // The first one crashes and starts again. Its login and its agents are
+        // the same, and the token from before no longer counts.
+        launches.disconnect("browser-1:1");
+        // No other client gets in, however it asks.
+        let forged = format!("{FIRST}{}", "f".repeat(24));
+        for (selectors, profile) in [
+            (vec![], "local"),
+            (vec![forged.as_str()], "local"),
+            (vec![first.selector.as_str()], "history"),
+        ] {
+            let (other, new) = sign_in("d", &selectors, profile);
+            assert!(new && other.workspace != first.workspace && other.login != first.login);
+        }
+        let known = [first.selector.as_str(), second.selector.as_str()];
+        let (again, new) = sign_in("e", &known, "local");
+        assert!(!new);
+        assert_eq!(
+            (&again.login, &again.workspace, &again.selector),
+            (&first.login, &first.workspace, &first.selector)
+        );
+        assert!(again.expiry > first.expiry);
+        assert!(!sessions.contains_key("a") && sessions.contains_key("e"));
+        // It has not opened its link yet, and the second one still runs.
+        let known = known.iter().map(|s| s.to_string()).collect();
+        let (next, new) = admit(&mut sessions, &launches, "local".into(), known, "f").unwrap();
+        assert!(new && next.workspace != first.workspace && next.workspace != second.workspace);
+    }
+
+    #[test]
+    fn a_client_finds_its_workspace_again_after_the_login_has_ended() {
+        let launches = Launches::default();
+        let mut sessions = BTreeMap::new();
+        let mut sign_in =
+            |selectors| admit(&mut sessions, &launches, "local".into(), selectors, "a").unwrap();
+        let (first, _) = sign_in(vec![]);
+        let (second, _) = admit(
+            &mut BTreeMap::new(),
+            &launches,
+            "local".into(),
+            vec![first.selector.clone()],
+            "a",
+        )
+        .unwrap();
+        assert_eq!(first.workspace, second.workspace);
+        assert_ne!(first.login, second.login);
+        let own = "a".repeat(48);
+        let (third, _) = sign_in(vec![own.clone()]);
+        assert_eq!(third.selector, own);
+        assert_eq!(third.workspace, workspace("local", &own));
+    }
 }

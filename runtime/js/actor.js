@@ -110,18 +110,30 @@
       return text;
     }
   };
+  function operation(op, args = {}, cause) {
+    const id = ++serial;
+    operations.push({ id, op, args, cause });
+    if (wake && operations.length === 1) queueMicrotask(wake);
+    return new Promise((resolve, reject) =>
+      pending.set(id, { resolve, reject }),
+    );
+  }
   globalThis.__aosHost = Object.freeze({
-    op(op, args = {}, cause) {
-      if (pending.size >= 128)
+    op(op, args, cause) {
+      // Ending a delivery frees work. A refused release would keep it for good.
+      if (pending.size >= 128 && op !== "release-cause")
         return Promise.reject(new Error("host operation queue full"));
-      const id = ++serial;
-      operations.push({ id, op, args, cause });
-      if (wake && operations.length === 1) queueMicrotask(wake);
-      return new Promise((resolve, reject) =>
-        pending.set(id, { resolve, reject }),
-      );
+      return operation(op, args, cause);
     },
   });
+  // Actor code can throw anything, including a value without a string form.
+  function errorText(error) {
+    try {
+      return String(error);
+    } catch {
+      return "Error without a description";
+    }
+  }
   globalThis.__aosDrain = () => {
     for (const [id, timer] of [...timers])
       if (timers.has(id) && timer.at <= Date.now()) {
@@ -129,6 +141,27 @@
         timer.callback();
       }
     return operations.splice(0);
+  };
+  // The native driver takes operations as text. An operation with a value that
+  // JSON cannot express fails alone.
+  globalThis.__aosDrainText = () => {
+    const drained = globalThis.__aosDrain();
+    try {
+      return JSON.stringify(drained);
+    } catch {
+      const texts = drained.flatMap((operation) => {
+        try {
+          return [JSON.stringify(operation)];
+        } catch (error) {
+          globalThis.__aosComplete({
+            id: operation.id,
+            error: errorText(error),
+          });
+          return [];
+        }
+      });
+      return `[${texts}]`;
+    }
   };
   // Query after the microtask checkpoint. Synchronous host completions and
   // timer callbacks can enqueue work after the previous drain returned.
@@ -178,8 +211,8 @@
       context = new Context(address, options, active);
       queue = context.restore().then(() => active.start?.(context));
       queue.then(
-        () => __aosHost.op("ready"),
-        (error) => __aosHost.op("fatal", { error: String(error) }),
+        () => operation("ready"),
+        (error) => operation("fatal", { error: errorText(error) }),
       );
     };
     return {
@@ -191,28 +224,29 @@
   globalThis.__aosReply = (message) => active.receiveReply?.(message);
   globalThis.__aosReceive = (message) => {
     queue = queue.then(async () => {
+      // The host can refuse a report, for example when the caller is gone. That
+      // concerns this delivery only. All later ones and the stop hook wait for
+      // `queue`, so it must not reject.
+      const settle = (op, args) =>
+        operation(op, args, message.id).catch(() => {});
       try {
         // Claim the already authorized delivery; this only checks cancellation.
-        await __aosHost.op("begin-message", {}, message.id);
+        await operation("begin-message", {}, message.id);
         const ctx = context.forMessage(message);
         if (message.message.type === "_observation")
           await active.receiveObservation?.(message, ctx);
         else await active.receive(message, ctx);
       } catch (error) {
-        await __aosHost.op(
-          "handler-error",
-          { error: String(error) },
-          message.id,
-        );
+        await settle("handler-error", { error: errorText(error) });
       } finally {
-        await __aosHost.op("complete-message", {}, message.id);
+        await settle("complete-message");
       }
     });
   };
   globalThis.__aosStop = () => {
     queue = queue
       .then(() => active.stop?.(context))
-      .then(() => __aosHost.op("stopped"));
-    queue.catch((error) => __aosHost.op("fatal", { error: String(error) }));
+      .then(() => operation("stopped"));
+    queue.catch((error) => operation("fatal", { error: errorText(error) }));
   };
 })();

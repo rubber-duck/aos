@@ -10,7 +10,7 @@ use crate::{
     authorization::access,
     js_host::InitialGrant,
     runtime::{Context, Host, Result},
-    stage::{Answer, Change, Outcome, Tree, asks, line},
+    stage::{Answer, Change, Outcome, Tree, fields, line},
 };
 use aos_core::{ActorRef, Envelope, schema};
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,11 @@ struct Stage {
     news: u64,
     /// Counts new data at the source of each table.
     fresh: BTreeMap<String, u64>,
+    /// The grant for each source that a table uses, by the actor behind it.
+    sources: BTreeMap<String, String>,
+    /// What each screen tried last, if it did not count. The user reads why
+    /// until something else is done.
+    refusals: BTreeMap<String, Value>,
 }
 struct Viewer {
     workspace: String,
@@ -120,6 +125,8 @@ struct Viewer {
     _pump: smol::Task<()>,
 }
 type Space = BTreeMap<String, Stage>;
+/// The role for one use of each actor.
+type Roles = Mutex<Vec<(ActorRef, InitialGrant)>>;
 
 pub struct Stages {
     host: Arc<Host>,
@@ -129,8 +136,8 @@ pub struct Stages {
     pub chat: OnceLock<Arc<Chat>>,
     spaces: Mutex<BTreeMap<String, Space>>,
     viewers: Mutex<BTreeMap<String, Viewer>>,
-    sources: Mutex<BTreeMap<String, Vec<InitialGrant>>>,
-    events: Mutex<Vec<(ActorRef, InitialGrant)>>,
+    sources: Roles,
+    events: Roles,
     /// Held while a document is written, so that no older one overtakes it.
     saving: Mutex<()>,
     save: Sender<()>,
@@ -143,44 +150,8 @@ struct Letter {
     listens: bool,
 }
 
-fn element_schema() -> Value {
-    let text = |note: &str| json!({"type":"string","description":note});
-    json!({
-        "type":"object","required":["id"],
-        "properties":{
-            "id":text("Your own name for it, unique on this Stage"),
-            "type":text("group, item, text, link, image, button, choice, input, progress, table or graph. A new element needs it"),
-            "label":text("What it says. One line of text"),
-            "in":{"type":["string","null"],"description":"The group it belongs to. Null moves it to the top"},
-            "after":{"type":["string","null"],"description":"The element before it. Null makes it the first"},
-            "children":{"type":"array","items":{"type":"object"},"description":"Elements inside it, nested"},
-            "attention":{"type":["boolean","null"]},
-            "disabled":{"type":["boolean","null"]},
-            "emphasis":{"enum":["high","low",null],"description":"Highlight or mute a graph node"},
-            "size":{"enum":["small","medium","large",null],"description":"On a graph, its available space. On an item in a graph, its block and label size"},
-            "arrange":{"enum":["column","row","grid",null],"description":"How a group places its children"},
-            "status":text("item, progress: a few words"),
-            "detail":text("item: a second line"),
-            "kind":text("item: your own word, such as database. input: text, number or date"),
-            "target":text("link: where it leads"),
-            "options":{"type":"array","items":{"type":"string"},"description":"choice"},
-            "multiple":{"type":"boolean","description":"choice: several can be picked"},
-            "selected":{"description":"choice, table: what is picked"},
-            "value":{"description":"progress: 0 to 1, or none while unknown. input: what was typed"},
-            "placeholder":text("input"),
-            "columns":{"type":"array","items":{"type":"string"},"description":"table"},
-            "cells":{"type":"array","items":{"type":"string"},"description":"item in a table: one row"},
-            "source":schema::object(json!({"actor":{"type":"string"},"query":{"type":"object"}}), &["actor"]),
-            "select":{"type":"boolean","description":"table: a row can be picked"},
-            "graph":text("Mermaid. Nodes become items named graph/node. Example annotations on separate lines are %% @size large: A and %% @emphasis high: A, B"),
-            "to":{"type":["array","null"],"description":"item in a graph: the nodes it points to, by ID or as {id, label, dotted, arrow}"},
-            "shape":{"enum":["box","round","diamond","cylinder","circle",null]}
-        }
-    })
-}
-
 fn stage_description() -> Value {
-    let list = |note: &str| json!({"type":"array","items":element_schema(),"description":note});
+    let list = |note: &str| json!({"type":"array","items":fields::element(),"description":note});
     let ids = json!({"type":"array","items":{"type":"string"}});
     let mut messages = BTreeMap::new();
     for (kind, shape, note) in [
@@ -343,7 +314,7 @@ impl Stages {
                     let mut schema = schema::object(
                         json!({
                             "title":{"type":"string","minLength":1},
-                            "elements":{"type":"array","items":element_schema()},
+                            "elements":{"type":"array","items":fields::element()},
                             "place":{"enum":["grid","shell"],"description":"grid, or shell for a card that follows the user"},
                             "size":{"enum":["small","medium","large"]},
                             "near":{"type":"integer","minimum":1,"description":"The number of an element the user sees"}
@@ -397,14 +368,12 @@ impl Stages {
         let owner = stages.clone();
         smol::spawn(async move {
             while let Ok(request) = inbox.recv().await {
-                let result = match service
-                    .validate(&request)
-                    .and_then(|_| service.common(&request))
-                {
-                    Ok(true) => continue,
-                    Ok(false) => owner.open(&request),
-                    Err(error) => Err(error),
-                };
+                let result =
+                    match validate(&service, &request).and_then(|_| service.common(&request)) {
+                        Ok(true) => continue,
+                        Ok(false) => owner.open(&request),
+                        Err(error) => Err(error),
+                    };
                 match result {
                     Ok(reply) => {
                         let _ = service.reply(&request, "stage.opened", reply);
@@ -543,6 +512,8 @@ impl Stages {
             dirty: false,
             news: 1,
             fresh: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            refusals: BTreeMap::new(),
         })
     }
     fn retire(&self, stage: &Stage) {
@@ -670,7 +641,10 @@ impl Stages {
             // One that cannot be read must not hide the others.
             let stage = serde_json::from_value(saved["data"].clone())
                 .map_err(|e| e.to_string())
-                .and_then(|doc| self.register(workspace, id, doc));
+                .and_then(|mut doc: Doc| {
+                    doc.tree.mend();
+                    self.register(workspace, id, doc)
+                });
             match stage {
                 Ok(mut stage) => {
                     stage.version = saved["version"].as_u64().unwrap_or(0);
@@ -768,7 +742,7 @@ impl Stages {
         id: &str,
         request: &Envelope,
     ) -> Result<Option<(&'static str, Value)>> {
-        own.validate(request)?;
+        validate(own, request)?;
         let kind = request.message.kind.as_str();
         let payload = &request.message.payload;
         let from = &request.from;
@@ -920,13 +894,29 @@ impl Stages {
             payload["event"].as_str().unwrap_or_default(),
         );
         let seen = payload["revision"].as_u64().unwrap_or(0);
-        let (actor, letters, told, body, text) = self.with(workspace, &id, |stage| {
+        let done = self.with(workspace, &id, |stage| {
             let doc = &mut stage.doc;
             let base = doc.tree.revision;
-            let answer = doc.tree.act(seen, element, event, &payload["value"])?;
+            let answer = match doc.tree.act(seen, element, event, &payload["value"]) {
+                Ok(answer) => answer,
+                // Opening a node confirms nothing. It can simply be tried again.
+                Err(why) if matches!(event, "open" | "focus") => return Err(why),
+                Err(why) => {
+                    let changed = doc.tree.unseen(seen, element, event);
+                    let refusal = json!({"id":element,"event":event,"observedRevision":seen,
+                        "revision":base,"changed":changed,"text":why});
+                    stage.refusals.insert(controller.into(), refusal);
+                    stage.news += 1;
+                    return Err(why);
+                }
+            };
+            if stage.refusals.remove(controller).is_some() {
+                stage.news += 1;
+            }
             if answer.settles {
                 doc.settled = true;
                 doc.hidden = doc.card();
+                stage.refusals.clear();
                 stage.news += 1;
             }
             stage.dirty = true;
@@ -935,8 +925,9 @@ impl Stages {
             body["observedRevision"] = json!(seen);
             let letters = letters(&stage.doc, &stage.members, &answer);
             Ok((stage.actor.clone(), letters, stage.told.clone(), body, text))
-        })?;
+        });
         self.wake(workspace);
+        let (actor, letters, told, body, text) = done?;
         // What the user entered is on disk before an agent hears of it.
         let (stages, place, name) = (self.clone(), workspace.to_owned(), id.clone());
         smol::unblock(move || stages.store(&place, &name)).await?;
@@ -963,15 +954,24 @@ impl Stages {
         self.chat.get().filter(|chat| chat.holds(agent))
     }
     fn mailbox(&self, agent: &ActorRef) -> Result<InitialGrant> {
-        let mut events = self.events.lock().unwrap();
-        if let Some((_, grant)) = events.iter().find(|(actor, _)| actor == agent) {
-            return Ok(grant.clone());
+        self.role(&self.events, agent, "stage-events", &["stage.event"])
+            .map_err(|_| "Declare an incoming message stage.event to hear anything".into())
+    }
+    fn role(
+        &self,
+        roles: &Roles,
+        to: &ActorRef,
+        name: &str,
+        actions: &[&str],
+    ) -> Result<InitialGrant> {
+        let mut roles = roles.lock().unwrap();
+        if let Some((_, role)) = roles.iter().find(|(actor, _)| actor == to) {
+            return Ok(role.clone());
         }
-        let grant = actor_role(&self.host, agent, "stage-events", &["stage.event"])
-            .map_err(|_| "Declare an incoming message stage.event to hear anything")?;
-        events.retain(|(actor, _)| self.host.owner_present(actor));
-        events.push((agent.clone(), grant.clone()));
-        Ok(grant)
+        let role = actor_role(&self.host, to, name, actions)?;
+        roles.retain(|(actor, _)| self.host.owner_present(actor));
+        roles.push((to.clone(), role.clone()));
+        Ok(role)
     }
     async fn deliver(
         &self,
@@ -1047,43 +1047,65 @@ impl Stages {
             .map_err(|_| "The agent may not read this data".to_owned())?;
         Ok(actor)
     }
+    /// Hold one grant for each source, from the first table that uses it to the
+    /// last one. A source that came back under its address is another actor.
     fn follow_sources(self: &Arc<Self>, workspace: &str, id: &str) {
         let found = self.with(workspace, id, |stage| {
-            let tables = stage
-                .doc
-                .tree
-                .iter()
-                .filter(|(_, e)| e.fields.contains_key("source"));
-            let sources: Vec<_> = tables
-                .filter_map(|(id, _)| self.source(stage, id).ok())
-                .collect();
-            Ok((stage.actor.clone(), sources))
+            let (mut used, mut new) = (BTreeSet::new(), BTreeMap::new());
+            for (id, table) in stage.doc.tree.iter() {
+                let source = table.fields.get("source").map(|s| &s["actor"]);
+                let Some(address) = source.and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(record) = self.host.record(address) else {
+                    continue;
+                };
+                used.insert(record.actor.id.clone());
+                if !stage.sources.contains_key(&record.actor.id)
+                    && let Ok(source) = self.source(stage, id)
+                {
+                    let (_, tables) = new
+                        .entry(source.id.clone())
+                        .or_insert_with(|| (source, Vec::new()));
+                    tables.push(id.clone());
+                }
+            }
+            stage.sources.retain(|source, grant| {
+                let keep = used.contains(source);
+                if !keep {
+                    let mut policy = self.host.authorization.policy.lock().unwrap();
+                    let _ = policy.withdraw_binding("$host", grant);
+                }
+                keep
+            });
+            let mut followed = Vec::new();
+            for (source, tables) in new.into_values() {
+                let actions = ["table.read", "_observe.state", "get-state"];
+                let role = self.role(&self.sources, &source, "stage-table", &actions);
+                let grant = role.and_then(|role| {
+                    let mut policy = self.host.authorization.policy.lock().unwrap();
+                    Ok(role.install(&mut policy, &stage.actor.actor.id)?.id)
+                });
+                match grant {
+                    Ok(grant) => stage.sources.insert(source.id.clone(), grant),
+                    Err(error) => {
+                        eprintln!("A Stage cannot follow {}: {error}", source.address);
+                        continue;
+                    }
+                };
+                // What a screen has is from before, or from another source.
+                for id in tables {
+                    *stage.fresh.entry(id).or_default() += 1;
+                }
+                stage.news += 1;
+                followed.push(source);
+            }
+            Ok((stage.actor.clone(), followed))
         });
-        let Ok((actor, sources)) = found else {
+        let Ok((actor, followed)) = found else {
             return;
         };
-        for source in sources {
-            let grants = (|| {
-                let mut sources = self.sources.lock().unwrap();
-                if !sources.contains_key(&source.id) {
-                    let roles = vec![actor_role(
-                        &self.host,
-                        &source,
-                        "stage-table",
-                        &["table.read", "_observe.state", "get-state"],
-                    )?];
-                    sources.insert(source.id.clone(), roles);
-                }
-                let mut policy = self.host.authorization.policy.lock().unwrap();
-                for grant in &sources[&source.id] {
-                    grant.install(&mut policy, &actor.actor.id)?;
-                }
-                Ok::<_, String>(())
-            })();
-            if let Err(error) = grants {
-                eprintln!("A Stage cannot follow {}: {error}", source.address);
-                continue;
-            }
+        for source in followed {
             let actor = actor.clone();
             smol::spawn(async move {
                 let _ = actor.call(&source, "_observe.state", json!({}), None).await;
@@ -1104,10 +1126,12 @@ impl Stages {
         });
         self.wake(workspace);
     }
-    async fn rows(&self, workspace: &str, request: &Envelope) -> Result<Value> {
+    async fn rows(self: &Arc<Self>, workspace: &str, request: &Envelope) -> Result<Value> {
         let payload = &request.message.payload;
         let id = self.id(payload["stage"].as_str().unwrap_or_default())?;
         let element = payload["element"].as_str().unwrap_or_default();
+        // The source can have come back since the Stage last changed.
+        self.follow_sources(workspace, &id);
         let find = || {
             self.with(workspace, &id, |stage| {
                 let source = self.source(stage, element)?;
@@ -1211,11 +1235,14 @@ impl Stages {
         );
         let pump = smol::spawn(async move {
             let mut sent = BTreeMap::new();
+            // A screen that was away learns that it now has all there is.
+            let mut all = Some(json!({"all":true}));
             while woken.recv().await.is_ok() {
                 let Some(stages) = stages.upgrade() else {
                     return;
                 };
-                for change in stages.differences(&space, &name, &mut sent) {
+                let changes = stages.differences(&space, &name, &mut sent);
+                for change in changes.into_iter().chain(all.take()) {
                     if session
                         .send_tracked(&callback, "stages.changed", change, None)
                         .await
@@ -1286,7 +1313,7 @@ impl Stages {
                 "address":stage.actor.actor.address,"agent":doc.agent,"gone":!owner,
                 "created":doc.created,"revision":now.0,"at":doc.at,"near":near,
                 "waiting":!doc.settled && doc.tree.asks(),"hidden":doc.hidden,
-                "fresh":stage.fresh,"heard":heard
+                "fresh":stage.fresh,"heard":heard,"refusal":stage.refusals.get(controller)
             });
             let (mut parts, mut set, mut used) = (Vec::new(), Map::new(), 0);
             for (id, fields) in news.set {
@@ -1315,7 +1342,16 @@ impl Stages {
     }
     pub fn disconnect(&self, controller: &str) {
         self.viewers.lock().unwrap().remove(controller);
+        let mut spaces = self.spaces.lock().unwrap();
+        for stage in spaces.values_mut().flat_map(|s| s.values_mut()) {
+            stage.refusals.remove(controller);
+        }
     }
+}
+
+fn validate(own: &Context, request: &Envelope) -> Result<()> {
+    own.validate(request)
+        .map_err(|error| fields::explain(&request.message.payload).unwrap_or(error))
 }
 
 fn update(stage: &mut Stage, request: &Envelope) -> Result<(&'static str, Value)> {
@@ -1345,22 +1381,11 @@ fn update(stage: &mut Stage, request: &Envelope) -> Result<(&'static str, Value)
     };
     let reply = tree.news(by, seen, ROOM);
     if !change.is_empty() {
-        let questions = |id: &String| {
-            let element = tree.get(id);
-            element.is_some_and(|e| asks(e) || e.kind() == "button")
-        };
-        if change.set.keys().any(questions) {
-            // Writing down what the user said answers a question. Anything
-            // else asks it again.
-            let answers = |patch: &Value| {
-                let mut fields = patch.as_object().into_iter().flat_map(|p| p.keys());
-                fields.all(|f| matches!(f.as_str(), "id" | "selected" | "value"))
-            };
-            let mut patches = payload["set"].as_array().into_iter().flatten();
-            stage.doc.settled = payload["replace"].is_null()
-                && patches.all(|p| {
-                    !questions(&p["id"].as_str().unwrap_or_default().into()) || answers(p)
-                });
+        if let Some(settled) = tree.settled(&change) {
+            stage.doc.settled = settled;
+            if settled {
+                stage.refusals.clear();
+            }
         }
         stage.doc.hidden = false;
         stage.dirty = true;
@@ -1472,6 +1497,9 @@ mod tests {
         async fn until(&mut self, inbox: &crate::delivery::Inbox, done: impl Fn(&Self) -> bool) {
             while !done(self) {
                 let mut news = next(inbox, "stages.changed").await;
+                if news["all"] == true {
+                    continue;
+                }
                 if let Some(gone) = news["gone"].as_str() {
                     self.heads.remove(gone);
                     self.elements.remove(gone);
@@ -1821,6 +1849,344 @@ mod tests {
             assert!(whole.unwrap_err().contains("stage.read"));
             let page = ask(&agent, large, "stage.read", json!({})).await.unwrap();
             assert!(page["payload"]["next"].is_string());
+        });
+    }
+
+    /// An agent that may open Stages, and one that it opened.
+    async fn opened(setup: &Setup, payload: Value) -> (Arc<Context>, String) {
+        let (agent, _mail) = worker(&setup.host, "/local/agent");
+        allow(&setup.host, &agent, &setup.service(), "stage.open");
+        let _call = setup.launches.call(&agent.actor.id, "screen").unwrap();
+        let reply = ask(&agent, "/local/stages", "stage.open", payload).await;
+        let stage = reply.unwrap()["payload"]["stage"].as_str().unwrap().into();
+        (agent, stage)
+    }
+
+    #[test]
+    fn a_live_table_holds_one_grant_for_each_source() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let host = &setup.host;
+            let source = |path: &str| {
+                let (source, requests) = worker(host, path);
+                let rows = source.clone();
+                smol::spawn(async move {
+                    while let Ok(request) = requests.recv().await {
+                        let page = json!({"rows":[{"id":rows.actor.id,"cells":["x"]}],"total":1});
+                        let _ = rows.reply(&request, "table.rows", page);
+                    }
+                })
+                .detach();
+                source
+            };
+            let jobs = source("/local/jobs");
+            let logs = source("/local/logs");
+            let table = |id: &str, from: &str| json!({"id":id,"type":"table","label":id,"columns":["Name"],"source":{"actor":from}});
+            let (agent, stage) = opened(
+                &setup,
+                json!({"title":"Jobs","elements":[
+                    {"id":"p","type":"progress","label":"P","value":0},table("a", "/local/jobs")]}),
+            )
+            .await;
+            let own = host.record(&stage).unwrap().actor;
+            let held = |to: &ActorRef| {
+                let resource = host.authorization.resource(to).id;
+                let policy = host.authorization.policy.lock().unwrap();
+                policy.roles_for(&own.id, &resource).len()
+            };
+            let all = || host.authorization.policy.lock().unwrap().bindings.len();
+            let update = |payload: Value| ask(&agent, &stage, "stage.update", payload);
+            let read = |element: &str| {
+                setup.user(
+                    "stages.rows",
+                    json!({"stage":stage,"element":element,"offset":0}),
+                )
+            };
+
+            // The agent may not read it yet, so neither may the Stage.
+            assert_eq!(held(&jobs.actor), 0);
+            allow(host, &agent, &jobs.actor, "table.read");
+            allow(host, &agent, &logs.actor, "table.read");
+            update(json!({"set":[{"id":"p","value":0.1}]}))
+                .await
+                .unwrap();
+            assert_eq!(held(&jobs.actor), 1);
+            let before = all();
+            for i in 0..50 {
+                let set = json!({"set":[{"id":"p","value":f64::from(i) / 50.0}]});
+                update(set).await.unwrap();
+            }
+            read("a").await.unwrap();
+            // Another table of the same source needs nothing more.
+            update(json!({"set":[table("b", "/local/jobs")]}))
+                .await
+                .unwrap();
+            assert_eq!((held(&jobs.actor), all()), (1, before));
+            // Neither does an update that is refused.
+            let wrong = json!({"set":[table("c", "/local/logs"),{"id":"p","value":7}]});
+            assert!(update(wrong).await.is_err());
+            let clash = json!({"if":[{"id":"a","exists":false}],"set":[table("c", "/local/logs")]});
+            assert_eq!(update(clash).await.unwrap()["type"], "stage.conflict");
+            assert_eq!((held(&logs.actor), all()), (0, before));
+
+            // It goes with the last table that uses the source.
+            update(json!({"set":[{"id":"a","source":{"actor":"/local/logs"}}]}))
+                .await
+                .unwrap();
+            assert_eq!((held(&jobs.actor), held(&logs.actor)), (1, 1));
+            assert_eq!(read("a").await.unwrap()["rows"][0]["id"], logs.actor.id);
+            update(json!({"remove":["b"]})).await.unwrap();
+            assert_eq!((held(&jobs.actor), held(&logs.actor)), (0, 1));
+            assert_eq!(all(), before);
+
+            // A source that comes back is another actor. The agent needs
+            // access to it again, and then the Stage reads that one.
+            for _ in 0..3 {
+                let old = host.record("/local/logs").unwrap().actor;
+                host.remove(&old).unwrap();
+                assert!(read("a").await.is_err());
+                let logs = source("/local/logs");
+                assert!(read("a").await.is_err());
+                allow(host, &agent, &logs.actor, "table.read");
+                assert_eq!(read("a").await.unwrap()["rows"][0]["id"], logs.actor.id);
+                assert_eq!((held(&old), held(&logs.actor)), (0, 1));
+            }
+            setup
+                .user("stages.close", json!({"stage":stage}))
+                .await
+                .unwrap();
+            let policy = host.authorization.policy.lock().unwrap();
+            assert!(!policy.bindings.values().any(|b| b.subject == own.id));
+        });
+    }
+
+    #[test]
+    fn a_question_at_any_depth_waits_for_an_answer() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let question = |id: &str| json!({"id":id,"type":"choice","label":"Delete it?","options":["Yes","No"]});
+            let group = |id: &str, inside: Value| json!({"id":id,"type":"group","label":"Form","children":[inside]});
+            let (agent, stage) = opened(
+                &setup,
+                json!({"title":"T","elements":[group("outer", group("inner", question("q")))]}),
+            )
+            .await;
+            let mut screen = Screen::default();
+            let mut waits = async |update: Value| {
+                if !update.is_null() {
+                    let done = ask(&agent, &stage, "stage.update", update).await.unwrap();
+                    assert_eq!(done["type"], "stage.updated", "{done}");
+                }
+                let now = setup
+                    .stages
+                    .with("home", stage.rsplit('/').next().unwrap(), |s| {
+                        Ok(s.doc.tree.revision)
+                    });
+                let now = now.unwrap();
+                screen
+                    .until(&setup.drawn, |s| {
+                        s.heads
+                            .get(&stage)
+                            .is_some_and(|head| head["revision"] == now)
+                    })
+                    .await;
+                screen.heads[&stage]["waiting"].clone()
+            };
+            assert_eq!(waits(Value::Null).await, true);
+            // Writing the answer down settles it, wherever it stands.
+            let answer = json!({"set":[{"id":"q","selected":"Yes"}]});
+            assert_eq!(waits(answer.clone()).await, false);
+            let text = json!({"set":[{"id":"t","type":"text","label":"Thanks"}]});
+            assert_eq!(waits(text).await, false);
+            // A new one waits, however it arrives.
+            assert_eq!(
+                waits(json!({"set":[group("more", question("q2"))]})).await,
+                true
+            );
+            assert_eq!(
+                waits(json!({"set":[{"id":"q2","selected":"No"}]})).await,
+                false
+            );
+            let nested = json!({"set":[{"id":"more","children":[group("deep", question("q3"))]}]});
+            assert_eq!(waits(nested).await, true);
+            assert_eq!(
+                waits(json!({"set":[{"id":"q3","selected":"No"}]})).await,
+                false
+            );
+            let mut same = question("q3");
+            same["label"] = json!("Really delete it?");
+            let replace = json!({"replace":[group("deep", same.clone())]});
+            assert_eq!(waits(replace).await, true);
+            // An answer inside of a group is one too.
+            same["selected"] = json!("Yes");
+            let inside = json!({"set":[{"id":"deep","children":[same]}]});
+            assert_eq!(waits(inside).await, false);
+            assert_eq!(
+                waits(json!({"set":[{"id":"q3","selected":null}]})).await,
+                true
+            );
+            assert_eq!(
+                waits(json!({"set":[{"id":"q3","selected":"No"}]})).await,
+                false
+            );
+            // Making room between neighbours is neither.
+            for i in 0..30 {
+                let next = json!({"set":[{"id":format!("n{i}"),"type":"text","label":"x","after":"outer"}]});
+                assert_eq!(waits(next).await, false, "{i}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_refused_press_says_why_until_something_else_is_done() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let (agent, stage) = opened(
+                &setup,
+                json!({"title":"Deploy","elements":[
+                    {"id":"env","type":"group","label":"Staging","children":[
+                        {"id":"p","type":"progress","label":"Build","value":0.1},
+                        {"id":"go","type":"button","label":"Deploy"}]}]}),
+            )
+            .await;
+            let mut screen = Screen::default();
+            screen
+                .until(&setup.drawn, |s| s.heads.contains_key(&stage))
+                .await;
+            let seen = screen.heads[&stage]["revision"].clone();
+            assert!(screen.heads[&stage]["refusal"].is_null());
+            let press = |revision: &Value| {
+                setup.user(
+                    "stages.act",
+                    json!({"stage":stage,"revision":revision,"id":"go","event":"press"}),
+                )
+            };
+            let update = |set: Value| ask(&agent, &stage, "stage.update", json!({"set":[set]}));
+            update(json!({"id":"env","label":"Production"}))
+                .await
+                .unwrap();
+            let why = press(&seen).await.unwrap_err();
+            assert!(why.contains("\"Production\" just changed"), "{why}");
+            screen
+                .until(&setup.drawn, |s| !s.heads[&stage]["refusal"].is_null())
+                .await;
+            let head = &screen.heads[&stage];
+            assert_eq!(head["waiting"], true);
+            let refusal = json!({"id":"go","event":"press","observedRevision":seen,
+                "revision":head["revision"],"changed":"env","text":why});
+            assert_eq!(head["refusal"], refusal);
+            // It is still there after the next report.
+            update(json!({"id":"p","value":0.2})).await.unwrap();
+            screen
+                .until(&setup.drawn, |s| {
+                    s.elements[&stage]["p"]["value"] == json!(0.2)
+                })
+                .await;
+            assert_eq!(screen.heads[&stage]["refusal"], refusal);
+            // Another report does not get in the way of the next press.
+            let seen = screen.heads[&stage]["revision"].clone();
+            update(json!({"id":"p","value":0.3})).await.unwrap();
+            press(&seen).await.unwrap();
+            screen
+                .until(&setup.drawn, |s| s.heads[&stage]["waiting"] == false)
+                .await;
+            assert!(screen.heads[&stage]["refusal"].is_null());
+        });
+    }
+
+    #[test]
+    fn a_stage_saved_with_a_wrong_link_still_opens() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let (_agent, stage) = opened(
+                &setup,
+                json!({"title":"Map","elements":[
+                    {"id":"map","type":"graph","label":"Map","graph":"flowchart LR\n a --> b\n subgraph z\n c\n end"},
+                    {"id":"q","type":"choice","label":"Ship it?","options":["Yes","No"]}]}),
+            )
+            .await;
+            let id = stage.rsplit('/').next().unwrap();
+            setup.stages.expire("home");
+            // What earlier versions accepted and saved.
+            let key = format!("home.{id}");
+            let documents = &setup.stages.documents;
+            let saved = documents.load(&key).unwrap();
+            let mut doc = saved["data"].clone();
+            let elements = &mut doc["tree"]["elements"];
+            elements["map/a"]["fields"]["to"] = json!([
+                {"id":"map/b","arrow":"back","label":"rows"},
+                {"id":"map/b","label":null,"dotted":true,"target":"x"},
+                {"id":"map/b","label":7},{"id":"map/z"},{"id":5},"map/gone"]);
+            elements["map/b"]["fields"]["status"] = json!({"a":1});
+            elements["map"]["fields"]["layout"] = json!({"rows":[["a"],[]]});
+            elements["q"]["fields"]["disabled"] = json!("no");
+            documents
+                .save_bounded(&key, saved["version"].as_u64().unwrap(), &doc, usize::MAX)
+                .unwrap();
+
+            let setup = Setup::new(dir.path()).await;
+            let (agent, _mail) = worker(&setup.host, "/local/agent");
+            setup.stages.adopt("home", &agent.actor).unwrap();
+            let mut screen = Screen::default();
+            screen
+                .until(&setup.drawn, |s| s.heads.contains_key(&stage))
+                .await;
+            // Each link keeps what can be drawn. The rest is left out.
+            let drawn = &screen.elements[&stage];
+            assert_eq!(
+                drawn["map/a"]["to"],
+                json!([{"id":"map/b","label":"rows"},{"id":"map/b","dotted":true},
+                    {"id":"map/b","label":"7"},"map/gone"])
+            );
+            assert_eq!(drawn["map/b"]["label"], "b");
+            assert!(drawn["map/b"]["status"].is_null() && drawn["map"]["layout"].is_null());
+            // It works like any other from here on.
+            let act = json!({"stage":stage,"revision":screen.heads[&stage]["revision"],
+                "id":"q","event":"choose","value":"Yes"});
+            setup.user("stages.act", act).await.unwrap();
+            let next = json!({"set":[{"id":"map/a","status":"slow"}]});
+            ask(&agent, &stage, "stage.update", next).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_refused_message_names_the_field() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let graph =
+                json!({"id":"map","type":"graph","label":"Map","graph":"flowchart LR\n a --> b"});
+            let (agent, stage) = opened(&setup, json!({"title":"Map","elements":[graph]})).await;
+            let back = json!([{"id":"map/b","arrow":"back"}]);
+            let node = json!({"id":"map/a","type":"item","label":"a","to":back});
+            let group =
+                json!({"id":"map/g","type":"group","label":"G","in":"map","children":[node]});
+            for payload in [
+                json!({"set":[{"id":"map/a","to":back}]}),
+                json!({"replace":[node]}),
+                json!({"set":[group]}),
+            ] {
+                let why = ask(&agent, &stage, "stage.update", payload)
+                    .await
+                    .unwrap_err();
+                assert!(why.contains("map/a: to/0/arrow"), "{why}");
+                assert!(why.contains("to/0/arrow: Use forward, both, none"), "{why}");
+            }
+            let open = json!({"title":"Map","elements":[{"id":"x","type":"item","label":"x","shape":"star"}]});
+            let _call = setup.launches.call(&agent.actor.id, "screen").unwrap();
+            let why = ask(&agent, "/local/stages", "stage.open", open)
+                .await
+                .unwrap_err();
+            assert!(why.contains("x: shape"), "{why}");
+            // Null clears a field, as the description says.
+            for value in [json!("slow"), Value::Null] {
+                let set = json!({"set":[{"id":"map/a","status":value,"detail":value}]});
+                ask(&agent, &stage, "stage.update", set).await.unwrap();
+            }
         });
     }
 }

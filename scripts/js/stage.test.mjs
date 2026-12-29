@@ -8,9 +8,21 @@ const { outputFiles } = await build({
       export * from "./packages/stage/index.ts";
       export * from "./packages/stage/draw.ts";
       export { graphElement } from "@aos/semantic-ipp";
-      export { parseMermaid } from "@ipp/graph";`,
+      export { parseMermaid } from "@ipp/graph";
+      export { startStages } from "./apps/ipp/web/stages.mjs";`,
     resolveDir: process.cwd(),
   },
+  // The Shell's modules import a bundle that only exists in a build.
+  plugins: [
+    {
+      name: "semantics",
+      setup({ onResolve }) {
+        onResolve({ filter: /semantics\.mjs$/ }, () => ({
+          path: `${process.cwd()}/apps/ipp/semantics.ts`,
+        }));
+      },
+    },
+  ],
   alias: {
     "@aos/semantic-vocabulary": "./packages/semantic-vocabulary/index.ts",
     "@aos/semantic-ipp": "./packages/semantic-ipp/index.ts",
@@ -23,6 +35,7 @@ const { outputFiles } = await build({
 const {
   graphElement,
   graphOf,
+  messageParts,
   nextInput,
   parseMermaid,
   pressed,
@@ -30,6 +43,7 @@ const {
   StageTree,
   stageContent,
   stageNodes,
+  startStages,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
 );
@@ -167,6 +181,35 @@ test("a graph is drawn from its elements and keeps what still holds", () => {
   assert.equal(list.children[0].detail, "to events-db, map/gone");
 });
 
+test("every node of a graph has a name of its own", () => {
+  // One was written with the graph, and two were moved into it.
+  const tree = stage([
+    { id: "map", type: "graph", label: "Map" },
+    { id: "map/db", type: "item", label: "One", in: "map" },
+    { id: "db", type: "item", label: "Two", in: "map", to: ["map/db"] },
+    {
+      id: "map/db-2",
+      type: "item",
+      label: "Three",
+      in: "map",
+      to: [{ id: "db", label: "rows", target: "nowhere" }],
+    },
+  ]);
+  const { graph, elements } = graphOf(tree, tree.get("map"));
+  assert.equal(new Set(ids(graph.nodes)).size, 3);
+  assert.deepEqual([...elements.values()], ["map/db", "db", "map/db-2"]);
+  const ends = graph.edges.map((e) => [e.source, e.target].map(named));
+  function named(id) {
+    return elements.get(id);
+  }
+  assert.deepEqual(ends, [
+    ["db", "map/db"],
+    ["map/db-2", "db"],
+  ]);
+  const drawn = graphElement({ id: "map", label: "Map", graph });
+  assert.equal(drawn.view.blocks.length, 3);
+});
+
 test("a Stage node keeps its style and binding through the semantic drawing", () => {
   const nodes = [
     ["Peer", "You + actors", "round", "medium"],
@@ -231,6 +274,166 @@ test("a Stage node keeps its style and binding through the semantic drawing", ()
       policy.size[1] > view.volumes.find((v) => v.nodeId === "Context").size[1],
     );
   }
+});
+
+test("graphs whose IDs look alike keep apart, and a link of an unknown kind is a plain line", () => {
+  const ids = ["v1.0", "v1_0", "v1-0", "v1/0", "前", "後", "v1_2e_0"];
+  const tree = stage(
+    ids.flatMap((id) => [
+      { id, type: "graph", label: id },
+      {
+        id: `${id}/a`,
+        type: "item",
+        label: "A",
+        in: id,
+        to: [{ id: `${id}/b`, arrow: "back", label: null }],
+      },
+      { id: `${id}/b`, type: "item", label: "B", in: id },
+    ]),
+  );
+  const views = ids.map((id) => {
+    const { graph } = graphOf(tree, tree.get(id));
+    assert.equal(graph.edges[0].arrow, "none");
+    const size = [14, 6.5, 8];
+    return graphElement({ id, label: id, graph, size }).view;
+  });
+  assert.equal(new Set(views.map((v) => v.id)).size, ids.length);
+  const [first, second] = views;
+  assert.notEqual(first.volumes[0].action, second.volumes[0].action);
+  // The text view looks for the nodes under the same name.
+  assert.deepEqual(
+    stageNodes(tree).map((node) => node.view),
+    views.map((v) => v.id),
+  );
+});
+
+test("a list is split into messages by its bytes, in any script", () => {
+  const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
+  for (const text of ["The parser. ", "Парсер. ", "パーサー。", "🧭 ", '"\\']) {
+    const items = Array.from({ length: 12 }, () => text.repeat(1000));
+    const parts = messageParts(items);
+    assert.deepEqual(parts.flat(), items);
+    for (const part of parts)
+      assert.ok(bytes(part) < 50_000 || part.length === 1, bytes(part));
+  }
+  assert.deepEqual(messageParts([]), [[]]);
+});
+
+/** The Stages of the Shell, fed as the server does it. */
+async function shellStages() {
+  let receive;
+  const host = {
+    namespace: "/local",
+    register(_, __, handler) {
+      receive = handler;
+      return { actor: { id: "stages" } };
+    },
+    core: () => ({}),
+    call: async () => ({}),
+  };
+  const link = {
+    alias: "/server",
+    session: {},
+    follow() {},
+    call: async () => ({}),
+  };
+  const stages = await startStages(host, link, () => {}, {
+    requests: () => [],
+    nameOf: (address) => address,
+    review() {},
+  });
+  const feed = (name, set, more = {}) =>
+    receive({
+      from: { address: "/server/session" },
+      message: {
+        payload: {
+          stage: {
+            address: name,
+            agent: "/local/codex",
+            revision: 1,
+            created: 1,
+            waiting: false,
+          },
+          whole: true,
+          set: { stage: { type: "stage", title: name }, ...set },
+          ...more,
+        },
+      },
+    });
+  const nowhere = () => undefined;
+  const cards = () =>
+    stages.cards({ width: 960, height: 680 }, { controls: [] }, nowhere);
+  return { stages, feed, cards, news: () => stages.news("drawer", nowhere) };
+}
+
+test("a long Stage reaches the application that draws it in any script", async () => {
+  const { feed, news } = await shellStages();
+  for (const text of [
+    "The parser. ",
+    "Парсер. ",
+    "パーサーは位置を保持します。",
+  ]) {
+    const label = text.repeat(6000 / text.length);
+    const set = Object.fromEntries(
+      Array.from({ length: 6 }, (_, order) => [
+        `p${order}`,
+        { type: "text", label, order },
+      ]),
+    );
+    await feed(text, set);
+    const messages = news();
+    const seen = Object.assign({}, ...messages.map((m) => m.payload.set));
+    assert.deepEqual(Object.keys(seen), ["stage", ...Object.keys(set)]);
+    assert.deepEqual(
+      messages.map((m) => [!!m.payload.whole, m.payload.more]),
+      messages.map((_, i) => [!i, i < messages.length - 1]),
+    );
+    // A host refuses a control message of more than 64 KiB.
+    for (const { payload } of messages)
+      assert.ok(Buffer.byteLength(JSON.stringify(payload)) < 60_000);
+  }
+});
+
+test("a Stage that cannot be drawn says so on a card of the Shell until it changes", async () => {
+  const { stages, feed, cards, news } = await shellStages();
+  const note = { note: { type: "text", label: "All is well" } };
+  await feed("good", note);
+  await feed("bad", note);
+  news();
+  const words = () => cards().parts.map((p) => p.label ?? "");
+  const drawn = (stage) => ({ stage, address: `/world/${stage}` });
+  stages.drew({
+    surfaces: [drawn("good"), drawn("bad")],
+    failed: [{ stage: "bad", text: "Error: A block has no place" }],
+  });
+  assert.ok(words().includes("This could not be drawn."));
+  assert.ok(words().includes("A block has no place"));
+  // It is the frame of the Shell, with nothing that the agent wrote on it.
+  assert.ok(!words().includes("All is well"));
+  assert.deepEqual([...new Set(cards().controls.map((c) => c.stage))], ["bad"]);
+  assert.ok(stages.at("/world/bad").failed && !stages.at("/world/good").failed);
+  // An assistant reads it once: on its floor, or as a card without one.
+  const read = () => cards().list.map((c) => [c.address, c.failed]);
+  assert.deepEqual(read(), []);
+  // It is tried again with its next change, not all the time.
+  assert.equal(stages.busy, false);
+  await feed("bad", note, { whole: false });
+  assert.equal(news().length, 1);
+  assert.deepEqual(words(), []);
+
+  // Without the application no Stage has a drawing, and the next change sends
+  // everything again to a new one.
+  stages.lost(Error("Out of memory"));
+  assert.equal(stages.busy, false);
+  assert.equal(words().filter((w) => w === "good" || w === "bad").length, 2);
+  assert.deepEqual(read().sort(), [
+    ["bad", true],
+    ["good", true],
+  ]);
+  await feed("good", {}, { whole: false });
+  assert.ok(stages.busy);
+  const [{ payload }, ...rest] = news();
+  assert.ok(payload.whole && payload.set.note && !rest.length);
 });
 
 test("elements can be opened only where somebody listens", () => {

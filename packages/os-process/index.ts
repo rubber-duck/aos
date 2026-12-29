@@ -138,13 +138,16 @@ export class FramedProcess {
       if (!this.stopped) this.stderrError = String(error);
     }
   }
-  async write(frame: Json): Promise<void> {
-    const bytes = encodeText(JSON.stringify(frame));
-    if (bytes.length > 2097152) throw new Error("process frame exceeds 2 MiB");
-    const data =
-      this.framing !== "jsonl"
+  /** Several frames go to the process together, which saves a call for each. */
+  async write(...frames: Json[]): Promise<void> {
+    const data = frames.flatMap((frame) => {
+      const bytes = encodeText(JSON.stringify(frame));
+      if (bytes.length > 2097152)
+        throw new Error("process frame exceeds 2 MiB");
+      return this.framing !== "jsonl"
         ? encodeText(`Content-Length: ${bytes.length}\r\n\r\n`).concat(bytes)
         : bytes.concat(10);
+    });
     const write = this.writes.then(() => this.raw.write(data));
     this.writes = write;
     await write;

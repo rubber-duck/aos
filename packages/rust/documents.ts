@@ -1,5 +1,6 @@
 import type { Context, Json, ObjectValue } from "@aos";
 import { Filesystem } from "@aos/filesystem";
+import type { Sources } from "@aos/process/edits";
 import { object, type LspClient } from "./client";
 export type Position = { line: number; character: number };
 export type Range = { start: Position; end: Position };
@@ -10,7 +11,6 @@ export type Document = {
   hash: string;
   version: number;
 };
-export type Snapshot = Map<string, { hash: string; version?: number }>;
 export function relative(value: string, empty = false): string {
   if (empty && (value === "." || value === "")) return "";
   if (
@@ -120,8 +120,14 @@ export class Documents {
   async sync(file: string): Promise<Document> {
     relative(file);
     const old = this.files.get(file);
-    if (old && old.hash === (await this.hash(file))) return old;
-    const data = await this.read(file);
+    let data: { text: string; hash: string };
+    try {
+      if (old && old.hash === (await this.hash(file))) return old;
+      data = await this.read(file);
+    } catch (error) {
+      if (old) await this.close(old);
+      throw error;
+    }
     // The cache budget limits live overlays, never the project index.
     let total = data.text.length;
     for (const doc of this.files.values())
@@ -159,54 +165,33 @@ export class Documents {
     return doc;
   }
   async refresh(): Promise<void> {
-    for (const doc of [...this.files.values()]) {
-      if (!this.files.has(doc.file)) continue;
-      try {
-        await this.sync(doc.file);
-      } catch (error) {
-        // A removed source must not poison unrelated requests. Preserve
-        // permission, transport and decoding failures.
-        const entry = this.entry(doc.file);
-        if ((error as { code?: string })?.code !== "ENOENT") {
-          let absent: boolean;
-          try {
-            absent = (await this.fs.call("stat", { entry })).exists === false;
-          } catch (statError) {
-            // The filesystem reports a missing parent before looking up the leaf.
-            absent = String(statError).includes("No such file or directory");
-          }
-          if (!absent) throw error;
-        }
-        await this.close(doc);
-      }
-    }
+    // A file that is gone or cannot be read any more is closed. It must not
+    // block requests about other files, and a request that needs it reports why.
+    for (const file of [...this.files.keys()])
+      if (this.files.has(file)) await this.sync(file).catch(() => {});
   }
   // An unopened file has no LSP version. Compare the analyzer's indexed
   // source with the scoped filesystem before binding its exact content hash.
-  async capture(snapshot: Snapshot, uri: string): Promise<string> {
+  async capture(sources: Sources, uri: string): Promise<void> {
     const file = this.path(uri);
     if (!file?.endsWith(".rs"))
       throw new Error("unsupported: edit outside the Rust project");
-    if (snapshot.has(file)) return file;
+    if (sources.has(file)) return;
     const open = this.files.get(file);
-    if (open) snapshot.set(file, { hash: open.hash, version: open.version });
-    else {
-      const { text, hash } = await this.read(file);
-      if (
-        (await this.client.request("rust-analyzer/viewFileText", { uri })) !==
-        text
-      )
-        throw new Error(
-          `stale: indexed source differs from ${file}; synchronize and retry`,
-        );
-      snapshot.set(file, { hash });
+    if (open) {
+      sources.bound.set(file, { hash: open.hash, version: open.version });
+      return;
     }
-    return file;
-  }
-  async assertCurrent(snapshot: Snapshot): Promise<void> {
-    for (const [file, doc] of snapshot)
-      if ((await this.hash(file)) !== doc.hash)
-        throw new Error(`stale: ${file} changed during operation; retry`);
+    const data = await sources.read(file, () => this.read(file));
+    if (!data) return;
+    if (
+      (await this.client.request("rust-analyzer/viewFileText", { uri })) !==
+      data.text
+    )
+      throw new Error(
+        `stale: indexed source differs from ${file}; synchronize and retry`,
+      );
+    sources.bound.set(file, { hash: data.hash });
   }
   position(doc: Document, line: number, column: number): Position {
     const lines = doc.text.split("\n"),

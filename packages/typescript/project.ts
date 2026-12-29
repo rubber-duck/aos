@@ -1,4 +1,12 @@
 import { defineActor, type Context, type Json, type ObjectValue } from "@aos";
+import {
+  assertCurrent,
+  Loan,
+  pendingLocations,
+  proposal,
+  type Sources,
+  wordAt,
+} from "@aos/process/edits";
 import { LspClient, array, object } from "./client";
 import {
   Documents,
@@ -36,7 +44,7 @@ const handles = new Map<string, Handle>();
 const pages = new Map<string, Page>();
 const actions = new Map<
   string,
-  { value: ObjectValue; snapshot: Map<string, Document> }
+  { value: ObjectValue; sources: Sources; file: string; names: string[] }
 >();
 const diagnostics = new Map<
   string,
@@ -67,7 +75,10 @@ const response = (value: ObjectValue): ObjectValue => ({
   analysis: { ...analysis },
   ...value,
 });
-async function location(value: ObjectValue): Promise<ObjectValue> {
+async function location(
+  value: ObjectValue,
+  hash?: string | null,
+): Promise<ObjectValue> {
   const uri = String(value.targetUri ?? value.uri),
     file = docs.path(uri);
   const selection = range(
@@ -77,7 +88,15 @@ async function location(value: ObjectValue): Promise<ObjectValue> {
     value.targetRange ?? value.range ?? value.targetSelectionRange,
   );
   if (!file) return { uri, range: publicRange(selection), external: true };
-  const doc = docs.files.get(file) ?? (await docs.sync(file));
+  let doc: Document;
+  try {
+    doc = docs.files.get(file) ?? (await docs.sync(file));
+  } catch (error) {
+    // One result in a file that cannot be read must not hide the others.
+    return { file, range: publicRange(selection), error: String(error) };
+  }
+  if (hash && doc.hash !== hash)
+    throw new Error(`stale: ${file} changed since the query; repeat it`);
   const symbol = boundedPut(
     handles,
     `sym:${session}:${++serial}`,
@@ -146,7 +165,13 @@ async function paginate(
   let used = 0,
     budget = 6000;
   while (used < remaining.length && selected.length < limit) {
-    let item = { ...remaining[used] };
+    const { pendingLocation, pendingHash, ...rest } = remaining[used];
+    let item = rest;
+    if (pendingLocation)
+      Object.assign(
+        item,
+        await location(object(pendingLocation), pendingHash as string | null),
+      );
     if (item._location) {
       const value = item._location as ObjectValue;
       const file = docs.path(String(value.uri));
@@ -200,72 +225,6 @@ async function paginate(
           : "empty",
     items: selected,
     nextCursor,
-  });
-}
-async function locations(values: Json): Promise<ObjectValue[]> {
-  const list = Array.isArray(values) ? values : values ? [values] : [];
-  if (list.length > 2000)
-    throw new Error("Result exceeds 2000 locations; narrow the query");
-  const result: ObjectValue[] = [];
-  for (const value of list) result.push(await location(object(value)));
-  return result;
-}
-async function proposal(
-  ctx: Context,
-  edit: ObjectValue,
-  snapshot: Map<string, Document>,
-): Promise<ObjectValue> {
-  const groups: { uri: string; edits: ObjectValue[]; version?: Json }[] = [];
-  for (const [uri, edits] of Object.entries(object(edit.changes)))
-    groups.push({ uri, edits: array(edits) });
-  for (const change of array(edit.documentChanges)) {
-    if (change.kind)
-      throw new Error(
-        "unsupported: edit includes file creation/deletion/rename; use filesystem operations explicitly",
-      );
-    const doc = object(change.textDocument);
-    groups.push({
-      uri: String(doc.uri),
-      edits: array(change.edits),
-      version: doc.version,
-    });
-  }
-  const files: ObjectValue[] = [];
-  for (const group of groups) {
-    const file = docs.path(group.uri),
-      doc = file ? snapshot.get(file) : undefined;
-    if (!doc)
-      throw new Error(
-        "unsupported: edit targets a file outside the synchronized TypeScript snapshot",
-      );
-    if (group.version != null && group.version !== doc.version)
-      throw new Error("stale: edit version differs from synchronized document");
-    if (group.edits.some((edit) => String(edit.newText ?? "").includes("\r")))
-      throw new Error("Server edit requires LF line endings");
-    files.push({
-      file: doc.file,
-      expectedSha256: doc.hash,
-      edits: group.edits.map((e) => ({
-        range: publicRange(range(e.range)),
-        text: e.newText ?? "",
-      })),
-    });
-  }
-  await docs.assertCurrent(snapshot);
-  const value = {
-    format: "aos.text-edits/1",
-    coordinates: "one-based-utf16",
-    files,
-    applied: false,
-  };
-  return response({
-    applied: false,
-    files: files.map((f) => ({
-      file: f.file,
-      expectedSha256: f.expectedSha256,
-      edits: (f.edits as Json[]).length,
-    })),
-    stream: await ctx.publishText(JSON.stringify(value)),
   });
 }
 async function perform(
@@ -357,7 +316,9 @@ async function perform(
     const result = await client.request(method, args.params ?? {});
     return JSON.stringify(result).length > 16000
       ? response({
-          stream: await ctx.publishText(JSON.stringify(result)),
+          stream: await ctx.publishText(JSON.stringify(result), {
+            chunked: true,
+          }),
           raw: true,
         })
       : response({ result });
@@ -507,23 +468,38 @@ async function perform(
   if (operation === "code-actions" && args.action) {
     const saved = actions.get(String(args.action));
     if (!saved) throw new Error("stale: unknown action; query again");
-    await docs.assertCurrent(saved.snapshot);
-    let action = saved.value;
+    await assertCurrent(docs, saved.sources);
+    const finish = async (action: ObjectValue, sources: Sources) => {
+      if (action.command)
+        return response({
+          status: "unsupported",
+          reason:
+            "Action requires a server command; inspect and invoke explicitly via raw LSP",
+          command: action.command,
+        });
+      if (!action.edit)
+        return response({
+          status: "unsupported",
+          reason: "Action has no edit",
+        });
+      return response(await proposal(ctx, docs, object(action.edit), sources));
+    };
     if (
-      !action.edit &&
-      object(client.capabilities.codeActionProvider).resolveProvider
+      saved.value.edit ||
+      !object(client.capabilities.codeActionProvider).resolveProvider
     )
-      action = object(await client.request("codeAction/resolve", action));
-    if (action.command)
-      return response({
-        status: "unsupported",
-        reason:
-          "Action requires a server command; inspect and invoke explicitly via raw LSP",
-        command: action.command,
-      });
-    if (!action.edit)
-      return response({ status: "unsupported", reason: "Action has no edit" });
-    return proposal(ctx, object(action.edit), saved.snapshot);
+      return finish(saved.value, saved.sources);
+    return Loan.during(docs, async (loan) => {
+      if (saved.names.length)
+        await docs.load(loan, await docs.sync(saved.file), saved.names);
+      await loan.open(saved.sources.bound.keys());
+      const action = await loan.settle(
+        async () =>
+          object(await client.request("codeAction/resolve", saved.value)),
+        (action) => [object(action.edit)],
+      );
+      return finish(action, loan.only(saved.file, object(action.edit)));
+    });
   }
   if (operation === "replace-expression")
     return response(
@@ -591,7 +567,8 @@ async function perform(
     if (operation === "find-references")
       params.context = { includeDeclaration: args.includeDeclaration === true };
     const result = await client.request(method, params);
-    return paginate(operation, args, await locations(result));
+    const list = Array.isArray(result) ? result : result ? [result] : [];
+    return paginate(operation, args, await pendingLocations(docs, list));
   }
   if (operation === "find-calls") {
     supported("callHierarchyProvider");
@@ -609,9 +586,13 @@ async function perform(
           { item },
         ),
       );
-      for (const call of calls)
+      const places = await pendingLocations(
+        docs,
+        calls.map((call) => call[outgoing ? "to" : "from"] ?? null),
+      );
+      for (const [i, call] of calls.entries())
         items.push({
-          ...(await location(object(call[outgoing ? "to" : "from"]))),
+          ...places[i],
           callRanges: array(call.fromRanges).map((r) => publicRange(range(r))),
         });
     }
@@ -619,42 +600,80 @@ async function perform(
   }
   if (operation === "rename" || operation === "code-actions") {
     supported(operation === "rename" ? "renameProvider" : "codeActionProvider");
-    const snapshot = await docs.snapshot();
-    if (snapshot.get(t.doc.file)?.hash !== t.doc.hash)
-      throw new Error("stale: target changed before edit request");
+    const line = t.doc.text.split("\n")[t.position.line];
+    const word = wordAt(line, t.position.character);
     if (operation === "rename")
-      return proposal(
-        ctx,
-        object(
-          await client.request("textDocument/rename", {
-            ...params,
-            newName: args.newName,
-          }),
-        ),
-        snapshot,
-      );
+      return Loan.during(docs, async (loan) => {
+        await docs.load(loan, t.doc, word ? [word] : []);
+        await loan.open([t.doc.file]);
+        const edit = await loan.settle(
+          async () =>
+            object(
+              await client.request("textDocument/rename", {
+                ...params,
+                newName: args.newName,
+              }),
+            ),
+          (edit) => [edit],
+        );
+        return response(await proposal(ctx, docs, edit, loan));
+      });
     const currentDiagnostics = await client.diagnostics(t.doc);
-    const results = array(
-      await client.request("textDocument/codeAction", {
-        textDocument: params.textDocument,
-        range: t.selected,
-        context: { diagnostics: currentDiagnostics },
-      }),
-    );
-    await docs.assertCurrent(snapshot);
-    const items = results.map((value) => ({
-      action: boundedPut(
-        actions,
-        `action:${session}:${++serial}`,
-        { value, snapshot },
-        128,
-      ),
-      title: value.title,
-      kind: value.kind ?? null,
-      disabled: value.disabled ?? null,
-      requiresCommand: !!value.command,
-    }));
-    return paginate(operation, args, items);
+    // Without a configuration the server offers only what open files provide,
+    // so load what can use or declare the names this action is about.
+    const names = new Set(word ? [word] : []);
+    if ((await client.project(t.doc)).configured) names.clear();
+    else
+      for (const { range: at } of currentDiagnostics) {
+        const { start, end } = range(at);
+        if (
+          start.line <= t.selected.end.line &&
+          end.line >= t.selected.start.line
+        ) {
+          const name = wordAt(
+            t.doc.text.split("\n")[start.line],
+            start.character,
+          );
+          if (name) names.add(name);
+        }
+      }
+    return Loan.during(docs, async (loan) => {
+      if (names.size) await docs.load(loan, t.doc, [...names]);
+      await loan.open([t.doc.file]);
+      const results = await loan.settle(
+        async () =>
+          array(
+            await client.request("textDocument/codeAction", {
+              textDocument: params.textDocument,
+              range: t.selected,
+              context: { diagnostics: currentDiagnostics },
+            }),
+          ),
+        (results) =>
+          results.flatMap((value) =>
+            value.edit && !value.command ? [object(value.edit)] : [],
+          ),
+      );
+      await assertCurrent(docs, loan);
+      const items = results.map((value) => ({
+        action: boundedPut(
+          actions,
+          `action:${session}:${++serial}`,
+          {
+            value,
+            sources: loan.only(t.doc.file, object(value.edit)),
+            file: t.doc.file,
+            names: [...names],
+          },
+          128,
+        ),
+        title: value.title,
+        kind: value.kind ?? null,
+        disabled: value.disabled ?? null,
+        requiresCommand: !!value.command,
+      }));
+      return paginate(operation, args, items);
+    });
   }
   throw new Error(`unsupported: ${operation}`);
 }
@@ -853,7 +872,9 @@ export default defineActor({
       result = {
         status: result.status,
         analysis: result.analysis,
-        stream: await ctx.publishText(JSON.stringify(result)),
+        stream: await ctx.publishText(JSON.stringify(result), {
+          chunked: true,
+        }),
       };
     await ctx.reply(request, "code.result", result);
   },

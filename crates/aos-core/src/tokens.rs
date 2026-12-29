@@ -19,6 +19,8 @@ pub const TOKEN_LIFETIME: u64 = 300;
 pub const FRESHNESS: u64 = 15;
 /// JWT metadata is outside the existing 64 KiB actor-envelope allowance.
 pub const MAX_FRAME: usize = 2 * crate::MAX_CONTROL_BYTES;
+/// Bounds what is kept only for reuse. A token that accepted work refers to
+/// leaves the cache under pressure and lives as long as that work.
 const MAX_ENTRIES: usize = 1024;
 const MAX_TOKEN: usize = 32 * 1024;
 
@@ -199,16 +201,27 @@ impl Reclamation {
 
     fn invalidate_matching(
         &mut self,
-        entries: &BTreeMap<TokenId, Arc<Token>>,
+        tokens: impl Iterator<Item = Arc<Token>>,
         issuer: &str,
         record: Arc<Revocation>,
     ) {
-        for token in entries.values() {
+        for token in tokens {
             if token.claims.iss == issuer && record.matches(&token.claims) {
-                self.invalidate(token, record.clone());
+                self.invalidate(&token, record.clone());
             }
         }
     }
+}
+
+/// Every cached token and every token that accepted work still refers to.
+fn live(
+    entries: &BTreeMap<TokenId, Arc<Token>>,
+    held: &BTreeMap<TokenId, Weak<Token>>,
+) -> impl Iterator<Item = Arc<Token>> {
+    entries
+        .values()
+        .cloned()
+        .chain(held.values().filter_map(Weak::upgrade))
 }
 
 pub struct TokenStore {
@@ -220,6 +233,11 @@ pub struct TokenStore {
     revision: u64,
     records: Vec<Revocation>,
     entries: BTreeMap<TokenId, Arc<Token>>,
+    // Tokens that left the cache while accepted work still referred to them.
+    // The deliveries own them. Revocation and inspection reach them here.
+    held: BTreeMap<TokenId, Weak<Token>>,
+    // Size of `held` at which to drop the tokens whose work has ended.
+    prune_held_at: usize,
     reuse: BTreeMap<ReuseKey, TokenId>,
     // Weak references leave entries as the only store-owned strong reference.
     // Multiple authorities can share a grant key. Preserve token ID order.
@@ -249,6 +267,8 @@ impl TokenStore {
             revision: 0,
             records: vec![],
             entries: BTreeMap::new(),
+            held: BTreeMap::new(),
+            prune_held_at: MAX_ENTRIES,
             reuse: BTreeMap::new(),
             grants: HashMap::new(),
             signed: BTreeMap::new(),
@@ -566,8 +586,11 @@ impl TokenStore {
         )?;
         self.sequence = sequence;
         let shared = Arc::new(record.clone());
-        self.reclamation
-            .invalidate_matching(&self.entries, &self.issuer.id, shared);
+        self.reclamation.invalidate_matching(
+            live(&self.entries, &self.held),
+            &self.issuer.id,
+            shared,
+        );
         self.records = records;
         Ok(record)
     }
@@ -600,8 +623,11 @@ impl TokenStore {
             return Err("out-of-order revocation snapshot".into());
         }
         for record in &snapshot.records {
-            self.reclamation
-                .invalidate_matching(&self.entries, issuer, Arc::new(record.clone()));
+            self.reclamation.invalidate_matching(
+                live(&self.entries, &self.held),
+                issuer,
+                Arc::new(record.clone()),
+            );
         }
         remote.sequence = snapshot.sequence;
         remote.fresh_until = snapshot.at + FRESHNESS;
@@ -611,9 +637,7 @@ impl TokenStore {
     pub fn inspect(&self, options: &Value) -> Value {
         let offset = options["offset"].as_u64().unwrap_or(0) as usize;
         let limit = options["limit"].as_u64().unwrap_or(32).clamp(1, 64) as usize;
-        let entries: Vec<_> = self
-            .entries
-            .values()
+        let entries: Vec<_> = live(&self.entries, &self.held)
             .filter(|t| {
                 options["token"]
                     .as_str()
@@ -640,21 +664,41 @@ impl TokenStore {
         if self.entries.contains_key(&id) {
             return Err("token identity collision".into());
         }
-        self.make_room(now)?;
-        let (signed, reuse_key) = match source {
-            TokenSource::Local(key) => (Arc::from(self.sign("at+jwt", &claims)?), Some(key)),
-            TokenSource::Imported(signed) => (Arc::from(signed), None),
+        // A sender can present a verified credential again after it left the
+        // cache. Sharing the object shares its revocation record.
+        let held = self.held.get(&id).and_then(Weak::upgrade);
+        if held.as_ref().is_some_and(
+            |t| !matches!(source, TokenSource::Imported(signed) if t.signed() == signed),
+        ) {
+            return Err("token identity collision".into());
+        }
+        self.make_room(now);
+        let token = match held {
+            Some(token) => {
+                self.held.remove(&id);
+                token
+            }
+            None => {
+                let (signed, reuse_key) = match source {
+                    TokenSource::Local(key) => {
+                        (Arc::from(self.sign("at+jwt", &claims)?), Some(key))
+                    }
+                    TokenSource::Imported(signed) => (Arc::from(signed), None),
+                };
+                Arc::new(Token {
+                    claims,
+                    signed,
+                    reuse_key,
+                    revocation: ArcSwapOption::empty(),
+                })
+            }
         };
-        if let Some(key) = reuse_key {
+        if let Some(key) = token.reuse_key {
             self.reuse.insert(key, id.clone());
         }
-        self.reclamation.expiry.insert((claims.exp, id.clone()));
-        let token = Arc::new(Token {
-            claims,
-            signed,
-            reuse_key,
-            revocation: ArcSwapOption::empty(),
-        });
+        self.reclamation
+            .expiry
+            .insert((token.claims.exp, id.clone()));
         self.signed
             .insert(token.signed.clone(), Arc::downgrade(&token));
         if let Some(key) = self.grant_key(&token.claims) {
@@ -672,8 +716,7 @@ impl TokenStore {
     fn reclaim(&mut self, id: TokenId) {
         let token = &self.entries[&id];
         if Arc::strong_count(token) > 1 {
-            self.reclamation.deferred.push_back(id);
-            return;
+            self.held.insert(id.clone(), Arc::downgrade(token));
         }
         // An expired or revoked token can outlive its replacement.
         if let Some(key) = token.reuse_key
@@ -692,16 +735,25 @@ impl TokenStore {
         self.entries.remove(&id);
     }
 
-    fn make_room(&mut self, now: u64) -> Result<()> {
-        // Revisit one deferred token per insertion. Rotate past busy entries
-        // instead of repeatedly scanning a pinned prefix at capacity.
-        let deferred = self.reclamation.deferred.len();
+    // Finished work leaves an empty reference behind.
+    fn prune_held(&mut self) {
+        self.held.retain(|_, t| t.strong_count() > 0);
+        self.prune_held_at = MAX_ENTRIES.max(self.held.len() * 2);
+    }
+
+    fn make_room(&mut self, now: u64) {
+        // Doubling the threshold spreads the scan over the insertions.
+        if self.held.len() >= self.prune_held_at {
+            self.prune_held();
+        }
+        // Pay for one revoked entry and one expired entry per insertion.
+        // Validation still rejects both immediately.
         if let Some(id) = self.reclamation.deferred.pop_front() {
             self.reclaim(id);
         }
-        // Pay for one expiry per insertion, unless we need to find a free
-        // slot. Validation still rejects expired tokens immediately.
-        while self
+        // Every entry is in one of the two indexes, and reclaiming always
+        // frees its place. A full cache gives up what expires first.
+        if self
             .reclamation
             .expiry
             .first()
@@ -709,28 +761,12 @@ impl TokenStore {
         {
             let (_, id) = self.reclamation.expiry.pop_first().unwrap();
             self.reclaim(id);
-            if self.entries.len() < MAX_ENTRIES {
-                return Ok(());
-            }
         }
-        // Only a saturated store with no scheduled candidates needs to
-        // search the remaining deferred tokens for a recently released one.
-        for _ in 1..deferred {
-            if self.entries.len() < MAX_ENTRIES {
-                break;
-            }
-            let id = self.reclamation.deferred.pop_front().unwrap();
-            self.reclaim(id);
-        }
-        if self.entries.len() >= MAX_ENTRIES {
-            return Err("token store capacity reached".into());
-        }
-        Ok(())
     }
 
     pub fn gc(&mut self, now: u64) {
-        for _ in 0..self.reclamation.deferred.len() {
-            let id = self.reclamation.deferred.pop_front().unwrap();
+        self.prune_held();
+        while let Some(id) = self.reclamation.deferred.pop_front() {
             self.reclaim(id);
         }
         while self
@@ -783,6 +819,7 @@ mod tests {
             assert!(scheduled.insert(id));
         }
         assert_eq!(scheduled.len(), store.entries.len());
+        assert!(store.held.keys().all(|id| !store.entries.contains_key(id)));
         for (key, id) in &store.reuse {
             assert_eq!(store.entries[id].reuse_key.as_ref(), Some(key));
         }
@@ -896,40 +933,104 @@ mod tests {
     }
 
     #[test]
-    fn full_store_reuses_before_eviction_and_finds_a_released_slot() {
+    fn full_cache_reuses_before_eviction_and_gives_up_the_oldest_entry() {
         let (mut store, _) = pair();
-        let issue =
-            |s: &mut TokenStore, i: usize| s.issue_reply("source", "sink", &i.to_string(), 100);
-        let mut held: Vec<_> = (0..MAX_ENTRIES)
-            .map(|i| issue(&mut store, i).unwrap())
+        let issue = |s: &mut TokenStore, i: usize| {
+            s.issue_reply("source", "sink", &i.to_string(), 100)
+                .unwrap()
+        };
+        let ids: Vec<_> = (0..MAX_ENTRIES)
+            .map(|i| issue(&mut store, i).claims.jti.clone())
             .collect();
-        let first = held.swap_remove(0).claims.jti.clone();
-        store.snapshot(100).unwrap();
         assert_eq!(store.entries.len(), MAX_ENTRIES);
-        let hit = issue(&mut store, 0).unwrap();
-        assert_eq!(hit.claims.jti, first);
-        assert_eq!(
-            issue(&mut store, MAX_ENTRIES).err().unwrap(),
-            "token store capacity reached"
-        );
-        assert!(Arc::ptr_eq(&hit, &issue(&mut store, 0).unwrap()));
-        assert_indexes(&store);
-
-        let released = held.swap_remove(MAX_ENTRIES / 2).claims.jti.clone();
-        issue(&mut store, MAX_ENTRIES).unwrap();
-        assert!(
-            !store
-                .entries
-                .contains_key(&(store.issuer.id.clone(), released))
-        );
+        assert_eq!(issue(&mut store, 0).claims.jti, ids[0]);
+        issue(&mut store, MAX_ENTRIES);
         assert_eq!(store.entries.len(), MAX_ENTRIES);
         assert_eq!(store.reuse.len(), MAX_ENTRIES);
+        // Nothing referred to the evicted token.
+        assert!(store.held.is_empty());
         assert_indexes(&store);
-        drop(held);
-        drop(hit);
         store.gc(100 + TOKEN_LIFETIME);
         assert!(store.entries.is_empty());
         assert_indexes(&store);
+    }
+
+    #[test]
+    fn accepted_authority_does_not_use_up_the_cache_and_stays_revocable() {
+        let (mut store, _) = pair();
+        let issue = |s: &mut TokenStore, i: usize| {
+            s.issue(&format!("target{i}"), authority(1), None, 100)
+                .unwrap()
+        };
+        let accepted: Vec<_> = (0..3 * MAX_ENTRIES).map(|i| issue(&mut store, i)).collect();
+        assert_eq!(store.entries.len(), MAX_ENTRIES);
+        assert_eq!(store.inspect(&json!({}))["total"], accepted.len());
+        let first = &accepted[0].claims.jti;
+        assert_eq!(
+            store.inspect(&json!({"token":first}))["entries"][0]["target"],
+            "target0"
+        );
+        assert_indexes(&store);
+        // The token's own expiry ends its reuse, not the work it admitted.
+        store
+            .revoke(
+                Selector::Binding("binding".into()),
+                RevokeMode::Running,
+                "withdrawn",
+                100 + TOKEN_LIFETIME,
+            )
+            .unwrap();
+        for token in &accepted {
+            assert_eq!(token.revocation().unwrap().mode, RevokeMode::Running);
+        }
+        assert_indexes(&store);
+        drop(accepted);
+        store.gc(100 + TOKEN_LIFETIME);
+        assert!(store.entries.is_empty() && store.held.is_empty());
+
+        // Work that ends without any revocation or expiry leaves nothing either.
+        let mut running = VecDeque::new();
+        for i in 0..5 * MAX_ENTRIES {
+            running.push_back(issue(&mut store, i));
+            if running.len() > MAX_ENTRIES + 100 {
+                running.pop_front();
+            }
+            assert!(store.held.len() <= MAX_ENTRIES);
+        }
+        assert_indexes(&store);
+    }
+
+    #[test]
+    fn a_credential_presented_again_shares_the_authority_of_accepted_work() {
+        let (mut a, mut b) = pair();
+        let token = a.issue("target", authority(1), None, 100).unwrap();
+        synchronize(&mut a, &mut b, 100);
+        let import = |store: &mut TokenStore, signed: &str| {
+            store.import(signed, &a.issuer.id, "caller", "target", None, 100)
+        };
+        let accepted = import(&mut b, token.signed()).unwrap();
+        for i in 0..MAX_ENTRIES {
+            b.issue_reply("source", "sink", &i.to_string(), 100)
+                .unwrap();
+        }
+        assert!(
+            b.held
+                .contains_key(&(a.issuer.id.clone(), token.claims.jti.clone()))
+        );
+        // Another credential under the same ID stays refused.
+        let mut other = token.claims.clone();
+        other.exp -= 1;
+        let other = a.sign("at+jwt", &other).unwrap();
+        assert_eq!(
+            import(&mut b, &other).err().unwrap(),
+            "token identity collision"
+        );
+        assert!(Arc::ptr_eq(
+            &accepted,
+            &import(&mut b, token.signed()).unwrap()
+        ));
+        assert!(b.held.is_empty());
+        assert_indexes(&b);
     }
 
     #[test]

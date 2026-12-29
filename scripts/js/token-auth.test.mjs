@@ -606,6 +606,128 @@ test("policy churn renews only rejected deliveries to the original actor", async
   }
 });
 
+// A peer whose answers the test gives by hand.
+function manualPeer(deliver) {
+  const sent = [];
+  const host = { core() {}, deliver };
+  const peer = {
+    issuer: "issuer",
+    tokenCache: new Map(),
+    tokenRequests: new Map(),
+    refused: new Map(),
+    accepting: new Map(),
+    ws: {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: (text) => sent.push(JSON.parse(text)),
+    },
+  };
+  return { host, peer, sent };
+}
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a browser message waits only behind earlier ones to the same target", async () => {
+  const { sendTokenMessage, tokenFrame } = await import(
+    "../../runtime/browser/token-link.mjs"
+  );
+  const { host, peer, sent } = manualPeer();
+  const from = { id: "browser:1" };
+  const send = (id, to, type) =>
+    sendTokenMessage(host, peer, { id, from, to, message: { type } });
+  const grant = (id, address) =>
+    tokenFrame(host, peer, {
+      auth: "granted",
+      id,
+      grants: [{ actor: { id: address, address }, token: `for ${id}` }],
+    });
+  const accept = (id, target, retry = false) =>
+    tokenFrame(host, peer, {
+      auth: "accepted",
+      id,
+      target,
+      error: retry ? "token revoked" : null,
+      retry,
+    });
+  const frames = () => sent.splice(0).map((f) => `${f.auth} ${f.envelope.id}`);
+
+  const warm = [send("w1", "/js/a", "tick"), send("w2", "/js/b", "tick")];
+  await Promise.all([grant("w1", "/js/a"), grant("w2", "/js/b")]);
+  await settle();
+  await Promise.all([accept("w1", "/js/a"), accept("w2", "/js/b")]);
+  await Promise.all(warm);
+  frames();
+
+  // The second type needs a grant. The third has one, and still comes after.
+  const all = [
+    send("1", "/js/a", "tick"),
+    send("2", "/js/a", "tock"),
+    send("3", "/js/a", "tick"),
+    send("4", "/js/b", "tick"),
+  ];
+  await settle();
+  assert.deepEqual(frames(), ["delivery 1", "acquire 2", "delivery 4"]);
+  await grant("2", "/js/a");
+  await settle();
+  assert.deepEqual(frames(), ["delivery 2", "delivery 3"]);
+  // All were on their way when the first was refused.
+  for (const id of ["1", "2", "3"]) await accept(id, "/js/a", true);
+  await settle();
+  assert.deepEqual(frames(), ["acquire 1", "acquire 2", "acquire 3"]);
+  await grant("3", "/js/a");
+  await grant("2", "/js/a");
+  await settle();
+  assert.deepEqual(frames(), []);
+  await grant("1", "/js/a");
+  await settle();
+  assert.deepEqual(frames(), ["delivery 1", "delivery 2", "delivery 3"]);
+  for (const id of ["1", "2", "3"]) await accept(id, "/js/a");
+  await accept("4", "/js/b");
+  await Promise.all(all);
+});
+
+test("a browser accepts nothing past a message whose credential it refused", async () => {
+  const { tokenFrame } = await import("../../runtime/browser/token-link.mjs");
+  const revoked = new Set(["old"]);
+  const accepted = [];
+  const { host, peer, sent } = manualPeer(async (envelope, _, token) => {
+    if (revoked.has(token)) throw Error("PermissionDenied: token revoked");
+    accepted.push(envelope.id);
+  });
+  host.core = ({ op }) => (op === "tokens.acquire" ? [] : null);
+  const frame = (auth, id, to, token) =>
+    tokenFrame(host, peer, {
+      auth,
+      id,
+      token,
+      envelope: { id, from: { id: "native:1" }, to },
+    });
+  // Frames can reach the handler in one task.
+  await Promise.all([
+    frame("delivery", "1", "/web/a", "old"),
+    frame("delivery", "2", "/web/a", "good"),
+    frame("delivery", "3", "/web/b", "good"),
+  ]);
+  assert.deepEqual(accepted, ["3"]);
+  const answers = new Map(sent.splice(0).map((f) => [f.id, f.retry]));
+  assert.deepEqual([...answers].sort(), [
+    ["1", true],
+    ["2", true],
+    ["3", false],
+  ]);
+  await frame("acquire", "1", "/web/a");
+  await Promise.all([
+    frame("delivery", "1", "/web/a", "good"),
+    frame("delivery", "2", "/web/a", "good"),
+  ]);
+  assert.deepEqual(accepted, ["3", "1", "2"]);
+
+  // The sender can give up on a message. The next one is refused once.
+  await frame("delivery", "4", "/web/a", "old");
+  await frame("delivery", "5", "/web/a", "good");
+  await frame("delivery", "5", "/web/a", "good");
+  assert.deepEqual(accepted, ["3", "1", "2", "5"]);
+});
+
 test("Browser resource owner delegates to an exact native actor and revokes its cached access", {
   timeout: 180000,
 }, async () => {

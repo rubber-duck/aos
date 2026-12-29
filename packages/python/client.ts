@@ -23,7 +23,7 @@ export class LspClient {
       (ctx.options.profile as string) || "pyright",
       [],
       (ctx.options.project as string) || ".",
-      "lsp",
+      "lsp-stream",
     );
     const state = object((await ctx.call(process.address, "get-state")).state);
     return new LspClient(
@@ -58,8 +58,14 @@ export class LspClient {
     return array(report.items);
   }
 
-  async notify(method: string, params: Json = {}): Promise<void> {
-    await this.process.write({ jsonrpc: "2.0", method, params });
+  async notify(method: string, ...params: Json[]): Promise<void> {
+    await this.process.write(
+      ...(params.length ? params : [{}]).map((params) => ({
+        jsonrpc: "2.0",
+        method,
+        params,
+      })),
+    );
   }
   async request(method: string, params: Json = {}): Promise<Json> {
     return this.rpc.request(method, params);

@@ -15,7 +15,7 @@ type Common = {
   emphasis?: "high" | "low" | null;
   size?: "small" | "medium" | "large" | null;
 };
-/** A connection from a node of a graph to another one. */
+/** A connection from a node of a graph to another one, never to a group. */
 export type Link = {
   id: string;
   label?: string;
@@ -36,7 +36,7 @@ export type StageElement =
       detail?: string | null;
       selected?: boolean | null;
       /** One row, for an item in a table. */
-      cells?: string[];
+      cells?: string[] | null;
       /** For an item in a graph: the nodes it points to. */
       to?: (string | Link)[] | null;
       shape?: "box" | "round" | "diamond" | "cylinder" | "circle" | null;
@@ -46,12 +46,12 @@ export type StageElement =
   | (Common & {
       type: "choice";
       options: string[];
-      multiple?: boolean;
+      multiple?: boolean | null;
       selected?: string | string[] | null;
     })
   | (Common & {
       type: "input";
-      kind?: "text" | "number" | "date";
+      kind?: "text" | "number" | "date" | null;
       placeholder?: string | null;
       value?: string | number | null;
     })
@@ -65,8 +65,8 @@ export type StageElement =
       type: "table";
       columns: string[];
       /** An actor that answers `table.read`. Or give the rows as children. */
-      source?: { actor: string; query?: Record<string, unknown> };
-      select?: boolean;
+      source?: { actor: string; query?: Record<string, unknown> } | null;
+      select?: boolean | null;
       selected?: string | null;
       children?: StageElement[];
     })
@@ -116,6 +116,23 @@ export type StageEvent = {
   /** With a button, everything it was pressed for. */
   values?: Record<string, unknown>;
   /** The same in words. */
+  text: string;
+};
+
+/**
+ * What a screen gets as `refusal` with a Stage, while the last thing the user
+ * did there did not count.
+ */
+export type StageRefusal = {
+  id: string;
+  event: "press" | "choose" | "type";
+  /** What was on the screen. */
+  observedRevision: number;
+  /** What the Stage was by then. */
+  revision: number;
+  /** The element the user could not have seen like this, if that is why. */
+  changed?: string | null;
+  /** Why, in a sentence for the user. */
   text: string;
 };
 

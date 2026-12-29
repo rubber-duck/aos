@@ -167,12 +167,13 @@ export function normalize(input: Graph): Topology {
       },
     ),
     edges: edges.map(
-      ({ source, target, arrow = "forward", dotted = false, label = "" }) => {
+      ({ source, target, arrow = "forward", dotted = false, label }) => {
         if (!ids.has(source) || !ids.has(target))
           throw Error("Unknown edge endpoint");
         if (!["forward", "both", "none"].includes(arrow))
           throw Error("Invalid edge arrow");
-        return { source, target, arrow, dotted, label };
+        // Links can come from data that nobody checked, where null means none.
+        return { source, target, arrow, dotted, label: String(label ?? "") };
       },
     ),
   };

@@ -58,6 +58,8 @@ function matches(
     const job = jobs.get(id);
     if (!job) continue;
     const direct = m.reply_to === id;
+    // Only the host can send this type. No reply will follow.
+    if (direct && m.message.type === "_ended") return id;
     if (
       m.message.type === "error" &&
       direct &&

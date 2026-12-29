@@ -241,11 +241,15 @@ impl Media {
                         "stream.webrtc.open",
                     )?;
                 }
+                let mut change = json!({"session":session,"connected":connected});
+                if let Some(reason) = peer.failure().filter(|_| !connected) {
+                    change["reason"] = json!(reason);
+                }
                 let message = ctx.host.envelope(
                     &ctx.actor,
                     &owner,
                     "stream.webrtc.changed",
-                    json!({"session":session,"connected":connected}),
+                    change,
                     None,
                     false,
                 );
@@ -270,7 +274,7 @@ impl Media {
             aos_core::schema::definition(
                 &["outgoing"],
                 aos_core::schema::object(
-                    json!({"session":{"type":"string"},"connected":{"type":"boolean"}}),
+                    json!({"session":{"type":"string"},"connected":{"type":"boolean"},"reason":{"type":"string"}}),
                     &["session", "connected"],
                 ),
                 "Local peer readiness or terminal loss, only for the opening actor instance",
@@ -518,7 +522,13 @@ impl Media {
                     }
                     .await;
                     if let Err(error) = result {
-                        b.queue.end(End::Failed(error));
+                        // Either side can end first. Both get its reason.
+                        let end = [&a, &b]
+                            .into_iter()
+                            .find_map(|r| r.queue.terminal().filter(|e| *e != End::Finished))
+                            .unwrap_or(End::Failed(error));
+                        a.queue.end(end.clone());
+                        b.queue.end(end);
                     }
                     if let Some(streams) = weak.upgrade()
                         && let Some((_, task, _, _)) =

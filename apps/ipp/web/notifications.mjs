@@ -25,11 +25,20 @@ export async function startNotifications(host, shell) {
           !payload.text.trim()
         )
           throw Error("Invalid notification");
-        const source = request.from.address;
-        items = [{ id: ++serial, source, text: payload.text }, ...items].slice(
-          0,
-          3,
-        );
+        // The Shell also reports for an application that cannot do it itself.
+        // It reports what is the case until it takes that back with `gone`, so
+        // the same again only comes first. A message of an actor is always new.
+        const own = request.from.id === host.driver.actor.id;
+        const source = (own && payload.source) || request.from.address;
+        const { text } = payload;
+        const same = own
+          ? items.find((i) => i.source === source && i.text === text)
+          : undefined;
+        const others = items.filter((item) => item !== same);
+        items =
+          own && payload.gone
+            ? others
+            : [same ?? { id: ++serial, source, text }, ...others].slice(0, 3);
       } else if (
         type === "app.overlay" &&
         request.from.id === host.driver.actor.id

@@ -66,8 +66,12 @@ async function createArea(host, manager, control, ownerId, grant) {
       const { type, payload } = request.message;
       const drag = type === "screen.reposition";
       if (released || !binding) throw Error("This Area is unavailable");
+      // An application that broke down cannot give its floor back any more.
+      const left =
+        type === "world.release" &&
+        host.entries.get(owner)?.actor.id !== ownerId;
       if (
-        drag
+        drag || left
           ? request.from.id !== host.driver.actor.id
           : request.from.id !== ownerId
       )

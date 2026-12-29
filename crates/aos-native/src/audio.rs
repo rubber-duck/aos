@@ -13,19 +13,46 @@ use aos_core::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use simulated::{Event, Simulated};
 use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+mod simulated;
+#[cfg(test)]
+mod tests;
+
+/// Finds the system's default input (true) or output (false).
+type Defaults = Arc<dyn Fn(bool) -> Option<cpal::Device> + Send + Sync>;
 #[derive(Clone)]
 enum Device {
-    Physical(cpal::Device),
-    Virtual,
+    Named(cpal::Device),
+    /// Often two devices, one per direction. Each open looks them up again,
+    /// since the user can choose others while AOS runs.
+    Default(Defaults),
 }
+impl Device {
+    fn side(&self, input: bool) -> Result<cpal::Device> {
+        match self {
+            Self::Named(device) => Ok(device.clone()),
+            // CoreAudio returns a device that does not exist if there is none.
+            Self::Default(find) => find(input)
+                .filter(|device| device.description().is_ok())
+                .ok_or_else(|| format!("No default audio {} device", side(input))),
+        }
+    }
+}
+fn side(input: bool) -> &'static str {
+    if input { "input" } else { "output" }
+}
+/// How long a device may take before it counts as lost: the wait cpal allows
+/// it to open or to deliver, and the silence allowed after an error that does
+/// not say whether the stream goes on.
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Open {
@@ -53,6 +80,8 @@ struct Session {
     played: AtomicU64,
     underruns: Arc<AtomicU64>,
     overruns: Arc<AtomicU64>,
+    glitches: AtomicU64,
+    last_glitch: Mutex<Option<String>>,
     error: Mutex<Option<String>>,
     done: smol::channel::Receiver<()>,
 }
@@ -96,26 +125,90 @@ impl Audio {
         streams: Arc<Streams>,
         virtual_device: bool,
     ) -> Result<Arc<Self>> {
-        let service = Arc::new(Self {
-            sessions: Mutex::new(vec![]),
-        });
         let mut devices = cpal::default_host()
             .devices()
             .map(|d| {
                 d.enumerate()
-                    .map(|(i, d)| (format!("device-{i}"), Device::Physical(d)))
+                    .map(|(i, d)| (format!("device-{i}"), d, None))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
         if virtual_device {
-            devices.push(("virtual".into(), Device::Virtual));
+            devices.push(("virtual".into(), Simulated::duplex().device(), None));
         }
+        let defaults = |input| {
+            let system = cpal::default_host();
+            if input {
+                system.default_input_device()
+            } else {
+                system.default_output_device()
+            }
+        };
+        Self::serve(host, streams, devices, Arc::new(defaults))
+    }
+    /// Virtual devices only. The defaults are a microphone and speakers that
+    /// are separate devices, and callers can make them fail.
+    pub fn start_fixture(host: &Arc<Host>, streams: Arc<Streams>) -> Result<Arc<Self>> {
+        Self::simulate(
+            host,
+            streams,
+            &Simulated::microphone(),
+            &Simulated::speakers(),
+        )
+    }
+    fn simulate(
+        host: &Arc<Host>,
+        streams: Arc<Streams>,
+        microphone: &Simulated,
+        speakers: &Simulated,
+    ) -> Result<Arc<Self>> {
+        let devices = [
+            ("virtual", Simulated::duplex()),
+            ("virtual-microphone", microphone.clone()),
+            ("virtual-speakers", speakers.clone()),
+        ]
+        .map(|(name, device)| (name.into(), device.device(), Some(device)));
+        let (input, output) = (microphone.device(), speakers.device());
+        let defaults = move |capture| Some(if capture { &input } else { &output }.clone());
+        Self::serve(host, streams, devices.into(), Arc::new(defaults))
+    }
+    fn serve(
+        host: &Arc<Host>,
+        streams: Arc<Streams>,
+        devices: Vec<(String, cpal::Device, Option<Simulated>)>,
+        defaults: Defaults,
+    ) -> Result<Arc<Self>> {
+        let service = Arc::new(Self {
+            sessions: Mutex::new(vec![]),
+        });
         let mut listing = vec![];
-        for (name, device) in devices {
+        let devices = std::iter::once(("default".into(), Device::Default(defaults), None)).chain(
+            devices
+                .into_iter()
+                .map(|(name, device, simulated)| (name, Device::Named(device), simulated)),
+        );
+        for (name, device, simulated) in devices {
             let address = host.address(&format!("os/audio/{name}"));
-            let capabilities = capabilities(&device);
-            let (actor,inbox)=host.register(&address,false,description(&[("audio.capabilities","Supported physical channel/rate/sample configurations and PCM/Opus conversion"),("audio.open","Open capture and/or playback; explicit physical channel indices and negotiated format")]),capabilities.clone())?;
-            listing.push(json!({"address":address,"name":name,"capabilities":capabilities}));
+            let known = match &device {
+                Device::Named(_) => capabilities(&device),
+                Device::Default(_) => json!({"default":true}),
+            };
+            let mut operations = vec![
+                (
+                    "audio.capabilities",
+                    "Supported physical channel/rate/sample configurations and PCM/Opus conversion",
+                ),
+                (
+                    "audio.open",
+                    "Open capture and/or playback; explicit physical channel indices and negotiated format",
+                ),
+            ];
+            if simulated.is_some() {
+                operations.push(("audio.simulate", "Make this virtual device fail or recover"));
+            }
+            let (actor, inbox) =
+                host.register(&address, false, description(&operations), known.clone())?;
+            listing.push(json!({"address":address,"name":name,"capabilities":known}));
             let streams = streams.clone();
             let retained = service.clone();
             smol::spawn(async move {
@@ -127,7 +220,21 @@ impl Audio {
                             return Ok(Value::Null);
                         }
                         match request.message.kind.as_str() {
-                            "audio.capabilities" => Ok(capabilities.clone()),
+                            "audio.capabilities" => Ok(match &device {
+                                Device::Named(_) => known.clone(),
+                                Device::Default(_) => {
+                                    let device = device.clone();
+                                    smol::unblock(move || capabilities(&device)).await
+                                }
+                            }),
+                            "audio.simulate" => {
+                                let event = request.message.payload["event"].clone();
+                                let event: Event =
+                                    serde_json::from_value(event).map_err(|e| e.to_string())?;
+                                let device = simulated.as_ref();
+                                device.ok_or("not a virtual device")?.simulate(event);
+                                Ok(json!({"accepted":true}))
+                            }
                             "audio.open" => {
                                 serial += 1;
                                 let spec: Open =
@@ -254,6 +361,8 @@ impl Audio {
             played: AtomicU64::new(0),
             underruns: Arc::new(AtomicU64::new(0)),
             overruns: Arc::new(AtomicU64::new(0)),
+            glitches: AtomicU64::new(0),
+            last_glitch: Mutex::new(None),
             error: Mutex::new(None),
             done: finished,
         });
@@ -378,11 +487,13 @@ impl Audio {
                         actor.reply(&request,"audio.result",json!({"accepted":true}))
                     })();if let Err(e)=result{actor.error(&request,"audio-failed",e);}
                 }
-                actor.change_state(json!({"phase":if session.stop.load(Ordering::Acquire){"closed"}else if session.active.load(Ordering::Acquire){"running"}else{"stopped"},"capturedFrames":session.captured.load(Ordering::Relaxed),"playedFrames":session.played.load(Ordering::Relaxed),"underruns":session.underruns.load(Ordering::Relaxed),"overruns":session.overruns.load(Ordering::Relaxed),"error":session.error.lock().unwrap().clone(),"capture":capture.as_ref().map(|q|q.stats()),"playback":playback.as_ref().map(|q|q.stats())}),&cause);
+                actor.change_state(json!({"phase":if session.stop.load(Ordering::Acquire){"closed"}else if session.active.load(Ordering::Acquire){"running"}else{"stopped"},"capturedFrames":session.captured.load(Ordering::Relaxed),"playedFrames":session.played.load(Ordering::Relaxed),"underruns":session.underruns.load(Ordering::Relaxed),"overruns":session.overruns.load(Ordering::Relaxed),"glitches":session.glitches.load(Ordering::Relaxed),"lastGlitch":session.last_glitch.lock().unwrap().clone(),"error":session.error.lock().unwrap().clone(),"capture":capture.as_ref().map(|q|q.stats()),"playback":playback.as_ref().map(|q|q.stats())}),&cause);
                 if session.stop.load(Ordering::Acquire){break;}
             }
             let _=session.done.recv().await;
             for name in [capture_name,playback_name].into_iter().flatten(){streams.media.remove(&name,End::Closed);}
+            // The session can end by itself while its owner is asking it something.
+            while let Ok(request)=inbox.try_recv(){actor.error(&request,"audio-failed","audio session closed");}
             let _=actor.host.remove(&actor.actor);
         }).detach();
         Ok(result)
@@ -420,6 +531,9 @@ fn description(operations: &[(&str, &str)]) -> Value {
             payload = schema::object(json!({"capture":direction,"playback":direction}), &[]);
             payload["anyOf"] = json!([{"required":["capture"]},{"required":["playback"]}]);
         }
+        if *kind == "audio.simulate" {
+            payload = schema::object(json!({"event":{"enum":Event::NAMES}}), &["event"]);
+        }
         messages.insert(
             (*kind).into(),
             schema::definition(&["incoming"], payload, text),
@@ -440,22 +554,31 @@ fn description(operations: &[(&str, &str)]) -> Value {
     )
 }
 fn capabilities(device: &Device) -> Value {
-    match device {
-        Device::Virtual => {
-            json!({"virtual":true,"channels":8,"rates":[48000],"formats":["pcm/s16le","pcm/f32le","opus"],"opusChannels":[1,2]})
-        }
-        Device::Physical(d) => {
-            let configs = |input| {
-                let list = if input {
-                    d.supported_input_configs().map(|c| c.collect::<Vec<_>>())
-                } else {
-                    d.supported_output_configs().map(|c| c.collect::<Vec<_>>())
-                };
-                list.unwrap_or_default().iter().filter(|c|matches!(c.sample_format(),cpal::SampleFormat::F32|cpal::SampleFormat::I16)).map(|c|json!({"channels":c.channels(),"minRate":c.min_sample_rate(),"maxRate":c.max_sample_rate(),"sampleFormat":format!("{:?}",c.sample_format())})).collect::<Vec<_>>()
-            };
-            json!({"virtual":false,"id":d.id().map(|i|i.to_string()).unwrap_or_default(),"capture":configs(true),"playback":configs(false),"codecs":["pcm","opus"],"opusRate":48000,"opusChannels":[1,2]})
-        }
+    let configs = |input| {
+        let Ok(device) = device.side(input) else {
+            return vec![];
+        };
+        supported(&device, input).unwrap_or_default().iter().filter(|c|matches!(c.sample_format(),cpal::SampleFormat::F32|cpal::SampleFormat::I16)).map(|c|json!({"channels":c.channels(),"minRate":c.min_sample_rate(),"maxRate":c.max_sample_rate(),"sampleFormat":format!("{:?}",c.sample_format())})).collect::<Vec<_>>()
+    };
+    let mut result = json!({"capture":configs(true),"playback":configs(false),"codecs":["pcm","opus"],"opusRate":48000,"opusChannels":[1,2]});
+    if let Device::Named(device) = device {
+        let id = device.id();
+        result["virtual"] = json!(id.as_ref().is_ok_and(|i| i.host() == cpal::HostId::Custom));
+        result["id"] = json!(id.map(|i| i.to_string()).unwrap_or_default());
+    } else {
+        result["default"] = json!(true);
     }
+    result
+}
+fn supported(
+    device: &cpal::Device,
+    input: bool,
+) -> std::result::Result<Vec<cpal::SupportedStreamConfigRange>, cpal::Error> {
+    Ok(if input {
+        device.supported_input_configs()?.collect()
+    } else {
+        device.supported_output_configs()?.collect()
+    })
 }
 
 struct Codec {
@@ -547,32 +670,167 @@ fn configuration(
     direction: &Direction,
     input: bool,
 ) -> Result<(cpal::StreamConfig, cpal::SampleFormat)> {
+    let side = side(input);
+    // A lost device has no name either.
+    let name = device
+        .description()
+        .map_or("(unnamed)".into(), |d| d.name().to_owned());
     let channels = direction.channels.iter().max().unwrap() + 1;
-    let configs = if input {
-        device
-            .supported_input_configs()
-            .map(|c| c.collect::<Vec<_>>())
-    } else {
-        device
-            .supported_output_configs()
-            .map(|c| c.collect::<Vec<_>>())
+    let configs = supported(device, input)
+        .map_err(|e| format!("Audio {side} device {name} is not available: {e}"))?;
+    if configs.is_empty() {
+        return Err(format!("{name} has no audio {side}"));
     }
-    .map_err(|e| e.to_string())?;
     let config = configs
         .into_iter()
         .filter(|c| {
             c.channels() >= channels
-                && c.min_sample_rate() <= rate(direction)
-                && c.max_sample_rate() >= rate(direction)
+                && c.contains_rate(rate(direction))
                 && matches!(
                     c.sample_format(),
                     cpal::SampleFormat::F32 | cpal::SampleFormat::I16
                 )
         })
         .min_by_key(|c| c.channels())
-        .ok_or("device does not support requested channels/rate")?
+        .ok_or_else(|| {
+            format!(
+                "{name} does not support audio {side} with {channels} channels at {} Hz",
+                rate(direction)
+            )
+        })?
         .with_sample_rate(rate(direction));
     Ok((config.config(), config.sample_format()))
+}
+/// cpal reports these for a stream that has stopped for good: the device is
+/// gone, its format changed, or there is no sound system. After anything else
+/// a stream can go on. ALSA restarts after an underrun or overrun. CoreAudio
+/// reports an overload for information and moves to a new default output by
+/// itself. Both have one kind for all errors they cannot name.
+fn ends_stream(kind: cpal::ErrorKind) -> bool {
+    use cpal::ErrorKind::{DeviceNotAvailable, HostUnavailable, StreamInvalidated};
+    matches!(
+        kind,
+        DeviceNotAvailable | HostUnavailable | StreamInvalidated
+    )
+}
+/// One open direction of a session.
+struct Line {
+    side: &'static str,
+    stream: cpal::Stream,
+    health: Arc<Health>,
+}
+/// Shared with the callbacks of one stream.
+#[derive(Default)]
+struct Health {
+    callbacks: AtomicU64,
+    report: Mutex<Option<Report>>,
+}
+struct Report {
+    error: cpal::Error,
+    /// Data callbacks seen before it.
+    callbacks: u64,
+    at: Instant,
+}
+impl Health {
+    fn reporter(self: &Arc<Self>, session: &Arc<Session>) -> impl FnMut(cpal::Error) + use<> {
+        let (health, session) = (self.clone(), session.clone());
+        move |error| {
+            let ends = ends_stream(error.kind());
+            if !ends {
+                session.glitches.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut slot = health.report.lock().unwrap();
+            // A device that keeps failing does not get more time each time.
+            if let Some(report) = slot.as_mut() {
+                if !ends_stream(report.error.kind()) {
+                    report.error = error;
+                }
+            } else {
+                *slot = Some(Report {
+                    error,
+                    callbacks: health.callbacks.load(Ordering::Relaxed),
+                    at: Instant::now(),
+                });
+            }
+            drop(slot);
+            session.wake();
+        }
+    }
+}
+impl Line {
+    fn play(&self, active: bool) -> Result<()> {
+        // A paused device delivers nothing, which says nothing about an error.
+        if let Some(report) = &mut *self.health.report.lock().unwrap() {
+            report.at = Instant::now();
+        }
+        if active {
+            self.stream.play()
+        } else {
+            self.stream.pause()
+        }
+        .map_err(|e| format!("Audio {} failed: {e}", self.side))
+    }
+    /// Fails once the stream has ended. The device decides that for the errors
+    /// that say so. After any other, data that keeps coming shows it survived.
+    fn check(&self, active: bool, session: &Session) -> Result<()> {
+        let mut slot = self.health.report.lock().unwrap();
+        let Some(report) = &*slot else {
+            return Ok(());
+        };
+        if !ends_stream(report.error.kind()) {
+            // One callback can already be under way when the report arrives.
+            let callbacks = self.health.callbacks.load(Ordering::Relaxed);
+            if callbacks > report.callbacks + 1 {
+                *session.last_glitch.lock().unwrap() =
+                    Some(format!("Audio {}: {}", self.side, report.error));
+                *slot = None;
+                return Ok(());
+            }
+            if !active || report.at.elapsed() < DEVICE_TIMEOUT {
+                return Ok(());
+            }
+        }
+        Err(format!("Audio {} stopped: {}", self.side, report.error))
+    }
+}
+/// Finds audio that waits for no reason. The sender and the device keep their
+/// own time, so a slower device falls further behind for as long as a session
+/// lasts, and one that stalled stays behind.
+struct Backlog {
+    lowest: usize,
+    since: Instant,
+    discard: usize,
+}
+impl Backlog {
+    /// Long enough to include the uneven arrival of packets and several
+    /// callbacks of a device with a large buffer.
+    const WINDOW: Duration = Duration::from_secs(1);
+    fn new() -> Self {
+        Self {
+            lowest: usize::MAX,
+            since: Instant::now(),
+            discard: 0,
+        }
+    }
+    /// Samples that waited for a whole window were never needed to bridge a
+    /// gap. All but `keep` of them can go.
+    fn observe(&mut self, waiting: usize, keep: usize) {
+        self.lowest = self.lowest.min(waiting);
+        if self.since.elapsed() >= Self::WINDOW {
+            *self = Self {
+                discard: self.lowest.saturating_sub(keep),
+                ..Self::new()
+            };
+        }
+    }
+    /// Whether to leave out a packet of this many samples.
+    fn skips(&mut self, samples: usize) -> bool {
+        let skip = samples <= self.discard;
+        if skip {
+            self.discard -= samples;
+        }
+        skip
+    }
 }
 fn run(
     device: Device,
@@ -591,68 +849,74 @@ fn run(
     let (mut playback_tx, mut playback_rx) = rtrb::RingBuffer::<f32>::new(capacity(&spec.playback));
     let flush_generation = Arc::new(AtomicU64::new(0));
     let mut native = vec![];
-    if let Device::Physical(device) = &device {
-        if let Some(d) = &spec.capture {
-            let (config, format) = configuration(device, d, true)?;
-            let mapping = d.channels.clone();
-            let channels = usize::from(config.channels);
-            let overruns = session.overruns.clone();
-            let error_session = session.clone();
-            let callback = move |samples: &[f32]| {
-                for frame in samples.chunks_exact(channels) {
-                    if capture_tx.slots() < mapping.len() {
+    if let Some(d) = &spec.capture {
+        let device = device.side(true)?;
+        let (config, format) = configuration(&device, d, true)?;
+        let mapping = d.channels.clone();
+        let channels = usize::from(config.channels);
+        let overruns = session.overruns.clone();
+        let health = Arc::new(Health::default());
+        let report = health.reporter(&session);
+        let delivered = health.clone();
+        let callback = move |samples: &[f32]| {
+            delivered.callbacks.fetch_add(1, Ordering::Relaxed);
+            for frame in samples.chunks_exact(channels) {
+                if capture_tx.slots() < mapping.len() {
+                    overruns.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                for channel in &mapping {
+                    if capture_tx.push(frame[usize::from(*channel)]).is_err() {
                         overruns.fetch_add(1, Ordering::Relaxed);
-                        continue;
                     }
-                    for channel in &mapping {
-                        if capture_tx.push(frame[usize::from(*channel)]).is_err() {
-                            overruns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        };
+        native.push(Line {
+            side: side(true),
+            stream: build_input(&device, config, format, callback, report)?,
+            health,
+        });
+    }
+    if let Some(d) = &spec.playback {
+        let device = device.side(false)?;
+        let (config, format) = configuration(&device, d, false)?;
+        let mapping = d.channels.clone();
+        let channels = usize::from(config.channels);
+        let underruns = session.underruns.clone();
+        let generation = flush_generation.clone();
+        let mut seen = 0;
+        let health = Arc::new(Health::default());
+        let report = health.reporter(&session);
+        let delivered = health.clone();
+        let callback = move |samples: &mut [f32]| {
+            delivered.callbacks.fetch_add(1, Ordering::Relaxed);
+            let current = generation.load(Ordering::Acquire);
+            if current != seen {
+                while playback_rx.pop().is_ok() {}
+                seen = current;
+            }
+            samples.fill(0.0);
+            for frame in samples.chunks_exact_mut(channels) {
+                if playback_rx.slots() < mapping.len() {
+                    underruns.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                for channel in &mapping {
+                    match playback_rx.pop() {
+                        Ok(sample) => frame[usize::from(*channel)] = sample,
+                        Err(_) => {
+                            underruns.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
-            };
-            let stream = build_input(device, config, format, callback, move |e| {
-                *error_session.error.lock().unwrap() = Some(e.to_string());
-                error_session.close();
-            })?;
-            native.push(stream);
-        }
-        if let Some(d) = &spec.playback {
-            let (config, format) = configuration(device, d, false)?;
-            let mapping = d.channels.clone();
-            let channels = usize::from(config.channels);
-            let underruns = session.underruns.clone();
-            let generation = flush_generation.clone();
-            let mut seen = 0;
-            let error_session = session.clone();
-            let callback = move |samples: &mut [f32]| {
-                let current = generation.load(Ordering::Acquire);
-                if current != seen {
-                    while playback_rx.pop().is_ok() {}
-                    seen = current;
-                }
-                samples.fill(0.0);
-                for frame in samples.chunks_exact_mut(channels) {
-                    if playback_rx.slots() < mapping.len() {
-                        underruns.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    for channel in &mapping {
-                        match playback_rx.pop() {
-                            Ok(sample) => frame[usize::from(*channel)] = sample,
-                            Err(_) => {
-                                underruns.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            };
-            let stream = build_output(device, config, format, callback, move |e| {
-                *error_session.error.lock().unwrap() = Some(e.to_string());
-                error_session.close();
-            })?;
-            native.push(stream);
-        }
+            }
+        };
+        native.push(Line {
+            side: side(false),
+            stream: build_output(&device, config, format, callback, report)?,
+            health,
+        });
     }
     let mut encoder = spec
         .capture
@@ -667,33 +931,22 @@ fn run(
     let mut samples = vec![];
     let mut sample_frames = 0u64;
     let mut pending_playback = std::collections::VecDeque::new();
+    let mut backlog = Backlog::new();
     let mut started = false;
-    let mut next = std::time::Instant::now();
-    let mut last_stats = next;
-    let mut reported = (0, 0, 0, 0);
-    let virtual_device = matches!(device, Device::Virtual);
-    if virtual_device
-        && [&spec.capture, &spec.playback]
-            .into_iter()
-            .flatten()
-            .any(|d| d.channels.iter().any(|c| *c >= 8) || rate(d) != 48000)
-    {
-        return Err("virtual device requires channels 0..7 at 48000Hz".into());
-    }
+    let mut last_stats = Instant::now();
+    let mut reported = (0, 0, 0, 0, 0);
     let _ = ready.try_send(Ok(()));
     while !session.stop.load(Ordering::Acquire) {
         let active = session.active.load(Ordering::Acquire);
         if active != started {
-            for stream in &native {
-                if active {
-                    stream.play()
-                } else {
-                    stream.pause()
-                }
-                .map_err(|e| e.to_string())?;
+            for line in &native {
+                line.play(active)?;
             }
             started = active;
-            next = std::time::Instant::now();
+            backlog = Backlog::new();
+        }
+        for line in &native {
+            line.check(active, &session)?;
         }
         if session.flush.swap(false, Ordering::AcqRel) {
             flush_generation.fetch_add(1, Ordering::Release);
@@ -714,19 +967,10 @@ fn run(
                 };
                 let frame_samples = frames * channels;
                 let duration = frames as u64 * 1_000_000 / u64::from(rate(d));
-                if virtual_device && std::time::Instant::now() >= next {
-                    if d.channels.iter().any(|c| *c >= 8) || rate(d) != 48000 {
-                        return Err("virtual device requires channels 0..7 at 48000Hz".into());
-                    }
-                    samples.extend((0..frame_samples).map(|i| ((i as f32 * 0.05).sin()) * 0.1));
-                    next += Duration::from_micros(duration);
-                }
-                if !virtual_device {
-                    while samples.len() < frame_samples {
-                        match capture_rx.pop() {
-                            Ok(sample) => samples.push(sample),
-                            Err(_) => break,
-                        }
+                while samples.len() < frame_samples {
+                    match capture_rx.pop() {
+                        Ok(sample) => samples.push(sample),
+                        Err(_) => break,
                     }
                 }
                 if samples.len() >= frame_samples {
@@ -742,15 +986,17 @@ fn run(
                     session.captured.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if let (Some(q), Some(codec)) = (&playback, &mut decoder) {
+            if let (Some(d), Some(q), Some(codec)) = (&spec.playback, &playback, &mut decoder) {
                 if pending_playback.is_empty()
                     && let Some(frame) = q.read()?
                 {
                     let decoded = codec.decode(&frame.data)?;
-                    if !virtual_device {
+                    if backlog.skips(decoded.len()) {
+                        q.record_drop();
+                    } else {
                         pending_playback.extend(decoded);
+                        session.played.fetch_add(1, Ordering::Relaxed);
                     }
-                    session.played.fetch_add(1, Ordering::Relaxed);
                 }
                 while playback_tx.slots() > 0 {
                     let Some(sample) = pending_playback.pop_front() else {
@@ -760,6 +1006,12 @@ fn run(
                         .push(sample)
                         .map_err(|_| "playback queue capacity exceeded")?;
                 }
+                // One 20 ms packet stays, in case the next arrives later than
+                // any did during the window.
+                backlog.observe(
+                    playback_tx.buffer().capacity() - playback_tx.slots() + pending_playback.len(),
+                    rate(d) as usize / 50 * usize::from(d.format.channels),
+                );
             }
         }
         if active {
@@ -771,12 +1023,13 @@ fn run(
                     session.played.load(Ordering::Relaxed),
                     session.underruns.load(Ordering::Relaxed),
                     session.overruns.load(Ordering::Relaxed),
+                    session.glitches.load(Ordering::Relaxed),
                 );
                 if counts != reported {
                     reported = counts;
                     session.stats.notify(usize::MAX);
                 }
-                last_stats = std::time::Instant::now();
+                last_stats = Instant::now();
             }
             std::thread::park_timeout(Duration::from_millis(2));
         } else {
@@ -802,7 +1055,7 @@ fn build_input(
             config,
             move |data: &[f32], _| callback(data),
             error,
-            Some(Duration::from_secs(5)),
+            Some(DEVICE_TIMEOUT),
         ),
         cpal::SampleFormat::I16 => {
             let mut buffer = vec![0f32; 32768];
@@ -817,7 +1070,7 @@ fn build_input(
                     }
                 },
                 error,
-                Some(Duration::from_secs(5)),
+                Some(DEVICE_TIMEOUT),
             )
         }
         _ => return Err("unsupported device sample format".into()),
@@ -837,7 +1090,7 @@ fn build_output(
             config,
             move |data: &mut [f32], _| callback(data),
             error,
-            Some(Duration::from_secs(5)),
+            Some(DEVICE_TIMEOUT),
         ),
         cpal::SampleFormat::I16 => {
             let mut buffer = vec![0f32; 32768];
@@ -852,7 +1105,7 @@ fn build_output(
                     }
                 },
                 error,
-                Some(Duration::from_secs(5)),
+                Some(DEVICE_TIMEOUT),
             )
         }
         _ => return Err("unsupported device sample format".into()),

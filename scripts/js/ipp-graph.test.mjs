@@ -1246,6 +1246,41 @@ test("Mermaid written from a graph reads back as the same graph", async () => {
   assert.equal(parseMermaid(numbered).edges[0].source, "12");
 });
 
+test("any label reads back from Mermaid, and a link without a proper one is still a link", () => {
+  const labels = [
+    "C:\\logs\\",
+    '\\"',
+    'say "hi"\\',
+    ...Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)),
+    ...["#92;", "#quot;", "a|b", "日本語 \\", "`x`", "%% @hub a", "end"],
+  ];
+  for (const label of labels) {
+    const graph = {
+      groups: [{ id: "g", label }],
+      nodes: ["box", "round", "diamond", "cylinder", "circle"].map((kind) => ({
+        id: kind,
+        kind,
+        label,
+        group: "g",
+      })),
+      edges: [{ source: "box", target: "round", label }],
+    };
+    const read = parseMermaid(formatMermaid(graph));
+    for (const node of read.nodes)
+      assert.equal(node.label, label.trim() || node.id, node.id);
+    assert.equal(read.edges[0].label, label.trim());
+    if (label.trim()) assert.equal(read.groups[0].label, label);
+  }
+  // Links can come from data that nobody checked.
+  const labeled = (label) => {
+    const link = { source: "a", target: "b", label };
+    const graph = { nodes: [{ id: "a" }, { id: "b" }], edges: [link] };
+    assert.equal(graphView(graph, frame).links.length, 1);
+    return parseMermaid(formatMermaid(graph)).edges[0].label;
+  };
+  assert.deepEqual([null, undefined, 5].map(labeled), ["", "", "5"]);
+});
+
 test("layout annotations stay comments and choose platforms, rows, order and hub", () => {
   const notes = `%% @layer money "Money": Billing, Ledger
 %% @rows money | front, back
@@ -1337,4 +1372,118 @@ test("a mistake in an annotation names its line instead of being ignored", () =>
   // Other comments belong to the author. An unknown keyword may be a typo.
   assert.equal(parseMermaid(`%% ask @sam about this\n${shop}`).warnings, 0);
   assert.equal(parseMermaid(`%% @layre money: Web\n${shop}`).warnings, 1);
+});
+
+const spot = ({ corner, step }) => {
+  const at = (p) => p.map((n, k) => corner[k] + n * step).join();
+  return at;
+};
+function moved(before, after) {
+  const [from, to] = [spot(before), spot(after)];
+  const old = new Map(before.blocks.map((b) => [b.id, from(b.at)]));
+  return after.blocks
+    .filter((b) => old.get(b.id) !== to(b.at))
+    .map((b) => b.id);
+}
+function rerouted(before, after) {
+  const [from, to] = [spot(before), spot(after)];
+  const old = new Map(before.links.map((l) => [l.id, l.path.map(from).join()]));
+  return after.links
+    .filter((l) => old.get(l.id) !== l.path.map(to).join())
+    .map((l) => l.id);
+}
+const services = (label = (i) => `Service ${i}`, more = []) => {
+  const nodes = Array.from({ length: 12 }, (_, i) => ({
+    id: `n${i}`,
+    label: label(i),
+  }));
+  const edges = nodes.slice(1).map(({ id }, i) => ({
+    source: `n${i >> 1}`,
+    target: id,
+  }));
+  for (const [source, target] of more) {
+    if (!nodes.some((n) => n.id === target))
+      nodes.push({ id: target, label: target });
+    edges.push({ source, target });
+  }
+  return { nodes, edges };
+};
+const board = { id: "board", size: [20, 9, 11] };
+
+test("a graph that changes keeps its picture as far as it can", () => {
+  const first = graphView(services(), board);
+  const next = (graph, more) => graphView(graph, { ...board, ...more }, first);
+
+  // Texts of the same width, shorter ones and the focus are not a new layout.
+  for (const [i, view] of [
+    next(services((i) => `Service ${i}`.toUpperCase())),
+    next(services((i) => `S${i}`)),
+    next(services(), { focus: "n3" }),
+  ].entries()) {
+    assert.deepEqual(moved(first, view), [], String(i));
+    assert.deepEqual(rerouted(first, view), [], String(i));
+    assert.deepEqual(
+      view.blocks.map((b) => b.size),
+      first.blocks.map((b) => b.size),
+    );
+  }
+  const shorter = next(services((i) => `S${i}`));
+  assert.ok(shorter.labels.some((l) => l.text === "S7"));
+
+  // A new link or node leaves the others and their links alone.
+  const link = next(services(undefined, [["n1", "n11"]]));
+  assert.deepEqual(moved(first, link), []);
+  assert.deepEqual(rerouted(first, link), ["link n1 n11 0"]);
+  const node = next(services(undefined, [["n11", "new"]]));
+  assert.deepEqual(moved(first, node), ["new"]);
+
+  // Growing once is enough for a text that goes on changing.
+  const status = (text) =>
+    services((i) => (i === 3 ? `Service 3 ${text}` : `Service ${i}`));
+  const grown = next(status("running 12"));
+  const grownBack = graphView(status("ok"), board, grown);
+  const again = graphView(status("running 99"), board, grownBack);
+  assert.deepEqual(moved(grown, grownBack), []);
+  assert.deepEqual(moved(grown, again), []);
+  assert.deepEqual(rerouted(grown, again), []);
+
+  // Another place moves everything together, and another space is a new start.
+  const beside = graphView(services(), { ...board, origin: [5, 0, 3] }, first);
+  assert.deepEqual(
+    beside.corner,
+    first.corner.map((n, k) => n + [5, 0, 3][k]),
+  );
+  assert.deepEqual(
+    graphView(services(), { ...board, size: [9, 5, 5] }, first),
+    graphView(services(), { ...board, size: [9, 5, 5] }),
+  );
+  // The author's wishes come first.
+  const wished = { ...services(), layout: { order: ["n6", "n5", "n4", "n3"] } };
+  assert.deepEqual(next(wished), graphView(wished, board));
+});
+
+test("a changed text does not route the links of a large graph again", () => {
+  const large = (text) => {
+    const nodes = Array.from({ length: 100 }, (_, i) => ({
+      id: `n${i}`,
+      label: i === 7 ? text : `Service number ${i}`,
+    }));
+    const edges = nodes
+      .slice(1)
+      .map(({ id }, i) => ({ source: `n${i >> 1}`, target: id }));
+    return { nodes, edges };
+  };
+  const cost = (work) => {
+    const before = process.cpuUsage();
+    const result = work();
+    const { user, system } = process.cpuUsage(before);
+    return { result, cost: user + system };
+  };
+  const first = cost(() => graphView(large("Service number 7"), board));
+  const next = cost(() =>
+    graphView(large("Service status 7"), board, first.result),
+  );
+  assert.deepEqual(moved(first.result, next.result), []);
+  assert.deepEqual(rerouted(first.result, next.result), []);
+  assert.ok(next.cost < first.cost / 4, `${next.cost} of ${first.cost}`);
 });

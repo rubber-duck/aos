@@ -2,7 +2,7 @@
 use aos_core::observation::{self, Callbacks, Source, Time};
 use aos_core::{
     ActorRef, Envelope, Message, Peer, Router, Selection,
-    authorization::{Authorization, ResolvedAuthority},
+    authorization::Authorization,
     schema,
     tokens::{Grant, RevokeMode, Selector, Token, TokenStore},
 };
@@ -793,6 +793,8 @@ impl BrowserCore {
                 if e.message.kind == "_observed" {
                     self.callbacks.verify(&e, true)?
                 }
+                // A local reply needs no credential. The waiter already
+                // names both participants.
                 if let Some(signed) = input["token"].as_str() {
                     let issuer = self.tokens.issuer.id.clone();
                     self.tokens.import(
@@ -803,13 +805,8 @@ impl BrowserCore {
                         e.reply_to.as_deref(),
                         now,
                     )?;
-                } else {
-                    self.tokens.issue_reply(
-                        &e.from.id,
-                        &target.id,
-                        e.reply_to.as_deref().ok_or("missing reply correlation")?,
-                        now,
-                    )?;
+                } else if e.reply_to.is_none() {
+                    return Err("missing reply correlation".into());
                 }
                 Ok(Value::Null)
             }
@@ -843,7 +840,7 @@ impl BrowserCore {
                 if op == "cancelled" {
                     return Ok(json!(d.cancelled));
                 }
-                if d.cancelled && !matches!(op, "release" | "complete") {
+                if d.cancelled && !matches!(op, "failure" | "release" | "complete") {
                     return Err("DeliveryCancelled: work cancelled".into());
                 }
                 let s = self.sources.get_mut(&d.target.id).ok_or("source removed")?;
@@ -993,17 +990,10 @@ impl BrowserCore {
                 else {
                     return Err("token audience must be local".into());
                 };
-                if let Some(actor) = self.reply_target(&e)? {
-                    let authority = ResolvedAuthority {
-                        administrator: false,
-                        subject: e.from.id.clone(),
-                        policy_version: 0,
-                        grants: BTreeMap::new(),
-                        bindings: vec![],
-                    };
-                    let token = self
-                        .tokens
-                        .issue(&actor.id, authority, e.reply_to.clone(), now)?;
+                if let Some(actor) = self.reply_target(&e)?
+                    && let Some(reply) = &e.reply_to
+                {
+                    let token = self.tokens.issue_reply(&e.from.id, &actor.id, reply, now)?;
                     return Ok(json!([Grant {
                         actor,
                         token: token.signed().into()
@@ -1303,6 +1293,55 @@ mod tests {
             core.call(json!({"op":"accept","envelope":e}))
                 .unwrap_err()
                 .contains("observation ended")
+        );
+    }
+    #[test]
+    fn unfinished_work_leaves_room_for_other_messages() {
+        let mut core = BrowserCore::new("/web", "web", true, [1; 32]).unwrap();
+        let description = json!({"actorType":"test","description":"fixture","messages":{"work":{"directions":["incoming"],"schema":{"type":"object"}}}});
+        let mut register = |name: String, trusted: bool| {
+            core.call(
+                json!({"op":"register","address":name,"description":description,"trusted":trusted}),
+            )
+            .unwrap()
+        };
+        let sender = register("/web/sender".into(), true);
+        let targets: Vec<_> = (0..10)
+            .map(|i| register(format!("/web/target{i}"), false))
+            .collect();
+        // An ordinary reply gets a token of its own.
+        let work = |target: &Value, n: usize| {
+            let id = format!("{}-{n}", target["id"].as_str().unwrap());
+            json!({"op":"accept","now":100,"envelope":{"id":id,"from":sender,"to":target["address"],"to_id":target["id"],"correlation":id,"reply_to":format!("request-{id}"),"message":{"type":"work","payload":{}}}})
+        };
+        for target in &targets[..9] {
+            for n in 0..aos_core::MAILBOX_CAPACITY {
+                core.call(work(target, n)).unwrap();
+            }
+        }
+        core.call(work(&targets[9], 0)).unwrap();
+        assert_eq!(
+            core.call(json!({"op":"pending"})).unwrap(),
+            json!(9 * aos_core::MAILBOX_CAPACITY + 1)
+        );
+    }
+    #[test]
+    fn cancelled_work_can_report_its_failure_and_complete() {
+        let mut core = BrowserCore::new("/web", "web", true, [1; 32]).unwrap();
+        let description = json!({"actorType":"test","description":"fixture","messages":{"work":{"directions":["incoming"],"schema":{"type":"object"}}}});
+        let actor = core
+            .call(json!({"op":"register","address":"/web/worker","description":description,"trusted":true}))
+            .unwrap();
+        core.call(json!({"op":"accept","now":100,"envelope":{"id":"work","from":actor,"to":actor["address"],"to_id":actor["id"],"correlation":"work","message":{"type":"work","payload":{}}}}))
+            .unwrap();
+        let key = format!("{}:work", actor["id"].as_str().unwrap());
+        core.call(json!({"op":"begin","key":key})).unwrap();
+        core.deliveries.get_mut(&key).unwrap().cancelled = true;
+        assert!(core.call(json!({"op":"ensure","key":key})).is_err());
+        core.call(json!({"op":"failure","key":key})).unwrap();
+        assert_eq!(
+            core.call(json!({"op":"complete","key":key})).unwrap(),
+            json!(true)
         );
     }
     #[test]

@@ -154,6 +154,46 @@ test("same-address replacements, progress, untrusted priority and unrelated traf
   );
 });
 
+test("a host notice settles a message without a reply and wakes only where a reply was expected", async (t) => {
+  const { root, send, take, inbox, reply, wakes } = setup(t);
+  const registry = { address: "/h/_registry", id: "reg" };
+  const ended = (id, outcome) =>
+    reply(id, registry, "_ended", { outcome, actor: worker });
+  await send();
+  await send({ replyDeadline: "1s" });
+  await send({ priority: "urgent" });
+  await send();
+  root.dispatch = async () => {
+    ended("early", "completed");
+    return "early";
+  };
+  await send({ replyDeadline: "1s" });
+  inbox.end();
+  assert.deepEqual(wakes, [["request", "_ended"]]);
+  ended("job-1", "completed");
+  assert.equal(wakes.length, 1);
+  ended("job-2", "completed");
+  ended("job-3", "completed");
+  ended("job-4", "actor-gone");
+  // All jobs are settled, so neither a reminder nor a second message follows.
+  t.mock.timers.tick(100000);
+  for (const id of ["job-1", "job-2", "job-3", "job-4", "early"]) reply(id);
+  inbox.begin("wake", "request");
+  assert.deepEqual(
+    (await take()).map((m) => [m.reply_to, m.message, m.priority]),
+    [
+      ["job-3", "completed", "urgent"],
+      ["early", "completed", "normal"],
+      ["job-2", "completed", "normal"],
+      ["job-4", "actor-gone", "normal"],
+    ].map(([id, outcome, priority]) => [
+      id,
+      { type: "_ended", payload: { outcome, actor: worker } },
+      priority,
+    ]),
+  );
+});
+
 test("state and activity on one registration release independently", async (t) => {
   const { root, inbox, reply } = setup(t);
   const calls = [];

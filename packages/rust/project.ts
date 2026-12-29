@@ -1,9 +1,14 @@
 import { defineActor, type Context, type Json, type ObjectValue } from "@aos";
+import {
+  assertCurrent,
+  editGroups,
+  proposal,
+  Sources,
+} from "@aos/process/edits";
 import { LspClient, array, object } from "./client";
 import {
   Documents,
   type Document,
-  type Snapshot,
   type Position,
   type Range,
   range,
@@ -34,11 +39,12 @@ let closed = false;
 let serverFailure: string | undefined;
 const handles = new Map<string, Handle>();
 const pages = new Map<string, Page>();
-const actions = new Map<string, { value: ObjectValue; snapshot: Snapshot }>();
+const actions = new Map<string, { value: ObjectValue; sources: Sources }>();
 const diagnostics = new Map<
   string,
   { items: ObjectValue[]; version: Json; hash: string | null }
 >();
+let started = false;
 let analysis: ObjectValue = { health: "unknown", quiescent: false };
 const boundedPut = <T>(
   map: Map<string, T>,
@@ -54,20 +60,45 @@ const supported = (capability: string) => {
   if (!client.capabilities[capability])
     throw new Error(`unsupported: ${capability}`);
 };
-const incomplete = () =>
-  analysis.health !== "ok" || analysis.quiescent !== true;
-const pendingAnalysis = () =>
-  response({
-    status: "incomplete",
-    applied: false,
-    edit: null,
-    items: [],
-    reason:
-      "Rust analysis is not ready. Retry after healthy, quiescent server status.",
-  });
+// rust-analyzer reports two separate facts. `quiescent` is false while it loads
+// or indexes the project, so its answers are partial. `health` is "error" when
+// no project loaded, so its answers are wrong. A "warning" can last for good,
+// such as a failing build script, and leaves everything else usable.
+const loaded = () => ["ok", "warning"].includes(String(analysis.health));
+const incomplete = () => analysis.quiescent !== true || !loaded();
+/** The reply to an operation that partial or wrong answers would mislead. */
+const refusal = (): ObjectValue | undefined => {
+  if (!incomplete()) return;
+  const refused = { applied: false, edit: null, items: [] };
+  return analysis.quiescent === true
+    ? response({
+        ...refused,
+        status: "error",
+        error: `rust-analyzer did not load the project: ${String(analysis.message ?? "no reason given").slice(0, 8000)}`,
+      })
+    : response({
+        ...refused,
+        status: "incomplete",
+        reason:
+          "rust-analyzer is still loading or indexing the project. Retry when analysis.quiescent is true.",
+      });
+};
+/** What every reply says about the server. The full message can be many
+ * kilobytes and stays in the actor state. */
+const status = (): ObjectValue => ({
+  ...analysis,
+  ...(analysis.message
+    ? { message: String(analysis.message).trim().split("\n")[0] }
+    : {}),
+  ...(analysis.health === "warning" && !incomplete()
+    ? {
+        note: "The project has a problem that can hide code from results, such as references from generated code. message is its first line and get-state has all of it.",
+      }
+    : {}),
+});
 const response = (value: ObjectValue): ObjectValue => ({
   status: incomplete() ? "incomplete" : "ok",
-  analysis: { ...analysis },
+  analysis: status(),
   ...value,
 });
 async function location(value: ObjectValue): Promise<ObjectValue> {
@@ -80,7 +111,13 @@ async function location(value: ObjectValue): Promise<ObjectValue> {
     value.targetRange ?? value.range ?? value.targetSelectionRange,
   );
   if (!file) return { uri, range: publicRange(selection), external: true };
-  const doc = docs.files.get(file) ?? (await docs.sync(file));
+  let doc: Document;
+  try {
+    doc = docs.files.get(file) ?? (await docs.sync(file));
+  } catch (error) {
+    // One result in a file that cannot be read must not hide the others.
+    return { file, range: publicRange(selection), error: String(error) };
+  }
   const symbol = boundedPut(
     handles,
     `sym:${session}:${++serial}`,
@@ -190,64 +227,14 @@ async function paginate(
     nextCursor,
   });
 }
-function editGroups(edit: ObjectValue) {
-  const groups: { uri: string; edits: ObjectValue[]; version?: Json }[] = [];
-  for (const [uri, edits] of Object.entries(object(edit.changes)))
-    groups.push({ uri, edits: array(edits) });
-  for (const change of array(edit.documentChanges)) {
-    if (change.kind)
-      throw new Error(
-        "unsupported: edit includes file creation/deletion/rename; use filesystem operations explicitly",
-      );
-    const doc = object(change.textDocument);
-    groups.push({
-      uri: String(doc.uri),
-      edits: array(change.edits),
-      version: doc.version,
-    });
-  }
-  return groups;
-}
-async function proposal(
+async function proposed(
   ctx: Context,
   edit: ObjectValue,
-  snapshot: Snapshot,
+  sources: Sources,
 ): Promise<ObjectValue> {
-  const files: ObjectValue[] = [];
-  for (const group of editGroups(edit)) {
-    const file = await docs.capture(snapshot, group.uri);
-    const doc = snapshot.get(file);
-    if (!doc) throw new Error("Missing source precondition");
-    if (group.version != null && group.version !== doc.version)
-      throw new Error("stale: edit version differs from synchronized document");
-    if (group.edits.some((edit) => String(edit.newText ?? "").includes("\r")))
-      throw new Error("Server edit requires LF line endings");
-    files.push({
-      file,
-      expectedSha256: doc.hash,
-      edits: group.edits.map((e) => ({
-        range: publicRange(range(e.range)),
-        text: e.newText ?? "",
-      })),
-    });
-  }
-  await docs.assertCurrent(snapshot);
-  if (incomplete()) return pendingAnalysis();
-  const value = {
-    format: "aos.text-edits/1",
-    coordinates: "one-based-utf16",
-    files,
-    applied: false,
-  };
-  return response({
-    applied: false,
-    files: files.map((f) => ({
-      file: f.file,
-      expectedSha256: f.expectedSha256,
-      edits: (f.edits as Json[]).length,
-    })),
-    stream: await ctx.publishText(JSON.stringify(value), { chunked: true }),
-  });
+  for (const group of editGroups(edit)) await docs.capture(sources, group.uri);
+  const result = await proposal(ctx, docs, edit, sources);
+  return refusal() ?? response(result);
 }
 async function perform(
   operation: string,
@@ -261,8 +248,9 @@ async function perform(
     throw new Error(`Language server failed: ${serverFailure}`);
   if (operation !== "lsp.request" && operation !== "lsp.notify")
     await docs.refresh();
+  const refused = refusal();
   if (
-    incomplete() &&
+    refused &&
     !args.action &&
     [
       "rename",
@@ -272,7 +260,7 @@ async function perform(
       "find-references",
     ].includes(operation)
   )
-    return pendingAnalysis();
+    return refused;
   if (args.cursor) return paginate(operation, args);
   if (operation === "sync") {
     for (const file of args.files as string[]) await docs.sync(file);
@@ -412,8 +400,8 @@ async function perform(
   if (operation === "code-actions" && args.action) {
     const saved = actions.get(String(args.action));
     if (!saved) throw new Error("stale: unknown action; query again");
-    await docs.assertCurrent(saved.snapshot);
-    if (incomplete()) return pendingAnalysis();
+    await assertCurrent(docs, saved.sources);
+    if (refused) return refused;
     let action = saved.value;
     if (
       !action.edit &&
@@ -429,7 +417,7 @@ async function perform(
       });
     if (!action.edit)
       return response({ status: "unsupported", reason: "Action has no edit" });
-    return proposal(ctx, object(action.edit), saved.snapshot);
+    return proposed(ctx, object(action.edit), saved.sources);
   }
   if (operation === "replace-expression")
     return response(
@@ -545,8 +533,8 @@ async function perform(
   }
   if (operation === "rename" || operation === "code-actions") {
     supported(operation === "rename" ? "renameProvider" : "codeActionProvider");
-    const snapshot: Snapshot = new Map();
-    await docs.capture(snapshot, t.doc.uri);
+    const sources = new Sources();
+    await docs.capture(sources, t.doc.uri);
     if (operation === "rename") {
       const rename = async () =>
         object(
@@ -559,8 +547,10 @@ async function perform(
       // For unversioned targets, discover the affected set first and
       // repeat the operation with their source hashes already bound.
       for (const group of editGroups(edit))
-        await docs.capture(snapshot, group.uri);
-      if ([...snapshot.values()].some((doc) => doc.version === undefined)) {
+        await docs.capture(sources, group.uri);
+      if (
+        [...sources.bound.values()].some((doc) => doc.version === undefined)
+      ) {
         const confirmed = await rename();
         // The server can return groups in a different order each time.
         const targets = (value: ObjectValue) =>
@@ -573,9 +563,9 @@ async function perform(
           throw new Error(
             "stale: rename targets changed during preview; retry",
           );
-        return proposal(ctx, confirmed, snapshot);
+        return proposed(ctx, confirmed, sources);
       }
-      return proposal(ctx, edit, snapshot);
+      return proposed(ctx, edit, sources);
     }
     const results = array(
       await client.request("textDocument/codeAction", {
@@ -584,11 +574,12 @@ async function perform(
         context: { diagnostics: diagnostics.get(t.doc.uri)?.items ?? [] },
       }),
     );
-    if (incomplete()) return pendingAnalysis();
+    const changed = refusal();
+    if (changed) return changed;
     const items = [];
     for (const value of results) {
       // Bind eager edits now. Deferred edits are produced at resolve time.
-      const sources = new Map(snapshot);
+      const bound = new Sources(sources.bound);
       if (value.edit && !value.command) {
         const edit = object(value.edit);
         if (!array(edit.documentChanges).some((c) => c.kind))
@@ -596,14 +587,14 @@ async function perform(
             // One unsupported action must not hide the rest of the menu.
             // proposal() checks the full target set on resolution.
             if (docs.path(group.uri)?.endsWith(".rs"))
-              await docs.capture(sources, group.uri);
+              await docs.capture(bound, group.uri);
           }
       }
       items.push({
         action: boundedPut(
           actions,
           `action:${session}:${++serial}`,
-          { value, snapshot: sources },
+          { value, sources: bound },
           128,
         ),
         title: value.title,
@@ -612,7 +603,7 @@ async function perform(
         requiresCommand: !!value.command,
       });
     }
-    await docs.assertCurrent(snapshot);
+    await assertCurrent(docs, sources);
     return paginate(operation, args, items);
   }
   throw new Error(`unsupported: ${operation}`);
@@ -637,7 +628,7 @@ export default defineActor({
       );
     client = await LspClient.open(ctx);
     docs = new Documents(ctx, client, (uri) => diagnostics.delete(uri));
-    editing = new RustEditing(client, docs, incomplete);
+    editing = new RustEditing(client, docs, refusal);
     client.rpc.receive = async (frame) => {
       const params = object(frame.params);
       if (frame.id !== undefined && frame.method) {
@@ -683,9 +674,12 @@ export default defineActor({
           hash: doc?.hash ?? null,
         });
       } else if (frame.method === "experimental/serverStatus") {
+        // Before it starts loading, the server can report a quiescent warning
+        // about a workspace it has not looked for yet.
+        started ||= params.quiescent === false;
         analysis = {
           health: params.health ?? "unknown",
-          quiescent: params.quiescent ?? false,
+          quiescent: started && params.quiescent === true,
           message: params.message ?? null,
         };
         await ctx.update((s) => {

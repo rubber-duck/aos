@@ -112,6 +112,28 @@ test("One-way sends never park and correlated host failures settle tracked revie
   assert.equal(inbox.hasPending, false);
 });
 
+test("The host's notice that a dispatch ended without a reply settles its job", async () => {
+  const inbox = new ReplyInbox();
+  const ctx = {
+    address: "/h/agent",
+    describe: async (address) => ({ actor: { id: "w", address } }),
+    dispatch: async (_, type) => type,
+  };
+  inbox.begin(ctx);
+  const type = "_observe.state";
+  await inbox.call(ctx, "aos_send", { to: "/h/worker", type, payload: {} });
+  assert.equal(inbox.hasPending, true);
+  const notice = {
+    ...envelope("ended", "/h/_registry", type),
+    message: { type: "_ended", payload: { outcome: "actor-gone" } },
+  };
+  inbox.receive(notice);
+  assert.equal(JSON.parse(inbox.take()[0].text).message.type, "_ended");
+  assert.equal(inbox.hasPending, false);
+  inbox.receive(notice);
+  assert.deepEqual(inbox.take(), []);
+});
+
 test("Only a matching urgent reply interrupts; equal priorities keep arrival order", async () => {
   const inbox = new ReplyInbox();
   const ctx = { address: "/h/agent", sendTracked: async (to) => to };

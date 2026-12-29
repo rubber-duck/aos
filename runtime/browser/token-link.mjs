@@ -1,22 +1,54 @@
 // Host-only token acquisition. Actor workers never receive these credentials.
 const MAX_FRAME = 131072;
-function send(peer, frame) {
-  sendText(peer, JSON.stringify(frame));
+function send(peer, frame, answer) {
+  sendText(peer, JSON.stringify(frame), answer);
 }
-function sendText(peer, text) {
+function sendText(peer, text, answer = false) {
   if (new TextEncoder().encode(text).length > MAX_FRAME)
     throw new Error("Token control frame exceeds bound");
   if (peer.ws.readyState !== WebSocket.OPEN)
     throw new Error("Peer disconnected");
-  if (peer.ws.bufferedAmount > 2 * MAX_FRAME)
+  // The peer limits its unanswered frames, and so the answers to them. A burst
+  // of answers must not end the link.
+  if (!answer && peer.ws.bufferedAmount > 2 * MAX_FRAME)
     throw new Error("Peer control queue full");
   peer.ws.send(text);
+}
+const renewable = (error) => /token revoked|token expired/.test(error);
+const pairOf = (envelope) => JSON.stringify([envelope.from.id, envelope.to]);
+// The order rule of a link is in crates/aos-native/src/transport/lanes.rs. A
+// refused credential also refuses what follows it from that sender to that
+// target, until the sender comes back with one of the refused messages.
+function held(peer, envelope) {
+  const pair = pairOf(envelope);
+  if (peer.refused.get(pair)?.has(envelope.id)) peer.refused.delete(pair);
+  return peer.refused.has(pair);
+}
+async function accept(host, peer, { envelope, token }) {
+  let error = null;
+  if (held(peer, envelope))
+    error = "PermissionDenied: token revoked for an earlier message";
+  else
+    try {
+      await host.deliver(envelope, peer.alias, token);
+    } catch (e) {
+      error = e.message ?? String(e);
+    }
+  const retry = !!error && renewable(error);
+  if (retry) {
+    const pair = pairOf(envelope);
+    if (!peer.refused.has(pair)) peer.refused.set(pair, new Set());
+    peer.refused.get(pair).add(envelope.id);
+  }
+  return { error, retry };
 }
 export function attachTokens(host, peer, issuer) {
   host.core({ op: "tokens.trust", issuer });
   peer.issuer = issuer.id;
   peer.tokenCache = new Map();
   peer.tokenRequests = new Map();
+  peer.refused = new Map();
+  peer.accepting = new Map();
   const publish = () => {
     if (peer.ws.readyState !== WebSocket.OPEN) return;
     try {
@@ -50,6 +82,7 @@ export async function tokenFrame(host, peer, frame) {
       peer.onSnapshot?.();
       return;
     case "acquire": {
+      held(peer, frame.envelope);
       let grants = [],
         error = null;
       try {
@@ -73,7 +106,7 @@ export async function tokenFrame(host, peer, frame) {
         reply.error =
           "token fanout exceeds response bound; use a narrower pattern";
       }
-      send(peer, reply);
+      send(peer, reply, true);
       return;
     }
     case "granted":
@@ -94,21 +127,17 @@ export async function tokenFrame(host, peer, frame) {
       return;
     }
     case "delivery": {
-      let error = null;
-      try {
-        await host.deliver(frame.envelope, peer.alias, frame.token);
-      } catch (e) {
-        error = e.message ?? String(e);
-      }
-      send(peer, {
-        auth: "accepted",
-        id: frame.envelope.id,
-        target: frame.envelope.to,
-        error,
-        retry:
-          !!error &&
-          (error.includes("token revoked") || error.includes("token expired")),
-      });
+      // Several frames can arrive before the outcome of the first is known.
+      const pair = pairOf(frame.envelope);
+      const earlier = peer.accepting.get(pair);
+      const accepted = earlier
+        ? earlier.then(() => accept(host, peer, frame))
+        : accept(host, peer, frame);
+      peer.accepting.set(pair, accepted);
+      const outcome = await accepted;
+      if (peer.accepting.get(pair) === accepted) peer.accepting.delete(pair);
+      const { id, to: target } = frame.envelope;
+      send(peer, { auth: "accepted", id, target, ...outcome }, true);
       return;
     }
     default:
@@ -143,8 +172,44 @@ function controlText(envelope, state) {
   return text;
 }
 
+// Messages of one sender leave for one target in order. One that waits for a
+// grant holds those behind it. None waits for the receipt of another.
+function enter(peer, { from, to }) {
+  peer.lanes ??= { messages: [], waiting: [] };
+  const { messages, waiting } = peer.lanes;
+  const place = { sender: from.id, to, pattern: to.includes("*"), left: false };
+  const before = (m) =>
+    !m.left &&
+    m.sender === place.sender &&
+    (m.to === place.to || m.pattern || place.pattern);
+  messages.push(place);
+  const wake = () => {
+    for (const resume of waiting.splice(0)) resume();
+  };
+  return {
+    blocked: () => messages.slice(0, messages.indexOf(place)).some(before),
+    change: () => new Promise((resume) => waiting.push(resume)),
+    // A pattern keeps its place until all its recipients have the message.
+    move(left) {
+      place.left = left && !place.pattern;
+      if (place.left) wake();
+    },
+    leave() {
+      messages.splice(messages.indexOf(place), 1);
+      wake();
+    },
+  };
+}
 export async function sendTokenMessage(host, peer, envelope, state) {
   if (!peer.issuer) throw new Error("Peer lacks token protocol");
+  const place = enter(peer, envelope);
+  try {
+    await sendInTurn(host, peer, envelope, state, place);
+  } finally {
+    place.leave();
+  }
+}
+async function sendInTurn(host, peer, envelope, state, place) {
   const key = JSON.stringify([
     envelope.from.id,
     envelope.to,
@@ -217,18 +282,22 @@ export async function sendTokenMessage(host, peer, envelope, state) {
     // can stale a grant between acquisition, snapshot import and acceptance.
     for (let attempt = 0; ; attempt++) {
       let stale;
+      while (place.blocked()) await place.change();
       try {
         validate(grant);
       } catch (error) {
-        if (!/token revoked|token expired/.test(String(error))) throw error;
+        if (!renewable(String(error))) throw error;
         stale = String(error);
       }
-      const response = stale
-        ? { error: stale, retry: true }
-        : await exchange(
-            { auth: "delivery", token: grant.token, envelope: delivery },
-            `${delivery.id}|${delivery.to}`,
-          );
+      let response = { error: stale, retry: true };
+      if (!stale) {
+        const receipt = exchange(
+          { auth: "delivery", token: grant.token, envelope: delivery },
+          `${delivery.id}|${delivery.to}`,
+        );
+        place.move(true);
+        response = await receipt;
+      }
       if (!response.error) {
         if (exact) {
           if (peer.tokenCache.size >= 1024) peer.tokenCache.clear();
@@ -238,6 +307,7 @@ export async function sendTokenMessage(host, peer, envelope, state) {
       }
       if (!response.retry || attempt >= 4) throw new Error(response.error);
       // Only an explicit pre-acceptance credential rejection can be retried.
+      place.move(false);
       peer.tokenCache.delete(key);
       if (attempt)
         await new Promise((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
