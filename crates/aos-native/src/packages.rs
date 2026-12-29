@@ -1,15 +1,18 @@
 //! AOS-owned source versions and immutable, completely resolved build graphs.
-use crate::{js_vm::Vm, runtime::Result};
+use crate::runtime::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 mod command;
+mod compiler;
 mod git;
 pub use command::run as command;
+use compiler::{Compiler, Toolchain};
 pub use git::Author;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,15 +41,17 @@ pub struct Build {
     pub entry: String,
     pub files: BTreeMap<String, String>,
     pub imports: BTreeMap<String, BTreeMap<String, String>>,
-    pub graph: BTreeMap<String, BTreeMap<String, String>>,
+    pub graph: Graph,
 }
+type Graph = BTreeMap<String, BTreeMap<String, String>>;
+
 // A coordinated SDK rebuild can touch every export. TypeScript checks and
 // emits all roots together. Reuse that result only within the same immutable
 // graph and identical export selections. Entry and platform remain part of
 // each individual content hash.
 struct CompiledGraph {
     root: String,
-    graph: BTreeMap<String, BTreeMap<String, String>>,
+    graph: Graph,
     files: BTreeMap<String, String>,
     imports: BTreeMap<String, BTreeMap<String, String>>,
     output: BTreeMap<String, String>,
@@ -141,6 +146,8 @@ struct Catalog {
     /// is `unavailable` may have no modules.
     packages: BTreeMap<String, Package>,
     builds: BTreeMap<String, Build>,
+    /// Digest of resolved inputs and toolchain to immutable build ID.
+    inputs: BTreeMap<String, String>,
     /// What is known about each package version, by the same key.
     versions: BTreeMap<String, Version>,
     /// By package name.
@@ -156,6 +163,7 @@ struct Saved<'a> {
     packages: BTreeMap<&'a String, &'a Package>,
     manifests: BTreeMap<&'a String, &'a Manifest>,
     builds: &'a BTreeMap<String, Build>,
+    inputs: &'a BTreeMap<String, String>,
     versions: &'a BTreeMap<String, Version>,
     stores: &'a BTreeMap<String, Store>,
     repositories: &'a BTreeMap<String, Author>,
@@ -166,6 +174,7 @@ struct Loaded {
     packages: BTreeMap<String, Package>,
     manifests: BTreeMap<String, Manifest>,
     builds: BTreeMap<String, Build>,
+    inputs: BTreeMap<String, String>,
     versions: BTreeMap<String, Version>,
     stores: BTreeMap<String, Store>,
     repositories: BTreeMap<String, Author>,
@@ -186,11 +195,26 @@ impl Catalog {
         Self {
             packages: self.packages.clone(),
             builds: BTreeMap::new(),
+            inputs: BTreeMap::new(),
             versions: self.versions.clone(),
             stores: self.stores.clone(),
             repositories: self.repositories.clone(),
             unavailable: self.unavailable.clone(),
         }
+    }
+    fn record(&mut self, checked: CheckedBuild) {
+        let CheckedBuild { inputs, build } = checked;
+        self.inputs.insert(inputs, build.id.clone());
+        self.builds.insert(build.id.clone(), build);
+    }
+    fn cached(&self, inputs: &str, graph: &Graph, entry: &str, platform: &str) -> Option<&Build> {
+        let id = self.inputs.get(inputs)?;
+        let build = self.builds.get(id)?;
+        (build.id == *id
+            && build.entry == entry
+            && build.platform == platform
+            && &build.graph == graph)
+            .then_some(build)
     }
     fn available(&self, id: &str) -> Result<()> {
         match self.unavailable.get(id) {
@@ -205,21 +229,28 @@ struct Bundle {
     packages: BTreeMap<String, Package>,
     builds: BTreeMap<String, Build>,
     #[serde(default)]
+    inputs: BTreeMap<String, String>,
+    #[serde(default)]
     origins: BTreeMap<String, Origin>,
 }
 /// The exact source and builds approved by a dry run. The editor cannot change
 /// them between checking the draft and requesting publication.
 pub(crate) struct CheckedRevision {
     source: Package,
-    builds: Vec<Build>,
+    builds: Vec<CheckedBuild>,
     sources: usize,
+}
+
+struct CheckedBuild {
+    inputs: String,
+    build: Build,
 }
 
 pub struct Packages {
     catalog: Catalog,
     root: PathBuf,
-    compiler: PathBuf,
-    bridge: PathBuf,
+    repository: PathBuf,
+    toolchain: Arc<OnceLock<Toolchain>>,
     offline_build: bool,
     /// Trouble with a repository since the start, for the report.
     notices: Vec<String>,
@@ -347,14 +378,15 @@ impl Packages {
             catalog: Catalog {
                 packages: loaded.packages,
                 builds: loaded.builds,
+                inputs: loaded.inputs,
                 versions: loaded.versions,
                 stores: loaded.stores,
                 repositories: loaded.repositories,
                 unavailable: BTreeMap::new(),
             },
             root: root.into(),
-            compiler: repository.join("node_modules/typescript/lib"),
-            bridge: repository.join("runtime/js/compiler.js"),
+            repository: repository.into(),
+            toolchain: Arc::default(),
             offline_build: false,
             notices: Vec::new(),
             unrecorded: false,
@@ -548,7 +580,7 @@ impl Packages {
     fn graph(
         catalog: &Catalog,
         package: &Package,
-        graph: &mut BTreeMap<String, BTreeMap<String, String>>,
+        graph: &mut Graph,
         visiting: &mut Vec<String>,
     ) -> Result<()> {
         let id = key(&package.manifest.name, &package.manifest.version);
@@ -573,13 +605,27 @@ impl Packages {
         graph.insert(id, edges);
         Ok(())
     }
-    fn compile(
-        &self,
-        catalog: &Catalog,
-        package: &Package,
+    fn compiler(&self) -> Result<Compiler<'_>> {
+        // A registry and its concurrent draft checks use the same immutable
+        // toolchain. Do not initialize it for list, inspection or pinned starts.
+        let toolchain = match self.toolchain.get() {
+            Some(t) => t,
+            None => {
+                let loaded = Toolchain::load(&self.repository)?;
+                self.toolchain.get_or_init(|| loaded)
+            }
+        };
+        Ok(Compiler::new(toolchain, self.offline_build))
+    }
+
+    pub fn build(
+        &mut self,
+        name: &str,
+        requirement: &str,
         export: &str,
         platform: &str,
     ) -> Result<Build> {
+        let package = Self::select(&self.catalog, name, requirement)?;
         if !["native", "browser"].contains(&platform) {
             return Err("unknown package platform".into());
         }
@@ -595,129 +641,25 @@ impl Packages {
                 platform,
             )?,
         );
-        self.compile_graph(catalog, package, platform)?
-            .build(package, entry, platform)
-    }
-    fn compile_graph(
-        &self,
-        catalog: &Catalog,
-        package: &Package,
-        platform: &str,
-    ) -> Result<CompiledGraph> {
-        let root = key(&package.manifest.name, &package.manifest.version);
-        let mut graph = BTreeMap::new();
-        Self::graph(catalog, package, &mut graph, &mut Vec::new())?;
-        for id in graph.keys() {
-            catalog.available(id)?;
+        let mut graph = Graph::new();
+        Self::graph(&self.catalog, package, &mut graph, &mut Vec::new())?;
+        let mut compiler = self.compiler()?;
+        let inputs = compiler.inputs(&self.catalog, &graph)?;
+        let key = inputs.key(&entry, platform);
+        if let Some(build) = self.catalog.cached(&key, &graph, &entry, platform) {
+            return Ok(build.clone());
         }
-        let mut files = BTreeMap::new();
-        let mut imports = BTreeMap::<String, BTreeMap<String, String>>::new();
-        for id in graph.keys() {
-            for (member, text) in &catalog.packages[id].modules {
-                files.insert(module_path(id, member), text.clone());
-            }
-        }
-        let mut vm = Vm::new();
-        vm.eval(
-            &std::fs::read_to_string(self.compiler.join("typescript.js"))
-                .map_err(|e| e.to_string())?,
-        )?;
-        vm.eval(&std::fs::read_to_string(&self.bridge).map_err(|e| e.to_string())?)?;
-        let references: BTreeMap<String, Vec<String>> = serde_json::from_str(
-            &vm.eval(&format!("JSON.stringify(aosImports({}))", json!(files)))?,
-        )
-        .map_err(|e| e.to_string())?;
-        for (id, edges) in &graph {
-            let source = &catalog.packages[id];
-            for member in source.modules.keys() {
-                let path = module_path(id, member);
-                let mut resolved = BTreeMap::new();
-                // Make all declared exports available for late/dynamic imports too.
-                for (name, target) in
-                    std::iter::once((&source.manifest.name, id)).chain(edges.iter())
-                {
-                    for (subpath, value) in &catalog.packages[target].manifest.exports {
-                        if let Ok(member) = selected_export(value, platform) {
-                            let specifier = if subpath == "." {
-                                name.clone()
-                            } else {
-                                format!("{name}/{}", subpath.trim_start_matches("./"))
-                            };
-                            resolved.insert(specifier, module_path(target, &member));
-                        }
-                    }
-                }
-                for specifier in &references[&path] {
-                    if specifier.starts_with('.') {
-                        let mut target = normalize(id, &path, specifier)?;
-                        if target.ends_with(".js") {
-                            target.truncate(target.len() - 3);
-                        }
-                        if !target.ends_with(".ts") {
-                            target.push_str(".ts");
-                        }
-                        resolved.insert(specifier.clone(), target);
-                    }
-                }
-                imports.insert(path, resolved);
-            }
-        }
-        let mut roots = Vec::new();
-        for id in graph.keys() {
-            for value in catalog.packages[id].manifest.exports.values() {
-                if let Ok(member) = selected_export(value, platform) {
-                    roots.push(module_path(id, &member));
-                }
-            }
-        }
-        for entry in std::fs::read_dir(&self.compiler).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("lib.") && name.ends_with(".d.ts") {
-                files.insert(
-                    format!("/lib/{name}"),
-                    std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?,
-                );
-            }
-        }
-        let input = json!({"files":files,"imports":imports,"roots":roots});
-        let script = format!("JSON.stringify(aosCompile({input}))");
-        // Offline packaging checks several complete SDK graphs in parallel.
-        // Keep the normal watchdog for actors and live registry requests.
-        let compiled = if self.offline_build {
-            vm.eval_with_timeout(&script, std::time::Duration::from_secs(60))
-                .map_err(|error| format!("Compiling {root}: {error}"))?
-        } else {
-            vm.eval(&script)?
-        };
-        let result: Value = serde_json::from_str(&compiled).map_err(|e| e.to_string())?;
-        if result["diagnostics"]
-            .as_array()
-            .is_none_or(|d| !d.is_empty())
-        {
-            return Err(format!("{root}: {}", result["diagnostics"]));
-        }
-        let output: BTreeMap<String, String> =
-            serde_json::from_value(result["output"].clone()).map_err(|e| e.to_string())?;
-        Ok(CompiledGraph {
-            root,
-            graph,
-            files,
-            imports,
-            output,
-        })
-    }
-    pub fn build(
-        &mut self,
-        name: &str,
-        requirement: &str,
-        export: &str,
-        platform: &str,
-    ) -> Result<Build> {
-        let package = Self::select(&self.catalog, name, requirement)?;
-        let build = self.compile(&self.catalog, package, export, platform)?;
+        // An older catalog or a changed toolchain needs a fresh check. Index
+        // every export emitted by that program, just as on publication.
+        let checked = compiler.check(&self.catalog, &root, &graph, &inputs, Some(platform))?;
         let mut candidate = self.catalog.clone();
-        candidate.builds.insert(build.id.clone(), build.clone());
+        for build in checked {
+            candidate.record(build);
+        }
+        let build = candidate
+            .cached(&key, &graph, &entry, platform)
+            .ok_or("compiler did not produce the requested build")?
+            .clone();
         self.save(&candidate)?;
         self.catalog = candidate;
         Ok(build)
@@ -736,9 +678,10 @@ impl Packages {
     ) -> Result<Value> {
         self.add(packages, false, note)
     }
-    /// Add a package that comes with AOS.
-    pub fn publish_bundled(&mut self, package: Package) -> Result<Value> {
-        self.add(vec![package], true, None)
+    /// Check the final set of bundled packages together, so no intermediate
+    /// graphs are compiled or written while installing a distribution.
+    pub fn publish_bundled(&mut self, packages: Vec<Package>) -> Result<Value> {
+        self.add(packages, true, None)
     }
     /// The store for a new version that is published on this host.
     fn store(&self, name: &str) -> Store {
@@ -903,14 +846,15 @@ impl Packages {
         let mut candidate = Self {
             catalog: self.catalog.sources(),
             root: self.root.clone(),
-            compiler: self.compiler.clone(),
-            bridge: self.bridge.clone(),
+            repository: self.repository.clone(),
+            toolchain: self.toolchain.clone(),
             offline_build: self.offline_build,
             notices: Vec::new(),
             unrecorded: false,
         };
         let sources = candidate.catalog.packages.len();
-        candidate.catalog.packages.insert(id.clone(), source);
+        let version = Version::new(&source, self.store(&source.manifest.name));
+        candidate.catalog.add(source, version);
         Ok(move || {
             let builds = candidate.check_affected(&candidate.catalog, std::slice::from_ref(&id))?;
             // TypeScript checks the selected export graphs. Changes to a file
@@ -925,7 +869,7 @@ impl Packages {
                             .ok_or("Expected TypeScript member")?
                     ),
                 );
-                if !builds.iter().any(|b| b.files.contains_key(&output)) {
+                if !builds.iter().any(|b| b.build.files.contains_key(&output)) {
                     return Err(format!("{member} is not emitted by any export"));
                 }
             }
@@ -963,42 +907,19 @@ impl Packages {
         Ok(json!({"package":id,"builds":builds}))
     }
 
-    fn check_affected(&self, candidate: &Catalog, added: &[String]) -> Result<Vec<Build>> {
+    fn check_affected(&self, candidate: &Catalog, added: &[String]) -> Result<Vec<CheckedBuild>> {
         let mut checked = Vec::new();
+        let mut compiler = self.compiler()?;
         for (root, p) in &candidate.packages {
-            // All retained source versions are consumers; every selected platform
-            // export is checked before a coherent catalog promotion.
-            let mut graph = BTreeMap::new();
+            // Every retained consumer whose selected graph contains a new
+            // source must pass on all its platforms before catalog promotion.
+            let mut graph = Graph::new();
             Self::graph(candidate, p, &mut graph, &mut Vec::new())?;
             if !added.iter().any(|id| graph.contains_key(id)) {
                 continue;
             }
-            let mut programs = BTreeMap::new();
-            for platform in ["native", "browser"] {
-                let selections: Vec<_> = graph
-                    .keys()
-                    .flat_map(|id| candidate.packages[id].manifest.exports.values())
-                    .map(|value| selected_export(value, platform).ok())
-                    .collect();
-                for value in p.manifest.exports.values() {
-                    let Ok(member) = selected_export(value, platform) else {
-                        continue;
-                    };
-                    let entry = module_path(root, &member);
-                    if candidate.builds.values().any(|build| {
-                        build.platform == platform && build.entry == entry && build.graph == graph
-                    }) {
-                        continue;
-                    }
-                    let program = match programs.entry(selections.clone()) {
-                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(e) => {
-                            e.insert(self.compile_graph(candidate, p, platform)?)
-                        }
-                    };
-                    checked.push(program.build(p, entry, platform)?);
-                }
-            }
+            let inputs = compiler.inputs(candidate, &graph)?;
+            checked.extend(compiler.check(candidate, root, &graph, &inputs, None)?);
         }
         Ok(checked)
     }
@@ -1008,14 +929,14 @@ impl Packages {
     fn install(
         &mut self,
         mut candidate: Catalog,
-        checked: Vec<Build>,
+        checked: Vec<CheckedBuild>,
         added: &[String],
         verb: &str,
         note: Option<&str>,
     ) -> Result<Vec<String>> {
-        let ids = checked.iter().map(|b| b.id.clone()).collect();
+        let ids = checked.iter().map(|b| b.build.id.clone()).collect();
         for build in checked {
-            candidate.builds.insert(build.id.clone(), build);
+            candidate.record(build);
         }
         let repositories = self.commit(&mut candidate, added, verb, note)?;
         // If this fails, the commit stays pending until the next publication
@@ -1245,10 +1166,16 @@ impl Packages {
             .into_iter()
             .map(|(package, version)| candidate.add(package, version))
             .collect();
-        for (id, build) in bundled.builds {
-            if build.graph.keys().all(|id| known.contains(id)) {
-                candidate.builds.entry(id).or_insert(build);
+        bundled
+            .builds
+            .retain(|id, build| build.id == *id && build.graph.keys().all(|id| known.contains(id)));
+        for (inputs, id) in bundled.inputs {
+            if bundled.builds.contains_key(&id) {
+                candidate.inputs.entry(inputs).or_insert(id);
             }
+        }
+        for (id, build) in bundled.builds {
+            candidate.builds.entry(id).or_insert(build);
         }
         let checked = self.check_affected(&candidate, &added)?;
         self.install(candidate, checked, &added, "Add", None)?;
@@ -1266,6 +1193,7 @@ impl Packages {
                 .map(|(id, package)| (id, &package.manifest))
                 .collect(),
             builds: &catalog.builds,
+            inputs: &catalog.inputs,
             versions: &catalog.versions,
             stores: &catalog.stores,
             repositories: &catalog.repositories,
@@ -1278,7 +1206,6 @@ impl Packages {
     /// Publish the stock packages. Each root holds package directories, and the
     /// roots can belong to different repositories.
     pub fn bootstrap(&mut self, roots: &[PathBuf], excluded: &[String]) -> Result<()> {
-        // Dependencies first.
         let order = [
             "@aos",
             "@aos/process",
@@ -1305,6 +1232,7 @@ impl Packages {
             }
         }
         let found = find(roots)?;
+        let mut bundled = Vec::new();
         for name in order {
             let Some(path) = found.get(name) else {
                 continue;
@@ -1327,7 +1255,10 @@ impl Packages {
                     );
                 }
             }
-            self.publish_bundled(Package { manifest, modules })?;
+            bundled.push(Package { manifest, modules });
+        }
+        if !bundled.is_empty() {
+            self.publish_bundled(bundled)?;
         }
         Ok(())
     }
@@ -1339,6 +1270,158 @@ mod tests {
     fn package(name: &str, version: &str, source: &str, dependencies: Value) -> Package {
         serde_json::from_value(json!({"manifest":{"manifestVersion":1,"name":name,"version":version,"description":"Package test fixture","exports":{".":"./index.ts"},"dependencies":dependencies},"modules":{"./index.ts":source}})).unwrap()
     }
+    fn programs(registry: &Packages) -> usize {
+        registry.toolchain.get().map_or(0, |toolchain| {
+            toolchain
+                .programs
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    #[test]
+    fn checks_each_distinct_program_once_and_reuses_all_its_exports() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut registry = Packages::new(root.path(), &repository).unwrap();
+        let mut shared = package("@test/shared", "1.0.0", "export const x = 1;", json!({}));
+        shared
+            .manifest
+            .exports
+            .insert("./alias".into(), json!("./index.ts"));
+        shared
+            .manifest
+            .exports
+            .insert("./other".into(), json!("./other.ts"));
+        shared
+            .modules
+            .insert("./other.ts".into(), "export const y = 2;".into());
+        let mut split = package(
+            "@test/split",
+            "1.0.0",
+            "export const x = 3;",
+            json!({"@test/shared":"^1.0.0"}),
+        );
+        split.manifest.exports.insert(
+            ".".into(),
+            json!({"native":"./index.ts","browser":"./web.ts"}),
+        );
+        split
+            .modules
+            .insert("./web.ts".into(), "export const x = 4;".into());
+        registry
+            .publish_bundled(vec![shared.clone(), split.clone()])
+            .unwrap();
+        assert_eq!(programs(&registry), 3);
+        assert_eq!(registry.catalog.builds.len(), 6);
+        let pins = registry.catalog.builds.clone();
+        let check = |registry: &mut Packages| {
+            for source in [&shared, &split] {
+                for export in source.manifest.exports.keys() {
+                    for platform in ["native", "browser"] {
+                        let b = registry
+                            .build(&source.manifest.name, "^1.0.0", export, platform)
+                            .unwrap();
+                        let selected =
+                            selected_export(&source.manifest.exports[export], platform).unwrap();
+                        assert!(b.entry.ends_with(&selected[1..]));
+                        assert_eq!(b.platform, platform);
+                        assert_eq!(b.files, pins[&b.id].files);
+                    }
+                }
+            }
+        };
+        check(&mut registry);
+        assert_eq!(programs(&registry), 3);
+        let mut restored = Packages::new(root.path(), &repository).unwrap();
+        check(&mut restored);
+        assert_eq!(programs(&restored), 0);
+        let other = tempfile::tempdir().unwrap();
+        let mut seeded = Packages::new(other.path(), &repository).unwrap();
+        seeded
+            .add_bundled(&root.path().join("catalog.json"))
+            .unwrap();
+        check(&mut seeded);
+        assert_eq!(programs(&seeded), 0);
+
+        // A later distribution cannot rewrite an existing local pin.
+        registry
+            .publish_bundled(vec![package("@test/new", "1.0.0", "export {};", json!({}))])
+            .unwrap();
+        let id = pins.keys().next().unwrap();
+        registry.catalog.builds.get_mut(id).unwrap().files.clear();
+        registry.save(&registry.catalog).unwrap();
+        seeded
+            .add_bundled(&root.path().join("catalog.json"))
+            .unwrap();
+        assert_eq!(seeded.artifact(id).unwrap().files, pins[id].files);
+        assert_eq!(programs(&seeded), 0);
+
+        // A catalog predating the index still has valid pins. The first
+        // named request for each program populates its entire set of exports.
+        restored.catalog.inputs.clear();
+        check(&mut restored);
+        check(&mut restored);
+        assert_eq!(programs(&restored), 3);
+        assert_eq!(restored.catalog.builds.len(), pins.len());
+    }
+
+    #[test]
+    fn changed_toolchain_rechecks_the_program_without_losing_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = "node_modules/typescript/lib";
+        let lib = repo.path().join(dir);
+        std::fs::create_dir_all(&lib).unwrap();
+        for entry in std::fs::read_dir(source.join(dir)).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if name == "typescript.js" || name.starts_with("lib.") && name.ends_with(".d.ts") {
+                std::fs::copy(entry.path(), lib.join(name)).unwrap();
+            }
+        }
+        let bridge = repo.path().join("runtime/js/compiler.js");
+        std::fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+        std::fs::copy(source.join("runtime/js/compiler.js"), &bridge).unwrap();
+        let open = || Packages::new(root.path(), repo.path()).unwrap();
+        let build = |r: &mut Packages| r.build("@test/a", "1.0.0", ".", "native");
+        let mut first = open();
+        first
+            .publish(package(
+                "@test/a",
+                "1.0.0",
+                "export const x = 1;",
+                json!({}),
+            ))
+            .unwrap();
+        let pin = build(&mut first).unwrap();
+        assert_eq!(programs(&first), 1);
+        for path in [
+            lib.join("typescript.js"),
+            bridge.clone(),
+            lib.join("lib.es2022.d.ts"),
+        ] {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file, "\n// Changed toolchain input").unwrap();
+            let mut registry = open();
+            let checked = build(&mut registry).unwrap();
+            assert_eq!(build(&mut registry).unwrap().id, checked.id);
+            assert_eq!(programs(&registry), 1);
+            let mut restart = open();
+            assert_eq!(build(&mut restart).unwrap().id, checked.id);
+            assert_eq!(programs(&restart), 0);
+            assert_eq!(restart.artifact(&pin.id).unwrap().files, pin.files);
+        }
+        let path = root.path().join("catalog.json");
+        let before = std::fs::read(&path).unwrap();
+        std::fs::write(&bridge, "throw Error('broken compiler')").unwrap();
+        let mut broken = open();
+        assert!(build(&mut broken).unwrap_err().contains("broken compiler"));
+        assert_eq!(broken.artifact(&pin.id).unwrap().files, pin.files);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     #[test]
     fn revisions_validate_exact_sources_and_commit_only_the_checked_graph() {
         let root = tempfile::tempdir().unwrap();
@@ -1797,7 +1880,7 @@ mod tests {
 
         draft.manifest.name = "@demo/base".into();
         registry.publish(draft).unwrap();
-        registry.publish_bundled(base("1.2.0")).unwrap();
+        registry.publish_bundled(vec![base("1.2.0")]).unwrap();
     }
 
     #[test]

@@ -54,6 +54,7 @@ test("linked packages are published into a git repository and survive a killed h
 }, async (t) => {
   const state = await mkdtemp(join(tmpdir(), "aos-packages-git-"));
   t.after(() => rm(state, { recursive: true, force: true }));
+  const catalog = join(state, "packages/catalog.json");
   const repository = join(state, "packages/repositories/apps.git");
   const git = async (...args) =>
     (await run("git", ["-C", repository, ...args])).stdout.trim();
@@ -142,6 +143,25 @@ test("linked packages are published into a git repository and survive a killed h
 
   // The application needs the new version of its dependency.
   host = await start();
+  // Concurrent requests after a restart should find the same publication
+  // even when one uses a range and another launches a real actor.
+  const before = statSync(catalog, { bigint: true });
+  const build = (version) =>
+    host.peer.call("/js/_packages", "packages.build", {
+      name: "@test/app",
+      version,
+    });
+  const [exact, ranged, value] = await Promise.all([
+    build("1.0.0"),
+    build("^1.0.0"),
+    ask(host, "/js/linked", "1.0.0"),
+  ]);
+  assert.equal(value, 1);
+  assert.equal(ranged.build, exact.build);
+  const after = statSync(catalog, { bigint: true });
+  assert.equal(after.ino, before.ino);
+  assert.equal(after.mtimeNs, before.mtimeNs);
+
   const second = [
     app("2.0.0", "^2.0.0", "string"),
     base("2.0.0", '"password-free"'),
@@ -164,7 +184,6 @@ test("linked packages are published into a git repository and survive a killed h
 
   // Kill the host at different moments of a publication. Whatever the next
   // start finds, the catalog, the branch and the tags agree.
-  const catalog = join(state, "packages/catalog.json");
   const pending = join(repository, "refs/aos/pending/branch");
   const pause = (ms, value) => new Promise((r) => setTimeout(r, ms, value));
   let commits = 2;

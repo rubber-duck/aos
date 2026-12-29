@@ -1,0 +1,541 @@
+{
+  "environment": "Linux / Ryzen 9 5900X / Node 22.22.2 / Rust 1.98.1 / TypeScript 6.0.3",
+  "baseline": "fcec144",
+  "cpus": "1-4",
+  "binarySha256": {
+    "before": "77eb5c8f11c76ee232daa6cd6a7b4d66b96907d11164e794f255cc858d758fd4",
+    "after": "8a0bb80d23627d38355131442e312a5bea5ea4c4f472ea3b990c79a3938407e4"
+  },
+  "driver": "scripts/benchmarks/package-builds.mjs",
+  "stock": {
+    "packages": 15,
+    "builds": 51,
+    "buildsSha256": "f07f91d1f352c85e60dc69e75036c1e66c56fe20fff2cb53e692517c261bcc39",
+    "compilerOpens": {
+      "before": 20,
+      "after": 1
+    },
+    "catalogReplacements": {
+      "before": 15,
+      "after": 1
+    }
+  },
+  "runs": [
+    {
+      "binary": "after",
+      "milliseconds": {
+        "stock.fresh": [18962.3514],
+        "stock.restart": [167.1315],
+        "counter.fresh": [1921.0656],
+        "counter.restart": [40.8879],
+        "counter.build.version": [
+          26.5798, 0.6711, 0.4823, 0.8656, 0.7393, 0.402, 0.5191, 0.378, 0.3592,
+          0.3927
+        ],
+        "counter.build.id": [
+          1.2498, 0.8172, 0.4654, 0.6504, 0.4625, 0.4041, 0.3765, 0.3309,
+          0.3579, 0.3162
+        ],
+        "counter.spawn.version": [
+          10.3448, 9.1049, 13.3388, 7.7837, 7.9058, 5.4728, 5.3176, 5.4296,
+          5.3764, 6.3026
+        ],
+        "counter.spawn.id": [
+          8.9058, 9.7741, 9.3724, 7.8655, 5.6562, 5.3451, 5.7663, 5.3914,
+          5.9135, 6.2608
+        ],
+        "counter.publish.dependency": [519.0714],
+        "counter.build.updated": [3.3205],
+        "agents.fresh": [15983.4633],
+        "agents.restart": [89.6755],
+        "agents.spawn.version": [
+          51.9445, 22.8769, 32.7208, 30.6813, 22.6727, 30.999, 29.1823, 24.5236,
+          28.7186, 28.721
+        ],
+        "agents.spawn.id": [
+          22.2441, 32.1329, 25.2109, 49.7123, 20.9802, 33.6202, 23.9376,
+          25.8377, 28.9291, 30.039
+        ],
+        "agents.session.open.factory": [
+          29.6379, 21.8097, 29.765, 23.6445, 33.1172, 27.5243, 23.6809
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 0,
+        "counter.build.id": 0,
+        "counter.spawn.version": 0,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 0,
+        "agents.spawn.version": 0,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 0
+      }
+    },
+    {
+      "binary": "before",
+      "milliseconds": {
+        "stock.fresh": [31587.5686],
+        "stock.restart": [130.6035],
+        "counter.fresh": [1997.1807],
+        "counter.restart": [47.3922],
+        "counter.build.version": [
+          1078.5842, 984.2061, 977.1391, 1239.5229, 1033.4993, 1017.3001,
+          861.4877, 1147.6164, 837.9147, 986.2781
+        ],
+        "counter.build.id": [
+          0.9201, 0.6029, 0.4491, 0.5672, 0.4719, 0.3215, 0.3556, 0.2543,
+          0.6471, 0.4034
+        ],
+        "counter.spawn.version": [
+          946.5304, 979.9524, 1059.4421, 1066.9573, 1106.2067, 1043.5842,
+          961.0741, 1142.2814, 1256.3421, 1116.9245
+        ],
+        "counter.spawn.id": [
+          7.4189, 7.3818, 7.7067, 7.8683, 8.9919, 8.678, 10.6624, 7.044, 6.0261,
+          5.9915
+        ],
+        "counter.publish.dependency": [1106.8106],
+        "counter.build.updated": [466.5203],
+        "agents.fresh": [27133.0759],
+        "agents.restart": [65.8565],
+        "agents.spawn.version": [
+          2068.1592, 2438.0451, 2703.4131, 3341.6776, 3447.7562, 2887.6587,
+          2870.3446, 2757.2114, 3087.3878, 3390.775
+        ],
+        "agents.spawn.id": [
+          22.1508, 21.0613, 31.1605, 35.3945, 28.2793, 29.3338, 21.2958,
+          21.0801, 50.0854, 38.0739
+        ],
+        "agents.session.open.factory": [
+          2867.1197, 3040.3525, 2120.1975, 2092.6353, 2021.7413, 2122.9698,
+          1882.474
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 10,
+        "counter.build.id": 0,
+        "counter.spawn.version": 10,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 1,
+        "agents.spawn.version": 10,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 7
+      }
+    },
+    {
+      "binary": "before",
+      "milliseconds": {
+        "stock.fresh": [26084.2123],
+        "stock.restart": [148.2368],
+        "counter.fresh": [1816.691],
+        "counter.restart": [46.8883],
+        "counter.build.version": [
+          1050.6974, 1100.3076, 967.1578, 957.5969, 921.515, 805.3997, 918.5723,
+          881.4173, 830.7502, 1157.593
+        ],
+        "counter.build.id": [
+          0.7912, 0.5867, 0.866, 0.7155, 0.4403, 0.2771, 0.5872, 0.6861, 0.2902,
+          0.2126
+        ],
+        "counter.spawn.version": [
+          1240.7795, 1164.9915, 1095.4988, 999.9474, 1083.1733, 981.0438,
+          965.3362, 989.9618, 817.0801, 1251.3717
+        ],
+        "counter.spawn.id": [
+          17.6788, 7.2092, 9.2211, 8.621, 8.4869, 9.1918, 6.5681, 7.158, 8.818,
+          12.8613
+        ],
+        "counter.publish.dependency": [800.3615],
+        "counter.build.updated": [422.9899],
+        "agents.fresh": [21182.6199],
+        "agents.restart": [78.3996],
+        "agents.spawn.version": [
+          1763.3268, 1660.5083, 1456.7181, 1620.7323, 1629.1555, 1662.021,
+          1468.3973, 1401.3298, 1678.0335, 1971.5253
+        ],
+        "agents.spawn.id": [
+          23.2052, 24.1343, 18.7688, 23.0763, 19.4845, 23.1153, 15.7818,
+          15.2644, 20.1484, 17.9285
+        ],
+        "agents.session.open.factory": [
+          1626.9641, 1823.2113, 1697.4223, 1652.6886, 1568.7335, 1636.7375,
+          1857.5849
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 10,
+        "counter.build.id": 0,
+        "counter.spawn.version": 10,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 1,
+        "agents.spawn.version": 10,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 7
+      }
+    },
+    {
+      "binary": "after",
+      "milliseconds": {
+        "stock.fresh": [15410.9089],
+        "stock.restart": [106.1459],
+        "counter.fresh": [1428.6314],
+        "counter.restart": [42.0413],
+        "counter.build.version": [
+          24.9406, 0.4037, 0.2921, 1.5746, 0.3758, 0.3232, 0.4295, 0.3245,
+          0.3076, 0.2951
+        ],
+        "counter.build.id": [
+          0.7614, 0.4905, 0.2596, 0.4915, 0.2626, 0.2535, 0.2746, 0.295, 0.2912,
+          0.2611
+        ],
+        "counter.spawn.version": [
+          6.9042, 6.5539, 6.5419, 6.833, 7.0868, 8.3016, 6.8726, 7.4626, 5.4967,
+          7.5359
+        ],
+        "counter.spawn.id": [
+          7.7616, 5.3183, 7.1291, 6.2535, 6.1549, 7.3598, 7.6055, 8.531, 7.6631,
+          8.3896
+        ],
+        "counter.publish.dependency": [525.2515],
+        "counter.build.updated": [0.4748],
+        "agents.fresh": [9533.1293],
+        "agents.restart": [74.0191],
+        "agents.spawn.version": [
+          52.6982, 26.6327, 25.8448, 21.5853, 17.9134, 20.1943, 22.8838,
+          23.4103, 21.3222, 25.4896
+        ],
+        "agents.spawn.id": [
+          27.3704, 26.2009, 23.8597, 18.1441, 17.2417, 16.5475, 20.3124,
+          21.1515, 20.598, 27.7415
+        ],
+        "agents.session.open.factory": [
+          31.5004, 30.7869, 23.623, 24.6857, 27.0968, 25.2898, 25.5349
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 0,
+        "counter.build.id": 0,
+        "counter.spawn.version": 0,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 0,
+        "agents.spawn.version": 0,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 0
+      }
+    },
+    {
+      "binary": "after",
+      "milliseconds": {
+        "stock.fresh": [16697.045],
+        "stock.restart": [89.1726],
+        "counter.fresh": [1678.3856],
+        "counter.restart": [41.2793],
+        "counter.build.version": [
+          19.3934, 0.5013, 0.43, 0.6299, 0.557, 0.3353, 0.5238, 0.2554, 0.2863,
+          0.2596
+        ],
+        "counter.build.id": [
+          0.73, 0.543, 0.3749, 0.4937, 0.3426, 0.3748, 0.2935, 0.2589, 0.266,
+          0.2139
+        ],
+        "counter.spawn.version": [
+          8.128, 6.2608, 7.9733, 5.7963, 6.8735, 7.7819, 6.8293, 6.7613, 5.9824,
+          6.0702
+        ],
+        "counter.spawn.id": [
+          7.8301, 6.7495, 8.0568, 6.6052, 6.2968, 6.9712, 6.1191, 8.001, 6.2657,
+          5.75
+        ],
+        "counter.publish.dependency": [500.3731],
+        "counter.build.updated": [0.4144],
+        "agents.fresh": [9942.4425],
+        "agents.restart": [56.1996],
+        "agents.spawn.version": [
+          37.1436, 22.6604, 21.283, 17.2063, 21.9135, 19.0512, 20.3148, 20.3429,
+          20.9821, 22.9996
+        ],
+        "agents.spawn.id": [
+          18.6439, 16.9149, 19.5107, 17.7352, 17.1736, 17.3834, 19.9862,
+          18.0187, 22.7087, 20.1533
+        ],
+        "agents.session.open.factory": [
+          26.9762, 27.2572, 26.8797, 23.1081, 18.0367, 23.0389, 19.5791
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 0,
+        "counter.build.id": 0,
+        "counter.spawn.version": 0,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 0,
+        "agents.spawn.version": 0,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 0
+      }
+    },
+    {
+      "binary": "before",
+      "milliseconds": {
+        "stock.fresh": [24705.2303],
+        "stock.restart": [132.4348],
+        "counter.fresh": [2339.5594],
+        "counter.restart": [51.2359],
+        "counter.build.version": [
+          933.8918, 1289.1163, 925.3684, 1184.9443, 856.032, 1248.9905,
+          1067.6278, 1257.9434, 1196.9119, 1393.4482
+        ],
+        "counter.build.id": [
+          1.0135, 0.6715, 0.5989, 0.5151, 0.5634, 0.4501, 0.612, 0.454, 0.7545,
+          0.3896
+        ],
+        "counter.spawn.version": [
+          1123.8688, 1153.152, 1344.9957, 1312.1383, 1084.3914, 1254.5719,
+          845.4951, 833.7489, 1141.2724, 853.693
+        ],
+        "counter.spawn.id": [
+          11.2998, 9.2934, 7.3422, 7.612, 13.4644, 26.0679, 7.0989, 7.422,
+          8.7115, 7.9911
+        ],
+        "counter.publish.dependency": [893.1893],
+        "counter.build.updated": [537.5925],
+        "agents.fresh": [22485.4815],
+        "agents.restart": [79.3642],
+        "agents.spawn.version": [
+          1822.1827, 1519.4198, 1597.4682, 1581.7743, 1573.3555, 1503.9537,
+          1466.6686, 1698.4094, 1696.2627, 1403.0012
+        ],
+        "agents.spawn.id": [
+          14.3899, 13.8585, 21.2558, 14.069, 19.2582, 17.3777, 34.9006, 21.7369,
+          20.2833, 19.4856
+        ],
+        "agents.session.open.factory": [
+          1556.0611, 1446.4204, 1602.3052, 1753.5447, 1604.354, 1813.4035,
+          1469.536
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 10,
+        "counter.build.id": 0,
+        "counter.spawn.version": 10,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 1,
+        "agents.spawn.version": 10,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 7
+      }
+    },
+    {
+      "binary": "before",
+      "milliseconds": {
+        "stock.fresh": [30618.75],
+        "stock.restart": [171.2361],
+        "counter.fresh": [2860.4705],
+        "counter.restart": [50.6808],
+        "counter.build.version": [
+          1374.1805, 1358.7653, 1383.7639, 1555.2796, 1680.1411, 1356.6103,
+          1024.0351, 1075.3612, 1429.3597, 1422.9091
+        ],
+        "counter.build.id": [
+          1.0867, 0.9226, 1.1032, 0.7722, 0.6792, 0.5445, 0.5285, 0.3675,
+          0.4233, 0.3103
+        ],
+        "counter.spawn.version": [
+          1386.4596, 1615.6971, 1460.2645, 1256.4999, 1515.141, 1090.4897,
+          945.6621, 960.0064, 1007.3537, 1068.8956
+        ],
+        "counter.spawn.id": [
+          8.5909, 9.3895, 8.2119, 8.1623, 7.8179, 7.3971, 8.8534, 8.4775, 8.182,
+          8.467
+        ],
+        "counter.publish.dependency": [899.2964],
+        "counter.build.updated": [630.8756],
+        "agents.fresh": [20510.5038],
+        "agents.restart": [102.03],
+        "agents.spawn.version": [
+          2310.7471, 2591.5511, 2204.9726, 1928.1581, 2858.8889, 2645.8988,
+          2369.1819, 2129.1678, 3121.1429, 1960.3713
+        ],
+        "agents.spawn.id": [
+          21.2305, 19.6689, 26.0151, 23.0527, 39.1654, 30.5471, 19.6794,
+          28.7926, 21.923, 23.6429
+        ],
+        "agents.session.open.factory": [
+          1683.4471, 1563.4183, 1648.0709, 1601.2233, 1624.2625, 1772.6879,
+          1625.6491
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 10,
+        "counter.build.id": 0,
+        "counter.spawn.version": 10,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 1,
+        "agents.spawn.version": 10,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 7
+      }
+    },
+    {
+      "binary": "after",
+      "milliseconds": {
+        "stock.fresh": [10800.9902],
+        "stock.restart": [65.4026],
+        "counter.fresh": [1067.8277],
+        "counter.restart": [43.6982],
+        "counter.build.version": [
+          19.657, 0.3305, 0.2637, 0.5516, 0.4398, 0.2422, 0.3982, 0.2468,
+          0.2152, 0.2315
+        ],
+        "counter.build.id": [
+          0.68, 0.4251, 0.2604, 0.6332, 0.2782, 0.2205, 0.2506, 0.2447, 0.5937,
+          0.1928
+        ],
+        "counter.spawn.version": [
+          6.7038, 5.1919, 4.7882, 4.9064, 4.8847, 4.9273, 5.0429, 5.7448,
+          6.6651, 4.9561
+        ],
+        "counter.spawn.id": [
+          5.3614, 4.9455, 5.0934, 4.9524, 5.5325, 4.8048, 6.4079, 5.6496,
+          5.3075, 4.9426
+        ],
+        "counter.publish.dependency": [368.0893],
+        "counter.build.updated": [0.3036],
+        "agents.fresh": [7413.1469],
+        "agents.restart": [67.7384],
+        "agents.spawn.version": [
+          36.4221, 21.3571, 14.4087, 14.4726, 14.2422, 15.7691, 14.2666,
+          14.5475, 14.936, 14.6826
+        ],
+        "agents.spawn.id": [
+          17.635, 14.2368, 14.3121, 14.0922, 18.4106, 14.3942, 14.2965, 13.8684,
+          14.5537, 14.5976
+        ],
+        "agents.session.open.factory": [
+          17.0601, 16.2863, 24.1864, 18.5007, 16.605, 16.9379, 16.9538
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 0,
+        "counter.build.id": 0,
+        "counter.spawn.version": 0,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 0,
+        "agents.spawn.version": 0,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 0
+      }
+    }
+  ],
+  "verification": {
+    "sha256": "812e4768ac0af8ba263db2619dcf473fb42eb1a2ee5c322dec63c8b805088131",
+    "after": {
+      "milliseconds": {
+        "stock.fresh": [8665.9097],
+        "stock.restart": [60.3149],
+        "counter.fresh": [1011.1515],
+        "counter.restart": [39.4622],
+        "counter.build.version": [
+          16.1183, 0.3952, 0.3077, 0.5718, 0.477, 0.2753, 0.3451, 0.2319,
+          0.2249, 0.2252
+        ],
+        "counter.build.id": [
+          0.8705, 0.5612, 0.281, 0.4307, 0.2994, 0.2581, 0.2255, 0.2262, 0.2422,
+          0.1989
+        ],
+        "counter.spawn.version": [
+          5.8561, 5.0087, 4.9312, 4.9333, 5.1696, 4.9686, 6.154, 7.4997, 5.1271,
+          4.8016
+        ],
+        "counter.spawn.id": [
+          4.8431, 5.2036, 7.1921, 4.791, 5.1147, 5.1538, 13.3305, 8.9475,
+          4.8201, 4.8439
+        ],
+        "counter.publish.dependency": [283.848],
+        "counter.build.updated": [0.2934],
+        "agents.fresh": [6427.5667],
+        "agents.restart": [48.047],
+        "agents.spawn.version": [
+          28.354, 13.669, 13.5928, 14.8791, 14.6576, 15.0933, 14.6676, 14.2307,
+          14.8656, 14.6053
+        ],
+        "agents.spawn.id": [
+          13.4955, 13.7346, 13.9789, 14.9232, 19.7611, 14.7016, 15.3217,
+          15.2471, 14.7658, 15.3802
+        ],
+        "agents.session.open.factory": [
+          16.8989, 15.7553, 16.5058, 21.8687, 17.0259, 21.9056, 20.343
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 0,
+        "counter.build.id": 0,
+        "counter.spawn.version": 0,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 0,
+        "agents.spawn.version": 0,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 0
+      }
+    },
+    "before": {
+      "milliseconds": {
+        "stock.fresh": [26057.4766],
+        "stock.restart": [87.7475],
+        "counter.fresh": [1267.279],
+        "counter.restart": [28.8041],
+        "counter.build.version": [
+          607.8746, 718.1618, 689.6807, 699.2059, 589.6234, 676.9486, 790.7168,
+          793.2914, 687.891, 751.7451
+        ],
+        "counter.build.id": [
+          0.6718, 0.3791, 0.3397, 0.3474, 0.523, 0.2662, 0.3205, 0.2399, 0.6226,
+          0.2681
+        ],
+        "counter.spawn.version": [
+          733.5239, 729.0702, 704.6087, 698.9881, 750.1798, 756.3613, 714.6989,
+          787.9319, 622.4039, 759.5741
+        ],
+        "counter.spawn.id": [
+          5.6067, 5.8343, 6.5752, 6.8813, 5.9967, 5.8257, 10.677, 7.5786,
+          4.9802, 5.0077
+        ],
+        "counter.publish.dependency": [541.1621],
+        "counter.build.updated": [297.2139],
+        "agents.fresh": [19343.0901],
+        "agents.restart": [67.548],
+        "agents.spawn.version": [
+          1650.3803, 1630.9695, 1672.1981, 1322.5225, 1397.7895, 1411.0804,
+          1228.7959, 1216.6049, 1201.4703, 1021.1899
+        ],
+        "agents.spawn.id": [
+          19.7935, 17.8695, 19.1968, 13.7789, 17.6991, 19.8203, 15.9571, 17.666,
+          12.5396, 13.852
+        ],
+        "agents.session.open.factory": [
+          1337.1337, 1154.4258, 1193.508, 1420.5398, 1268.9047, 1270.7104,
+          1220.3752
+        ]
+      },
+      "catalogReplacements": {
+        "counter.build.version": 10,
+        "counter.build.id": 0,
+        "counter.spawn.version": 10,
+        "counter.spawn.id": 0,
+        "counter.publish.dependency": 1,
+        "counter.build.updated": 1,
+        "agents.spawn.version": 10,
+        "agents.spawn.id": 0,
+        "agents.session.open.factory": 7
+      }
+    }
+  }
+}

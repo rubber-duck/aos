@@ -39,8 +39,10 @@ globalThis.aosImports = (files) =>
       return [path, [...references]];
     }),
   );
-globalThis.aosCompile = (input) => {
-  const files = input.files;
+globalThis.aosCompile = (input, libraries) => {
+  // Native batches load the libraries once per isolate. The browser worker
+  // passes a self-contained virtual file system.
+  const files = libraries ? { ...libraries, ...input.files } : input.files;
   const output = {};
   const options = {
     target: ts.ScriptTarget.ES2022,

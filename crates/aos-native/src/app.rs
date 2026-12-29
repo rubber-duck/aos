@@ -51,9 +51,7 @@ pub fn build(platform: &str, export: &str, catalog: bool) -> Result<()> {
     let mut registry = Packages::for_build(state.path(), Path::new("."))?;
     let root = &sources.last().ok_or("Missing application")?.manifest;
     let (name, version) = (root.name.clone(), root.version.clone());
-    for package in sources {
-        registry.publish_bundled(package)?;
-    }
+    registry.publish_bundled(sources)?;
     if catalog {
         // Preserve the compiler-validated dependencies for a fresh server.
         let mut file =
