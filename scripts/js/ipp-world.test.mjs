@@ -2,8 +2,11 @@
 // and what they leave behind. ipp-app.test.mjs has the same with AOS around it.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { apart, lineMesh } from "../../apps/ipp/grid/focus.js";
+import { bounds } from "../../apps/ipp/grid/links.js";
 import { basics } from "../../apps/ipp/grid/shade.js";
 import { tileMotion, tileParameters } from "../../apps/ipp/grid/tiles.js";
+import { wayOf } from "../../apps/ipp/grid/ways.js";
 import { groundBreath } from "../../apps/ipp/web/ground.mjs";
 import { height } from "../../apps/ipp/web/language.mjs";
 import { onFloor } from "../../apps/ipp/web/navigation.mjs";
@@ -592,6 +595,106 @@ test("without motion a floor shows at once what it has to show", {
   assert.equal(answered.waitFlag[0], 0);
   assert.equal(answered.waitHand[0], 0);
   assert.equal((await show({ broken: true })).broken, 1);
+  assert.deepEqual(world.errors, []);
+});
+
+test("the line around a floor never crosses itself, wherever its door is", () => {
+  const area = (x, z, width, depth) => ({ x, z, width, depth, elevation: 1 });
+  const check = (mesh, name) => {
+    const view = new DataView(mesh.bytes.buffer);
+    const value = (vertex, lane) =>
+      view.getFloat32(16 + 24 * vertex + 4 * lane, true);
+    for (let first = 0; first < view.getUint32(8, true); first += 4) {
+      const corners = [0, 1, 2, 3].map((i) => first + i);
+      // What goes up and down the side of a floor is no part of this.
+      if (corners.some((i) => value(i, 1) !== value(first, 1))) continue;
+      const at = corners.map((i) => [value(i, 0), value(i, 2)]);
+      const turn = (a, b, c) =>
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+      // Both triangles of a piece have to turn the same way.
+      const [one, two] = [turn(at[0], at[1], at[2]), turn(at[0], at[2], at[3])];
+      assert.ok(one * two > 0, `${name}: ${JSON.stringify(at)}`);
+    }
+  };
+  for (const [width, depth] of [
+    [1, 1],
+    [2, 1],
+    [9, 6],
+  ])
+    check(lineMesh(bounds(area(0, 0, width, depth))), `${width} by ${depth}`);
+  const from = { id: "from", ...area(0, 0, 9, 6) };
+  for (let x = -14; x < 15; x++)
+    for (const [z, width] of [
+      [-9, 2],
+      [-9, 9],
+      [9, 2],
+      [9, 9],
+    ]) {
+      const to = { id: "to", ...area(x, z, width, 4) };
+      const way = wayOf({ from, to }, [from, to]);
+      const name = `to ${width} by 4 at ${x}, ${z}`;
+      check(lineMesh(bounds(from), bounds(to), way), name);
+    }
+});
+
+test("the line around a floor is one frame, also seen from low above the ground", {
+  timeout: 60000,
+}, async (t) => {
+  const pose = [0, 0, 0, 10, 21, 6];
+  const area = { ...floor, x: -1, z: -1, depth: 3, address: "/world/floor" };
+  const world = await openWorld({
+    ...size,
+    browser,
+    reduced: true,
+    areas: [area],
+    settings: { pose, bloom: false },
+  });
+  t.after(() => world.close());
+  const project = boxProjection(size.width, size.height, pose);
+  const up = area.elevation ?? 0.75;
+  // Beside the corner at the back: `x` and `z` are how far out from the line.
+  const pixel = ([x, z]) => {
+    const at = [area.x - apart - x, up + height.focus, area.z - apart - z];
+    const box = project(at, [0, 0, 0]);
+    return [box.x, box.y].map(Math.round);
+  };
+  const lightAt = async (places) => {
+    await world.page.evaluate(() => window.bench.drawn());
+    const picture = await world.page.screenshot();
+    return world.page.evaluate(
+      async ([picture, pixels]) => {
+        const bitmap = await createImageBitmap(
+          await (await fetch(picture)).blob(),
+        );
+        const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext(
+          "2d",
+        );
+        ctx.drawImage(bitmap, 0, 0);
+        return pixels.map(([x, y]) => ctx.getImageData(x, y, 1, 1).data[1]);
+      },
+      [
+        `data:image/png;base64,${picture.toString("base64")}`,
+        places.map(pixel),
+      ],
+    );
+  };
+  const steps = [0.26, 0.3, 0.34, 0.38, 0.42];
+  const places = [
+    [0, -1],
+    [-3, 0],
+    [0.045, 0.045],
+    ...steps.map((z) => [-3, z]),
+  ];
+  const dark = await lightAt(places);
+  await world.render([area], { active: area.address });
+  const lit = await lightAt(places);
+  const seen = JSON.stringify({ dark, lit });
+  // Both edges are there, and neither runs on past the other.
+  assert.ok(lit[0] > 200 && lit[1] > 200, seen);
+  assert.ok(lit[2] < 0.6 * lit[1], seen);
+  // Its light is gone before the mesh ends, which is 0.36 out.
+  const added = steps.map((_, i) => lit[3 + i] - dark[3 + i]);
+  for (const more of added) assert.ok(Math.abs(more) < 6, seen);
   assert.deepEqual(world.errors, []);
 });
 

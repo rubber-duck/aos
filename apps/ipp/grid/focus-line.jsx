@@ -19,7 +19,7 @@ const place = ({ x, z, width, depth, elevation }) =>
 function Line({ id, from, to, areas, on, services }) {
   const { reduced, contract } = services;
   // Its ends stay where they were when it was drawn.
-  const [{ data, keys, all }] = useState(() => {
+  const [{ data, keys, all, one, two }] = useState(() => {
     const flies = from && !reduced;
     const mesh = flies
       ? lineMesh(bounds(from), bounds(to), wayOf({ from, to }, areas))
@@ -28,6 +28,8 @@ function Line({ id, from, to, areas, on, services }) {
       data: lifted(mesh.bytes, depthOf("focus")),
       keys: flies && flightKeys(mesh),
       all: mesh.first,
+      one: mesh.one,
+      two: mesh.two,
     };
   });
   const [landed, setLanded] = useState(!keys);
@@ -66,6 +68,8 @@ function Line({ id, from, to, areas, on, services }) {
         part={keys ? [keys.tail[0][1], keys.head[0][1]] : [-all - 1, 1]}
         raises={[first.value, second.value]}
         level={[level.value, moving.value]}
+        one={one}
+        two={two}
       />
       {keys && (
         <Run

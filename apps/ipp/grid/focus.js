@@ -14,10 +14,21 @@ export const flightSeconds = 0.62;
 const light = `
 // How large a pixel is on a level or an upright plane, in cells.
 float pixelOf() { return length(dFdx(v_position)); }
-// The line, "d" from its middle. Where it is seen from the side it stays as
-// wide as it would be from the front, and its glow lies flat beside it.
+// Half of the line's width where a pixel is "px" large across it. Seen from the
+// side it stays as wide as it would be from the front.
+float broad(float wide, float px) { return wide/clamp(pixelOf()/px,.2,1.); }
+// The line, "d" from its middle. Its glow lies flat beside it, so that two edges
+// have the same at their corner and it fades out before the mesh ends.
 vec2 focusLine(float d, float wide, float px) {
-  return lineLight(d,wide/clamp(pixelOf()/px,.2,1.),px);
+  return vec2(lineLight(d,broad(wide,px),px).x,lineLight(d,wide,px).y);
+}
+// The core of the line all the way around, between two corners. Its edges need
+// not be equally wide, and each ends where the other one does.
+float focusRing(vec2 p, vec2 low, vec2 high, float wide) {
+  vec2 px=max(vec2(.0001),pixelSpan(p)), off=max(low-p,p-high);
+  vec2 reach=max(vec2(broad(wide,px.x),broad(wide,px.y)),.5*px);
+  vec2 inside=clamp((reach-off)/px+.5,0.,1.), hollow=clamp((-reach-off)/px+.5,0.,1.);
+  return min(inside.x,inside.y)*(1.-min(hollow.x,hollow.y));
 }`;
 
 /**
@@ -34,6 +45,9 @@ export const focusGlass = {
     raises: "vec2",
     // How bright it is, and how much it is moving.
     level: "vec2",
+    // Where it is around the first and the second floor: two corners.
+    one: "vec4",
+    two: "vec4",
   },
   vertex: `${basics}
 void materialVertex() {
@@ -45,7 +59,7 @@ void materialVertex() {
   // The lanes of a color run from 0 to 1 only, see lineMesh.
   v_color=vec3(1024.*(a_color.x-.5),2.*a_color.y-1.,a_color.z);
   v_normal=vec3(0.,1.,0.);
-  v_uv=vec2(0.);
+  v_uv=p.xz;
   v_weight=0.;
 }`,
   fragment: `${helpers}
@@ -57,7 +71,12 @@ vec4 materialFragment() {
   float lit=clamp(behind/along+1.,0.,1.)*clamp(ahead/along+1.,0.,1.);
   // The tail thins out while it is being pulled along.
   float wide=${glsl(thin)}*mix(1.,mix(.5,1.15,smoothstep(0.,5.,behind)),moving);
-  vec2 line=focusLine(d,wide,px)*lit;
+  vec2 line=focusLine(d,wide,px);
+  // v_color.z is 0 around the first floor, 1 around the second one and in
+  // between on the way from one to the other.
+  if (v_color.z<.0001) line.x=focusRing(v_uv,p_one.xy,p_one.zw,wide);
+  if (v_color.z>.9999) line.x=focusRing(v_uv,p_two.xy,p_two.zw,wide);
+  line*=lit;
   float tip=moving*spot(ahead,.9)*lit;
   vec3 white=mix(p_tint,${rgb("text")},.6);
   vec3 c=mix(p_tint,white,.25*line.x+.6*tip);
@@ -94,14 +113,17 @@ void materialVertex() {
   v_position=(u_model*vec4(p,1.)).xyz;
   v_color=vec3(a_color.x,side*12.*p_edge.y,0.);
   v_normal=vec3(0.,1.,0.);
-  v_uv=vec2(0.);
+  v_uv=at;
   v_weight=0.;
 }`,
   fragment: `${helpers}
 ${light}
 vec4 materialFragment() {
   float px=max(.0001,pixelSpan(v_color.yy).x);
+  bool lying=p_high.y-p_low.y<.0001;
+  vec2 low=lying?p_low.xz:p_low.xy, high=lying?p_high.xz:p_high.xy;
   vec2 line=focusLine(abs(v_color.y),p_edge.y,px);
+  line.x=focusRing(v_uv,low-p_edge.x,high+p_edge.x,p_edge.y);
   vec3 c=mix(p_tint,mix(p_tint,${rgb("text")},.6),.25*line.x);
   ippSetEmission(c*(.5*p_shown*line.x+.2*p_shown*line.y));
   return vec4(c,min(1.,line.x+line.y)*min(1.,p_shown));
@@ -126,32 +148,48 @@ class Ribbon {
     for (const i of [0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0])
       this.indices.push(first + i);
   }
-  /** A level line through `points`, each [x, z, s], with mitred corners. */
+  /**
+   * A level line through `points`, each [x, z, s], with mitred corners. Where a
+   * closed one goes straight on, its cut leans as much as the edge does there
+   * between its two corners. A door can be closer to a corner than the line is
+   * wide, and a square cut would cross the one of the corner.
+   */
   run(points, y, on, closed = false) {
     const n = points.length;
-    const way = (i) => {
+    const pieces = Array.from({ length: closed ? n : n - 1 }, (_, i) => {
       const [a, b] = [points[i], points[(i + 1) % n]];
-      const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-      return [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
-    };
-    const side = points.map((_, i) => {
-      const before = closed ? way((i + n - 1) % n) : way(Math.max(0, i - 1));
-      const after = closed || i < n - 1 ? way(i) : before;
-      const [nx, nz] = [-before[1] - after[1], before[0] + after[0]];
-      const k = 2 / Math.max(0.5, nx * nx + nz * nz);
-      return [nx * k, nz * k];
+      const [x, z] = [b[0] - a[0], b[1] - a[1]];
+      const long = Math.hypot(x, z) || 1;
+      // How far the cuts at its start and its end lean along it.
+      return { a, b, x: x / long, z: z / long, long, start: 0, end: 0 };
     });
-    const corner = (i, v) => {
-      const [x, z, s] = points[i];
-      return [x + side[i][0] * v, y, z + side[i][1] * v, s, v, on];
-    };
-    for (let i = 0; i < n - (closed ? 0 : 1); i++) {
-      const j = (i + 1) % n;
+    const joints = pieces
+      .map((next, i) => [pieces.at(i - 1), next])
+      .slice(closed ? 0 : 1);
+    const straight = ([last, next]) => last.x * next.x + last.z * next.z;
+    for (const joint of joints) {
+      const [last, next] = joint;
+      // Where it turns back on itself its cut is square.
+      if (straight(joint) < -0.999) continue;
+      const lean = (last.x * next.z - last.z * next.x) / (1 + straight(joint));
+      last.end = -lean;
+      next.start = lean;
+    }
+    for (const joint of closed ? joints : []) {
+      const [last, next] = joint;
+      if (straight(joint) < 0.999) continue;
+      const k = last.long / (last.long + next.long);
+      last.end = next.start = last.start * (1 - k) + next.end * k;
+    }
+    for (const { a, b, x, z, start, end } of pieces) {
+      const corner = ([px, pz, s], lean, v) => {
+        return [px + (x * lean - z) * v, y, pz + (z * lean + x) * v, s, v, on];
+      };
       this.quad(
-        corner(i, -half),
-        corner(i, half),
-        corner(j, half),
-        corner(j, -half),
+        corner(a, start, -half),
+        corner(a, start, half),
+        corner(b, end, half),
+        corner(b, end, -half),
       );
     }
   }
@@ -176,10 +214,16 @@ class Ribbon {
 }
 
 const out = { front: [0, 1], back: [0, -1], right: [1, 0], left: [-1, 0] };
+/** The two corners between which the line of a floor is, as x, z, x and z. */
+const ringOf = ({ at, size }) => [
+  at[0] - apart,
+  at[2] - apart,
+  at[0] + size[0] + apart,
+  at[2] + size[2] + apart,
+];
 /** The points of a floor's line from its `port`, once around, and half its length. */
 function around({ at, size }, port) {
-  const [x0, x1] = [at[0] - apart, at[0] + size[0] + apart];
-  const [z0, z1] = [at[2] - apart, at[2] + size[2] + apart];
+  const [x0, z0, x1, z1] = ringOf({ at, size });
   const corners = [
     [x0, z0],
     [x1, z0],
@@ -225,7 +269,7 @@ const ground = 0.012;
  * The mesh of the line around the floor `from`, and on to the floor `to` along
  * `way`, which has the shape that ways.js gives it. Both floors are bounds. The
  * line is around the first floor from -`first` to 0 and around the second one
- * from `length` to `length + second`.
+ * from `length` to `length + second`. `one` and `two` are where these are.
  */
 export function lineMesh(from, to, way) {
   const ribbon = new Ribbon();
@@ -237,8 +281,15 @@ export function lineMesh(from, to, way) {
     0,
     true,
   );
+  const rings = { one: ringOf(from), two: ringOf(to ?? from) };
   if (!to)
-    return { bytes: ribbon.bytes(), first: one.half, length: 0, second: 0 };
+    return {
+      bytes: ribbon.bytes(),
+      first: one.half,
+      length: 0,
+      second: 0,
+      ...rings,
+    };
   const two = around(to, way.end);
   // Down the side of the first floor, over the ground and up the second.
   const { alongZ, turn, aside, last, left, right } = way;
@@ -279,7 +330,13 @@ export function lineMesh(from, to, way) {
     1,
     true,
   );
-  return { bytes: ribbon.bytes(), first: one.half, length, second: two.half };
+  return {
+    bytes: ribbon.bytes(),
+    first: one.half,
+    length,
+    second: two.half,
+    ...rings,
+  };
 }
 
 /** The ring that `frameGlass` stretches between two corners. */
