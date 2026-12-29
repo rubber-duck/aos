@@ -1,14 +1,16 @@
 # An AOS agent working on AOS and IPP
 
+[Read-only project inspection in hosted Chat](../../apps/ipp/README.md#inspect-aos-and-ipp-from-chat) implements the first phase through a private local reader. It shares Studio's inspection code. Editing, test jobs and release control remain proposals. The assessment below records the starting point.
+
 **Proposal for review.** Give an agent a private workspace with one source revision per repository. Let it edit several files together, run a focused test on the result, inspect a candidate and ask Studio to activate that exact release. Keep the conversation and the recovery controls alive while the candidate starts. Start locally with Linux and the existing AOS and IPP checkouts.
 
 Generalize the planned [repository actor](../architecture/package-sharing.md#the-repository-actor) around **Git trees and explicit ownership of each branch**. A Rust crate, an IPP test, a shader and a TypeScript module can all be files in a tree. Only the package registry can turn an AOS package into a published version. Only the launcher can select a running release.
 
 The shortest route starts with the existing Studio editor and one Cargo test job on a private tree. GitHub synchronization, a new package format and a rewrite of the Rust tooling are unnecessary for that first experiment.
 
-[Current support](#what-works-today) · [Git and workspaces](#proposed-ownership) · [Agent operations](#what-the-agent-calls) · [Checks](#run-the-smallest-check-that-answers-the-question) · [Restart](#choose-what-to-restart) · [Decisions](#decisions-for-review)
+[Starting point](#starting-point) · [Git and workspaces](#proposed-ownership) · [Agent operations](#what-the-agent-calls) · [Checks](#run-the-smallest-check-that-answers-the-question) · [Restart](#choose-what-to-restart) · [Decisions](#decisions-for-review)
 
-## What works today
+## Starting point
 
 This assessment covers AOS `ccc53d0` **plus the local package, Git and Rust editor changes under review**, and IPP `ea9866ee`. A clean checkout of that AOS commit lacks the new local store and package discovery changes.
 

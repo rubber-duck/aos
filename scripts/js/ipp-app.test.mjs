@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   cp,
   mkdir,
@@ -12,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { compileUI } from "../../apps/ipp/compile.mjs";
+import { compileUI, ipp } from "../../apps/ipp/compile.mjs";
 import { clipSeconds } from "../../apps/ipp/grid/arrival.js";
 import { palette } from "../../apps/ipp/web/cyber-glass.mjs";
 import { createApp } from "../../work/ipp-app/native/native.mjs";
@@ -3008,7 +3009,14 @@ async function fixtureTurn(desk, address, prompt) {
   const ack = await desk.call(address, "chat.send", {
     prompt: "chat-fixture: " + prompt,
   });
-  assert.equal(ack.status, "accepted");
+  // An operator decision can already be in the model's hands.
+  if (ack.status === "queued") {
+    const { chat } = await conversation(desk, address).until(
+      ({ queue }) => !queue.some((entry) => entry.id === ack.id),
+      "The queued fixture prompt reached the model",
+    );
+    ack.request = chat.request;
+  } else assert.equal(ack.status, "accepted");
   for (let n = 0; n < 180; n++) {
     let reply = await desk.call(address, "chat.poll", {
       request: ack.request,
@@ -3057,6 +3065,224 @@ async function fixtureTurn(desk, address, prompt) {
   assert.fail("Chat fixture timed out");
 }
 
+// Each answer must identify the bytes in the selected checkout. A symbol
+// name alone could be guessed without a working project grant.
+async function rustSample(project, path, symbol) {
+  const file = await readFile(project === "aos" ? path : join(ipp, path));
+  const lines = file.toString("utf8").split("\n");
+  const index = lines.findIndex((line) => line.includes("fn " + symbol + "("));
+  assert.ok(index >= 0);
+  return {
+    project,
+    symbol,
+    revision: createHash("sha256").update(file).digest("hex"),
+    query: {
+      op: "inspect",
+      path,
+      line: index + 1,
+      column: lines[index].indexOf(symbol) + 1,
+    },
+  };
+}
+
+const rustSamples = () =>
+  Promise.all([
+    rustSample("aos", "crates/aos-native/src/app.rs", "start_runtime"),
+    rustSample(
+      "ipp",
+      "crates/ipp-core/src/world/systems/surface/cache_policy.rs",
+      "initial_band",
+    ),
+  ]);
+
+test("Chat project readers are independent, scoped to one conversation and revocable", {
+  timeout: 180000,
+  skip: process.platform !== "linux",
+}, async (t) => {
+  const desk = await room(t, "#chat", { chatFixture: true, development: true });
+  await desk.page.emulateMedia({ reducedMotion: "reduce" });
+  await desk.login();
+  const first = await startChat(desk);
+  const other = await startChat(desk);
+  const actor = "/local/development";
+  const send = (address, project, payload) =>
+    fixtureTurn(
+      desk,
+      address,
+      `send ${actor} development.${project} ${JSON.stringify(payload)}`,
+    );
+  const info = { op: "info" };
+  const query = (tool, args) =>
+    fixtureTurn(desk, first, "query " + JSON.stringify([tool, args]));
+  const found = await query("aos_find", {
+    host: "/local",
+    scope: "actors",
+    accepts: "development.aos",
+  });
+  assert.ok(found.matches.some((r) => r.actor.address === actor));
+  for (const {
+    project,
+    symbol,
+    query: inspect,
+    revision,
+  } of await rustSamples()) {
+    const action = "development." + project;
+    const role = project + "-reader";
+    const detail = await query("aos_describe", { address: actor, action });
+    assert.deepEqual(detail.allowedActions, []);
+    assert.deepEqual(
+      detail.requestableRoles.map((r) => r.name),
+      [role],
+    );
+    assert.equal((await send(first, project, info)).denied, true);
+    const { id } = await fixtureTurn(desk, first, "request role " + role);
+    await operatorChange(desk, "/server", { op: "approve", id });
+    await accessTurn(desk, first, id, "approved");
+    const ungranted = project === "aos" ? "ipp" : "aos";
+    assert.equal((await send(first, ungranted, info)).denied, true);
+    assert.equal((await send(other, project, info)).denied, true);
+    const version = await send(first, project, info);
+    assert.equal(version.type, "development.result");
+    assert.equal(version.project, project);
+    assert.equal(
+      version.checkoutRevision,
+      execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: project === "aos" ? process.cwd() : ipp,
+        encoding: "utf8",
+      }).trim(),
+    );
+    assert.match(version.servedRevision, /^[0-9a-f]{40,64}$/);
+    const search = await send(first, project, {
+      op: "search",
+      query: "fn " + symbol + "(",
+      path: inspect.path,
+    });
+    assert.ok(search.matches.some((m) => m.line === inspect.line));
+    const result = await send(first, project, inspect);
+    assert.equal(result.name, symbol);
+    assert.equal(result.revision, revision);
+    assert.ok(result.source.includes("fn " + symbol + "("));
+    assert.ok(!result.selection);
+    const grant = (await serverAccess(desk)).issued.find(
+      (g) => g.request === id,
+    );
+    await operatorChange(desk, "/server", {
+      op: "revoke-issued",
+      issued: grant.id,
+    });
+    await accessTurn(desk, first, id, "revoked");
+    assert.equal((await send(first, project, info)).denied, true);
+  }
+  assert.deepEqual(desk.failures, []);
+});
+
+// Deliberately opt in. This uses the operator's signed-in CLI and sends
+// two Rust declarations to Codex through the real browser Chat protocol.
+test("live Codex reads both Rust projects after approvals without another prompt", {
+  timeout: 360000,
+  skip: process.env.AOS_LIVE_DEVELOPMENT !== "1",
+}, async (t) => {
+  const desk = await room(t, "#chat", { development: true });
+  await desk.page.emulateMedia({ reducedMotion: "reduce" });
+  await desk.login();
+  const address = await startChat(desk);
+  assert.match(address, /^\/server\/codex\//);
+  const samples = await rustSamples();
+  const prompt = [
+    "Read-only integration check. Use the AOS development actor to inspect two Rust declarations.",
+    "Request both aos-reader and ipp-reader now before pausing. End this first turn with WAITING. Wait for authorization notifications, then check live access and continue automatically.",
+    ...samples.map(
+      ({ project, query }) =>
+        "Use development." + project + " with " + JSON.stringify(query) + ".",
+    ),
+    "After both replies, answer with CHECKED and the two symbol names and full file revision hashes copied from the results. No other operations.",
+  ].join(" ");
+  // Observe the app's own subscription. A completed answer can arrive as
+  // a final delta. There can be several agent turns after one user prompt.
+  await desk.worker().evaluate(() => {
+    const host = globalThis.testHost;
+    const rpc = host.rpc.bind(host);
+    const first = Promise.withResolvers();
+    const inspected = Promise.withResolvers();
+    globalThis.replies = { first: first.promise, inspected: inspected.promise };
+    let text = "";
+    host.rpc = async (entry, address, kind, ...args) => {
+      const result = await rpc(entry, address, kind, ...args);
+      const data = kind === "app.event" && args[0].data;
+      if (data?.reply) {
+        text = (data.append ? text : "") + (data.reply.text ?? "");
+        const { status } = data.reply;
+        if (status === "completed") {
+          first.resolve(text);
+          if (text.includes("CHECKED")) inspected.resolve(text);
+        } else if (["failed", "stopped", "conflict"].includes(status)) {
+          first.resolve(status);
+          inspected.resolve(status);
+        }
+      }
+      return result;
+    };
+  });
+  const reply = (phase) =>
+    desk.worker().evaluate(async (phase) => {
+      let timer;
+      try {
+        return await Promise.race([
+          globalThis.replies[phase],
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(Error("Timed out waiting for Codex " + phase)),
+              phase === "first" ? 90000 : 210000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }, phase);
+  const field = shellEditor(desk);
+  await field.fill(prompt);
+  await field.press("Enter");
+  assert.match(await reply("first"), /WAITING/);
+  const requests = (await serverAccess(desk)).pending;
+  assert.deepEqual(requests.map((r) => r.role.name).sort(), [
+    "aos-reader",
+    "ipp-reader",
+  ]);
+  for (const r of requests) {
+    assert.equal(r.subject.address, address);
+    assert.equal(r.target, "/server/development");
+    assert.deepEqual(r.role.actions, [
+      "development." + r.role.name.split("-")[0],
+    ]);
+    assert.ok(!r.sharing);
+  }
+  const chat = conversation(desk, address);
+  const before = await chat.history();
+  assert.equal(before.messages.length, 2);
+
+  t.diagnostic("Codex requested both readers and finished its first turn.");
+  for (const { id } of requests)
+    await operatorChange(desk, "/server", { op: "approve", id });
+  const answer = await reply("inspected");
+  for (const sample of samples) {
+    assert.ok(answer.includes(sample.symbol), sample.symbol);
+    assert.ok(
+      answer.includes(sample.revision),
+      sample.project + " file revision",
+    );
+    t.diagnostic(
+      `${sample.project} ${sample.symbol} revision ${sample.revision} verified`,
+    );
+  }
+  const { messages } = await chat.history();
+  assert.deepEqual(
+    messages.filter((m) => m.prompt && !m.inbox).map((m) => m.prompt),
+    [prompt],
+  );
+  assert.deepEqual(desk.failures, []);
+});
+
 test("Chat searches a single scope and wakes on a deadline after dispatch", {
   timeout: 120000,
 }, async (t) => {
@@ -3067,6 +3293,10 @@ test("Chat searches a single scope and wakes on a deadline after dispatch", {
     fixtureTurn(desk, address, "query " + JSON.stringify([tool, args, denied]));
   const find = (scope, args, denied) =>
     query("aos_find", { host: "/local", scope, ...args }, denied);
+  assert.deepEqual(
+    (await find("actors", { prefix: "/local/development" })).matches,
+    [],
+  );
   const {
     matches: [stage],
   } = await find("actors", { text: "3D diagram", limit: 1 });
@@ -3125,6 +3355,88 @@ test("Chat searches a single scope and wakes on a deadline after dispatch", {
   assert.deepEqual(await fixtureTurn(desk, address, "urgent"), {
     interrupted: true,
   });
+});
+
+// Only the fixture can report its new turn and its live status check.
+async function accessTurn(desk, address, id, status) {
+  const match = (row) =>
+    row.inbox?.events?.some(
+      (event) =>
+        event.message.type === "auth.access.decision" &&
+        event.message.payload.id === id &&
+        event.message.payload.status === status,
+    );
+  const { messages } = await conversation(desk, address).until(
+    ({ messages }) =>
+      messages[messages.findIndex(match) + 1]?.status === "completed" &&
+      messages.some(match),
+    "The access decision reached the requesting model",
+  );
+  assert.equal(messages.filter(match).length, 1);
+  const i = messages.findIndex(match);
+  const payload = messages[i].inbox.events.find(
+    (event) => event.message.payload.id === id,
+  ).message.payload;
+  const checks = JSON.parse(
+    messages[i + 1].text.slice("Codex received ".length),
+  );
+  assert.deepEqual(
+    checks.find((row) => row.id === id),
+    { ...payload, current: status },
+  );
+  return messages[i];
+}
+
+test("access decisions wake only the requester and wait behind active Chat work", {
+  timeout: 120000,
+}, async (t) => {
+  const desk = await room(t, "#world", { chatFixture: true });
+  await desk.page.emulateMedia({ reducedMotion: "reduce" });
+  await desk.login();
+  const chat = await newChat(desk);
+  const other = await newChat(desk);
+  const address = "/server/codex/" + (await chat.history()).chat.id;
+  const request = () =>
+    fixtureTurn(desk, address, "request role screen-reader");
+  const change = (op, args) => operatorChange(desk, "/server", { op, ...args });
+  const first = await request();
+  const origin = (await chat.history()).chat.request;
+  await change("deny", { id: first.id });
+  const denied = await accessTurn(desk, address, first.id, "denied");
+  assert.equal(denied.inbox.events[0].correlation, origin);
+  assert.equal(denied.prompt, "Access · screen-reader denied");
+  const second = await request();
+  assert.equal((await request()).id, second.id);
+  const active = await chat.hold();
+  await change("approve", { id: second.id });
+  const waiting = await chat.until(
+    ({ queue }) => queue.length === 1,
+    "One approval waits",
+  );
+  assert.equal(waiting.chat.request, active);
+  assert.equal(waiting.queue[0].text, "Access · screen-reader approved");
+  await chat.stop();
+  const stopped = await chat.status("stopped");
+  assert.equal(stopped.queue[0].held, "stopped");
+  await chat.ask("chat.queue.resume");
+  await accessTurn(desk, address, second.id, "approved");
+  const { assignments } = await serverAccess(desk);
+  await change("revoke", { binding: assignments[0].id });
+  await accessTurn(desk, address, second.id, "revoked");
+
+  // A separate assignment makes the pending request obsolete. Its outcome
+  // is expired even though the actor now has the permission.
+  const third = await request();
+  const { pending } = await serverAccess(desk);
+  const review = pending.find((r) => r.id === third.id);
+  await change("assign", { subject: review.subject.id, role: review.role.id });
+  await accessTurn(desk, address, third.id, "expired");
+  const turns = (await chat.history()).messages.filter(
+    (row) => row.inbox?.decision,
+  );
+  assert.equal(turns.length, 4);
+  assert.equal((await other.history()).messages.length, 0);
+  assert.deepEqual(desk.failures, []);
 });
 
 test("Chat edits a package in a private draft and publishes only a checked revision", {

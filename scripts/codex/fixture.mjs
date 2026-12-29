@@ -1229,6 +1229,26 @@ for await (const line of createInterface({ input: process.stdin })) {
       inbox.end("Counter incremented by " + first.sender.id);
       continue;
     }
+    if (first?.message?.type === "auth.access.decision") {
+      // The event itself never stands in for current permission.
+      void (async () => {
+        const checks = [];
+        for (const block of blocks) {
+          const { sender, message } = JSON.parse(block.text);
+          if (
+            sender.address !== "/local/_auth" ||
+            !sender.id ||
+            message.type !== "auth.access.decision"
+          )
+            throw Error("Unexpected access decision sender");
+          const { id, role, status } = message.payload;
+          const current = await call(turnId, "aos_role_status", { id });
+          checks.push({ id, role, status, current: current.status });
+        }
+        inbox.end("Codex received " + JSON.stringify(checks));
+      })();
+      continue;
+    }
     if (first?.message?.type === "stage.event") {
       inbox.stage = first.sender;
       const {

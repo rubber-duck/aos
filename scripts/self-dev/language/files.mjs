@@ -53,7 +53,8 @@ function trusted(project, path) {
 }
 
 export class Files {
-  constructor(project, dir) {
+  constructor(project, dir, { inspection = false } = {}) {
+    this.inspection = inspection;
     this.project = project;
     this.root = realpathSync(dir);
     this.dirs = roots[project];
@@ -69,7 +70,15 @@ export class Files {
       ["README.md", "AGENTS.md"].includes(path)
     )
       return "markdown";
-    if (!code || trusted(this.project, path)) return;
+    if (trusted(this.project, path)) return;
+    // The Chat file browser may explain the project and renderer. These
+    // formats never enter the editor or the language-service protocol.
+    if (this.inspection && (code || parts.length === 1)) {
+      if (["Cargo.toml", "package.json"].includes(parts.at(-1)))
+        return "manifest";
+      if (code && /\.(glsl|vert|frag|wgsl)$/.test(path)) return "shader";
+    }
+    if (!code) return;
     if (path.endsWith(".rs")) return "rust";
     if (/\.[cm]?tsx?$/.test(path)) return "typescript";
     if (/\.[cm]?jsx?$/.test(path)) return "javascript";
@@ -191,6 +200,7 @@ export class Files {
   // All requests run through a single queue. Check again immediately before
   // rename. Other filesystem writers are outside that queue.
   replace(path, expected, source) {
+    if (this.inspection) throw Error("Read-only project");
     requireLF(path, source);
     if (Buffer.byteLength(source) > maxBytes)
       throw Error("Updated file exceeds 1 MiB");

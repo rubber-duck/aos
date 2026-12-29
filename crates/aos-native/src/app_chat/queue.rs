@@ -76,8 +76,8 @@ pub(super) struct Queue {
 impl Queue {
     /// Nothing leaves by itself after a restart. The user may be long gone.
     pub fn restore(mut items: Vec<Item>) -> Self {
-        // A live wake key has no meaning in a replacement isolate.
-        items.retain(|item| item.inbox.get("origin").is_none());
+        // Wake keys and pending access decisions belong to the old execution.
+        items.retain(|item| item.inbox.get("origin").is_none() && item.inbox["decision"] != true);
         for item in &mut items {
             item.held = Some(match item.held {
                 _ if item.sent => Held::Unsure,
@@ -103,7 +103,8 @@ impl Queue {
         let Some(last) = self.items.last_mut().filter(|last| {
             last.answer
                 && (last.inbox.is_null() && input.is_null()
-                    || last.inbox["events"].is_array()
+                    || last.inbox["decision"] == input["decision"]
+                        && last.inbox["events"].is_array()
                         && input["events"].is_array()
                         && last.inbox.to_string().len() + input.to_string().len() < 32 * 1024)
                 && !last.sent
@@ -153,7 +154,9 @@ impl Queue {
                 Some(Held::Stopped | Held::Failed | Held::Restarted)
             ) {
                 item.held = None;
-                item.controller = controller.into();
+                if item.inbox["decision"] != true {
+                    item.controller = controller.into();
+                }
             }
         }
     }
@@ -446,7 +449,9 @@ impl Conversation {
                     return json!({"status":"unavailable"});
                 }
                 if let Some(item) = self.queue.find(id) {
-                    item.controller = subject.clone();
+                    if item.inbox["decision"] != true {
+                        item.controller = subject.clone();
+                    }
                     item.write_to = write_to.map(str::to_owned);
                     item.editor = None;
                     item.held = None;
@@ -527,6 +532,18 @@ mod tests {
         q.release("screen");
         assert_eq!(q.due(), Some("c"));
         assert_eq!(q.items()[0].held, Some(Held::Unsure));
+    }
+
+    #[test]
+    fn decisions_keep_the_requesting_screen_and_never_replay_on_restart() {
+        let mut q = queue(&["a"]);
+        q.items[0].answer = true;
+        q.items[0].inbox = json!({"decision":true,"events":[{"id":"notice"}]});
+        assert!(!q.join("screen", "Pressed", &json!({"events":[{"id":"press"}]})));
+        q.hold(Held::Stopped);
+        q.release("other");
+        assert_eq!(q.items[0].controller, "screen");
+        assert!(Queue::restore(q.items).items.is_empty());
     }
 
     #[test]

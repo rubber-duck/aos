@@ -351,6 +351,15 @@ pub struct Chat {
 }
 
 impl Chat {
+    pub fn contains(&self, actor: &ActorRef) -> bool {
+        self.directory
+            .lock()
+            .unwrap()
+            .rooms
+            .values()
+            .any(|room| room.endpoint.actor.actor == *actor)
+    }
+
     pub fn load(
         db: crate::app_state::Documents,
         state: PathBuf,
@@ -456,6 +465,10 @@ impl Chat {
                 .concat(),
             )?,
         ];
+        let development = crate::app_development::PATH;
+        if host.record(&host.address(development)).is_ok() {
+            discovery.push(service_role(development, &["discover", "describe"])?);
+        }
         if fixture {
             discovery.push(fixture::start(host)?);
         }
@@ -541,6 +554,12 @@ impl Chat {
             "processService":host.address("os/process"),
             "readOnly":true, "toolProfile":"chat","inboxClient":client.0.actor,"access":host.address("_auth"), "persistent":slot.persistent, "fixture":self.fixture
         });
+        if host
+            .record(&host.address(crate::app_development::PATH))
+            .is_ok()
+        {
+            options["development"] = json!(true);
+        }
         // Skill content comes only from the operator catalog. Never forward a
         // chat.create field or expose custom guides in public session metadata.
         if let Some(skills) = &slot.skills {

@@ -109,6 +109,13 @@ export async function bundle(platform, target, development = false, web) {
       join(target, "authoring.json"),
       await compileAuthoringCatalog(),
     );
+    // A package's origin only describes its own source. Record the AOS
+    // checkout separately so a reviewer can spot a changed working tree.
+    const { checkout } = await import("../../scripts/self-dev/checkout.mjs");
+    await writeFile(
+      join(target, "source.json"),
+      JSON.stringify(checkout(process.cwd())),
+    );
     const catalog = JSON.parse(await readFile("apps/ipp/chat.json", "utf8"));
     for (const agent of new Set([
       "codex",

@@ -11,6 +11,8 @@ pub(super) struct Rule {
     address: String,
     actions: Vec<String>,
     effects: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope_key: Option<String>,
 }
 // Flatten to keep pre-provenance assignments readable as ordinary grants.
 #[derive(Clone, Serialize, Deserialize)]
@@ -47,6 +49,7 @@ impl Manager {
             address: target.actor.address.clone(),
             actions: role.actions.clone(),
             effects: json!(effects),
+            scope_key: target.scope_key.clone(),
         })
     }
 }

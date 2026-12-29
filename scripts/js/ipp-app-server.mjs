@@ -5,12 +5,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { ipp } from "../packages.mjs";
 
 export async function startAppServer(
   bundle = "work/ipp-app/browser",
   {
     voice = false,
     chatFixture = false,
+    development = false,
     historyHome,
     historyCode = historyHome && chatFixture
       ? randomBytes(16).toString("hex")
@@ -30,8 +32,12 @@ export async function startAppServer(
       bundle,
       "--port",
       "0",
-      ...(chatFixture
-        ? ["--chat-bundle", "work/ipp-app/native", "--chat-fixture"]
+      ...(chatFixture || development
+        ? ["--chat-bundle", "work/ipp-app/native"]
+        : []),
+      ...(chatFixture ? ["--chat-fixture"] : []),
+      ...(development
+        ? ["--development", process.cwd(), "--ipp-root", ipp]
         : []),
       ...(voice ? ["--voice-bundle", "work/ipp-app/native"] : []),
     ],

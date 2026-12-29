@@ -2,7 +2,7 @@
 //! the control handshake. Only the authenticated controller can read the app
 //! descriptor, and only for the lifetime of that link.
 use crate::{
-    app, app_chat,
+    app, app_chat, app_development,
     app_launch::Launches,
     app_stages, app_voice,
     authorization::access,
@@ -156,6 +156,7 @@ pub async fn serve(
     voice_bundle: Option<PathBuf>,
     chat_bundle: Option<PathBuf>,
     chat_fixture: bool,
+    development: Option<app_development::Roots>,
     port: u16,
 ) -> Result<()> {
     // Up to 48 conversations each have an actor, two feeds, two internal
@@ -275,6 +276,9 @@ pub async fn serve(
         crate::app_screen::ROLES[3],
         app_stages::ROLE,
     ];
+    let development = development
+        .map(|roots| roots.register(&host, chat_bundle.as_deref(), &directory))
+        .transpose()?;
     if chat_bundle.is_some() {
         crate::app_editor::start(services.as_ref().unwrap().service.clone())?;
         let registry = access::Target::new(
@@ -298,35 +302,33 @@ pub async fn serve(
                 },
             ],
         )?;
-        access::Manager::install(
-            &host,
-            policy,
-            vec![
-                registry,
-                crate::app_editor::target(&host)?,
-                crate::app_screen::target(&host)?,
-                app_stages::target(&host)?,
-            ],
-            &[
-                &[
-                (
-                    "registry-publisher",
-                    "Publish source to the shared server catalog without launching actors.",
-                    "_packages",
-                    "packages.publish",
-                ),
-                (
-                    "registry-launcher",
-                    "Start scoped actors in the requesting browser without granting them application permissions.",
-                    "_packages",
-                    "packages.launch",
-                ),
-                ][..],
-                &screen_roles,
-                &crate::app_editor::ROLES,
-            ]
-            .concat(),
-        )?;
+        let mut targets = vec![
+            registry,
+            crate::app_editor::target(&host)?,
+            crate::app_screen::target(&host)?,
+            app_stages::target(&host)?,
+        ];
+        let mut roles = vec![
+            (
+                "registry-publisher",
+                "Publish source to the shared server catalog without launching actors.",
+                "_packages",
+                "packages.publish",
+            ),
+            (
+                "registry-launcher",
+                "Start scoped actors in the requesting browser without granting them application permissions.",
+                "_packages",
+                "packages.launch",
+            ),
+        ];
+        roles.extend(screen_roles);
+        roles.extend(crate::app_editor::ROLES);
+        if let Some(development) = &development {
+            targets.push(development.target()?);
+            roles.extend(app_development::ROLES);
+        }
+        access::Manager::install(&host, policy, targets, &roles)?;
     } else if agents {
         access::Manager::install(
             &host,
@@ -361,6 +363,9 @@ pub async fn serve(
     } else {
         None
     };
+    if let (Some(development), Some(chat)) = (development, &chat) {
+        development.start(chat);
+    }
     let mut description = app_voice::description(voice.is_some());
     crate::app_shell::describe(&mut description);
     if chat.is_some() {

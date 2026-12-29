@@ -3,6 +3,7 @@
 mod approvals;
 mod persistence;
 use super::*;
+use aos_core::Envelope;
 use aos_core::authorization::{Binding, Permission};
 use approvals::Approval;
 use serde::Serialize;
@@ -37,6 +38,10 @@ pub struct Target {
     #[serde(skip)]
     resource: Resource,
     actions: Vec<Action>,
+    /// Operator configuration that changes the meaning of these permissions.
+    /// Saved grants require an exact match, even for custom role definitions.
+    #[serde(skip)]
+    pub(crate) scope_key: Option<String>,
 }
 impl Target {
     pub fn new(host: &Host, path: &str, actions: Vec<Action>) -> Result<Self> {
@@ -46,6 +51,7 @@ impl Target {
             actor,
             resource,
             actions,
+            scope_key: None,
         })
     }
     fn scope(&self) -> Scope {
@@ -77,6 +83,10 @@ struct Definition {
 
 #[derive(Serialize)]
 struct Request {
+    // The host's original request preserves the triggering review, even if a
+    // different browser approves later. Never expose it to the operator.
+    #[serde(skip)]
+    cause: Option<Box<Envelope>>,
     id: String,
     subject: ActorRef,
     role: Definition,
@@ -109,6 +119,7 @@ struct Workspace {
     operators: BTreeMap<String, Option<String>>,
     approvals: BTreeMap<String, Approval>,
     listeners: BTreeMap<String, smol::Task<()>>,
+    decisions: BTreeMap<String, DecisionListener>,
     changes: Arc<event_listener::Event>,
     actors: BTreeMap<String, ActorRef>,
     roles: Vec<Definition>,
@@ -121,6 +132,7 @@ struct Workspace {
     version: u64,
 }
 
+type DecisionListener = Box<dyn Fn(Option<&Envelope>, Value) + Send + Sync>;
 type Listener = Box<dyn Fn(&ActorRef) + Send + Sync>;
 
 pub struct Manager {
@@ -140,6 +152,43 @@ pub struct Membership {
     principal: String,
     id: String,
     grant: Option<String>,
+}
+impl Membership {
+    /// A private mailbox for this exact enrollment. Enqueue only. The policy
+    /// lock still orders decisions, so the listener must never call back.
+    pub fn decisions(&self, enqueue: impl Fn(Envelope) + Send + Sync + 'static) -> Result<()> {
+        let manager = self
+            .host
+            .authorization
+            .access
+            .get()
+            .ok_or("Missing access service")?;
+        let mut spaces = manager.workspaces.lock().unwrap();
+        let space = spaces.get_mut(&self.principal).ok_or("Expired login")?;
+        let agent = space
+            .actors
+            .get(&self.id)
+            .ok_or("Unenrolled actor")?
+            .clone();
+        let actor = manager.actor.clone();
+        let host = Arc::downgrade(&self.host);
+        space.decisions.insert(
+            self.id.clone(),
+            Box::new(move |cause, payload| {
+                if let Some(host) = host.upgrade() {
+                    enqueue(host.envelope(
+                        &actor,
+                        &agent,
+                        "auth.access.decision",
+                        payload,
+                        cause,
+                        false,
+                    ));
+                }
+            }),
+        );
+        Ok(())
+    }
 }
 #[cfg(test)]
 impl Membership {
@@ -162,6 +211,7 @@ impl Drop for Membership {
         let mut spaces = manager.workspaces.lock().unwrap();
         if let Some(space) = spaces.get_mut(&self.principal) {
             space.listeners.remove(&self.id);
+            space.decisions.remove(&self.id);
             space.operators.remove(&self.id);
             space.identities.remove(&self.id);
             if space.actors.remove(&self.id).is_some() {
@@ -291,6 +341,14 @@ impl Manager {
             json!({"type":"object"}),
             "Operator count changed",
         );
+        description["messages"]["auth.access.decision"] = schema::definition(
+            &["outgoing"],
+            schema::object(
+                json!({"id":{"type":"string"},"role":{"type":"string"},"status":{"enum":["approved","denied","expired","revoked"]}}),
+                &["id", "role", "status"],
+            ),
+            "A decision for the requesting conversation. Check current access before acting.",
+        );
         host.update_description(&actor, description)?;
         let resource = host.authorization.resource(&actor);
         let mut policy = host.authorization.policy.lock().unwrap();
@@ -377,6 +435,7 @@ impl Manager {
                 operators: BTreeMap::new(),
                 approvals: BTreeMap::new(),
                 listeners: BTreeMap::new(),
+                decisions: BTreeMap::new(),
                 changes: Arc::default(),
                 actors: BTreeMap::new(),
                 roles: self.defaults.clone(),
@@ -504,6 +563,17 @@ impl Manager {
         op: &str,
         data: &Value,
     ) -> Result<Value> {
+        self.handle_input(host, from, op, data, None)
+    }
+
+    pub(super) fn handle_input(
+        &self,
+        host: &Arc<Host>,
+        from: &ActorRef,
+        op: &str,
+        data: &Value,
+        cause: Option<&Envelope>,
+    ) -> Result<Value> {
         let admin = matches!(op, "subscribe" | "count" | "read" | "change");
         let mut all = self.workspaces.lock().unwrap();
         let space = all
@@ -535,6 +605,9 @@ impl Manager {
         let members = space.actors.len();
         space.actors.retain(|_, a| host.owner_present(a));
         if members != space.actors.len() {
+            space
+                .decisions
+                .retain(|id, _| space.actors.contains_key(id));
             space
                 .identities
                 .retain(|id, _| space.actors.contains_key(id));
@@ -594,7 +667,7 @@ impl Manager {
                 }
                 Ok(status)
             }
-            "request" => space.request(self, &policy, from, data),
+            "request" => space.request(self, &policy, from, data, cause),
             _ => Err("Unknown access operation".into()),
         }
     }
@@ -718,6 +791,13 @@ impl Workspace {
             .cloned();
         item.binding = binding;
         item.decided = Some(now());
+        if let Some(enqueue) = self.decisions.get(&item.subject.id) {
+            enqueue(
+                item.cause.as_deref(),
+                json!({"id":item.id,"role":item.role.name,"status":status}),
+            );
+        }
+        item.cause = None;
         self.history.push_front(item);
         self.history.truncate(64);
         self.changed();
@@ -792,6 +872,7 @@ impl Workspace {
         policy: &Authorization,
         from: &ActorRef,
         data: &Value,
+        cause: Option<&Envelope>,
     ) -> Result<Value> {
         let role = self
             .roles
@@ -825,6 +906,7 @@ impl Workspace {
         let target = manager.target(&role.target)?;
         let id = nonce()?;
         self.pending.push(Request {
+            cause: cause.cloned().map(Box::new),
             id: id.clone(),
             subject: from.clone(),
             role: role.clone(),

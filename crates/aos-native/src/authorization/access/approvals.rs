@@ -166,6 +166,16 @@ impl Workspace {
         for binding in roots {
             self.revoke(manager, host, policy, &binding)?;
         }
+        // An issued grant can outlive the 64-entry request history. Notify
+        // once per issuance, and only its original live execution.
+        if let Some(record) = self.approvals.values().find(|r| r.id == id)
+            && let Some(enqueue) = self.decisions.get(&record.subject.id)
+        {
+            enqueue(
+                None,
+                json!({"id":record.request,"role":record.role,"status":"revoked"}),
+            );
+        }
         self.refresh(manager, policy);
         Ok(())
     }
@@ -226,6 +236,22 @@ fn withdrawal_is_independent_of_approval_authority_and_request_history() -> Resu
         actors.push(registration);
     }
     let actor = |i: usize| &actors[i].0.actor;
+    let (send, decisions) = smol::channel::unbounded();
+    for member in &members {
+        let send = send.clone();
+        member.decisions(move |event| send.try_send(event).unwrap())?;
+    }
+    let expect = |i, id: &Value, status: &str| {
+        let event = decisions.try_recv().unwrap();
+        assert_eq!(event.from, manager.actor);
+        assert_eq!(event.to_id.as_ref(), Some(&actor(i).id));
+        assert_eq!(event.message.kind, "auth.access.decision");
+        assert_eq!(
+            event.message.payload,
+            json!({"id":id,"role":"monitor","status":status})
+        );
+        assert!(decisions.is_empty());
+    };
     let read = || manager.handle(&host, &operator.actor, "read", &json!({}));
     let edit = |mut command: Value| {
         command["policyVersion"] = read()?["policyVersion"].clone();
@@ -254,6 +280,7 @@ fn withdrawal_is_independent_of_approval_authority_and_request_history() -> Resu
             "approval":{"id":"spoof"},"approver":actor(3)}),
         )?;
         assert!(allowed(i));
+        expect(i, &id, "approved");
     }
     let pending = request(2)?["id"].clone();
     let active = read()?;
@@ -304,6 +331,7 @@ fn withdrawal_is_independent_of_approval_authority_and_request_history() -> Resu
     for _ in 0..65 {
         let id = read()?["pending"][0]["id"].clone();
         edit(json!({"op":"deny","id":id,"authority":fresh}))?;
+        expect(2, &id, "denied");
         request(2)?;
     }
     assert_eq!(read()?["history"].as_array().unwrap().len(), 64);
@@ -340,6 +368,9 @@ fn withdrawal_is_independent_of_approval_authority_and_request_history() -> Resu
     assert!(!allowed(2));
     assert_eq!(read()?["pending"][0]["id"], id);
     assert_eq!(read()?["issued"], json!([]));
+    // No delivery for withdrawn grants of retired executions, replayed
+    // decisions, or an approval that lost the persistence race.
+    assert!(decisions.is_empty());
     drop(connection);
     Ok(())
 }

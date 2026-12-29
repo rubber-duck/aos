@@ -626,11 +626,12 @@ async fn respond(ctx: &Context, request: &aos_core::Envelope) -> Result<()> {
             .access
             .get()
             .ok_or("Operator service unavailable")?;
-        let reply = access.handle(
+        let reply = access.handle_input(
             &ctx.host,
             &request.from,
             operation,
             &request.message.payload,
+            Some(request),
         )?;
         if operation == "request"
             && reply["existing"] != true

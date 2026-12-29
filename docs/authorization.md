@@ -71,9 +71,9 @@ The [Access Control panel](../apps/ipp/web/access-center.mjs) renders the reques
 | Browser `/local` | Live applications and permitted actions on exact app, Shell and world targets. | Approve `shell-attention` for an application. The [Shell](../apps/ipp/web/shell.mjs) still rejects changes to an Area owned by another app. |
 | Server `/server` | Enrolled agents in this login and configured registry actions such as publishing, building and launching. | Approve `packages.publish`. Launch still needs its own grant. A different login cannot manage this conversation through that review. |
 
-Approval permits repeated use. It neither performs the operation nor resumes the model automatically. A requester can read its own outcome, including a reference to an approved grant. Browser apps can react to `access.changed`. Always handle denial at the actual call. Bounded request history explains earlier decisions. Check current assignments to determine present authority.
+Approval permits repeated use. A live requesting Chat conversation receives a decision in its inbox and can resume work automatically. The agent still has to request the operation under its current grant. A requester can read its own outcome, including a reference to an approved grant. Browser apps can react to `access.changed`. Always handle denial at the actual call. Bounded request history explains earlier decisions. Check current assignments to determine present authority.
 
-The general policy service supports a wider range of grants than this panel exposes. For example, an administrator can give an assistant access to a project mount. The server Web catalog does not currently offer arbitrary project filesystems for self-service requests. A common request API would still need the owner to expose that resource and define which actions are eligible.
+The general policy service supports a wider range of grants than this panel exposes. For example, an administrator can give an assistant access to a project mount. An operator can enable [two scoped project readers](../apps/ipp/README.md#inspect-aos-and-ipp-from-chat) on the Chat server. The Web catalog excludes arbitrary filesystem mounts. A common request API would still need the owner to expose that resource and define which actions are eligible.
 
 ### Withdrawing approval authority and issued access
 

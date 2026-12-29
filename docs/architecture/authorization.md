@@ -42,6 +42,14 @@ Each link can observe limited progress. Grant read and edit per project, build a
 
 Revoking a link withdraws that subject’s grants, closes its observations and cancels pending operations. Recheck authority before committing edits or changing the active release. Revocation cannot undo a write or execution that has already occurred. Links and policy are local to the launcher lifetime. The replaceable preview’s Access Control service cannot grant or revoke them.
 
+### Read-only development from Chat
+
+An operator may enroll a trusted AOS checkout and an IPP checkout on a Linux Chat server. The server owns a [development actor](../../apps/ipp/README.md#inspect-aos-and-ipp-from-chat) with a separate read action for each project. Only a live Chat execution with the applicable grant can request source. The actor chooses the root from the authorized action, checks the sender and root identity before work and before releasing a reply, and binds saved permissions to the selected installation. Changing either checkout root requires a new approval. Access includes local changes and sends results to the conversation's provider.
+
+The actor uses a private, read-only adapter to Studio's source filters and sandboxed language sessions. It exposes no editor, test, launcher or deployment authority. Current checkout revisions and packaging metadata are separate observations. A running build can predate local changes.
+
+The server sends the requesting Chat execution an `auth.access.decision` inbox event on a request decision or withdrawal of its issued grant. The conversation can wake while idle or queue the event behind active work. A notification grants nothing. The actor checks its current permission on use. A replacement execution cannot inherit a pending notification.
+
 ### Administration and recovery
 
 **Accepted direction, pending implementation.** A full administrator can change approval policy within the assigned scope. Grant a GUI or remote operator only the permissions intended for that interface. A GUI used to review a prompt gains no authority to edit policy by displaying the Administrator’s controls. The [Administrator actor](#administrator-and-coordinator) verifies the operator, their authority and the exact edit independently before using its own authority. Neither the GUI nor the Coordinator can act through a more privileged session by supplying an operator ID.

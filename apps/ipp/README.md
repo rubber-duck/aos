@@ -120,6 +120,32 @@ For Codex, **New chat** shows the installed CLI version, masked ChatGPT email an
 
 Antigravity and Muse also list their models from the installed tools. They start on **Default**, which leaves the choice to the tool. Antigravity names every effort as a model of its own, so [AOS splits](../../packages/agy/model.ts) the name into a model and its efforts and joins them again when a chat starts. If a list cannot be loaded, **Default** still works and **Refresh models** tries again.
 
+### Inspect AOS and IPP from Chat
+
+On Linux, explicitly enable read-only project inspection on a trusted Chat installation. The regular Chat command leaves it disabled. Use two separate trusted checkouts, the [Studio language prerequisites](../../scripts/self-dev/README.md#additional-browser-prerequisites), installed AOS Node dependencies and a recent `npm run build:app`. The server runs the [reader](../../scripts/self-dev/chat.mjs) and its imports from the selected AOS checkout as the operator. Keep that checkout trusted while the server runs.
+
+```sh
+work/ipp-app/native/aos-native app-serve --bundle work/ipp-app/browser \
+  --chat-bundle work/ipp-app/native --port 8789 --state work/inspection-state \
+  --development "$PWD" --ipp-root "${IPP_ROOT:-../ipp}"
+```
+
+Open the printed sign-in link on loopback. Ask a new Chat conversation to compare the running revisions with the checkouts and trace how AOS displays a window through IPP. In [Access Control](ACCESS.md#try-a-request-from-a-server-agent), review the requesting conversation under **Server** and approve only the projects it needs. Each approval allows repeated reads of the corresponding configured project, including local changes. Content can enter the conversation, reach the signed-in provider and remain in its history. Review the trees for sensitive source before enabling this feature. Withdrawal stops future access and cannot recall previously delivered content.
+
+The server-side conversation can discover `/local/development`. Request `aos-reader` for `development.aos` or `ipp-reader` for `development.ipp`. Each action takes an object with an `op`. A successful dispatch produces a separate `development.result` reply. Check it for an error before using the data.
+
+| Operation | Arguments and result |
+| --- | --- |
+| `info` | Compare `checkoutRevision` and `dirty` with `servedSource`, `servedRevision` and `servedModified`. AOS records its checkout at packaging. Older bundles can identify only the bundled `@ipp` package. IPP identifies the browser renderer. Unknown values are null. |
+| `list`, `search` | Optional project-relative `path`. List a directory or give a `query` to filter descendant paths. Search requires a literal, case-sensitive `query` and returns matching lines. |
+| `read` | Read `path` as UTF-8. File responses include the SHA-256 `revision`. Pass it back to detect stale reads. |
+| `outline`, `diagnostics` | Read the symbols or language diagnostics for `path`. Rust build scripts and procedural macros are disabled. Diagnostics can be incomplete. |
+| `inspect`, `definition`, `references` | Provide `path`, one-based `line` and one-based UTF-16 `column`. Inspect returns the declaration at that position. Navigation returns project locations. |
+
+For paged replies, pass `nextOffset` as `offset` until null. The units are UTF-8 bytes for source and records for lists. The [source filter](../../scripts/self-dev/language/files.mjs) covers selected Rust, TypeScript, JavaScript, shader, manifest and documentation files. Language queries use Studio's read-only mirrors. The reader provides no shell, edits, raw language-server protocol or release controls.
+
+`npm run test:app` exercises both grants with a fixture and real language servers. `npm run test:development:live` explicitly uses a signed-in Codex CLI, consumes provider quota and submits two Rust declarations from the configured checkouts. It starts a disposable server, approves only the two reader requests and checks the returned file hashes after a single Chat prompt.
+
 ### Provider history
 
 Provider history belongs to the account running the server. To enable it, set a private `AOS_APP_HISTORY_CODE` of 24–256 bytes distinct from `AOS_APP_CODE` before starting the Chat server. Use that code at sign-in. Anyone with it can read saved prompts and replies and continue eligible originals. Keep it separate from the regular sign-in link. A normal login can only open its own live AOS chats. The server needs Node with the built-in SQLite and Zstandard modules.

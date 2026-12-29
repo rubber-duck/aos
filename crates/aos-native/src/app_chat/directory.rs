@@ -109,6 +109,7 @@ impl Drop for Endpoint {
 pub(super) enum Input {
     /// Whose hand it was, the words for the agent, and what they are about.
     Answer((String, String, Value)),
+    Decision(Box<Envelope>),
     Spoken(voice::Spoken),
     /// The voice agent looks back at what was said here.
     Recall(smol::channel::Sender<Value>),
@@ -536,6 +537,10 @@ impl Chat {
                         )
                     },
                 )?;
+            let decisions = inputs.clone();
+            membership.decisions(move |event| {
+                let _ = decisions.try_send(Input::Decision(Box::new(event)));
+            })?;
             conversation.save()?;
             d.changes += 1;
             let change = d.changes;
@@ -624,6 +629,28 @@ impl Chat {
                     Some(Err(input)) => {
                         match input {
                             Some(Input::Answer(answer)) => conversation.answered(answer),
+                            Some(Input::Decision(event)) => {
+                                let payload = &event.message.payload;
+                                let prompt = format!(
+                                    "Access · {} {}",
+                                    payload["role"].as_str().unwrap(),
+                                    payload["status"].as_str().unwrap()
+                                );
+                                // An approval belongs to the requesting tab, never
+                                // the approver or the most recent user prompt.
+                                let controller = conversation
+                                    .runtime
+                                    .origins
+                                    .iter()
+                                    .find(|(origin, _, _)| origin == &event.correlation)
+                                    .map(|(_, controller, _)| controller.clone())
+                                    .unwrap_or_default();
+                                conversation.answered((
+                                    controller,
+                                    prompt,
+                                    json!({"events":[event], "decision":true}),
+                                ));
+                            }
                             // Access can end while the words are on their way.
                             Some(Input::Spoken(words)) => {
                                 if chat.may_send(&id, &words.controller) {
