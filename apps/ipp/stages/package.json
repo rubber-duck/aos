@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@app/stages",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Draws the Stages of this workspace in the World",
   "exports": {
     ".": "./index.ts"

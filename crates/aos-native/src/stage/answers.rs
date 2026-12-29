@@ -82,22 +82,23 @@ impl Tree {
             Some(settled.unwrap_or(true) && written.all(answers))
         })
     }
-    /// The closest group around a button that asks for something.
-    fn form(&self, id: &str) -> Vec<String> {
-        self.above(id)
-            .map(|parent| {
-                let mut inside = self.below(parent);
-                inside.retain(|id| asks(&self.elements[id]));
-                inside
-            })
-            .find(|questions| !questions.is_empty())
-            .unwrap_or_default()
+    /// The closest group around a button that asks for something. Even if
+    /// nothing is left to send, the Stage may have lost a question.
+    fn form(&self, id: &str) -> (&str, Vec<String>) {
+        for parent in self.above(id) {
+            let mut inside = self.below(parent);
+            inside.retain(|id| asks(&self.elements[id]));
+            if !inside.is_empty() {
+                return (parent, inside);
+            }
+        }
+        (ROOT, Vec::new())
     }
     /// Everything on the screen that says what an answer is about: the element
     /// itself, what stands with it, the questions it sends, and what stands
     /// around those up to the title of the Stage. Any other group is about
     /// something else.
-    fn about<'a>(&'a self, id: &'a str) -> Vec<&'a str> {
+    fn about<'a>(&'a self, id: &'a str, form: &[String]) -> Vec<&'a str> {
         // Buttons in a row of their own belong to what the row stands with.
         let speaks = |id: &String| {
             let kind = self.elements[id].kind();
@@ -107,7 +108,6 @@ impl Tree {
             .above(id)
             .find(|group| self.below(group).iter().any(speaks))
             .unwrap_or(ROOT);
-        let form = self.form(id);
         let subjects = form.iter().map(String::as_str).chain([id]);
         let around: BTreeSet<_> = subjects.flat_map(|id| self.above(id)).collect();
         let mut found = vec![id];
@@ -138,7 +138,14 @@ impl Tree {
             let element = &self.elements[*id];
             element.reworded(seen) || element.lost_words(seen)
         };
-        self.about(id).into_iter().find(changed)
+        let (group, questions) = self.form(id);
+        let lost = self.elements[group]
+            .lost_question
+            .is_some_and(|revision| revision > seen);
+        self.about(id, &questions)
+            .into_iter()
+            .find(changed)
+            .or(lost.then_some(group))
     }
     /// What the user reads to recognise it, in a few words.
     fn called(&self, id: &str) -> String {
@@ -291,7 +298,8 @@ impl Tree {
         }
         let mut answer = Answer::new(id, event);
         if event == "press" {
-            answer.values = Some(self.values(&self.form(id))?);
+            let (_, questions) = self.form(id);
+            answer.values = Some(self.values(&questions)?);
             answer.settles = true;
             return Ok(answer);
         }

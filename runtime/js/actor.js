@@ -223,15 +223,16 @@
   // Authenticated one-reply return path. Never interpret reply types as commands.
   globalThis.__aosReply = (message) => active.receiveReply?.(message);
   globalThis.__aosReceive = (message) => {
+    // The actor can edit its copy of the message. Settle the original delivery.
+    const id = message.id;
     queue = queue.then(async () => {
       // The host can refuse a report, for example when the caller is gone. That
       // concerns this delivery only. All later ones and the stop hook wait for
       // `queue`, so it must not reject.
-      const settle = (op, args) =>
-        operation(op, args, message.id).catch(() => {});
+      const settle = (op, args) => operation(op, args, id).catch(() => {});
       try {
         // Claim the already authorized delivery; this only checks cancellation.
-        await operation("begin-message", {}, message.id);
+        await operation("begin-message", {}, id);
         const ctx = context.forMessage(message);
         if (message.message.type === "_observation")
           await active.receiveObservation?.(message, ctx);

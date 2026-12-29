@@ -481,6 +481,84 @@ fn a_press_counts_only_for_what_the_user_saw() {
 }
 
 #[test]
+fn a_press_remembers_a_question_removed_from_a_sibling_group() {
+    let mut tree = open(
+        "/a",
+        json!([
+            {"id":"a","type":"group","label":"Deploy","children":[
+                {"id":"db","type":"item","label":"Database"},
+                {"id":"go","type":"button","label":"Deploy"}]},
+            {"id":"b","type":"group","label":"Settings","children":[
+                {"id":"where","type":"choice","label":"Where?","options":["Test","Live"]}]}
+        ]),
+    );
+    let seen = tree.revision;
+    let why = tree.act(seen, "go", "press", &Value::Null).unwrap_err();
+    assert!(why.contains("Choose an option"));
+    applied(&mut tree, "/a", json!({"remove":["where"]}));
+    let mut legacy = json!(tree);
+    for element in legacy["elements"].as_object_mut().unwrap().values_mut() {
+        element.as_object_mut().unwrap().remove("lost_question");
+    }
+    for saved in [json!(tree), legacy] {
+        let mut restored: Tree = serde_json::from_value(saved).unwrap();
+        restored.index();
+        let why = restored.act(seen, "go", "press", &Value::Null).unwrap_err();
+        assert!(why.contains("just changed"));
+        let sent = restored
+            .act(restored.revision, "go", "press", &Value::Null)
+            .unwrap();
+        assert_eq!(json!(sent.values), json!({}));
+
+        // A new edit in the now unrelated group is harmless on either save.
+        let seen = restored.revision;
+        applied(
+            &mut restored,
+            "/a",
+            json!({"set":[{"id":"note","type":"text","label":"Later","in":"b"}]}),
+        );
+        applied(&mut restored, "/a", json!({"remove":["note"]}));
+        restored.act(seen, "go", "press", &Value::Null).unwrap();
+    }
+}
+
+#[test]
+fn a_press_only_depends_on_questions_in_its_own_form() {
+    let tree = open(
+        "/a",
+        json!([
+            {"id":"form","type":"group","label":"Deploy","children":[
+                {"id":"a","type":"group","label":"Actions","children":[
+                    {"id":"db","type":"item","label":"Database"},
+                    {"id":"go","type":"button","label":"Deploy"}]},
+                {"id":"b","type":"group","label":"Settings","children":[
+                    {"id":"nested","type":"group","label":"Target","children":[
+                        {"id":"host","type":"table","label":"Host","columns":["Name"],"select":true}]}]},
+                {"id":"why","type":"input","label":"Why?","value":"Upgrade"}]},
+            {"id":"other","type":"group","label":"Other","children":[
+                {"id":"when","type":"input","label":"When?"}]}
+        ]),
+    );
+    let press = |update: Value| {
+        let mut edited = tree.clone();
+        applied(&mut edited, "/a", update);
+        edited.act(tree.revision, "go", "press", &Value::Null)
+    };
+    for update in [
+        json!({"remove":["host"]}),
+        json!({"set":[{"id":"host","select":false}]}),
+        json!({"replace":[{"id":"host","type":"text","label":"Unavailable"}]}),
+        json!({"set":[{"id":"host","in":"other"}]}),
+        json!({"set":[{"id":"nested","in":"other"}]}),
+    ] {
+        let why = press(update.clone()).unwrap_err();
+        assert!(why.contains("just changed"), "{update}: {why}");
+    }
+    let sent = press(json!({"remove":["when"]})).unwrap();
+    assert_eq!(json!(sent.values), json!({"why":"Upgrade"}));
+}
+
+#[test]
 fn a_press_is_compared_with_any_older_revision() {
     let busy = |tree: &mut Tree| {
         for i in 0_u32..2100 {

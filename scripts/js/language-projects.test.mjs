@@ -109,7 +109,13 @@ for (const f of fixtures)
     try {
       await mkdir(directory, { recursive: true });
       await writeFile(join(directory, f.file), f.text);
-      await writeFile(join(directory, f.helper), f.other);
+      // The server can read this file, but the first line exceeds the
+      // filesystem's read-lines limit. The project cannot get its hash.
+      const longComment = f.comment.trimEnd().padEnd(32769);
+      await writeFile(
+        join(directory, f.helper),
+        `${longComment}\n${f.other}add_one(2)\n`,
+      );
       await writeFile(
         join(directory, f.config[0]),
         JSON.stringify(f.config[1]),
@@ -217,8 +223,31 @@ for (const f of fixtures)
         ),
         JSON.stringify(definitions),
       );
-      const references = await call(address, "find-references", { symbol });
-      assert.ok(references.items.length >= 1, JSON.stringify(references));
+      const first = await call(address, "find-references", {
+        symbol,
+        limit: 1,
+      });
+      assert.ok(first.nextCursor, JSON.stringify(first));
+      // A replacement file must not give an old reference a new symbol handle.
+      await writeFile(join(directory, f.helper), f.other);
+      const rest = await call(address, "find-references", {
+        cursor: first.nextCursor,
+        includeSource: true,
+      });
+      const unverified = rest.items.filter((item) => item.file === f.helper);
+      assert.ok(unverified.length, JSON.stringify(rest));
+      for (const item of unverified) {
+        assert.match(item.error, /single line exceeds/);
+        assert.ok(item.range.start.line);
+        assert.equal(item.symbol, undefined);
+        assert.equal(item.sha256, undefined);
+        assert.equal(item.source, undefined);
+      }
+      assert.ok(
+        [...first.items, ...rest.items].some(
+          (item) => item.file === f.file && item.symbol,
+        ),
+      );
       const calls = await call(address, "find-calls", {
         symbol,
         direction: "incoming",

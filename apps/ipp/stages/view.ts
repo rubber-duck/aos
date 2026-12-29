@@ -57,7 +57,7 @@ type Head = {
   refusal?: StageRefusal | null;
 };
 type Floor = Awaited<ReturnType<typeof openArea<IppClient>>>;
-type Table = Rows & { asked?: string; loaded?: string };
+type Table = Rows & { asked?: string };
 
 const units = 60;
 const pageOfRows = 8;
@@ -95,6 +95,7 @@ const plain = (title: string) =>
 export class StageView {
   changed = true;
   private tree = new StageTree();
+  private arriving: ObjectValue[] = [];
   private head?: Head;
   private area?: Floor;
   private pane?: { width: number; window: Pane };
@@ -131,10 +132,26 @@ export class StageView {
   }
 
   apply(news: ObjectValue) {
-    this.tree.apply(news as never);
-    const head = news.stage as unknown as Head;
+    this.arriving.push(news);
+    if (news.more === true) return;
+    // Elements, listeners and live table versions form one revision.
+    const heads = this.arriving.map((part) => part.stage as unknown as Head);
+    for (const part of this.arriving) this.tree.apply(part as never);
+    this.arriving = [];
+    const head = {
+      ...(news.stage as unknown as Head),
+      heard: heads.flatMap((part) => part.heard),
+      fresh: Object.fromEntries(
+        heads.flatMap((part) => Object.entries(part.fresh)),
+      ),
+    };
+    for (const [id, table] of this.tables) {
+      if (!this.tree.get(id)?.source) this.tables.delete(id);
+      else if (head.fresh[id] !== this.head?.fresh[id])
+        this.tables.set(id, { offset: table.offset, rows: [] });
+    }
     this.head = head;
-    if (news.more !== true) this.changed = true;
+    this.changed = true;
     this.error = head.refusal?.text;
     for (const id of this.graphs.keys())
       if (this.tree.get(id)?.type !== "graph") this.graphs.delete(id);
@@ -145,11 +162,15 @@ export class StageView {
     this.error = text;
     this.changed = true;
   }
-  fill({ element, ...page }: Rows & { element: string }) {
+  fill({ element, fresh, ...page }: Rows & { element: string; fresh: number }) {
     const table = this.tables.get(element);
     // Only the newest request decides what is shown.
-    if (!table || table.offset !== page.offset) return;
-    table.loaded = table.asked;
+    if (
+      !table ||
+      table.offset !== page.offset ||
+      table.asked !== `${page.offset}/${fresh}`
+    )
+      return;
     Object.assign(table, { error: undefined, total: undefined }, page);
     table.more =
       page.total == null
@@ -160,10 +181,11 @@ export class StageView {
   /** The pages of live tables that the panel shows and does not have. */
   wanted() {
     return [...this.tables].flatMap(([element, table]) => {
-      const fresh = `${table.offset}/${this.head?.fresh[element] ?? 0}`;
-      if (table.asked === fresh || !this.tree.get(element)?.source) return [];
-      table.asked = fresh;
-      return [{ stage: this.address, element, offset: table.offset }];
+      const fresh = this.head?.fresh[element] ?? 0;
+      const key = `${table.offset}/${fresh}`;
+      if (table.asked === key || !this.tree.get(element)?.source) return [];
+      table.asked = key;
+      return [{ stage: this.address, element, offset: table.offset, fresh }];
     });
   }
   touch(at: ObjectValue) {

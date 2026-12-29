@@ -9,6 +9,7 @@ const { outputFiles } = await build({
       export * from "./packages/stage/draw.ts";
       export { graphElement } from "@aos/semantic-ipp";
       export { parseMermaid } from "@ipp/graph";
+      export { StageView } from "./apps/ipp/stages/view.ts";
       export { startStages } from "./apps/ipp/web/stages.mjs";`,
     resolveDir: process.cwd(),
   },
@@ -24,6 +25,11 @@ const { outputFiles } = await build({
     },
   ],
   alias: {
+    "@aos/stage": "./packages/stage",
+    "@aos": "./packages/aos/index.ts",
+    "@ipp/area": "./packages/ipp/area.ts",
+    "@ipp/window": "./packages/ipp/window.ts",
+    "@ipp/shell": "./packages/ipp/shell.ts",
     "@aos/semantic-vocabulary": "./packages/semantic-vocabulary/index.ts",
     "@aos/semantic-ipp": "./packages/semantic-ipp/index.ts",
     "@ipp/graph": "./packages/ipp-graph/index.ts",
@@ -41,6 +47,7 @@ const {
   pressed,
   sends,
   StageTree,
+  StageView,
   stageContent,
   stageNodes,
   startStages,
@@ -392,6 +399,68 @@ test("a long Stage reaches the application that draws it in any script", async (
     for (const { payload } of messages)
       assert.ok(Buffer.byteLength(JSON.stringify(payload)) < 60_000);
   }
+});
+
+test("a new grid gets the full Stage including listeners and live table versions", async () => {
+  const { feed, news } = await shellStages();
+  const address = "Jobs";
+  const ids = Array.from({ length: 270 }, (_, i) => `i${i}-${"x".repeat(220)}`);
+  const heard = ids.map((id) => ({ id, on: ["open"] }));
+  const fresh = Object.fromEntries(ids.map((id, i) => [id, i]));
+  const slice = (from, to) => ({
+    address,
+    heard: heard.slice(from, to),
+    fresh: Object.fromEntries(Object.entries(fresh).slice(from, to)),
+  });
+  for (let i = 0; i < ids.length; i += 45) {
+    const set = Object.fromEntries(
+      ids
+        .slice(i, i + 45)
+        .map((id, order) => [
+          id,
+          { type: "item", order: i + order, label: "Job" },
+        ]),
+    );
+    await feed(address, set, {
+      stage: { ...slice(i, i + 45), revision: 1 },
+      more: i + 45 < ids.length,
+      whole: !i,
+    });
+    if (i + 45 < ids.length) assert.deepEqual(news(), []);
+  }
+  const parts = news();
+  const view = new StageView(address);
+  for (const { payload } of parts) {
+    const bytes = Buffer.byteLength(JSON.stringify(payload));
+    assert.ok(bytes < 60_000, bytes);
+    view.apply(payload);
+  }
+  assert.equal(view.tree.size, ids.length + 1);
+  assert.deepEqual(view.head.heard, heard);
+  assert.deepEqual(view.head.fresh, fresh);
+});
+
+test("a late table reply cannot replace the rows of a newer query on the same page", () => {
+  const view = new StageView("jobs");
+  const ask = (revision) => {
+    view.apply({
+      stage: { revision, fresh: { jobs: revision }, heard: [] },
+      set: {
+        jobs: {
+          type: "table",
+          source: { actor: "/jobs", query: { revision } },
+        },
+      },
+    });
+    view.rowsOf("jobs");
+    return view.wanted()[0];
+  };
+  const old = ask(1);
+  const current = ask(2);
+  view.fill({ ...current, rows: [{ id: "new", cells: ["new"] }] });
+  view.fill({ ...old, rows: [{ id: "old", cells: ["old"] }] });
+  assert.equal(view.rowsOf("jobs").rows[0].id, "new");
+  assert.deepEqual(view.wanted(), []);
 });
 
 test("a Stage that cannot be drawn says so on a card of the Shell until it changes", async () => {

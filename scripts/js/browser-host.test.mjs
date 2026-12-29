@@ -1039,7 +1039,7 @@ test("revocation during a checkpoint preserves the committed version and denies 
   assert.match(result.after, /DeliveryCancelled/);
 });
 
-test("a failed report ends one delivery and leaves the actor's mailbox and stop hook working", async (t) => {
+async function browserProbe(t, contents) {
   const compile = async (options) => {
     const { outputFiles } = await bundle({
       ...options,
@@ -1060,32 +1060,7 @@ test("a failed report ends one delivery and leaves the actor's mailbox and stop 
       "/aos.js": await compile({ entryPoints: ["packages/aos/index.ts"] }),
       "/probe.js": await compile({
         stdin: {
-          contents: `
-            import {defineActor, message} from "@aos";
-            export default defineActor({
-              description: {actorType: "probe", description: "Probe", messages: {
-                work: message(["incoming"], "Work for a moment or until cancelled"),
-                echo: message(["incoming"], "Answer"),
-                unsendable: message(["incoming"], "Fail to answer"),
-                result: message(["outgoing"], "Answer"),
-                stopped: message(["outgoing"], "The stop hook ran"),
-              }},
-              initialState: {},
-              async receive(m, ctx) {
-                if (m.message.type === "work") {
-                  await ctx.send("/web/witness", "stopped", {phase: "working"});
-                  if (m.message.payload.cancel) {
-                    await ctx.cancellation.wait();
-                    await ctx.sleep(1);
-                  } else await ctx.sleep(300);
-                }
-                const ok = m.message.type === "unsendable" ? () => {} : true;
-                await ctx.reply(m, "result", {ok: ok as never});
-              },
-              async stop(ctx) {
-                await ctx.send("/web/witness", "stopped", {phase: "stopped"});
-              },
-            });`,
+          contents,
           loader: "ts",
           resolveDir: process.cwd(),
         },
@@ -1102,6 +1077,39 @@ test("a failed report ends one delivery and leaves the actor's mailbox and stop 
   });
   const page = await browser.newPage();
   await page.goto(`http://127.0.0.1:${server.address().port}`);
+  return { page, probe, bridge: await readFile("runtime/js/actor.js", "utf8") };
+}
+
+test("a failed report ends one delivery and leaves the actor's mailbox and stop hook working", async (t) => {
+  const { page, probe, bridge } = await browserProbe(
+    t,
+    `
+    import {defineActor, message} from "@aos";
+    export default defineActor({
+      description: {actorType: "probe", description: "Probe", messages: {
+        work: message(["incoming"], "Work for a moment or until cancelled"),
+        echo: message(["incoming"], "Answer"),
+        unsendable: message(["incoming"], "Fail to answer"),
+        result: message(["outgoing"], "Answer"),
+        stopped: message(["outgoing"], "The stop hook ran"),
+      }},
+      initialState: {},
+      async receive(m, ctx) {
+        if (m.message.type === "work") {
+          await ctx.send("/web/witness", "stopped", {phase: "working"});
+          if (m.message.payload.cancel) {
+            await ctx.cancellation.wait();
+            await ctx.sleep(1);
+          } else await ctx.sleep(300);
+        }
+        const ok = m.message.type === "unsendable" ? () => {} : true;
+        await ctx.reply(m, "result", {ok: ok as never});
+      },
+      async stop(ctx) {
+        await ctx.send("/web/witness", "stopped", {phase: "stopped"});
+      },
+    });`,
+  );
   const results = await page.evaluate(
     async ({ probe, bridge }) => {
       const { BrowserHost } = await import("/runtime/browser/host.mjs");
@@ -1176,7 +1184,7 @@ test("a failed report ends one delivery and leaves the actor's mailbox and stop 
           },
         },
       },
-      bridge: await readFile("runtime/js/actor.js", "utf8"),
+      bridge,
     },
   );
   const working = {
@@ -1189,4 +1197,71 @@ test("a failed report ends one delivery and leaves the actor's mailbox and stop 
     "caller removed": working,
     "work cancelled": working,
   });
+});
+
+test("changing a message ID in a worker cannot strand the original delivery", async (t) => {
+  const { page, probe, bridge } = await browserProbe(
+    t,
+    `
+    import {defineActor, message} from "@aos";
+    export default defineActor({
+      description: {actorType: "probe", description: "Probe", messages: {
+        edit: message(["incoming"], "Change the message ID"),
+        echo: message(["incoming"], "Answer"),
+        result: message(["outgoing"], "Answer"),
+      }},
+      initialState: {},
+      async receive(m, ctx) {
+        if (m.message.payload.fail) {
+          m.id = "changed";
+          throw Error("failed after editing");
+        }
+        await ctx.reply(m, "result", {ok: true});
+        if (m.message.type === "edit") m.id = "changed";
+      },
+    });`,
+  );
+  const result = await page.evaluate(
+    async ({ probe, bridge }) => {
+      const { BrowserHost } = await import("/runtime/browser/host.mjs");
+      const h = await BrowserHost.create({
+        wasmModule: "/work/browser/aos_browser.js",
+        bridge,
+      });
+      try {
+        const { actor } = await h.spawn("/web/probe", probe);
+        // More sequential replies than the mailbox can hold at once.
+        for (let i = 0; i < 129; i++) await h.call(actor, "edit");
+        const error = await h
+          .rpc(h.driver, actor, "edit", { fail: true }, undefined, 5000)
+          .catch(String);
+        // The worker serializes handlers, so all edits have now settled.
+        const echo = await h.call(actor, "echo");
+        const { outstanding, recent } = h.core({
+          op: "auth",
+          caller: actor,
+          operation: "deliveries",
+          args: {},
+        });
+        return {
+          error,
+          echo,
+          pending: outstanding.filter((d) => d.type === "edit").length,
+          statuses: recent
+            .filter((d) => d.type === "edit")
+            .map((d) => d.status),
+        };
+      } finally {
+        await h.close();
+      }
+    },
+    { probe, bridge },
+  );
+  assert.match(result.error, /failed after editing/);
+  assert.deepEqual(result.echo, { ok: true });
+  assert.equal(result.pending, 0);
+  assert.deepEqual(result.statuses, [
+    ...Array(129).fill("completed"),
+    "failed",
+  ]);
 });

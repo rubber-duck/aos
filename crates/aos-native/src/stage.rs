@@ -41,6 +41,10 @@ pub struct Element {
     /// this was kept only has `lost`.
     #[serde(default)]
     silenced: Option<u64>,
+    /// The last time a question left this subtree. A button may depend
+    /// on a question in a sibling group that no longer asks anything.
+    #[serde(default)]
+    lost_question: Option<u64>,
     /// Who last wrote each field, and when. `in` stands for its position.
     writes: BTreeMap<String, Write>,
 }
@@ -59,6 +63,11 @@ impl Element {
     }
     pub fn author(&self, field: &str) -> Option<&str> {
         self.writes.get(field).map(|w| w.by.as_str())
+    }
+    pub fn written_since(&self, field: &str, revision: u64) -> bool {
+        self.writes
+            .get(field)
+            .is_some_and(|w| w.revision > revision)
     }
     /// The nodes it points to.
     fn links(&self) -> impl Iterator<Item = &str> {
@@ -480,6 +489,7 @@ impl Edit<'_> {
             revision: self.next(),
             lost: 0,
             silenced: Some(0),
+            lost_question: Some(0),
             writes: BTreeMap::new(),
         };
         // Not in any list of children until it is placed.
@@ -776,7 +786,42 @@ impl Edit<'_> {
         }
         self.tree.index();
     }
-    fn commit(self) -> Change {
+    /// A vanished question no longer leads a press to its group. Remember
+    /// the loss on every form it belonged to, using the old parent links.
+    fn lost_questions(&mut self) {
+        let before = |id: &str| match self.before.get(id) {
+            Some(old) => old.as_ref(),
+            None => self.tree.get(id),
+        };
+        let mut forms = BTreeSet::new();
+        let mut record = |question: &Element| {
+            let mut parent = question.parent();
+            while forms.insert(parent.to_owned()) && parent != ROOT {
+                parent = before(parent).unwrap().parent();
+            }
+        };
+        for (id, old) in &self.before {
+            let Some(old) = old else { continue };
+            let now = self.tree.get(id);
+            if asks(old) && now.is_none_or(|e| !asks(e) || e.parent() != old.parent()) {
+                record(old);
+            } else if old.kind() == "group" && now.is_some_and(|e| e.parent() != old.parent()) {
+                // Moving a container also moves questions with no edits of their own.
+                for child in self.tree.below(id) {
+                    if let Some(question) = before(&child).filter(|e| asks(e)) {
+                        record(question);
+                    }
+                }
+            }
+        }
+        let revision = self.next();
+        for id in forms {
+            if let Some(form) = self.tree.elements.get_mut(&id) {
+                form.lost_question = Some(revision);
+            }
+        }
+    }
+    fn commit(mut self) -> Change {
         let mut change = Change::default();
         // Writing everything again changes nothing, and is no revision that
         // anybody could have seen.
@@ -788,6 +833,7 @@ impl Edit<'_> {
             self.undo();
             return change;
         }
+        self.lost_questions();
         let write = self.write();
         for (id, old) in self.before {
             let now = self.tree.elements.get_mut(&id);
@@ -912,6 +958,7 @@ impl Tree {
             revision: 1,
             lost: 0,
             silenced: Some(0),
+            lost_question: Some(0),
             writes,
         };
         check_fields(ROOT, &root).map_err(|e| e.replace("a label", "a title"))?;
@@ -944,6 +991,19 @@ impl Tree {
                     .entry(element.parent().into())
                     .or_default()
                     .insert((element.order, id.clone()));
+            }
+        }
+        // Earlier saves know that a group lost something, but not whether
+        // it was a question. Carry that uncertainty up once, at restoration.
+        if self.get(ROOT).is_some_and(|e| e.lost_question.is_none()) {
+            for id in self.below(ROOT).into_iter().rev() {
+                let element = &self.elements[&id];
+                let lost = element.silenced.unwrap_or(element.lost);
+                let revision = self
+                    .children(&id)
+                    .filter_map(|child| self.elements[child].lost_question)
+                    .fold(lost, u64::max);
+                self.elements.get_mut(&id).unwrap().lost_question = Some(revision);
             }
         }
     }

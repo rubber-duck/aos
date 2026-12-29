@@ -1160,8 +1160,15 @@ impl Stages {
         if reply.from != source || reply.message.kind != "table.rows" {
             return Err("Unexpected answer from the source".into());
         }
-        // The agent may have lost access while the source was answering.
-        find()?;
+        // The agent may have lost access, or the table may have been
+        // redirected while this source was answering.
+        let (_, current, table) = find()?;
+        if current != source
+            || table.get("source") != fields.get("source")
+            || table.get("columns") != fields.get("columns")
+        {
+            return Err("The table changed while reading its rows".into());
+        }
         let count = columns.as_array().map_or(0, Vec::len);
         let mut rows = Vec::new();
         for row in reply.message.payload["rows"]
@@ -1301,42 +1308,13 @@ impl Stages {
                 .filter(|(screen, _)| screen == controller)
                 .map(|(_, number)| number);
             let owner = stage.members.contains_key(&doc.agent);
-            // Items lead somewhere only if somebody wants to know.
-            let heard: Vec<_> = doc
-                .listeners
-                .values()
-                .flatten()
-                .filter(|l| l.on.contains("open") || l.on.contains("focus"))
-                .map(|l| json!({"id":l.id,"on":l.on}))
-                .collect();
             let head = json!({
                 "address":stage.actor.actor.address,"agent":doc.agent,"gone":!owner,
                 "created":doc.created,"revision":now.0,"at":doc.at,"near":near,
                 "waiting":!doc.settled && doc.tree.asks(),"hidden":doc.hidden,
-                "fresh":stage.fresh,"heard":heard,"refusal":stage.refusals.get(controller)
+                "refusal":stage.refusals.get(controller)
             });
-            let (mut parts, mut set, mut used) = (Vec::new(), Map::new(), 0);
-            for (id, fields) in news.set {
-                let size = fields.to_string().len() + id.len();
-                if used + size > ROOM && !set.is_empty() {
-                    parts.push(json!({"set":std::mem::take(&mut set)}));
-                    used = 0;
-                }
-                used += size;
-                set.insert(id, fields);
-            }
-            parts.push(json!({"set":set}));
-            for ids in news.remove.chunks(100) {
-                parts.push(json!({"remove":ids}));
-            }
-            let last = parts.len() - 1;
-            for (i, mut part) in parts.into_iter().enumerate() {
-                part["stage"] = head.clone();
-                part["whole"] = json!(whole && i == 0);
-                // A screen draws it once it has all of it.
-                part["more"] = json!(i < last);
-                changes.push(part);
-            }
+            changes.extend(screen_parts(stage, head, news, whole));
         }
         changes
     }
@@ -1347,6 +1325,60 @@ impl Stages {
             stage.refusals.remove(controller);
         }
     }
+}
+
+/// The lists in the header grow with the Stage, just like its elements.
+/// Each part carries a slice of each list. Only the last needs the rest of
+/// the header, which may itself include a long refusal.
+fn screen_parts(stage: &Stage, head: Value, news: Change, whole: bool) -> Vec<Value> {
+    let empty = || {
+        json!({"stage":{"address":head["address"],"heard":[],"fresh":{}},
+        "set":{}, "remove":[], "more":true, "whole":false})
+    };
+    let mut part = empty();
+    part["whole"] = json!(whole);
+    let overhead = part.to_string().len();
+    let mut used = overhead;
+    let mut parts = Vec::new();
+    let mut reserve = |part: &mut Value, size: usize| {
+        if used + size > ROOM {
+            parts.push(std::mem::replace(part, empty()));
+            used = overhead;
+        }
+        used += size;
+    };
+    // A serialized pair includes the key, value and enough punctuation for
+    // an object entry. Each individual element is limited to 40 KB.
+    for (id, fields) in news.set {
+        reserve(
+            &mut part,
+            serde_json::to_vec(&(&id, &fields)).unwrap().len(),
+        );
+        part["set"][id] = fields;
+    }
+    for id in news.remove {
+        reserve(&mut part, serde_json::to_vec(&id).unwrap().len() + 1);
+        part["remove"].as_array_mut().unwrap().push(json!(id));
+    }
+    for (id, count) in &stage.fresh {
+        reserve(&mut part, serde_json::to_vec(&(id, count)).unwrap().len());
+        part["stage"]["fresh"][id] = json!(count);
+    }
+    for listener in stage.doc.listeners.values().flatten() {
+        if listener.on.contains("open") || listener.on.contains("focus") {
+            let item = json!(listener);
+            reserve(&mut part, item.to_string().len() + 1);
+            part["stage"]["heard"].as_array_mut().unwrap().push(item);
+        }
+    }
+    reserve(&mut part, head.to_string().len());
+    part["stage"]
+        .as_object_mut()
+        .unwrap()
+        .extend(head.as_object().unwrap().clone());
+    part["more"] = json!(false);
+    parts.push(part);
+    parts
 }
 
 fn validate(own: &Context, request: &Envelope) -> Result<()> {
@@ -1390,6 +1422,21 @@ fn update(stage: &mut Stage, request: &Envelope) -> Result<(&'static str, Value)
         stage.doc.hidden = false;
         stage.dirty = true;
         stage.news += 1;
+        // A quiet source need not emit anything when a table changes its
+        // query, columns or source. Invalidate those pages independently of
+        // the grant, which can be shared by several tables.
+        for id in change.remove.iter().chain(change.set.keys()) {
+            match tree.get(id) {
+                Some(table) if table.fields.contains_key("source") => {
+                    if table.written_since("source", base) || table.written_since("columns", base) {
+                        stage.fresh.insert(id.clone(), stage.news);
+                    }
+                }
+                _ => {
+                    stage.fresh.remove(id);
+                }
+            }
+        }
         publish(stage, base, &change, request);
     }
     Ok(("stage.updated", reply))
@@ -1863,6 +1910,62 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_gets_every_listener_and_keeps_following_other_stages() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let id = |i| format!("item-{i}-{}", "x".repeat(220));
+            let items: Vec<_> = (0..135)
+                .map(|i| json!({"id":id(i),"type":"item","label":"A box with some text"}))
+                .collect();
+            let events: Vec<_> = (0..135)
+                .map(|i| json!({"id":id(i),"on":["open"]}))
+                .collect();
+            let (agent, stage) = opened(&setup, json!({"title":"Jobs","elements":items})).await;
+            ask(&agent, &stage, "stage.listen", json!({"events":events}))
+                .await
+                .unwrap();
+
+            // Both the elements and their listeners fit alone. A new screen
+            // needs both, and must still get the following Stage.
+            let (other, inbox) = worker(&setup.host, "/local/other");
+            let session = setup.stages.session.get().unwrap();
+            allow(&setup.host, session, &other.actor, "stages.changed");
+            setup
+                .stages
+                .view("screen", "home".into(), other.actor.clone())
+                .unwrap();
+            let mut heard = Vec::new();
+            let mut elements = 0;
+            loop {
+                let part = next(&inbox, "stages.changed").await;
+                if part["all"] == true {
+                    break;
+                }
+                assert_eq!(part["stage"]["address"], stage);
+                assert!(part.to_string().len() <= ROOM);
+                heard.extend_from_slice(part["stage"]["heard"].as_array().unwrap());
+                elements += part["set"].as_object().map_or(0, Map::len);
+            }
+            assert_eq!(heard, events);
+            assert_eq!(elements, 136);
+            let _call = setup.launches.call(&agent.actor.id, "screen").unwrap();
+            let opened = ask(
+                &agent,
+                "/local/stages",
+                "stage.open",
+                json!({"title":"Next","elements":[]}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                next(&inbox, "stages.changed").await["stage"]["address"],
+                opened["payload"]["stage"]
+            );
+        });
+    }
+
+    #[test]
     fn a_live_table_holds_one_grant_for_each_source() {
         smol::block_on(async {
             let dir = tempfile::tempdir().unwrap();
@@ -1936,6 +2039,28 @@ mod tests {
                 .unwrap();
             assert_eq!((held(&jobs.actor), held(&logs.actor)), (1, 1));
             assert_eq!(read("a").await.unwrap()["rows"][0]["id"], logs.actor.id);
+            // Switching a table to a source we already follow, or changing
+            // what it asks for, must cause a new read even on a quiet source.
+            let fresh = || {
+                let changes = setup
+                    .stages
+                    .differences("home", "screen", &mut BTreeMap::new());
+                changes[0]["stage"]["fresh"]["b"].clone()
+            };
+            let mut last = fresh();
+            assert_eq!(read("b").await.unwrap()["rows"][0]["id"], jobs.actor.id);
+            for change in [
+                json!({"id":"b","source":{"actor":"/local/logs"}}),
+                json!({"id":"b","source":{"actor":"/local/logs","query":{"level":"warn"}}}),
+                json!({"id":"b","columns":["Message"]}),
+            ] {
+                update(json!({"set":[change]})).await.unwrap();
+                let next = fresh();
+                assert_ne!(last, next, "{change}");
+                last = next;
+                assert_eq!(read("b").await.unwrap()["rows"][0]["id"], logs.actor.id);
+            }
+            assert_eq!((held(&jobs.actor), held(&logs.actor)), (0, 1));
             update(json!({"remove":["b"]})).await.unwrap();
             assert_eq!((held(&jobs.actor), held(&logs.actor)), (0, 1));
             assert_eq!(all(), before);

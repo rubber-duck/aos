@@ -229,8 +229,8 @@ function publicRange(value: Json | undefined): ObjectValue {
   return { start: point(range.start), end: point(range.end) };
 }
 
-/** Locations that are opened page by page, with the content they belong to. A
- * file that cannot be read has no hash. Opening it reports the reason. */
+/** Keep the hash or read error from the query. A later page cannot verify
+ * old coordinates against a file that has only just become readable. */
 export async function pendingLocations(
   docs: Lender,
   values: Json[],
@@ -239,22 +239,30 @@ export async function pendingLocations(
     value,
     file: docs.path(String(value.targetUri ?? value.uri)),
   }));
-  const hashes = new Map<string | null, string | null>();
+  const hashes = new Map<string | null, string | { error: string } | null>();
   for await (const { file, hash } of grouped(
     new Set(places.map(({ file }) => file)),
     async (file) => ({
       file,
       hash: file
         ? (docs.files.get(file)?.hash ??
-          (await docs.hash(file).catch(() => null)))
+          (await docs.hash(file).catch((error) => ({ error: String(error) }))))
         : null,
     }),
   ))
     hashes.set(file, hash);
-  return places.map(({ value, file }) => ({
-    pendingLocation: value,
-    pendingHash: hashes.get(file) ?? null,
-  }));
+  return places.map(({ value, file }): ObjectValue => {
+    const hash = hashes.get(file);
+    if (file && typeof hash !== "string")
+      return {
+        file,
+        range: publicRange(
+          value.targetSelectionRange ?? value.selectionRange ?? value.range,
+        ),
+        error: hash?.error ?? "Source hash unavailable",
+      };
+    return { pendingLocation: value, pendingHash: hash ?? null };
+  });
 }
 
 /** One content-checked stream with every edit. Files that could not be read are

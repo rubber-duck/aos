@@ -152,7 +152,14 @@ export async function startStages(
       return;
     }
     const { address } = head;
-    let parts = [...(arriving.get(address) ?? []), { whole, set, remove }];
+    const parts = arriving.get(address) ?? [];
+    parts.push({
+      whole,
+      set,
+      remove,
+      heard: head.heard ?? [],
+      fresh: head.fresh ?? {},
+    });
     // The rest is on its way.
     if (more) return arriving.set(address, parts);
     arriving.delete(address);
@@ -165,7 +172,13 @@ export async function startStages(
       position: 0,
     };
     // After a lost link all of it comes again, also when nothing is new.
-    if (parts[0].whole && old?.revision === head.revision) parts = [{}];
+    if (parts[0].whole && old?.revision === head.revision) {
+      // The tree is unchanged, but listeners and live data can be new.
+      for (const part of parts) {
+        part.whole = false;
+        part.set = part.remove = undefined;
+      }
+    }
     const fields = (id) => JSON.stringify(stage.tree.get(id));
     const typed = new Map(
       [...stage.typed.keys()].map((id) => [id, fields(id)]),
@@ -187,6 +200,10 @@ export async function startStages(
     const changed = stage.asked !== asked;
     const back = old?.hidden && !head.hidden;
     Object.assign(stage, head, {
+      heard: parts.flatMap((part) => part.heard),
+      fresh: Object.fromEntries(
+        parts.flatMap((part) => Object.entries(part.fresh)),
+      ),
       asked,
       sending: false,
       // It stays while an agent goes on, or nobody could read it.
@@ -211,31 +228,42 @@ export async function startStages(
   }
 
   function tell(stage, parts) {
-    const { address, tree, asked, nodes, typed, ...head } = stage;
-    const about = {
-      address,
-      revision: head.revision,
-      at: head.at,
-      waiting: head.waiting,
-      fresh: head.fresh ?? {},
-      heard: head.heard ?? [],
-      refusal: head.refusal,
-    };
-    fed.set(address, head.near);
-    parts.forEach((part, i) => {
+    const { address, revision, at, waiting, refusal, near } = stage;
+    fed.set(address, near);
+    parts.forEach(({ heard, fresh, ...part }, i) => {
+      const more = i < parts.length - 1;
+      const head = { address, heard, fresh };
+      if (!more) Object.assign(head, { revision, at, waiting, refusal });
       queue.push({
         type: "stage.show",
-        payload: { ...part, stage: about, more: i < parts.length - 1 },
+        payload: { ...part, stage: head, more },
       });
     });
   }
-  const everything = ({ tree }) =>
-    messageParts([{ ...tree.stage, id: "stage" }, ...tree.all()]).map(
-      (part, i) => ({
-        set: Object.fromEntries(part.map((e) => [e.id, e])),
-        ...(!i && { whole: true }),
-      }),
-    );
+  // A new drawer gets the whole tree even if the server sent only a delta.
+  // Count each key with its fields. A listener, page version or refusal
+  // occupies space in the same message as the elements.
+  function everything({ tree, heard, fresh, refusal }) {
+    const elements = [{ ...tree.stage, id: "stage" }, ...tree.all()];
+    const items = [
+      ...elements.map(({ id, ...fields }) => ["set", id, fields]),
+      ...heard.map((item) => ["heard", item]),
+      ...Object.entries(fresh).map(([id, count]) => ["fresh", id, count]),
+      // Reserve space in the last part. tell adds the refusal there.
+      ["refusal", refusal],
+    ];
+    return messageParts(items).map((part, i) => {
+      const set = Object.create(null);
+      const heard = [];
+      const fresh = Object.create(null);
+      for (const [kind, id, value] of part) {
+        if (kind === "set") set[id] = value;
+        if (kind === "heard") heard.push(id);
+        if (kind === "fresh") fresh[id] = value;
+      }
+      return { whole: !i, set, heard, fresh };
+    });
+  }
 
   const address = `${host.namespace}/stages`;
   const entry = host.register(
@@ -373,6 +401,13 @@ export async function startStages(
     const wanted = `${table.offset}/${stage.fresh?.[element.id] ?? 0}`;
     if (table.loaded !== wanted) {
       table.loaded = wanted;
+      // The previous rows may belong to a different source or query.
+      Object.assign(table, {
+        rows: [],
+        total: undefined,
+        error: undefined,
+        more: false,
+      });
       void loadRows({
         stage: stage.address,
         element: element.id,

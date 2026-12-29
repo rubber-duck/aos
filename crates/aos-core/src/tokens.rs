@@ -672,12 +672,12 @@ impl TokenStore {
         ) {
             return Err("token identity collision".into());
         }
+        // The last delivery may have released the token since eviction.
+        // Either way, this ID returns to the cache and leaves the held index.
+        self.held.remove(&id);
         self.make_room(now);
         let token = match held {
-            Some(token) => {
-                self.held.remove(&id);
-                token
-            }
+            Some(token) => token,
             None => {
                 let (signed, reuse_key) = match source {
                     TokenSource::Local(key) => {
@@ -1030,6 +1030,29 @@ mod tests {
             &import(&mut b, token.signed()).unwrap()
         ));
         assert!(b.held.is_empty());
+        assert_indexes(&b);
+    }
+
+    #[test]
+    fn reimport_after_the_last_delivery_ends_removes_the_dead_reference() {
+        let (mut a, mut b) = pair();
+        let token = a.issue("target", authority(1), None, 100).unwrap();
+        synchronize(&mut a, &mut b, 100);
+        let import = |store: &mut TokenStore| {
+            store
+                .import(token.signed(), &a.issuer.id, "caller", "target", None, 101)
+                .unwrap()
+        };
+        let delivery = import(&mut b);
+        for i in 0..MAX_ENTRIES {
+            b.issue_reply("source", "sink", &i.to_string(), 101)
+                .unwrap();
+        }
+        assert_eq!(b.held.len(), 1);
+        drop(delivery);
+        // The sender can reuse the credential before the next collection.
+        let next = import(&mut b);
+        assert!(Arc::ptr_eq(&next, &import(&mut b)));
         assert_indexes(&b);
     }
 
