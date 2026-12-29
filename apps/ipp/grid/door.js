@@ -25,6 +25,6 @@ void doorTile(inout Tile t, vec2 cell, vec2 size) {
   if(door<=.001) return;
   t.lift=mix(t.lift,${glsl(height.pressed)},min(1.,door));
   t.calm=max(t.calm,min(1.,door));
-  if(door>1.) breakTile(t,door-1.,1.,steadyLight*(door-1.));
+  if(door>1.) breakTile(t,door-1.,steadyLight*(door-1.));
 }
 `;

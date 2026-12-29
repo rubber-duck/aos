@@ -6,8 +6,10 @@ import {
   type Relations,
 } from "./bands";
 import { type DepthOptions, depthPlan, rank } from "./depth";
+import type { Kind } from "./kinds";
 import {
   type Edge,
+  figureOf,
   type Graph,
   type Links,
   type Node,
@@ -16,11 +18,14 @@ import {
 } from "./model";
 import {
   type Block,
+  type Boxes,
   type Plan,
   placeNodes,
   placePlatforms,
   type Room,
   type Slab,
+  setBlocks,
+  sizeBlocks,
 } from "./platforms";
 import { Streets, wordsOn } from "./routes";
 
@@ -31,10 +36,15 @@ export type Point = [number, number, number];
 export type Placed = Omit<Node, "size"> & {
   /** Requested size, before fitting the graph. */
   nodeSize?: Node["size"];
+  /** The figure that stands on it. */
+  figure?: Kind;
   at: Point;
   size: Point;
   row: number;
   hub?: boolean;
+  /** The width of its block in units, and how many lines its name can have. */
+  wide?: number;
+  lines?: 1 | 2;
 };
 export type Route = Edge & { path: Point[] };
 /** All links between two platforms, in both directions. */
@@ -68,6 +78,7 @@ const roomy: Room = {
   captions: true,
   upright: true,
   flat: false,
+  tile: 1,
 };
 const tight = { gap: 1, lane: 1, avenue: 2, street: 1 };
 // From roomy to tight. The first one that fits is used.
@@ -131,7 +142,7 @@ function findHubs(
       .filter((n) =>
         chosen
           ? chosen.includes(n.id)
-          : n.kind === "box" &&
+          : n.shape === "box" &&
             boundary.has(n.id) &&
             impact(n) > 1.55 * mean &&
             groups > 1,
@@ -150,12 +161,23 @@ function bounds({ origin = [0, 0, 0], size = [32, 32, 32] }: Frame) {
     !origin.every(Number.isFinite)
   )
     throw Error("Invalid graph bounds");
-  // The lattice of the floor, whatever the origin is.
-  return (step: number) =>
+  // The lattice of the floor, whatever the origin is, and whole tiles of it.
+  return (step: number, tile: number) =>
     origin.map((n, k) => {
-      const low = Math.ceil(n / step - 1e-6);
-      return [low, Math.max(low, Math.floor((n + size[k]) / step + 1e-6))];
+      const part = k === 1 ? 1 : tile;
+      const low = part * Math.ceil(n / step / part - 1e-6);
+      const high = part * Math.floor((n + size[k]) / step / part + 1e-6);
+      return [low, Math.max(low, high)];
     });
+}
+/**
+ * How many units a tile of a step can have. It is as large as those of the
+ * floor, or half of that and so on in a graph that is too large for it.
+ */
+function tilesAt(step: number) {
+  const tiles = [];
+  for (let n = Math.round(1 / step); n >= 1; n /= 2) tiles.push(n);
+  return tiles;
 }
 
 /** Where a plan goes: in the middle of its space as the opening view shows it. */
@@ -163,13 +185,16 @@ function center(
   { width, depth, height }: Plan,
   space: number[][],
   step: number,
+  tile: number,
 ) {
   const [[left, right], [bottom], [back, front]] = space;
   const cell = Math.round(1 / step);
-  // Start on a whole cell if there is one.
+  // Start on a whole cell if there is one, and always on a tile.
   const onCell = (n: number, low: number, high: number) => {
     const down = Math.floor(n / cell) * cell;
-    return down >= low ? down : down + cell <= high ? down + cell : n;
+    if (down >= low) return down;
+    if (down + cell <= high) return down + cell;
+    return Math.max(low, Math.floor(n / tile) * tile);
   };
   const x = Math.floor((left + right - width) / 2);
   // What stands up reaches further up on the screen, so it moves forward.
@@ -194,6 +219,7 @@ type Seated = {
   step: number;
   corner: number[];
   space: number[][];
+  boxes: Boxes;
   network?: Network;
 };
 /** What a layout leaves for the next one of the same graph. */
@@ -204,8 +230,10 @@ export type Memory = {
   /** Everything that decides where links run. */
   ground: string;
   names: string[];
-  /** The longest text so far of each node and link, by its name. */
+  /** The longest text so far of each link, by its name. */
   longest: Map<string, string>;
+  /** What each node was. It stays that while its name says nothing else. */
+  figures: Map<string, Kind | undefined>;
   /** Ways that were asked for, by the numbers of their links. */
   ways: Map<string, Point[][]>;
   bundles?: Bundle[];
@@ -254,6 +282,7 @@ export function settle(
     .map((n) => ({
       ...n,
       ...(n.size && { nodeSize: n.size }),
+      figure: figureOf(n) ?? (n.kind ? undefined : before?.figures.get(n.id)),
       row: required(rows.get(n.id)),
       at: [0, 0, 0],
       size: [0, 0, 0],
@@ -379,34 +408,40 @@ export function settle(
   const direct = !bundled && edges.length <= 120;
   const dimensions = (space: number[][]) =>
     space.map(([low, high]) => high - low);
+  /** The best of some rooms, if it is better than the `best` so far. */
+  function pick(sized: Room[], boxes: Boxes, step: number, best?: Seated) {
+    for (const room of sized) {
+      const space = spaceAt(step, room.tile);
+      const plan = place(room, dimensions(space));
+      if (!plan) continue;
+      const corner = center(plan, space, step, room.tile);
+      const seat = { room, plan, step, corner, space, boxes };
+      if (!direct) return seat;
+      // Links that would lie on each other need more space.
+      const found = network(seat, all, best?.network?.overlaps);
+      if (found) best = { ...seat, network: found };
+      if (found?.overlaps === 0) break;
+    }
+    return best;
+  }
   function search(): Seated {
     let best: Seated | undefined;
     for (let step = 1; !best || step >= best.step / 2; step /= 2) {
-      const space = spaceAt(step);
-      for (const room of rooms) {
-        const plan = place(room, dimensions(space));
-        if (!plan) continue;
-        const corner = center(plan, space, step);
-        const seat = { room, plan, step, corner, space };
-        if (!direct) {
-          best = seat;
-          break;
-        }
-        // Links that would lie on each other need more space.
-        const found = network(seat, all, best?.network?.overlaps);
-        if (found) best = { ...seat, network: found };
-        if (found?.overlaps === 0) break;
-      }
+      const sized = tilesAt(step).flatMap((tile) =>
+        rooms.map((room) => ({ ...room, tile })),
+      );
+      best = pick(sized, sizeBlocks(nodes), step, best);
+      // Names are hard to read in a smaller unit, so better cut a few of them.
+      if (!best && step < 0.5)
+        best = pick(sized, sizeBlocks(nodes, undefined, true), step);
       if (best && !best.network?.overlaps) break;
     }
+    setBlocks(nodes, (best as Seated).boxes);
     return best as Seated;
   }
 
   const names = namesOf(edges);
-  let longest = new Map([
-    ...nodes.map((n) => [n.id, n.label] as const),
-    ...edges.map((e, i) => [names[i], e.label] as const),
-  ]);
+  let longest = new Map(edges.map((e, i) => [names[i], e.label]));
   const intent = JSON.stringify([
     ...[spatial, depth, frame.size, links, layered, bundled, direct],
     ...[graph.direction, graph.layout],
@@ -414,10 +449,11 @@ export function settle(
   const old = before?.intent === intent ? before : undefined;
   /** The arrangement from before, with what is new in it. */
   function again(old: Memory): Seated | undefined {
-    const { room, step, ...was } = old.seat;
-    const space = spaceAt(step);
-    // Boxes do not get smaller. Otherwise a number that goes up and down would
-    // move everything beside it each time.
+    const { step, ...was } = old.seat;
+    const { tile, shift: before = 0 } = was.room;
+    const space = spaceAt(step, tile);
+    // Space for captions does not get smaller, and neither do blocks.
+    const boxes = sizeBlocks(nodes, was.boxes);
     const most = new Map(
       [...longest].map(([key, text]) => [
         key,
@@ -429,7 +465,20 @@ export function settle(
       label: required(most.get(names[i])),
     }));
     const known = new Map(was.plan.blocks.map((b) => [b.node.id, b]));
+    const some = nodes.filter((n) => known.has(n.id)).length;
+    /** As many as possible stay where they are. */
     function attempt(order: string[]) {
+      let best: ReturnType<typeof shifted>;
+      for (let i = 0; i < (layered ? 1 : tile); i++) {
+        const shift = (before + i) % tile;
+        const found = shifted(order, { ...was.room, shift });
+        if (found && !(best && best.stay >= found.stay)) best = found;
+        // Each counts along X, Y and Z.
+        if (best && best.stay >= 3 * some) break;
+      }
+      return best;
+    }
+    function shifted(order: string[], room: Room) {
       const layout = {
         ...graph.layout,
         order: [...new Set([...(graph.layout?.order ?? []), ...order])],
@@ -443,7 +492,7 @@ export function settle(
       // Where most nodes stay in their place.
       const size = [plan.width, plan.height, plan.depth];
       let stay = 0;
-      const corner = center(plan, space, step).map((middle, k) => {
+      const corner = center(plan, space, step, tile).map((middle, k) => {
         const [low, high] = space[k];
         const votes = new Map<number, number>();
         for (const block of plan.blocks) {
@@ -454,15 +503,15 @@ export function settle(
           votes.set(at, (votes.get(at) ?? 0) + 1);
         }
         const [at, count] = [...votes]
-          .filter(([n]) => (k === 1 ? !n : n >= 0 && low + n + size[k] <= high))
+          .filter(([n]) =>
+            k === 1 ? !n : n >= 0 && !(n % tile) && low + n + size[k] <= high,
+          )
           .sort(([, a], [, b]) => b - a)[0] ?? [middle - low, 0];
         stay += count;
         return low + at;
       });
-      return { plan, corner, stay };
+      return { room, plan, corner, stay };
     }
-    const texts = nodes.map((n) => n.label);
-    for (const n of nodes) n.label = required(most.get(n.id));
     // What is new goes to the front, or behind the others if fewer of them have
     // to move for it.
     const { order } = was.plan;
@@ -473,10 +522,9 @@ export function settle(
     const behind = added.length ? attempt([...added, ...order]) : undefined;
     const chosen =
       behind && (!front || behind.stay > front.stay) ? behind : front;
-    for (const [i, n] of nodes.entries()) n.label = texts[i];
     if (!chosen) return;
-    const { plan, corner } = chosen;
-    const seat = { room, plan, step, corner, space };
+    const { room, plan, corner } = chosen;
+    const seat = { room, plan, step, corner, space, boxes };
     const last = was.network;
     if (!last || groundOf(seat) === old.ground) {
       longest = most;
@@ -509,7 +557,7 @@ export function settle(
       step,
       ...corner.map((n, k) => [n - space[k][0], space[k][1] - n]),
       plan.blocks.map(({ node, x, y, z, w, h }) => [
-        ...[node.id, node.kind, node.hub, x, y, z, w, h],
+        ...[node.id, node.shape, node.figure, node.hub, x, y, z, w, h],
       ]),
       plan.slabs.map(({ label, ...slab }) => [slab, wordsOn({ label })]),
       names,
@@ -521,6 +569,7 @@ export function settle(
   const same = old?.ground === ground ? old : undefined;
   const memory: Memory = {
     ...{ intent, seat, ground, names, longest },
+    figures: new Map(nodes.map((n) => [n.id, n.figure])),
     ways: same?.ways ?? new Map(),
     bundles: same?.bundles,
   };
@@ -540,6 +589,8 @@ export function settle(
     layers,
     bundled,
     step,
+    /** How many units a tile has. */
+    tile: seat.room.tile,
     /** Counts in units from its lower left corner at the back. */
     plan,
     /** Where a point of the plan is in the World. */

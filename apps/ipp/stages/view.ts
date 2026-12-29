@@ -90,9 +90,9 @@ const pageOfRows = 8;
 const widths = { small: 6, medium: 8, large: 12 };
 const tall = { small: 4, medium: 6.5, large: 8.5 };
 const spaces: Record<string, [number, number, number]> = {
-  small: [9, 4.5, 5],
-  medium: [14, 6.5, 8],
-  large: [20, 9, 11],
+  small: [9, 7, 5],
+  medium: [14, 10, 8],
+  large: [20, 14, 11],
 };
 type Size = keyof typeof widths;
 const sizeOf = (value: unknown): Size =>

@@ -1,5 +1,6 @@
 import { placeCaptions, type Written } from "./captions";
 import type { DepthOptions } from "./depth";
+import type { Kind } from "./kinds";
 import { type Memory, type Point, type Route, settle } from "./layout";
 import type { EdgeState, Graph, Links, NodeState } from "./model";
 import {
@@ -9,11 +10,14 @@ import {
   lip,
   nameSize,
   type Block,
+  figureSize,
+  lineHeight,
+  nameLines,
+  shapeOfBlock,
   shorten,
   type Slab,
   textWidth,
 } from "./platforms";
-import { symbolFor } from "./symbol";
 
 export type GraphOptions = {
   /** Stable within the host world. */
@@ -51,15 +55,15 @@ export type GraphVolume = {
  * is there for what the pointer is on, and for the links of that.
  */
 type Lit = { lit: number; hand?: "over" | "pressed" };
-type Shape = "box" | "round" | "store" | "hexagon" | "pill";
+type Shape = "box" | "round" | "hexagon" | "pill";
 export type GraphBlock = Lit & {
   id: string;
   shape: Shape;
   /** Its lower left corner at the back, and its width and height. */
   at: Point;
   size: [number, number];
-  /** Lines on its front, around `at`. */
-  symbol?: { name: string; strokes: number[][]; at: Point; size: number };
+  /** What stands on it, how large it is drawn and how much space it has. */
+  figure?: { kind: Kind; scale: number; high: number };
   state?: NodeState;
   emphasis?: "high" | "low";
 };
@@ -96,7 +100,6 @@ const layouts = new WeakMap<object, Memory>();
 
 const shapes: Record<string, Shape> = {
   round: "round",
-  cylinder: "store",
   diamond: "hexagon",
   circle: "pill",
 };
@@ -117,7 +120,7 @@ export function graphView(
   if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id))
     throw Error("Invalid graph view ID");
   if (mode !== "flat" && mode !== "spatial") throw Error("Invalid graph mode");
-  const { plan, step, edges, layers, world, memory, ...layout } = settle(
+  const { plan, step, tile, edges, layers, world, memory, ...layout } = settle(
     graph,
     mode === "spatial",
     options.depth ?? {},
@@ -194,39 +197,46 @@ export function graphView(
   }
   const volumes: GraphVolume[] = [];
   const blocks = plan.blocks.map((block): GraphBlock => {
-    const { node, x, y, z, w, h } = block;
+    const { node, x, y, z, w } = block;
+    const h = bodyHeight(node);
     const front = z + 1 - inset + 0.02;
-    const text = shorten(node.label);
     const size = labelSize(node);
     // Whatever else is said about it, that it waits for the user comes first.
     const state = urgent.has(node.id) ? "attention" : node.state;
-    labels.push({
-      node: node.id,
-      text,
-      at: [
+    const tone =
+      state === "attention"
+        ? "amber"
+        : state === "error"
+          ? "error"
+          : node.emphasis === "low"
+            ? "neutral"
+            : "text";
+    const lines = nameLines(node);
+    for (const [i, text] of lines.entries()) {
+      const up = ((lines.length - 1) / 2 - i) * lineHeight * size;
+      const at: Point = [
         x + (w - textWidth(text, size)) / 2,
-        y + (bodyHeight(node) - lip) / 2,
+        y + (h - lip) / 2 + up,
         front,
-      ],
-      size,
-      tone:
-        state === "attention"
-          ? "amber"
-          : state === "error"
-            ? "error"
-            : node.emphasis === "low"
-              ? "neutral"
-              : "text",
-    });
-    const shape = node.hub ? "box" : (shapes[node.kind] ?? "box");
-    volumes.push({
+      ];
+      labels.push({ node: node.id, text, at, size, tone });
+    }
+    const shape = shapes[shapeOfBlock(node)] ?? "box";
+    const { scale, high, half } = figureSize(node);
+    const named = {
       viewId: id,
       nodeId: node.id,
-      ...solid(block, world, step),
-      shape,
       action: `graph:${id}:${node.id}`,
       tip: node.label,
-    });
+    };
+    if (high) {
+      const above = { ...block, y: y + h, h: high };
+      const { at, size } = solid(above, world, step);
+      size[0] = 2 * half * step;
+      volumes.push({ ...named, at, size, shape: "box" });
+    }
+    const body = solid({ ...block, h }, world, step);
+    volumes.push({ ...named, ...body, shape });
     return {
       id: node.id,
       shape,
@@ -235,13 +245,7 @@ export function graphView(
       lit: litNode(node.id),
       ...(node.emphasis && { emphasis: node.emphasis }),
       ...(state && { state }),
-      ...(node.hub && {
-        symbol: {
-          ...symbolFor(node.label),
-          at: [x + w / 2, y + h - 0.64, front - 0.01],
-          size: 0.4,
-        },
-      }),
+      ...(node.figure && { figure: { kind: node.figure, scale, high } }),
     };
   });
   for (const caption of placeCaptions(captions, labels, plan))
@@ -250,6 +254,8 @@ export function graphView(
     id,
     /** The size of a unit in cells: 1, 1/2, 1/4 and so on. */
     step,
+    /** How many units a tile of a step has along X and Z. */
+    tile,
     corner: world([0, 0, 0]),
     size: [plan.width, plan.height, plan.depth] as Point,
     ...(focus !== undefined && { focus }),

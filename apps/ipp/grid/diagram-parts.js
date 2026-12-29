@@ -6,6 +6,7 @@ import { blockLip, cornerRadius } from "../web/ground.mjs";
 import { height, longestWay, springs, travel } from "../web/language.mjs";
 import { leaving, opening, rise, settle } from "./arrival.js";
 import { blockMesh, symbolMesh } from "./diagram-mesh.js";
+import { figuredMesh } from "./models.js";
 import { claimed } from "./work.js";
 
 // A block comes when its tile is almost in place, and the links follow.
@@ -15,15 +16,13 @@ const late = {
   sign: 0.75 * rise,
   link: 1.6 * rise,
 };
-/** How far a block that failed lies askew at most, in radians and in units. */
-const askew = [0.12, 0.13];
 
 /**
  * The parts of a view. Its `numbers` are what springs move: each has the value
  * that it goes `to` and the spring that takes it there.
  */
 export function partsOf(view, steps, wires) {
-  const { step, size, slabs, blocks, links } = view;
+  const { step, tile = 1, size, slabs, blocks, links } = view;
   const [x, z] = [size[0] / 2, size[2] / 2];
   return [
     ...slabs.map((slab) => ({
@@ -32,38 +31,39 @@ export function partsOf(view, steps, wires) {
       home: [slab.x - x, slab.z - z],
       meshes: steps.get(slab.id),
       dimensions: [slab.w, slab.high - slab.low, slab.d],
+      tile,
       numbers: placed([slab.x, slab.low, slab.z]),
       low: slab.low,
       below: under(slab, slabs),
     })),
     ...blocks.flatMap((block) => {
-      const { id, at, shape, symbol, emphasis } = block;
+      const { id, at, shape, figure, symbol, emphasis } = block;
       const [w, h] = block.size;
       const part = {
         kind: "block",
         name: `node ${id}`,
         home: [at[0] + w / 2 - x, at[2] + 0.5 - z],
         // Blocks of one shape share a mesh.
-        shared: `${shape}-${w}-${h}`,
-        make: () => blockMesh(shape, w, h),
+        shared: [shape, w, h, figure?.kind, figure?.scale].join("-"),
+        make: () =>
+          figure ? figuredMesh(shape, w, h, figure) : blockMesh(shape, w, h),
         dimensions: [w, h - blockLip, 1],
+        above: figure?.high ?? 0,
         line: [
           cornerRadius(shape, h - blockLip),
           emphasis === "high" ? 1 : emphasis === "low" ? -1 : 0,
         ],
-        lean: leans(id, w),
         numbers: { ...placed(at), raise: raised(block), ...lit(block) },
       };
+      // Only a graph of an older package has a symbol instead of a figure.
       if (!symbol) return [part];
       const { name } = symbol;
-      // Flat on the front, so it never lies askew.
       const sign = {
         ...part,
         kind: "sign",
         name: `sign ${id} ${name}`,
         shared: `sign-${name}`,
         make: () => symbolMesh(symbol.strokes, symbol.size),
-        lean: 0,
         numbers: {
           ...part.numbers,
           ...placed(symbol.at),
@@ -156,12 +156,6 @@ export const written = ({ to, ...spring }) => ({
   to: to < 0 ? to / 2 : to,
   ...spring,
 });
-// Always to the same side for the same block, and not further than its gap.
-function leans(id, wide) {
-  const side = Array.from(id).reduce((n, c) => n + c.codePointAt(0), 0) % 2;
-  const far = Math.min(askew[0], askew[1] / (wide / 2));
-  return ((side ? 1 : -1) * far) / claimed;
-}
 
 /** Outside of every graph, so that a group comes at once and not in a wave. */
 const nowhere = [-4096, -4096, -4096, -4096];

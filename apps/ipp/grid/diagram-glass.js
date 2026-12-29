@@ -1,23 +1,25 @@
 // The material of what a graph is built of: its steps, its blocks and the signs
-// on them. It is the glass of the floor below, but darker, so that names and
-// links stand out. The light on a block has the same causes as on a tile, and
+// on them. A step is a part of the floor that stands higher: it consists of the
+// same tiles on the same grid, see tile-glass.js. The light on a block has the same causes as on a tile, and
 // the vertex shader works it out from a few numbers that springs move.
 //
 // dimensions  width, height and depth in units of the graph
 // home        the middle of a block or the corner of a step, from the middle of
 //             the graph, and how much later than its tile it comes, in seconds
-// base        how far below its foot a step rises from
+// base        how far below its foot a step rises from, and for a block how high
+//             the figure on it is
+// tile        how many units a tile of a step has along X and Z
 // raise       how far a block stands above its place
 // line        the radius of its corners, and its emphasis from -1 to 1
 // lights      the light of the user: under the pointer, chosen, a neighbor of
 //             one of these, and 1 if there is any, so that the rest steps back
 // states      what an agent reports about it: busy, failed, done and waiting
-// lean        how far it lies askew when it has failed, in radians
 // lost        1 while the connection is lost
-import { ground } from "../web/ground.mjs";
+import { ground, groundBreath, tileSize } from "../web/ground.mjs";
 import { arrivalClock, arrivalParameters } from "./arrival.js";
 import { faces } from "./diagram-mesh.js";
 import { basics, glsl, helpers, rgb, shine, shining } from "./shade.js";
+import { tileGlass } from "./tile-glass.js";
 
 /** What a part is. */
 export const forms = { step: 0, block: 1, sign: 2 };
@@ -28,11 +30,11 @@ export const diagramGlass = {
     dimensions: "vec3",
     home: "vec3",
     base: "f32",
+    tile: "f32",
     raise: "f32",
     line: "vec2",
     lights: "vec4",
     states: "vec4",
-    lean: "f32",
     kind: "f32",
     idle: "f32",
     lost: "f32",
@@ -40,23 +42,24 @@ export const diagramGlass = {
     arrivalLight: "vec3",
   },
   vertex: `${basics}
+${groundBreath}
 ${shine}
 ${arrivalClock}
 flat out vec3 rimLight;
 flat out vec3 faceLight;
 // How much it is a part of what the user looks at, and how much of a plate.
 flat out vec3 look;
+// The way the camera looks, in units of the graph. For a step where it looks.
+flat out vec3 eye;
+flat out float level;
+// The place on a step, in tiles.
 out vec2 plan;
 void materialVertex() {
   vec3 p=a_position;
   float face=floor(a_color.z*8.+.5);
   bool step_=p_kind<.5;
-  if(step_) {
-    // The pieces of a step meet at the edges of the cells.
-    vec2 whole=floor(p.xz+.5);
-    p.xz=mix(p.xz,whole,step(abs(p.xz-whole),vec2(.005)));
-  }
-  vec2 middle=step_?floor(a_position.xz)+.5+p_home.xy:p_home.xy;
+  vec2 own=step_?(floor(p.xz/p_tile)+.5)*p_tile:vec2(0.);
+  vec2 middle=own+p_home.xy;
   float age=arrivalAge(middle)-p_home.z;
   float k=clamp(age/arrivalRise,0.,1.), below=pow(1.-k,3.);
   // It passes its place a little and locks in. One that goes only lets go.
@@ -67,18 +70,10 @@ void materialVertex() {
     // It grows out of the ground it stands on, together with those below it.
     p.y+=(p.y>0.?.3*over:0.)-(p.y+p_base)*below;
   } else {
-    up=p_raise+over-(p_dimensions.y+.02)*below;
+    up=p_raise+over-(p_dimensions.y+p_base+.02)*below;
     // Of a foot only the upper edge goes up. The block stands on it.
     if(${is("foot")}) p.y+=a_color.y>.5?max(0.,up):0.;
-    else {
-      if(p_kind<1.5) {
-        // It fell over in its own plane, so its front stays where its name is.
-        vec2 q=p.xy-.5*p_dimensions.xy;
-        float lean=p_lean*p_states.y, c=cos(lean), n=sin(lean);
-        p.xy=.5*p_dimensions.xy+vec2(c*q.x-n*q.y,n*q.x+c*q.y);
-      }
-      p.y+=up;
-    }
+    else p.y+=up;
     // Chosen it is filled. Under the pointer only its rim is lit.
     shine(s,youLight,freshLight*p_lights.x,.25);
     shine(s,youLight,steadyLight*p_lights.y,1.6);
@@ -99,10 +94,15 @@ void materialVertex() {
   gl_Position=age<=0.?vec4(2.,2.,2.,1.):u_mvp*vec4(p,1.);
   // A sign lies on the front of its block.
   if(p_kind>1.5) gl_Position.z-=.00004*gl_Position.w;
-  plan=a_position.xz;
-  v_position=p;
+  plan=(own+(a_position.xz-own)/${glsl(tileSize)})/max(p_tile,.001);
+  eye=step_?eyeOnGround():normalize(vec3(u_mvp[0].z,u_mvp[1].z,u_mvp[2].z));
+  // It breathes with the ground like a floor, but only in its light: links and
+  // blocks stand on it.
+  vec2 place=(u_model*vec4(own.x,0.,own.y,1.)).xz-.5;
+  level=mix(1.,.5+.4*groundSwell(place),awake()*(1.-groundLost()));
+  v_position=step_?(u_model*vec4(p,1.)).xyz:p;
   v_color=a_color;
-  v_normal=vec3(0.,1.,0.);
+  v_normal=lookOnGround();
   v_uv=a_color.xy;
   // What has sunk into the step below does not show.
   v_weight=p_kind==1.?p.y:1.;
@@ -110,9 +110,12 @@ void materialVertex() {
   fragment: `${helpers}
 ${ground(rgb)}
 ${shining}
+${tileGlass}
 flat in vec3 rimLight;
 flat in vec3 faceLight;
 flat in vec3 look;
+flat in vec3 eye;
+flat in float level;
 in vec2 plan;
 vec4 finished(vec3 c, vec3 glow) {
   float lamp=mix(1.,.55,groundLost());
@@ -130,14 +133,17 @@ vec4 materialFragment() {
     c=mix(tint,${rgb("text")},.35)*(1.-.45*look.x)+.5*rimLight;
     return finished(c,.12*rimLight);
   }
-  if(${is("tread")}) {
-    vec2 pixel=pixelSpan(plan);
-    vec3 shape=tileShape(fract(plan)-.5,pixel,tileNear(pixel));
-    float level=tileLevel(floor(plan+p_home.xy));
-    c=${rgb("ground")}*.5+deck*(.5+.32*level)*shape.x;
-    c+=mix(line,accent,.25)*((.14+.3*level)*shape.y+.04*level*shape.z);
-    c+=shining(rimLight,faceLight*shape.x,shape.y,true,1.,glow);
-    return finished(c,glow);
+  if(p_kind<.5) {
+    groundEye=eye;
+    float lamp=tileLamp(v_position.xz);
+    // Between the tiles it is dark.
+    if(${is("foot")}) return vec4(deck*.2*lamp,1.);
+    bool top=${is("tread")}, across=${is("side")};
+    vec2 dim=(top?p_dimensions.xz:across?p_dimensions.zy:p_dimensions.xy)/p_tile;
+    TileGlass t=tileGlass(top,across,uv,dim,plan,v_normal,line,level,${is("cut")}?1.:0.,0.);
+    c=t.color+shining(rimLight,faceLight,t.outline,top,uv.y,glow);
+    ippSetEmission(glow);
+    return vec4(c*lamp,1.);
   }
   if(${is("foot")}) {
     c=deck*(.3+.3*uv.y)+faceLight*.05*uv.y;
@@ -145,9 +151,19 @@ vec4 materialFragment() {
     return finished(c,rimLight*.1*uv.y);
   }
   // How far the nearest edge is, in units and in pixels.
-  float away, pixels;
+  float away, pixels, turned=0.;
   vec2 size=p_dimensions.xy;
-  if(${is("cut")}) {
+  bool figure=${is("glass")};
+  if(figure) {
+    bool curved=uv.x>.499;
+    away=curved?uv.x-.5:uv.x;
+    pixels=away/max(.00001,length(vec2(dFdx(away),dFdy(away))));
+    // Where something round turns away from the viewer it has a line as well.
+    if(curved) {
+      vec3 out_=normalize(cross(dFdx(v_position),dFdy(v_position)));
+      turned=smoothstep(.5,.86,1.-abs(dot(out_,eye)));
+    }
+  } else if(${is("cut")}) {
     vec2 a=abs(uv-.5)*size, h=.5*size, q=a-h+p_line.x;
     away=p_line.x==0.
       ?min(h.y-a.y,(h.x-a.x-a.y)*.7071)
@@ -161,25 +177,24 @@ vec4 materialFragment() {
     pixels=round_?px.x:min(px.x,px.y);
     away=round_?gap.x:min(gap.x*dim.x,gap.y*dim.y);
   }
-  float edge=clamp(1.35-abs(pixels-.35),0.,1.);
+  float edge=max(turned,clamp(1.35-abs(pixels-.35),0.,1.));
   float rim=exp(-pixels*.5)*.12+exp(-away*8.)*.06;
-  if(p_kind<.5) {
-    // The front of a step is one plain face with one border.
-    c=deck*(.42+.3*uv.y)*(${is("side")}?.8:1.)+tint*(.3*edge+.45*rim);
-    c+=shining(rimLight,faceLight,edge,false,uv.y,glow);
-    return finished(c,glow);
-  }
   // A block is lighter than the steps, but its rims are as dim as all glass.
   float top=${is("top")}?1.:${is("round")}?smoothstep(.55,1.,uv.y):0.;
   float sheen=spot(uv.x+.33*uv.y-.18,.23)+.53*spot(uv.x-.44*uv.y-.71,.21);
   float strong=max(0.,p_line.y), weak=max(0.,-p_line.y);
   c=deck*(.74+.16*uv.y+.25*top)+line*(.1+.24*top+.05*sheen);
+  // A figure knows itself how much light each of its faces takes.
+  if(figure) {
+    top=uv.y;
+    c=deck*(.3+.7*top)+line*(.02+.34*top);
+  }
   // Light on a rim takes the place of its own.
   float lit=min(1.,1.4*max(rimLight.r,max(rimLight.g,rimLight.b)));
   c+=tint*(.03+.12*top+(.62*edge+rim)*(1.-lit))*(1.+.55*strong);
   c*=(1.-.38*weak)*(1.-.45*look.x)*(1.-.35*look.z);
   // Finished, it has a broad frame, which can be told without its color.
-  float frame=look.y*covered(away-.045,.03,away/max(pixels,.001));
+  float frame=figure?0.:look.y*covered(away-.045,.03,away/max(pixels,.001));
   c+=shining(rimLight,faceLight,clamp(max(edge+rim,frame),0.,1.),top>.5,uv.y,glow);
   return finished(c,glow);
 }`,

@@ -277,9 +277,13 @@ test("a Stage node keeps its style and binding through the semantic drawing", ()
       size,
     });
     assert.equal(view.links.length, 6);
-    assert.equal(new Set(view.blocks.map((b) => b.shape)).size, 5);
+    assert.equal(new Set(view.blocks.map((b) => b.shape)).size, 4);
     const block = (id) => view.blocks.find((b) => b.id === id);
     const label = (text) => view.labels.find((l) => l.text === text);
+    // Their names say what these are, and nobody knows what a priority is.
+    assert.equal(block("Inbox").figure.kind, "queue");
+    assert.equal(block("Model").figure.kind, "model");
+    assert.equal(block("Policy").figure, undefined);
     assert.equal(block("Policy").emphasis, "high");
     assert.equal(block("Context").emphasis, "low");
     assert.equal(label("Context").tone, "neutral");
@@ -287,7 +291,7 @@ test("a Stage node keeps its style and binding through the semantic drawing", ()
     assert.ok(block("Peer").size[1] > block("Context").size[1]);
     assert.ok(label("Priority").size > label("You + actors").size);
     assert.ok(label("You + actors").size > label("Context").size);
-    const policy = view.volumes.find((v) => v.nodeId === "Policy");
+    const policy = view.volumes.findLast((v) => v.nodeId === "Policy");
     assert.equal(elements.get(pressed(policy)), "flow/Policy");
     assert.equal(policy.shape, "hexagon");
     assert.ok(

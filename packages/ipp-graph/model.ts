@@ -1,3 +1,5 @@
+import { type Kind, kindIn, kindOf, plainKind } from "./kinds";
+
 export type Direction = "LR" | "RL" | "TD" | "TB" | "BT";
 export type Shape = "box" | "round" | "diamond" | "cylinder" | "circle";
 export type GraphGroup = { id: string; label?: string; group?: string };
@@ -9,7 +11,13 @@ export type NodeState = "busy" | "attention" | "error" | "done";
 /** The same for a link: something runs over it, or it failed. */
 export type EdgeState = "busy" | "error";
 export type GraphNode = GraphGroup & {
-  kind?: Shape;
+  /**
+   * What it is, such as "database", see kinds.ts. Its figure stands on the block.
+   * Left out, the name of the node can say it. "plain" is a block without one.
+   */
+  kind?: string;
+  /** The shape of the block. */
+  shape?: Shape;
   size?: "small" | "medium" | "large";
   emphasis?: "high" | "low";
   state?: NodeState;
@@ -52,7 +60,29 @@ export type Graph = {
   layout?: GraphLayout;
 };
 
-export type Node = Required<GraphGroup> & GraphNode & { kind: Shape };
+export type Node = Required<GraphGroup> &
+  GraphNode & { kind?: Kind | typeof plainKind; shape: Shape };
+
+const shapes: readonly string[] = [
+  "box",
+  "round",
+  "diamond",
+  "cylinder",
+  "circle",
+] satisfies Shape[];
+/** An older graph can say the shape of a block as its kind. */
+const isShape = (value: unknown): value is Shape =>
+  shapes.includes(value as string);
+export function nodeKind(value: string) {
+  const kind = value === plainKind ? value : kindOf(value);
+  if (!kind) throw Error(`Unknown kind ${value}`);
+  return kind;
+}
+/** What the figure on a node shows. A cylinder has always been a database. */
+export function figureOf({ kind, shape, label }: Node): Kind | undefined {
+  if (kind) return kind === plainKind ? undefined : kind;
+  return kindIn(label) ?? (shape === "cylinder" ? "database" : undefined);
+}
 
 export function nodeSize(value: string) {
   if (value === "small" || value === "medium" || value === "large")
@@ -170,17 +200,18 @@ export function normalize(input: Graph): Topology {
       group,
     })),
     nodes: nodes.map(
-      ({ id, label = id, kind = "box", group = "", size, emphasis, state }) => {
+      ({ id, label = id, kind, group = "", size, emphasis, state, ...own }) => {
         check(id);
         if (group && !parents.has(group)) throw Error("Unknown node group");
-        if (!["box", "round", "diamond", "cylinder", "circle"].includes(kind))
-          throw Error("Invalid node shape");
+        const shape = own.shape ?? (isShape(kind) ? kind : "box");
+        if (!isShape(shape)) throw Error("Invalid node shape");
         ids.add(id);
         return {
           id,
           label,
-          kind,
+          shape,
           group,
+          ...(kind !== undefined && !isShape(kind) && { kind: nodeKind(kind) }),
           ...(size !== undefined && { size: nodeSize(size) }),
           ...(emphasis !== undefined && { emphasis: nodeEmphasis(emphasis) }),
           ...(state !== undefined && { state: nodeState(state) }),

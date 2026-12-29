@@ -255,7 +255,7 @@ void arrivalTile(inout Tile t, vec2 middle, vec2 size, float under) {
     t.shine.face*=1.-k;
     t.post*=1.-k;
     t.calm=1.;
-    if(out_>.5) breakTile(t,k*k*bounce,one,k*mix(steadyLight*(.6+.4*one),1.4*freshLight,flash));
+    if(out_>.5) breakTile(t,k*k*bounce,k*mix(steadyLight*(.6+.4*one),1.4*freshLight,flash));
     else t.lift-=(.04+.09*one)*k*k*bounce;
     t.empty=max(t.empty,.75*k);
     t.lift=max(t.lift,.08-top);

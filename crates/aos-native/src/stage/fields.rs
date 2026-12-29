@@ -49,7 +49,7 @@ pub fn element() -> Value {
             "reason":maybe("With failed: why, in a few words"),
             "status":maybe("item, progress: a few words"),
             "detail":maybe("item: a second line"),
-            "kind":maybe("item: your own word, such as database. input: text, number or date"),
+            "kind":maybe("item: what it is, in your own word. In a graph a figure of it stands on the block for words such as service, server, database, store, queue, cache, file, api, gateway, actor, agent, model, user, tool, sound, video, message, event, clock, lock, browser, phone, code or chart. Without it the last word of the label counts, and plain is a block without a figure. input: text, number or date"),
             "target":maybe("link: where it leads"),
         }
     });
@@ -68,11 +68,11 @@ pub fn element() -> Value {
             "source":{"type":["object","null"],"properties":{"actor":{"type":"string"},"query":{"type":"object"}},
                 "required":["actor"],"additionalProperties":false},
             "select":flag("table: a row can be picked"),
-            "graph":text("Mermaid. Nodes become items named graph/node. Example annotations on separate lines are %% @size large: A and %% @emphasis high: A, B"),
+            "graph":text("Mermaid. Nodes become items named graph/node. Example annotations on separate lines are %% @kind database: A, %% @size large: A and %% @emphasis high: A, B"),
             "direction":{"enum":["LR","RL","TD","TB","BT",null],"description":"graph: comes from its Mermaid"},
             "layout":layout,
             "to":links,
-            "shape":{"enum":["box","round","diamond","cylinder","circle",null]},
+            "shape":{"enum":["box","round","diamond","cylinder","circle",null],"description":"item in a graph: its block. A kind has one of its own"},
             "state":{"enum":["busy","attention","error","done",null],"description":"item in a graph: it works, waits for the user, failed or is done"}
     });
     let more = more.as_object_mut().unwrap();

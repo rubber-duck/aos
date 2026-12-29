@@ -354,13 +354,16 @@ impl Graph {
 
 /// `%% @layer id "Label": A, B` and the other annotations.
 fn annotate(graph: &mut Graph, layout: &mut Fields, name: &str, rest: &str) -> Result<()> {
-    if matches!(name, "size" | "emphasis") {
+    if matches!(name, "kind" | "size" | "emphasis") {
         let (value, ids) = rest
             .split_once(':')
             .ok_or_else(|| format!("Expected @{name} value: nodes"))?;
         let value = value.trim();
         match (name, value) {
             ("size", "small" | "medium" | "large") | ("emphasis", "high" | "low") => {}
+            // An agent may use a word of its own. The screen knows some of them.
+            ("kind", word) if !word.is_empty() => {}
+            ("kind", _) => return Err("Say what kind it is, such as database".into()),
             ("size", _) => return Err("Use small, medium or large for size".into()),
             _ => return Err("Use high or low for emphasis".into()),
         }
@@ -487,7 +490,7 @@ pub fn read(root: &str, source: &str, fields: &mut Fields) -> Result<Vec<Value>>
             if let Some(note) = note.trim_start().strip_prefix('@') {
                 let (name, rest) = note.split_once(char::is_whitespace).unwrap_or((note, ""));
                 if [
-                    "layer", "rows", "order", "hub", "spacing", "links", "size", "emphasis",
+                    "layer", "rows", "order", "hub", "spacing", "links", "kind", "size", "emphasis",
                 ]
                 .contains(&name)
                 {
@@ -568,6 +571,7 @@ pub fn read(root: &str, source: &str, fields: &mut Fields) -> Result<Vec<Value>>
                 let shape = (node.shape != "box").then_some(node.shape);
                 let to = (!node.to.is_empty()).then_some(&node.to);
                 found.push(json!({"id":address(id),"type":"item","label":node.label,
+                    "kind":node.style.get("kind"),
                     "shape":shape,"size":node.style.get("size"),
                     "emphasis":node.style.get("emphasis"),"to":to}));
             }

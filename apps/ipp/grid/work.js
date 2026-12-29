@@ -27,10 +27,9 @@ export const claimed = 0.6;
 const down = (n) => glsl(-n);
 export const workTile = `
 // A tile that fell out of its row, from 0 to 1. This is what a failure looks
-// like everywhere: it lies lower, a little askew, with a red rim.
-void breakTile(inout Tile t, float fall, float side, float strength) {
+// like everywhere: it has sunk straight down and is dark, with a red rim.
+void breakTile(inout Tile t, float fall, float strength) {
   t.lift=mix(t.lift,-${down(height.broken)},fall);
-  t.lean+=vec2(side<.5?-.12:.12,.1)*fall;
   t.size-=.08*fall;
   t.empty=max(t.empty,fall);
   shine(t.shine,failedLight,strength,0.);
@@ -115,7 +114,7 @@ void workTile(inout Tile t, vec2 cell, vec2 size) {
       made*=1.-gate;
       open*=1.-gate;
       float rest=mix(traceLight,steadyLight,clamp(2.*failed-1.,0.,1.));
-      breakTile(t,gate*fall,tileSeed(cell+40.),gate*(rest+1.5*exp(-4.5*hit)*struck));
+      breakTile(t,gate*fall,gate*(rest+1.5*exp(-4.5*hit)*struck));
     } else {
       float away=length(vec2(max(0.,max(floor(a)-x,x-ceil(b-.001)+1.)),row));
       float wave=away-6.*hit;

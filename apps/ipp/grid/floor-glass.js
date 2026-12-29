@@ -5,6 +5,7 @@
 import { ground, groundBreath } from "../web/ground.mjs";
 import { arrivalClock } from "./arrival.js";
 import { basics, helpers, lightOf, rgb, shining } from "./shade.js";
+import { tileGlass } from "./tile-glass.js";
 import { tileMotion, tileParameters } from "./tiles.js";
 
 const varyings = (way) => `
@@ -38,7 +39,7 @@ void materialVertex() {
   float under=(u_model*vec4(0.,-.5*p_dimensions.y,0.,1.)).y;
   Tile t=tileState(middle,p_dimensions.xz,(u_model*vec4(middle.x,0.,middle.y,1.)).xz-.5,max(0.,under));
   vec2 corner=vertex.xz-middle;
-  vertex.y+=t.lift+dot(corner,t.lean)+p_raise;
+  vertex.y+=t.lift+p_raise;
   if(a_position.y>0.) vertex.y+=t.post;
   vertex.xz=middle+corner*t.size+t.behind;
   gl_Position=t.hidden?vec4(2.,2.,2.,1.):u_mvp*vec4(vertex,1.);
@@ -56,6 +57,7 @@ void materialVertex() {
   fragment: `${helpers}
 ${ground(rgb)}
 ${shining}
+${tileGlass}
 ${arrivalClock}
 ${varyings("in")}
 // While a floor grows, the light on its edge moves along with it. Gives the
@@ -84,57 +86,17 @@ vec4 materialFragment() {
   vec2 uv=v_color.xy;
   vec2 dim=top?p_dimensions.xz:(across?p_dimensions.zy:p_dimensions.xy);
   growingFace(uv,dim);
-  vec2 q=uv-.5, fp=pixelSpan(uv), gap=.5-abs(q);
-  vec3 ray=v_normal;
-  // At a shared crease the two faces each draw half a line. On the outer
-  // silhouette keep the bright core one pixel inside the mesh, so fractional
-  // coverage of the last sample cannot switch a bright line on or off.
-  // Top UVs run along +X/-Z. Side U runs back-to-front on the left,
-  // front-to-back on the right, and along +X on the forward face.
-  vec2 along=top?vec2(ray.x,-ray.z):vec2(across?sign(ray.x)*ray.z:ray.x,ray.y);
-  vec2 inset=step(vec2(0.),along*sign(q))*min(vec2(1.),.25/fp);
-  vec2 pixels=gap/fp;
-  vec2 stroke=clamp(1.09-abs(pixels-inset),0.,1.);
-  float edge=max(stroke.x,stroke.y);
-  float px=max(0.,min(pixels.x,pixels.y));
-  float d=max(0.,min(gap.x*dim.x,gap.y*dim.y));
-  float rim=exp(-px*.65)*.11+exp(-d*8.)*.068;
-  float sheen=spot(uv.x+.33*uv.y-.18,.23)+.53*spot(uv.x-.44*uv.y-.71,.21);
-  // The rim of every tile, around its bevel. Front and back faces vary along
-  // X, left and right faces along Z. Ignore the constant axis. A plate has no
-  // seams.
-  vec2 lines=tileLines(plan+.5*p_dimensions.xz);
-  float seam=top?max(lines.x,lines.y):(across?lines.y:lines.x);
-  seam*=1.-tileLook.y;
-  // The glass itself: dim, and a little brighter the higher a tile stands.
-  float level=tileLook.x*tileLook.x;
-  vec3 tint=mix(${rgb("line")},p_tint,.4), white=mix(tint,${rgb("text")},.2);
-  vec3 c=${rgb("deck")};
-  c+=(${rgb("neutral")}*.05+tint*(.05+.08*level))*seam*(1.-edge);
-  if(top) {
-    c+=${rgb("line")}*(.024+.072*sheen);
-    c+=tint*(.005+.02*sheen)*exp(-d*.7);
-    c+=white*.014*sheen+tint*.05*exp(-d*6.);
-  } else {
-    // One continuous cut face, with a brighter upper lip.
-    c*=.42+.78*smoothstep(.15,.83,uv.y);
-    c+=tint*.02*uv.y+white*(.018*uv.y*uv.y+.014*sheen);
-  }
-  c+=tint*(.12*edge+rim*.34+.06*level*(edge+rim))+white*.089*edge;
-  // Ease the cut face into shadow beneath the bevel.
-  if(!top) c*=.14+.86*smoothstep(-.25,.84,uv.y/fp.y);
-  c*=1.-.62*tileLook.z;
+  // A plate has no seams.
+  TileGlass t=tileGlass(top,across,uv,dim,plan+.5*p_dimensions.xz,v_normal,
+    mix(${rgb("line")},p_tint,.4),tileLook.x,tileLook.y,tileLook.z);
+  vec3 c=t.color;
   // The light that this tile holds.
-  vec2 foot=max(vec2(0.),1.35-.5*min(uv.y,1.-uv.y)/fp.yy);
-  float outline=clamp(max(1.4*seam,top?edge:max(edge,foot.x)),0.,1.);
   vec3 glow;
-  c+=shining(tileRim,tileFace,outline,top,uv.y,glow);
+  c+=shining(tileRim,tileFace,t.outline,top,uv.y,glow);
   // Work that is finished has become one plate. It keeps a thin edge.
-  vec3 plate=${lightOf("done")}*tileLook.y*steadyLight*(.75*edge+.1*rim);
+  vec3 plate=${lightOf("done")}*tileLook.y*steadyLight*(.75*t.edge+.1*t.rim);
   c+=plate;
   ippSetEmission(glow+plate*.4);
-  float lamp=groundLamp(v_position.xz);
-  c*=mix(.4,1.,lamp)*mix(1.,.55,groundLost());
-  return vec4(c,1.);
+  return vec4(c*tileLamp(v_position.xz),1.);
 }`,
 };

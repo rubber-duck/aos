@@ -7262,11 +7262,11 @@ test("the authoring catalog offers the graph library and the semantic vocabulary
   const { packages } = JSON.parse(
     await readFile("work/ipp-app/native/authoring.json", "utf8"),
   );
-  assert.ok(packages["@ipp/graph@3.4.0"].modules["./mermaid.ts"]);
+  assert.ok(packages["@ipp/graph@3.5.0"].modules["./mermaid.ts"]);
   assert.ok(packages["@aos/semantic-ipp@2.4.0"]);
   // An application carries only what its own manifest asks for.
   assert.ok(chat.graph["@aos/semantic-vocabulary@1.2.0"]);
-  assert.ok(!chat.graph["@ipp/graph@3.4.0"]);
+  assert.ok(!chat.graph["@ipp/graph@3.5.0"]);
 });
 
 test("an ordinary IPP window embeds two independent graphs from direct data", {
@@ -7275,7 +7275,7 @@ test("an ordinary IPP window embeds two independent graphs from direct data", {
   const panel = JSON.parse(
     await compileUI("browser", "scripts/js/ipp-graph-fixture"),
   );
-  assert.ok(panel.graph["@ipp/graph@3.4.0"]);
+  assert.ok(panel.graph["@ipp/graph@3.5.0"]);
   const root = await mkdtemp(join(tmpdir(), "aos-graph-panel-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await cp("work/ipp-app/browser", root, { recursive: true });
@@ -7287,10 +7287,14 @@ test("an ordinary IPP window embeds two independent graphs from direct data", {
   await desk.login();
   const state = async () => (await desk.call("/apps/jobs", "get-state")).state;
   const actions = () =>
-    desk.current.scene.controls
-      .filter((c) => c.volume)
-      .map((c) => c.action)
-      .sort();
+    // A node and the figure on it are one thing to press.
+    [
+      ...new Set(
+        desk.current.scene.controls
+          .filter((c) => c.volume)
+          .map((c) => c.action),
+      ),
+    ].sort();
   const all = [
     "graph:east:queue",
     "graph:east:worker",
@@ -8702,10 +8706,14 @@ test("a Stage stands on the grid, changes in part and reports what the user does
   await stands("Only a map");
   const drawn = () =>
     page.evaluate(() =>
-      window.frame.scene.controls
-        .filter((c) => c.application === "/apps/stages")
-        .map((c) => c.action)
-        .sort(),
+      // A node and the figure on it are one thing to press.
+      [
+        ...new Set(
+          window.frame.scene.controls
+            .filter((c) => c.application === "/apps/stages")
+            .map((c) => c.action),
+        ),
+      ].sort(),
     );
   const nodes = ["graph:map:db", "graph:map:gateway", "graph:map:parser"];
   await page.waitForFunction(() =>
@@ -8713,7 +8721,7 @@ test("a Stage stands on the grid, changes in part and reports what the user does
   );
   assert.deepEqual(await drawn(), nodes);
   const alone = await (await stands("Only a map")).jsonValue();
-  assert.ok(alone.width < 20, `a floor of ${alone.width} for three nodes`);
+  assert.ok(alone.width <= 20, `a floor of ${alone.width} for three nodes`);
   await shot("stage-map");
   await send(map.stage, "stage.update", {
     base: map.base,

@@ -788,6 +788,7 @@ fn mermaid_becomes_elements() {
     let source = "```mermaid\nflowchart TD\n\
         %% @rows edge | core\n\
         %% @size large: parser, db\n\
+        %% @kind event queue: db\n\
         %% @emphasis high: parser\n\
         subgraph edge [Edge]\n gw([Gateway]) -.-> parser{\"Parse; #35;1\"}\n end\n\
         parser -->|rows| db[(Events)] & archive; db <--> cache\n\
@@ -822,6 +823,8 @@ fn mermaid_becomes_elements() {
     assert_eq!(field("m/parser", "size"), "large");
     assert_eq!(field("m/parser", "emphasis"), "high");
     assert_eq!(field("m/db", "size"), "large");
+    assert_eq!(field("m/db", "kind"), "event queue");
+    assert!(field("m/parser", "kind").is_null());
     assert!(field("m/db", "emphasis").is_null());
     assert_eq!(
         field("m/parser", "to"),
@@ -844,6 +847,8 @@ fn mermaid_becomes_elements() {
             "Duplicate size",
         ),
         ("flowchart LR\n a\n %% @emphasis mid: a", "high or low"),
+        ("flowchart LR\n a\n %% @kind : a", "such as database"),
+        ("flowchart LR\n a\n %% @kind queue: b", "Unknown node b"),
         ("flowchart LR\n a --> é\n ü<-->", "Expected node ID"),
     ] {
         let elements = json!([{"id":"m","type":"graph","label":"M","graph":wrong}]);

@@ -19,7 +19,7 @@ import { untilBuilt } from "./arrival.js";
 import { Glass, light } from "./controls.jsx";
 import { ink } from "./cyber-glass.jsx";
 import { forms } from "./diagram-glass.js";
-import { inset, stepMeshes } from "./diagram-mesh.js";
+import { advance, inset, stepMeshes } from "./diagram-mesh.js";
 import { createCast, partsOf, raised, written } from "./diagram-parts.js";
 import { DriveAssets, Run, useDriven } from "./drive.jsx";
 import { FadeIn } from "./fade.jsx";
@@ -63,7 +63,7 @@ const never = 4096;
 // with, and its springs take it from there.
 function Part({ id, meshes, member, group, back, lost, services }) {
   const { part, late, base = 0, made } = member;
-  const { kind, dimensions, line, lean } = part;
+  const { kind, dimensions, line } = part;
   const numbers = Object.entries(part.numbers).map(([path, number]) => [
     path,
     useMoved(services, number),
@@ -84,13 +84,13 @@ function Part({ id, meshes, member, group, back, lost, services }) {
     // Where the clip begins that brings it or takes it away.
     appear: group.leaves ? 1 : 0,
     ...(kind === "step"
-      ? { base }
+      ? { base, tile: part.tile }
       : {
           lights: [...all("lights.", "xyz"), back],
           states: all("states.", "xyzw"),
         }),
     ...(kind === "block" || kind === "sign"
-      ? { kind: forms[kind], raise: values.raise, line, lean }
+      ? { kind: forms[kind], raise: values.raise, line, base: part.above }
       : {}),
   };
   const [x = 0, y = 0, z = 0] = all("Transform.", "xyz");
@@ -128,7 +128,6 @@ function Shared({ id, make }) {
   return <Mesh id={id} data={data} />;
 }
 
-const advance = 0.54;
 // All names on one upright plane share a canvas, with this many of its units in
 // one of the graph.
 const density = 64;
@@ -216,6 +215,12 @@ function Names({ id, plane, raises, after, services }) {
 /** The names of a view by the plane that they are on, each with a key. */
 function planesOf({ labels, blocks }) {
   const places = new Map(blocks.map((b) => [b.id, b.at]));
+  // A name can have several lines.
+  const lines = new Map();
+  const line = ({ node }) => {
+    lines.set(node, (lines.get(node) ?? 0) + 1);
+    return lines.get(node);
+  };
   const planes = Map.groupBy(
     labels.map((label) => ({
       ...label,
@@ -223,7 +228,7 @@ function planesOf({ labels, blocks }) {
       key:
         label.node === undefined
           ? `${label.text} ${label.at}`
-          : `${label.node} ${places.get(label.node)}`,
+          : `${label.node} ${places.get(label.node)} ${line(label)}`,
     })),
     (label) => label.at[2],
   );

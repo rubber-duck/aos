@@ -12,6 +12,7 @@ export {
   graphView,
 } from "./draw";
 export { type DepthLayer, type DepthOptions, inferDepthLayers } from "./depth";
+export { type Kind, kindIn, kindOf, kinds, plainKind } from "./kinds";
 export {
   type Flowchart,
   formatMermaid,

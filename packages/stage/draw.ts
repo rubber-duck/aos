@@ -21,7 +21,10 @@ import {
   type GraphEdge,
   type GraphGroup,
   type GraphNode,
+  kindIn,
+  kindOf,
   mermaidNames,
+  plainKind,
 } from "@ipp/graph";
 import {
   type Link,
@@ -99,6 +102,16 @@ const arrowOf = (value: unknown): GraphEdge["arrow"] =>
   value === "forward" || value === "both" ? value : "none";
 
 /**
+ * What stands on a node. The agent's own word decides, also if there is no
+ * figure for it. The label only counts without what is written behind it.
+ */
+function figure(e: Placed, label: string): Pick<GraphNode, "kind"> {
+  const word = text(e.kind);
+  const kind = word ? (kindOf(word) ?? plainKind) : kindIn(label);
+  return kind ? { kind } : {};
+}
+
+/**
  * The nodes, groups and links below one graph element, by their short names.
  * A name can carry the state of its node, for a drawing without other text.
  */
@@ -132,7 +145,8 @@ export function graphOf(tree: StageTree, graph: Placed, states = true) {
         id,
         label: status ? `${label} · ${status}` : label,
         ...(group && { group }),
-        ...(e.shape ? { kind: e.shape as GraphNode["kind"] } : {}),
+        ...figure(e, label),
+        ...(e.shape ? { shape: e.shape as GraphNode["shape"] } : {}),
         ...(e.size ? { size: e.size as GraphNode["size"] } : {}),
         ...(e.emphasis
           ? { emphasis: e.emphasis as GraphNode["emphasis"] }

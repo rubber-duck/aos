@@ -1,6 +1,6 @@
 # @ipp/graph
 
-Embed graph views in an AOS Web world. Add `"@ipp/graph": "3.4.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
+Embed graph views in an AOS Web world. Add `"@ipp/graph": "3.5.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
 
 ## Render and interact
 
@@ -10,7 +10,7 @@ The app owns its world, camera hints, data and selection. Create one scene after
 import { createGraphScene, graphView, type Graph } from "@ipp/graph";
 
 const jobs: Graph = {
-  nodes: [{ id: "worker", label: "Worker" }, { id: "db", kind: "cylinder" }],
+  nodes: [{ id: "worker", label: "Worker" }, { id: "db", label: "Jobs", kind: "database" }],
   edges: [{ source: "worker", target: "db" }],
 };
 
@@ -39,17 +39,39 @@ A node can have a `state` and so can a link. Leave it out when nothing is going 
 | --- | --- | --- |
 | `busy` | It works. It lies a little lower with a white rim | Something runs over it now |
 | `attention` | It waits for the user. It stands up in amber |  |
-| `error` | It failed. It lies lower and askew with a red rim | It failed. Its end is torn and red |
+| `error` | It failed. It lies lower with a red rim | It failed. Its end is torn and red |
 | `done` | It finished well. It has a green face |  |
 
 ```ts
 const now: Graph = {
-  nodes: [{ id: "worker", state: "busy" }, { id: "db", kind: "cylinder", state: "error" }],
+  nodes: [{ id: "worker", state: "busy" }, { id: "db", label: "Jobs", kind: "database", state: "error" }],
   edges: [{ source: "worker", target: "db", state: "busy" }],
 };
 ```
 
 **A state is what you say, not what AOS has seen.** It has the shapes and colors of a floor but is weaker, and it appears without a light that runs. Set it only when you know it, and clear it when it is over. Nodes listed in the option `attention` look like those with that state. A bundle of links shows `error` before `busy`. Mermaid has no words for a state, so set it on the parsed graph.
+
+## What a node is
+
+**A figure on the block shows what a node is.** Give the node a `kind`, or write `%% @kind database: DB` in Mermaid.
+
+| Kinds |  |
+| --- | --- |
+| What runs | `service`, `server`, `worker`, `function`, `api`, `gateway`, `router`, `network`, `cluster`, `container`, `package`, `cloud`, `chip` |
+| Where things are kept | `database`, `store`, `bucket`, `cache`, `queue`, `file`, `folder`, `book`, `filter`, `search` |
+| Who does it | `actor`, `agent`, `model`, `user`, `team`, `tool`, `plug`, `stage` |
+| What people see and hear | `sound`, `microphone`, `video`, `camera`, `image` |
+| What happens | `message`, `event`, `clock`, `calendar`, `alert`, `flag`, `decision`, `test` |
+| What keeps it safe | `lock`, `key`, `shield`, `wall` |
+| Where people work with it | `web`, `browser`, `terminal`, `desktop`, `phone`, `code`, `repository`, `settings` |
+| What it amounts to | `gauge`, `chart`, `payment`, `shop`, `company`, `home`, `place` |
+
+- **Many other words work too**, such as "Postgres", "LLM" or "audio". `kindOf(word)` gives the kind for a word, and `kinds` lists all of them with what their figures look like. A `kind` that nobody knows is an error.
+- **Without a `kind` the name decides, if its last word is clear.** An "Order service" is a service, and "Worker 2" is a worker. Words that often mean something else, such as "stage" or "model", only count as a `kind`. A `cylinder` whose name says nothing is a database.
+- **`plain` is a block without a figure**, whatever its name says.
+- **A node stays what it was** while its name changes and says nothing else, as long as you pass the last view.
+
+The [list](kinds.ts) has all words, and the [World](../../apps/ipp/grid/models.js) has the figures. A new kind needs an entry in both.
 
 ## Mermaid input
 
@@ -81,6 +103,7 @@ flowchart LR
   %% @rows money | front
   %% @order Queue, Orders
   %% @hub Orders
+  %% @kind payment: Billing
   %% @size large: Billing
   %% @emphasis high: Billing, Ledger
   %% @spacing 1.5
@@ -92,18 +115,19 @@ flowchart LR
 | `@layer id "Label": A, B` | Puts these nodes or subgraphs on one platform. The label is optional |
 | `@rows a \| b, c` | Orders platforms from back to front. A comma puts platforms side by side |
 | `@order A, B` | Places these first within their row, in this order |
-| `@hub A` | Places a tall box with a symbol at the front of a platform. `none` disables hubs |
-| `@size large: A, B` | Scales each block and its label. Choose `small`, `medium` (default) or `large` |
+| `@hub A` | Places a node at the front of its platform. `none` leaves the order to the links |
+| `@kind database: A, B` | Says [what these nodes are](#what-a-node-is). `plain` leaves out the figure |
+| `@size large: A, B` | Gives these nodes a larger block, name and figure than the others. Choose `small`, `medium` (default) or `large` |
 | `@emphasis high: A, B` | Brightens a block and its rim. Use `low` to mute the block and its label |
 | `@spacing 1.5` | Scales the distance between platforms |
 | `@links auto`, `all` or `bundled` | Chooses how links between platforms are drawn |
 
-Annotations can come before the nodes they name. A mistake, such as an unknown node, fails with its line number. An unknown `@word` counts as a warning, and other comments are ignored. In code, set `size` and `emphasis` directly on a node. Use `graph.layout` for the other annotations. Options passed to `graphView` override the layout.
+Annotations can come before the nodes they name. A mistake, such as an unknown node, fails with its line number. An unknown `@word` counts as a warning, and other comments are ignored. In code, set `kind`, `size` and `emphasis` directly on a node. Use `graph.layout` for the other annotations. Options passed to `graphView` override the layout.
 
 ## Data and placement
 
 - A [graph](model.ts) accepts nodes, optional groups and edges. Give nodes and groups distinct nonempty string IDs. Labels default to IDs. A `group` references its parent by ID. Nested groups pack under their outermost group.
-- The node's `kind` sets its shape. `box` has square corners and `round` has rounded corners. To fit labels, `diamond` uses a hexagon and `circle` a pill. A `cylinder` has two plates above the label. A hub always uses a box.
+- The node's `shape` is that of its block. `box` has square corners and `round` has rounded corners. To fit labels, `diamond` uses a hexagon and `circle` a pill. A `cylinder` is a box with a database on it. Without a shape the [kind](#what-a-node-is) decides: whoever acts on its own, such as an agent or a user, stands on a round block, and a decision or a gateway on a pointed one. A shape given as the `kind`, as in older graphs, still works.
 - Edges reference existing nodes with `source` and `target`. Optional fields include `label`, `dotted`, `arrow` (`forward`, `both`, `none`) and [`state`](#what-a-graph-does). The reader and layout have no fixed node, edge or group counts. Large graphs take more time and memory to route and draw. When embedding a scene, account for the host’s message budget for hit volumes. An empty node list is valid.
 - `direction` defaults to `LR`. Other directions are `RL`, `TD`, `TB` and `BT`. `arrange(graph, spatial, depth, { origin, size })` returns nodes, enclosures and routes in cells of the floor, and the `step` they are built with. Use `arrange(graph, false)` for a flat layout.
 - `graphView` returns plain data: blocks, slabs, links, labels and hit volumes. `origin` is the lower corner at the back and defaults to the corner of the Area. `size` sets width, height and depth in cells. X points right, Y up and Z toward the viewer. Use `mode: "flat"` to put everything on the floor. For a camera hint use `graphCenter(options)` and the angles in `spatialView`.
@@ -111,17 +135,17 @@ Annotations can come before the nodes they name. A mistake, such as an unknown n
 
 ## On the grid
 
-**A graph stands on the cells of the floor, whatever `origin` you pass.** It is built in units. A unit is one cell, or a half, a quarter and so on if the graph is large.
+**A graph stands on the cells of the floor, whatever `origin` you pass.** It is built in units. A unit is one cell, or a half, a quarter and so on if the graph is large. Its steps have the same tiles as the floor, on the same grid. Only if there is no space for that does a tile get half as wide, or a quarter. `view.tile` says how many units it has.
 
 | Part | Size in units |
 | --- | --- |
-| Node | One deep and one high. As wide as its name needs, in whole units |
-| Store | One and a half high, with two plates on top |
-| Hub | Two high, with a symbol if its name suggests one |
-| Platform and step | Whole units wide and deep. Heights count in quarters |
+| Node | One deep and one high. All nodes are as wide as the longest name needs, in whole units. If that is more than five and it saves at least two, long names have two lines and all blocks are one and a half high |
+| Figure | Up to one and a quarter high and one and three quarters wide, in the middle of its block |
+| Small and large nodes | The same among themselves: three quarters and one and a half high. A large one is never narrower than the others |
+| Platform and step | Whole tiles wide and deep. Heights count in quarters of a unit |
 | Link | Runs along the gaps or the middle of the tiles, on half units |
 
-Boxes, stores, rounded blocks for circles and pointed blocks for diamonds have the same gaps and rims as the tiles. Names are on the front of the blocks, and the name of a platform is on its front step. Rows further back stand higher, so nothing in front covers a name.
+All blocks have the same gaps and rims as the tiles, whatever their shape. Names are on the front of the blocks, and the name of a platform is on its front step. Rows further back stand higher, so nothing in front covers a name. Links go around the figures.
 
 **The largest unit that fits is used.** For each unit the library tries these in order:
 
@@ -130,11 +154,11 @@ Boxes, stores, rounded blocks for circles and pointed blocks for diamonds have t
 3. A new line for what is too long, or rows across the direction of the graph.
 4. Lower steps and narrower streets.
 
-If nothing fits, the unit is halved. If links would lie on each other, the next smaller unit is tried too, and the layout with the fewest of them is used. Nodes and platforms never overlap or leave `size`. `view.step` tells you the unit. When the World opens, names can be read on a desktop from a unit of half a cell, and on a phone from a whole cell. Below that people have to zoom in.
+If nothing fits, the unit is halved. If links would lie on each other, the next smaller unit is tried too, and the layout with the fewest of them is used. Nodes and platforms never overlap or leave `size`. `view.step` tells you the unit. When the World opens, names can be read on a desktop from a unit of half a cell, and on a phone from a whole cell. Below that people have to zoom in, and in a graph that would not fit otherwise a few long names are cut.
 
 **A graph that changes keeps its picture.** With the last view, the library first tries the same unit, the same gaps and the same order:
 
-- If no box or text on a link has become wider, everything stays. A box does not become smaller either, or a number that goes up and down would move its neighbors each time.
+- If no name or text on a link needs more space than before, everything stays. Blocks do not become smaller either, or a number that goes up and down would move its neighbors each time.
 - If a box grows, or a node or link is new, only what has to move does. A new node goes in front or behind, wherever fewer others move. Links between boxes that stayed keep their way, unless something is in it now.
 - If there is no space for it, or more links would lie on each other than before, the graph is laid out from the start. The same happens when you change the direction, the [annotations](#layout-annotations) or the size.
 
@@ -163,7 +187,7 @@ flowchart TD
   Worker --> Store
 ```
 
-[Platforms](bands.ts) are ordered by dependency rank. For cyclic platform graphs, net incoming and outgoing traffic separates producers, intermediaries and consumers. Related modules share a platform, with the most connected boundary node emphasized when it stands out. All module trays rest on the same parent surface. [Placement](platforms.ts) raises what is further back until its names are free in the opening view. Reordering source declarations preserves placement.
+[Platforms](bands.ts) are ordered by dependency rank. For cyclic platform graphs, net incoming and outgoing traffic separates producers, intermediaries and consumers. Related modules share a platform, with the most connected boundary node in front when it stands out. All module trays rest on the same parent surface. [Placement](platforms.ts) raises what is further back until its names are free in the opening view. Reordering source declarations preserves placement.
 
 ```ts
 const layers = inferDepthLayers(graph);

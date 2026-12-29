@@ -12,6 +12,7 @@ import {
   partsOf,
   raised,
 } from "../../apps/ipp/grid/diagram-parts.js";
+import { figuredMesh, models } from "../../apps/ipp/grid/models.js";
 import {
   headLength,
   linkFaces,
@@ -30,7 +31,7 @@ import { launchBrowser } from "./launch-browser.mjs";
 const { outputFiles } = await build({
   stdin: {
     contents:
-      'export {formatMermaid, parseMermaid, inferDepthLayers, arrange, spatialView, graphCenter, graphView, createGraphScene} from "@ipp/graph"; export {sample} from "./scripts/js/fixtures/graphs/sample";',
+      'export {formatMermaid, parseMermaid, inferDepthLayers, kindIn, kindOf, kinds, arrange, spatialView, graphCenter, graphView, createGraphScene} from "@ipp/graph"; export {sample} from "./scripts/js/fixtures/graphs/sample";',
     resolveDir: process.cwd(),
   },
   alias: {
@@ -44,6 +45,9 @@ const {
   formatMermaid,
   parseMermaid,
   inferDepthLayers,
+  kindIn,
+  kindOf,
+  kinds,
   arrange,
   graphView,
   sample,
@@ -61,7 +65,10 @@ const center = graphCenter(frame);
 
 test("direct graph data has defaults and each view owns its placement and node IDs", () => {
   const graph = {
-    nodes: [{ id: "worker:1" }, { id: "jobs" }],
+    nodes: [
+      { id: "worker:1", kind: "plain" },
+      { id: "jobs", kind: "plain" },
+    ],
     edges: [{ source: "jobs", target: "worker:1" }],
   };
   const before = structuredClone(graph);
@@ -210,7 +217,7 @@ test("Mermaid preserves labels, explicit node shapes, branches and line errors",
     ].join("\n"),
   );
   assert.deepEqual(
-    graph.nodes.map((n) => [n.label, n.kind]),
+    graph.nodes.map((n) => [n.label, n.shape]),
     [
       ["A; B", "box"],
       ["Ready?", "diamond"],
@@ -316,14 +323,13 @@ test("Flowchart axes reverse, flat mode unfolds groups and cycles terminate", ()
   );
 });
 
+const blockOf = ({ shape, size, figure }) =>
+  figure ? figuredMesh(shape, ...size, figure) : blockMesh(shape, ...size);
 // Every mesh that the World builds from a view.
 function meshes(view) {
   return [
     ...[...stepMeshes(view).values()].flat(),
-    ...view.blocks.map((b) => blockMesh(b.shape, ...b.size)),
-    ...view.blocks.flatMap(({ symbol }) =>
-      symbol ? [symbolMesh(symbol.strokes, symbol.size)] : [],
-    ),
+    ...view.blocks.map(blockOf),
     ...Array.from(linkMeshes(view).values(), (l) => l.data),
   ];
 }
@@ -424,6 +430,7 @@ function checkTips(view) {
       );
       const { at, shape, size } = view.blocks.find((block) => block.id === id);
       const local = at.map((x, i) => tip[i] - x);
+      // The block alone. A link never ends at what stands on it.
       const solid = triangles(blockMesh(shape, ...size));
       assert.ok(
         solid.some((t) => touches(local, t)),
@@ -692,7 +699,7 @@ test("A compound graph keeps stages on trays with distinct sockets", () => {
   const d = lookup("D"),
     e = lookup("E");
   assert.ok(d.at[1] === e.at[1] || d.at[1] - e.at[1] >= step);
-  // A store is a stack, so it is higher than a block.
+  // A figure of a database stands on it, so it is higher than a block.
   assert.ok(d.size[1] > lookup("A").size[1]);
   // Links from one node may share their way, but not links to a different one.
   const incoming = paths.filter((p) => ["C", "D"].includes(p.source));
@@ -701,7 +708,12 @@ test("A compound graph keeps stages on trays with distinct sockets", () => {
     for (const [i, p] of path.entries())
       if (i) assert.equal(p.filter((x, k) => x !== path[i - 1][k]).length, 1);
   const focused = graphView(graph, { ...frame, focus: "C" });
-  assert.equal(focused.volumes.length, nodes.length);
+  // A press on the figure is one on its node.
+  assert.equal(
+    new Set(focused.volumes.map((v) => v.action)).size,
+    nodes.length,
+  );
+  assert.equal(focused.volumes.length, nodes.length + 2);
   assert.ok(focused.labels.some((l) => l.text === "Build"));
 });
 
@@ -939,6 +951,19 @@ test("Nothing hides or crosses a name in the opening view of a desktop and a pho
               [w - 2 * inset, h - 1 / 16, 1 - 2 * inset],
             ),
           ),
+          // The figures, as they are drawn.
+          ...blocks
+            .filter((b) => b.figure)
+            .map((b) => {
+              const points = triangles(blockOf(b)).flat();
+              const top = points.filter(([, y]) => y > b.size[1] - 1 / 16);
+              const [low, high] = ["min", "max"].map((f) =>
+                [0, 1, 2].map(
+                  (k) => Math[f](...top.map((p) => p[k])) + b.at[k],
+                ),
+              );
+              return { low, high };
+            }),
           ...slabs.map((s) =>
             box(
               [s.x + inset, s.low, s.z + inset],
@@ -1025,8 +1050,21 @@ test("A press hits a node exactly where it is drawn, for every shape", () => {
       origin: [0.3, 0, 0.7],
       size: [24, 9, 12],
     });
-    for (const [i, { shape, at, size }] of view.blocks.entries()) {
-      const { action, ...volume } = view.volumes[i];
+    // A graph of an older package can still have a store.
+    const old = { id: "old", shape: "store", at: [2, 0, 3], size: [4, 1.5] };
+    const tall = (size) => [size[0] - 0.08, size[1] - 1 / 16, 0.92];
+    view.volumes.push({
+      ...{ nodeId: old.id, action: old.id, shape: old.shape },
+      at: old.at.map(
+        (n, k) =>
+          view.corner[k] + view.step * (n + [2, tall(old.size)[1] / 2, 0.5][k]),
+      ),
+      size: tall(old.size).map((n) => n * view.step),
+    });
+    for (const { id, shape, at, size } of [...view.blocks, old]) {
+      const { action, ...volume } = view.volumes.findLast(
+        (v) => v.nodeId === id,
+      );
       const control = { ...project(volume.at, volume.size), action };
       control.volume.shape = volume.shape;
       // The triangles of the block on the screen.
@@ -1079,8 +1117,233 @@ test("A press hits a node exactly where it is drawn, for every shape", () => {
         }
       assert.ok(inside > 200 && outside > 50, `${shape} ${inside} ${outside}`);
     }
-    assert.equal(new Set(view.blocks.map((b) => b.shape)).size, 5);
+    assert.equal(new Set(view.blocks.map((b) => b.shape)).size, 4);
   }
+});
+
+test("Every kind has a figure of its own that stays in its place and has no color", () => {
+  assert.deepEqual(kinds.map((k) => k.kind).sort(), Object.keys(models).sort());
+  const drawn = new Set();
+  for (const { kind } of kinds)
+    for (const scale of [0.75, 1, 1.25]) {
+      const mesh = figuredMesh("box", 4, 1, { kind, scale });
+      const view = new DataView(mesh.buffer);
+      const count = view.getUint32(8, true);
+      const plain = new DataView(blockMesh("box", 4, 1).buffer);
+      assert.ok(count > plain.getUint32(8, true) + 60, kind);
+      for (let i = 0; i < count; i++) {
+        const [x, y, z, ...lanes] = Array.from({ length: 6 }, (_, k) =>
+          view.getFloat32(16 + 24 * i + 4 * k, true),
+        );
+        assert.ok(
+          lanes.every((n) => n >= 0 && n <= 1),
+          `${kind} has a lane outside of its range`,
+        );
+        // The space that the layout keeps free for it.
+        assert.ok(y <= 1 + 1.25 * scale, `${kind} is too high: ${y}`);
+        assert.ok(z >= 0.0399 && z <= 0.9601, `${kind} is too deep: ${z}`);
+        if (y > 0.94)
+          assert.ok(
+            Math.abs(x - 2) <= 0.88 * scale,
+            `${kind} is too wide: ${x}`,
+          );
+      }
+      if (scale === 1) drawn.add(Buffer.from(mesh).toString("base64"));
+    }
+  assert.equal(drawn.size, kinds.length);
+});
+
+test("A graph of an older package still has its stores and symbols", () => {
+  const view = graphView({ nodes: [{ id: "a", kind: "plain" }] }, frame);
+  const [block] = view.blocks;
+  const symbol = { name: "web", strokes: [[0, 0, 1, 1]], at: [1, 1, 1] };
+  const old = {
+    ...block,
+    ...{ shape: "store", size: [4, 1.5], symbol: { ...symbol, size: 0.4 } },
+  };
+  const parts = partsOf(
+    { ...view, blocks: [old] },
+    stepMeshes(view),
+    new Map(),
+  );
+  assert.deepEqual(
+    parts.map((p) => p.kind),
+    ["block", "sign"],
+  );
+  assert.deepEqual(parts[0].make(), blockMesh("store", 4, 1.5));
+  assert.deepEqual(parts[1].make(), symbolMesh(symbol.strokes, 0.4));
+});
+
+test("What a node is comes from its kind, then from the last word of its name", () => {
+  for (const [name, kind] of [
+    ["Order service", "service"],
+    ["AI agent", "agent"],
+    ["events-db", "database"],
+    ["OrderQueue", "queue"],
+    ["Worker 2", "worker"],
+    ["User services", "service"],
+    ["Users", "team"],
+    ["Orders (Postgres)", "database"],
+    ["Cache · 92% full", "cache"],
+    // Without a word that is clear, there is no figure.
+    ["Priority", undefined],
+    ["Data model", undefined],
+    ["Build stage", undefined],
+    ["Service level", undefined],
+    ["日本語", undefined],
+    ["", undefined],
+  ])
+    assert.equal(kindIn(name), kind, name);
+  assert.equal(kindOf("stage"), "stage");
+  assert.equal(kindOf("Vector database"), "database");
+  assert.equal(kindOf("invoice line"), undefined);
+
+  const source = `flowchart LR
+  A[Orders] --> B[(Archive)] --> C[(Ledger)] --> D[Worker] --> E(Queue)
+  %% @kind database: A
+  %% @kind plain: D`;
+  const graph = parseMermaid(source);
+  assert.deepEqual(parseMermaid(formatMermaid(graph)), graph);
+  const first = graphView(graph, frame);
+  assert.deepEqual(
+    first.blocks.map((b) => b.figure?.kind),
+    ["database", "store", "database", undefined, "queue"],
+  );
+  assert.throws(
+    () => parseMermaid(`${source}\n  %% @kind gizmo: B`),
+    /Line 5 Unknown kind gizmo/,
+  );
+  // An older graph says the shape of a block as its kind.
+  const nodes = [
+    { id: "a", kind: "circle" },
+    { id: "b", kind: "user", shape: "diamond" },
+    { id: "c", kind: "user" },
+  ];
+  assert.deepEqual(
+    graphView({ nodes }, frame)
+      .blocks.sort((a, b) => (a.id < b.id ? -1 : 1))
+      .map((b) => [b.shape, b.figure?.kind]),
+    [
+      ["pill", undefined],
+      ["hexagon", "user"],
+      ["round", "user"],
+    ],
+  );
+
+  // It stays what it was while its name says nothing else.
+  const renamed = (label) =>
+    graphView(
+      parseMermaid(source.replace("Queue", label)),
+      frame,
+      first,
+    ).blocks.find((b) => b.id === "E").figure?.kind;
+  assert.equal(renamed("Queue is full"), "queue");
+  assert.equal(renamed("Cache"), "cache");
+});
+
+test("All blocks of a graph have one size, and steps consist of whole tiles of the floor", () => {
+  for (const [name, text] of Object.entries(graphs))
+    for (const size of [
+      [24, 9, 12],
+      [14, 10, 8],
+      [30, 12, 22],
+    ]) {
+      const graph = parseMermaid(text);
+      const origin = [3, 0, -5];
+      const view = graphView(graph, { id: name, origin, size });
+      const { step, tile, blocks, slabs, corner } = view;
+      const asked = new Map(graph.nodes.map((n) => [n.id, n.size]));
+      const sizes = new Map();
+      for (const { id, size } of blocks) {
+        const own = asked.get(id) ?? "medium";
+        sizes.set(own, new Set([...(sizes.get(own) ?? []), size.join(" x ")]));
+      }
+      for (const [own, all] of sizes)
+        assert.equal(all.size, 1, `${name} ${own}: ${[...all]}`);
+
+      const whole = (n) => Math.abs(n - Math.round(n)) < 1e-9;
+      // A tile is a cell of the floor, or a half or a quarter of one.
+      assert.ok(whole(1 / (tile * step)), `${name} ${tile} ${step}`);
+      if (step === 1 || (step === 0.5 && size[0] > 14))
+        assert.equal(tile * step, 1, name);
+      for (const { id, x, z, w, d } of slabs)
+        for (const n of [x, z, w, d])
+          assert.ok(whole(n / tile), `${name} ${id}`);
+      for (const k of [0, 2])
+        assert.ok(whole(corner[k] / (tile * step)), `${name} ${corner}`);
+    }
+
+  // One long name makes no block much wider. It has two lines instead.
+  const long = "Customer notification service";
+  const nodes = [{ id: "a", label: long }, { id: "b" }];
+  const named = (graph, before) => graphView(graph, frame, before);
+  const view = named({ nodes });
+  const lines = view.labels.filter((l) => l.node === "a");
+  assert.deepEqual(
+    lines.map((l) => l.text),
+    ["Customer", "notification service"],
+  );
+  assert.deepEqual(
+    view.blocks.map((b) => b.size),
+    [
+      [8, 1.5],
+      [8, 1.5],
+    ],
+  );
+  const [high, low] = lines.map((l) => l.at[1]);
+  assert.ok(high > low);
+  // It stays that way when the name gets shorter for a while.
+  const short = named({ nodes: [{ id: "a" }, { id: "b" }] }, view);
+  assert.deepEqual(short.blocks[0].size, [8, 1.5]);
+
+  // The tiles of a step are those of a floor: with a gap, and never askew.
+  const [step] = stepMeshes({
+    size: [4, 1, 2],
+    slabs: [{ id: "s", x: 0, z: 0, w: 4, d: 2, low: 0, high: 1 }],
+    tile: 2,
+  }).get("s");
+  const top = triangles(step).filter((t) => t.every(([, y]) => y === 1));
+  const edges = new Set(top.flat().map(([x]) => x.toFixed(2)));
+  assert.deepEqual([...edges].sort(), ["0.08", "1.92", "2.08", "3.92"]);
+});
+
+test("Links go around the figures and end at the block below them", () => {
+  for (const [name, text] of Object.entries(graphs))
+    for (const size of [
+      [24, 9, 12],
+      [14, 10, 8],
+    ]) {
+      const view = graphView(parseMermaid(text), { id: name, size });
+      if (view.bundled) continue;
+      // A dashed one can have a gap before its head.
+      checkTips({ ...view, links: view.links.filter((l) => !l.dotted) });
+      const figures = view.blocks.flatMap(({ id, at, size: [w, h], figure }) =>
+        figure
+          ? [
+              {
+                id,
+                low: [at[0] + w / 2 - 0.8 * figure.scale, at[1] + h, at[2]],
+                high: [
+                  at[0] + w / 2 + 0.8 * figure.scale,
+                  at[1] + h + figure.high,
+                  at[2] + 1,
+                ],
+              },
+            ]
+          : [],
+      );
+      for (const [link, { data }] of linkMeshes(view))
+        for (const corners of triangles(data)) {
+          const [low, high] = ["min", "max"].map((f) =>
+            [0, 1, 2].map((k) => Math[f](...corners.map((p) => p[k]))),
+          );
+          for (const figure of figures)
+            assert.ok(
+              apart(figure, { low, high }),
+              `${name}: ${link} runs through the figure on ${figure.id}`,
+            );
+        }
+    }
 });
 
 test("Structural depth splits branches and joins, keeping serial steps and loops together", () => {
@@ -1325,9 +1588,9 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
   assert.deepEqual(linkMeshes(view), linkMeshes({ ...view, blocks: [] }));
   assert.deepEqual(
     new Set(view.blocks.map((b) => b.shape)),
-    new Set(["box", "store"]),
+    new Set(["box", "round"]),
   );
-  assert.equal(view.blocks.filter((b) => b.symbol).length, 4);
+  assert.ok(view.blocks.filter((b) => b.figure).length > 20);
   const incident = graph.edges.filter(
     (e) => e.source === "agent" || e.target === "agent",
   );
@@ -1360,7 +1623,7 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
     bounds.volume.shape = shape;
     return { ...bounds, action };
   });
-  assert.equal(controls.length, 96);
+  assert.equal(new Set(controls.map((c) => c.action)).size, 96);
   for (const c of controls)
     assert.equal(
       pickControl(controls, c.x + c.width / 2, c.y + c.height / 2)?.action,
@@ -1612,7 +1875,7 @@ const services = (label = (i) => `Service ${i}`, more = []) => {
   }
   return { nodes, edges };
 };
-const board = { id: "board", size: [20, 9, 11] };
+const board = { id: "board", size: [22, 9, 13] };
 
 test("a graph that changes keeps its picture as far as it can", () => {
   const first = graphView(services(), board);

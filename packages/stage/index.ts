@@ -43,7 +43,10 @@ export type StageElement =
     })
   | (Common & {
       type: "item";
-      /** Your own word for it, such as "database". */
+      /**
+       * What it is, in your own word. In a graph many words have a figure that
+       * stands on the block, such as "database", and "plain" has none.
+       */
       kind?: string | null;
       status?: string | null;
       detail?: string | null;

@@ -35,8 +35,8 @@ There are three strengths. Something is **fresh** when it has just happened and 
 | Roll | One row of tiles after the other lifts and sinks | An agent does one step |
 | Lock | A tile rises into its place and its rim flashes | Something was made, accepted or finished |
 | Hold | A part stays up or down, and lit | It waits. Up for you, down for the system |
-| Break | A tile drops out of its row and stays there with a red rim. A cell on a panel is crossed out in its place | It failed, right here |
-| Lean | A part rises toward the pointer | It is under your hand |
+| Break | A tile sinks straight down out of its row and stays there with a red rim. A cell on a panel is crossed out in its place | It failed, right here |
+| Reach | A part rises toward the pointer | It is under your hand |
 | Cool | Light fades to a trace | It is over, or you have seen it |
 
 ## Rules
@@ -46,7 +46,7 @@ There are three strengths. Something is **fresh** when it has just happened and 
 3. **A still picture says the same.** Every motion rests as a shape that can be read without motion and without color. Reduced motion shows that shape at once.
 4. **Accepted is not completed.** Pressing takes a control down, and only the result lets it up again. An unknown outcome looks unknown.
 5. **Only what is known is shown.** What the host has seen may move and be bright. What an agent or an application only claims, like the progress on a [Stage](stage.md), has the same shapes, but it is weaker and appears without a run or a roll.
-6. **Panels stay aligned.** Tiles and blocks in the World may lie askew when they are broken. Panels, buttons, fields and progress cells never tilt and never leave their place or their row. A step that failed has a red rim there and is crossed out, and a button that failed stays pressed.
+6. **Everything stays on the grid.** Nothing tilts, whatever happens to it: no tile, no block and no panel. Tiles and blocks only go up and down, also when they are broken or carried. Panels, buttons, fields and progress cells never leave their place or their row. A step that failed has a red rim there and is crossed out, and a button that failed stays pressed.
 
 ## One look for each thing
 
@@ -69,13 +69,16 @@ There are three strengths. Something is **fresh** when it has just happened and 
 | Conversation that broke off | Red like any other failed turn, whatever the reason. The message that nobody can account for keeps the broken outline |
 | Transfer | A row of lit tiles from one floor to the other, for as long as it runs |
 | Link in a diagram | A row of small tiles that point to where it leads, dim teal and still. A dashed one misses every second tile, and one without a direction has square tiles. While something runs over it, white grows toward the target in each tile. If it failed, its end is torn and red |
+| Node of a diagram | A block with its name, and on it a [figure](../../packages/ipp-graph/README.md#what-a-node-is) of what it is, such as a database, an agent or a sound. The block is round for whoever acts on its own and pointed where ways part. The figure is of the same glass and always still. It takes the light of its block, so what the node does looks the same with and without one. All blocks of a graph have the same width and height. Only a node that asks for another size has it |
+| Step of a diagram | A part of the floor that stands higher. It has the same tiles on the same grid, made of the same glass. In a graph that is too large for that, a tile is half as wide, or a quarter. Behind the name of a step the tiles are one plate |
+| Failed node of a diagram | Its block lies lower, straight and in its place, with a red rim |
 | Floor opens | A light runs from its owner, and tiles rise from where it arrives. It closes the other way round |
 | Owner of a floor | A dim line over the ground, only for the floor that has the focus or the pointer |
 | Reading | White marks at the rows an agent has read. They cool |
 | Pointing | An agent that points at something: a white frame around it, and a white line that ends there |
 | Voice | Tiles rise with the loudness, cyan for you and white for an agent |
 | Stage that cannot be drawn | A failed floor without content. The Shell says why on a card, which stays upright |
-| Crashed application | Its floor lies broken and dark. Its panel sinks a little and stays upright |
+| Crashed application | Its floor lies broken and dark, with some of its tiles deeper than others. Its panel sinks a little and stays upright |
 | Lost connection | The ground is dark, flat and still, and the World stays open. When the connection is back, the ground wakes up from the middle |
 
 ## Lines that stay
@@ -90,6 +93,6 @@ Finished steps begin at the left. A message arrives in the middle, open question
 
 - **The World** is drawn by [materials](../../apps/ipp/grid/materials.js) that share the [light](../../apps/ipp/grid/shade.js), the [ground](../../apps/ipp/web/ground.mjs) and one [description of a tile](../../apps/ipp/grid/tiles.js). What a tile does has a module for each cause: [work](../../apps/ipp/grid/work.js), [waiting](../../apps/ipp/grid/waiting.js), [doors](../../apps/ipp/grid/door.js), [pointer](../../apps/ipp/grid/hand.js), [voice](../../apps/ipp/grid/voice.js) and [arrival](../../apps/ipp/grid/arrival.js).
 - **Motion runs on IPP's clock**, as [springs and clips](../../apps/ipp/grid/drive.jsx) on the parameters of a material. The actor only decides what is shown next, so a busy one cannot make a light stutter.
-- **A diagram** adds one material for its [steps and blocks](../../apps/ipp/grid/diagram-glass.js) and one for its [links](../../apps/ipp/grid/link-glass.js). What its nodes and links do is what an agent says, so all of it is weaker than on a floor.
+- **A diagram** adds one material for its [steps and blocks](../../apps/ipp/grid/diagram-glass.js) and one for its [links](../../apps/ipp/grid/link-glass.js). The [figures](../../apps/ipp/grid/models.js) are plain volumes with a thin line around each, that can be told apart by their outline alone. What its nodes and links do is what an agent says, so all of it is weaker than on a floor.
 - **Panels, the Shell and Chat** use the [theme](../../apps/ipp/grid/cyber-theme.js) and its [paint](../../apps/ipp/grid/cyber-paint.js). One [ground](../../apps/ipp/grid/ground.jsx) draws every control, its press, its steps and the line around the focus, so the same thing looks the same in all of them. [Marks](../../apps/ipp/grid/marks.js) are the shapes of a floor for a list.
 - **The [bench](../../scripts/js/world-bench.mjs)** draws the World with the real IPP and nothing else around it, for tests and for looking at an effect. A [flat bench](../../scripts/js/flat-bench.mjs) does the same for panels and controls.

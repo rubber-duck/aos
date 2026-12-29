@@ -51,7 +51,7 @@ test("the tiles of a floor never enter each other or the ground", async (t) => {
       void main() {
         Tile t=tileState(at,p_dimensions.xz,at,under);
         place=vec4(at+t.behind,t.lift,t.size);
-        look=vec4(t.lean,t.post,t.hidden?1.:0.);
+        look=vec4(t.post,t.hidden?1.:0.,0.,0.);
         gl_Position=vec4(0.);
       }`,
     );
@@ -114,15 +114,12 @@ test("the tiles of a floor never enter each other or the ground", async (t) => {
       };
       const held = values.p_carry?.[2] ?? 0;
       for (let i = 0; i < count; i++) {
-        const [x, z, lift, size, leanX, leanZ, post, hidden] = placed.subarray(
-          8 * i,
-        );
-        const dip = (size / 2) * (Math.abs(leanX) + Math.abs(leanZ));
-        note("sunk", dip - lift - under);
+        const [x, z, lift, size, post, hidden] = placed.subarray(8 * i);
+        note("sunk", -lift - under);
         // What stands on the floor is a quarter of a cell above it. In front
         // of that a tile can stand up.
         if (Math.floor(i / width) < 2 && depth > 2)
-          note("high", lift + dip + post - 0.24 * Math.max(0, held));
+          note("high", lift + post - 0.24 * Math.max(0, held));
         note("moved", Math.abs(x - cells[2 * i]));
         note("hidden", hidden);
         for (let j = i + 1; j < count; j++) {

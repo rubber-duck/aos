@@ -47,6 +47,9 @@ export const tileParameters = {
 };
 
 /**
+ * Tiles always lie level and square to the grid, whatever happens to them. They
+ * only go up and down, and a floor that moves takes them along its way.
+ *
  * Tiles are solid. They never enter each other or the ground, which is `under`
  * cells below the floor. That holds for every state, so nothing has to look
  * for collisions while it moves. Only a post, whose top alone goes up, gets
@@ -57,7 +60,6 @@ struct Tile {
   float lift;   // from its place, in cells
   float post;   // how much higher only its top is
   float size;   // of its cell
-  vec2 lean;    // its rise per cell along X and Z
   vec2 behind;  // from its place along X and Z
   float level;  // how high it stands in the breath of the ground, 0 to 1
   float calm;   // how much something else holds it still
@@ -79,10 +81,9 @@ void carryTile(inout Tile t, vec2 middle, vec2 size) {
   float held=p_carry.z;
   float away=length(middle/max(size,vec2(1.)))*1.414;
   float loose=held>0.?max(0.,min(held,1.6*held-.6*away)):0.;
-  float seed=tileSeed(middle+40.), other=tileSeed(1.7*middle.yx+53.);
+  float seed=tileSeed(middle+40.);
   t.lift+=(held>0.?loose:held)*${glsl(lift)}-.08*loose*(1.-t.level);
   t.size=mix(t.size,.86,loose);
-  t.lean+=(vec2(seed,other)-.5)*.14*loose;
   t.join*=1.-loose;
   float light=.42*loose;
   float gap=length(p_carry.xy);
@@ -94,20 +95,12 @@ void carryTile(inout Tile t, vec2 middle, vec2 size) {
     // is early or late by less than half of the gap to the next one.
     float room=.49*(1.-t.size)*min(1.,2.*gap);
     t.behind=p_carry.xy*back+way*room*(2.*seed-1.);
-    // The rear hangs, and every tile leans into the way it goes.
+    // The rear hangs.
     t.lift-=.5*gap*back*back;
-    t.lean-=way*min(.24,.3*gap);
     light=min(1.,light+1.3*gap*back);
   }
   // It is in the user's hand.
   shine(t.shine,youLight,light,0.);
-}
-// On the ground a tile first lies flat, and then its lowest corner stops.
-void landTile(inout Tile t, float under) {
-  float edge=.5*t.size;
-  float dip=edge*(abs(t.lean.x)+abs(t.lean.y));
-  t.lean*=clamp((under+max(0.,t.lift))/max(dip,.0001),0.,1.);
-  t.lift=max(t.lift,edge*(abs(t.lean.x)+abs(t.lean.y))-under);
 }
 // "middle" is that of the tile, from the middle of a floor of "size". "place"
 // is the same on the ground, and "under" how far that is below.
@@ -117,7 +110,6 @@ Tile tileState(vec2 middle, vec2 size, vec2 place, float under) {
   t.lift=0.;
   t.post=0.;
   t.size=${glsl(tileSize)};
-  t.lean=vec2(0.);
   t.behind=vec2(0.);
   t.calm=0.;
   t.join=0.;
@@ -135,7 +127,8 @@ Tile tileState(vec2 middle, vec2 size, vec2 place, float under) {
   t.level=mix(1.,rest,awake()*(1.-groundLost())*(1.-min(1.,t.calm)));
   t.lift-=${glsl(breath)}*(1.-t.level);
   carryTile(t,middle,size);
-  landTile(t,under);
+  // The ground stops it.
+  t.lift=max(t.lift,-under);
   arrivalTile(t,middle,size,under);
   return t;
 }`;

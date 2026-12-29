@@ -1,7 +1,8 @@
 import {
   checkLayout,
-  nodeSize,
   nodeEmphasis,
+  nodeKind,
+  nodeSize,
   normalize,
   type Direction,
   type Edge,
@@ -107,7 +108,7 @@ function atom(s: string) {
   if (!match) throw Error("Expected node ID");
   const id = match[0];
   const rest = s.slice(id.length).trimStart();
-  for (const [open, close, kind] of shapes) {
+  for (const [open, close, shape] of shapes) {
     if (!rest.startsWith(open)) continue;
     const start = open.length;
     let quote = false;
@@ -119,13 +120,13 @@ function atom(s: string) {
       return {
         id,
         label,
-        kind,
+        shape,
         tail: rest.slice(i + close.length).trimStart(),
       };
     }
     throw Error("Unclosed label");
   }
-  return { id, label: id, kind: undefined, tail: rest };
+  return { id, label: id, shape: undefined, tail: rest };
 }
 
 function link(tail: string) {
@@ -171,19 +172,19 @@ export function parseMermaid(source: string): Flowchart {
     stack: string[] = [];
   const group = () => stack[stack.length - 1] ?? "";
   function vertex(text: string) {
-    const { id, label, kind, tail } = atom(text);
+    const { id, label, shape, tail } = atom(text);
     if (groups.has(id)) throw Error("Link to group");
     const prev = nodes.get(id);
     if (!prev) {
-      const node = { id, label, kind: kind ?? "box", group: group() };
+      const node = { id, label, shape: shape ?? "box", group: group() };
       nodes.set(id, node);
       graph.nodes.push(node);
     } else {
       if (group() && prev.group && prev.group !== group())
         throw Error("Conflicting groups");
       if (group()) prev.group = group();
-      if (kind) {
-        prev.kind = kind;
+      if (shape) {
+        prev.shape = shape;
         prev.label = label;
       }
     }
@@ -221,7 +222,8 @@ export function parseMermaid(source: string): Flowchart {
       const note = /^%%\s*@([\w-]+)\s*(.*)$/.exec(raw);
       if (
         note &&
-        (note[1] === "size" ||
+        (note[1] === "kind" ||
+          note[1] === "size" ||
           note[1] === "emphasis" ||
           Object.hasOwn(annotations, note[1]))
       )
@@ -282,15 +284,16 @@ export function parseMermaid(source: string): Flowchart {
   notes.sort((a, b) => Number(a.name === "rows") - Number(b.name === "rows"));
   for (const { index, name, rest } of notes)
     try {
-      if (name === "size" || name === "emphasis") {
-        const parts = /^(\w+)\s*:\s*(.+)$/.exec(rest);
+      if (name === "kind" || name === "size" || name === "emphasis") {
+        const parts = /^([^:]+?)\s*:\s*(.+)$/.exec(rest);
         if (!parts) throw Error(`Expected @${name} value: nodes`);
         for (const id of names(parts[2])) {
           const node = nodes.get(id);
           if (!node) throw Error(`Unknown node ${id}`);
           if (node[name] !== undefined)
             throw Error(`Duplicate ${name} for ${id}`);
-          if (name === "size") node.size = nodeSize(parts[1]);
+          if (name === "kind") node.kind = nodeKind(parts[1]);
+          else if (name === "size") node.size = nodeSize(parts[1]);
           else node.emphasis = nodeEmphasis(parts[1]);
         }
         continue;
@@ -372,11 +375,11 @@ export function formatMermaid(
   const write = name ?? ((id: string) => safe.get(id) ?? id);
   const lines = [`flowchart ${graph.direction}`];
   function body(parent: string, indent: string) {
-    for (const { id, label: written, kind, group } of nodes) {
+    for (const { id, label: written, shape, group } of nodes) {
       if (group !== parent) continue;
       const label = written.trim() ? written : write(id);
-      const [open, close] = brackets[kind];
-      const plainBox = kind === "box" && label === write(id);
+      const [open, close] = brackets[shape];
+      const plainBox = shape === "box" && label === write(id);
       lines.push(
         indent + write(id) + (plainBox ? "" : open + quoted(label) + close),
       );
@@ -398,7 +401,7 @@ export function formatMermaid(
     const caption = label && `|${quoted(label)}|`;
     lines.push(`  ${write(source)} ${token}${caption} ${write(target)}`);
   }
-  for (const field of ["size", "emphasis"] as const) {
+  for (const field of ["kind", "size", "emphasis"] as const) {
     const groups = new Map<string, string[]>();
     for (const node of nodes) {
       const value = node[field];

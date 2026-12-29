@@ -24,7 +24,11 @@ export const faces = {
   stroke: 6,
   // What fills the gap under a block that is raised.
   foot: 7,
+  // A face of a figure. Its lanes are about edges and light, see solid.js.
+  glass: 8,
 };
+/** From one letter to the next, for a font of the size 1. */
+export const advance = 0.54;
 /** How much narrower a foot is than its block, on each side. */
 const slim = 0.1;
 
@@ -91,26 +95,52 @@ export class Mesh {
 /**
  * The steps of a graph by name. Each has meshes of its own, around its lower
  * left corner at the back, and `made` keeps them, so that a step that stays is
- * never made again. Each cell has its own pieces, so that a step can rise tile
- * by tile. A cell that another step stands on has no tile.
+ * never made again. It consists of tiles like a floor, which are `tile` units
+ * wide, and each has its own pieces, so that a step can rise tile by tile. Where
+ * another step stands, only its sides are left. Those at the front that have a
+ * name on them are one plate, because a seam could be read as a letter.
  */
-export function stepMeshes({ size: [w], slabs }, made = new Map()) {
+export function stepMeshes(
+  { size: [w], slabs, labels = [], tile = 1 },
+  made = new Map(),
+) {
+  const signs = labels.filter(({ node }) => node === undefined);
+  const named = ({ x, z, w, d, low, high }) =>
+    Math.max(
+      0,
+      ...signs
+        .filter(
+          ({ at }) =>
+            Math.abs(at[2] - z - d) < 0.1 &&
+            at[0] >= x &&
+            at[0] < x + w &&
+            at[1] > low &&
+            at[1] < high,
+        )
+        .map(({ at, text, size }) =>
+          Math.ceil(
+            (at[0] - x + Array.from(text).length * advance * size) / tile,
+          ),
+        ),
+    );
   const upper = new Map();
   const cell = (x, z) => x + w * z;
   for (const slab of slabs)
-    for (let z = slab.z; z < slab.z + slab.d; z++)
-      for (let x = slab.x; x < slab.x + slab.w; x++)
+    for (let z = slab.z; z < slab.z + slab.d; z += tile)
+      for (let x = slab.x; x < slab.x + slab.w; x += tile)
         upper.set(cell(x, z), slab);
   const used = new Set();
   const all = new Map(
     slabs.map((slab) => {
       const { id, x, z, w, d, low, high } = slab;
       let open = "";
-      for (let k = 0; k < d; k++)
-        for (let i = 0; i < w; i++)
+      for (let k = 0; k < d; k += tile)
+        for (let i = 0; i < w; i += tile)
           open += upper.get(cell(x + i, z + k)) === slab ? "1" : "0";
-      const name = `${w} ${d} ${high - low} ${open}`;
-      if (!made.has(name)) made.set(name, stepMesh(w, d, high - low, open));
+      const plate = tile * named(slab);
+      const name = `${w} ${d} ${high - low} ${tile} ${plate} ${open}`;
+      if (!made.has(name))
+        made.set(name, stepMesh(w, d, high - low, tile, plate, open));
       used.add(name);
       return [id, made.get(name)];
     }),
@@ -122,61 +152,88 @@ export function stepMeshes({ size: [w], slabs }, made = new Map()) {
 export function keep(made, used) {
   for (const name of made.keys()) if (!used.has(name)) made.delete(name);
 }
-function stepMesh(wide, deep, high, open) {
+/** How deep the gaps between the tiles of a step are, as a part of a tile. */
+const groove = 0.25;
+function stepMesh(wide, deep, high, tile, plate, open) {
   let mesh = new Mesh();
   const all = [mesh];
-  // Pieces end a little inside of their cell, which tells them apart.
-  const near = 1 / 1024;
-  const from = (n) => (n ? n : inset) + near;
-  const to = (n, end) => (n === end ? n - inset : n) - near;
-  for (let i = 0; i < wide; i++) {
-    const [left, right] = [from(i), to(i + 1, wide)];
-    const [u, v] = [i / wide, (i + 1) / wide];
-    for (const [plane, a, c, begin, end] of [
-      [deep - inset, left, right, u, v],
-      [inset, right, left, 1 - v, 1 - u],
-    ])
+  const gap = inset * tile;
+  const bed = Math.max(0, high - groove * tile);
+  const { front, side, tread, foot, cut } = faces;
+  const dark = [0, 0, 0, 0, 0, 0, 0, 0];
+  let nth = 0;
+  for (let k = 0; k < deep; k += tile)
+    for (let i = 0; i < wide; i += tile) {
+      // An index has 16 bits.
+      if (mesh.count > 65535 - 48) {
+        mesh = new Mesh();
+        all.push(mesh);
+      }
+      const [x, r, z, b] = [i + gap, i + tile - gap, k + gap, k + tile - gap];
+      const outer = [
+        b + gap >= deep, // front
+        r + gap >= wide, // right
+        k === 0, // back
+        i === 0, // left
+      ];
+      const shows = open[nth++] === "1";
+      // A tile at the edge is as high as the step.
+      const low = outer.some(Boolean) ? 0 : bed;
+      const [u, v] = [(n) => n / wide, (n) => n / deep];
+      const up = low / high;
+      const wall = (p, q, face, s, t) =>
+        mesh.quad(
+          [p[0], low, p[1]],
+          [q[0], low, q[1]],
+          [q[0], high, q[1]],
+          [p[0], high, p[1]],
+          face,
+          [s, up, t, up, t, 1, s, 1],
+        );
+      if (outer[0] && i < plate) {
+        if (!i) wall([x, b], [plate - gap, b], cut, 0, u(plate));
+      } else if (shows || outer[0] || outer[1] || outer[3])
+        wall([x, b], [r, b], front, u(i), u(i + tile));
+      if (shows || outer[2] || outer[1] || outer[3])
+        wall([r, z], [x, z], front, 1 - u(i + tile), 1 - u(i));
+      if (shows || outer[1] || outer[0] || outer[2])
+        wall([r, b], [r, z], side, 1 - v(k + tile), 1 - v(k));
+      if (shows || outer[3] || outer[0] || outer[2])
+        wall([x, z], [x, b], side, v(k), v(k + tile));
+      // What is seen between two tiles, a little inside of the step.
+      const far = groove * tile;
+      const [e, w, n, s] = [i + tile, i, k, k + tile];
+      const inner = (p, q) =>
+        mesh.quad(
+          [p[0], 0, p[1]],
+          [q[0], 0, q[1]],
+          [q[0], bed, q[1]],
+          [p[0], bed, p[1]],
+          foot,
+          dark,
+        );
+      if (bed > 0) {
+        if (outer[0]) inner([w, s - far], [e, s - far]);
+        if (outer[1]) inner([e - far, s], [e - far, n]);
+        if (outer[2]) inner([e, n + far], [w, n + far]);
+        if (outer[3]) inner([w + far, n], [w + far, s]);
+      }
+      if (!shows) continue;
+      const [left, right] = [outer[3] ? x : w, outer[1] ? r : e];
+      const [back, near] = [outer[2] ? z : n, outer[0] ? b : s];
       mesh.quad(
-        [a, 0, plane],
-        [c, 0, plane],
-        [c, high, plane],
-        [a, high, plane],
-        faces.front,
-        [begin, 0, end, 0, end, 1, begin, 1],
+        [left, bed, near],
+        [right, bed, near],
+        [right, bed, back],
+        [left, bed, back],
+        foot,
+        dark,
       );
-  }
-  for (let k = 0; k < deep; k++) {
-    const [back, front] = [from(k), to(k + 1, deep)];
-    const [u, v] = [k / deep, (k + 1) / deep];
-    // An index has 16 bits.
-    if (mesh.count + 4 * (wide + 2) > 65535) {
-      mesh = new Mesh();
-      all.push(mesh);
+      mesh.quad([x, high, b], [r, high, b], [r, high, z], [x, high, z], tread, [
+        ...[u(i), 1 - v(k + tile), u(i + tile), 1 - v(k + tile)],
+        ...[u(i + tile), 1 - v(k), u(i), 1 - v(k)],
+      ]);
     }
-    for (const [plane, a, c, begin, end] of [
-      [wide - inset, front, back, 1 - v, 1 - u],
-      [inset, back, front, u, v],
-    ])
-      mesh.quad(
-        [plane, 0, a],
-        [plane, 0, c],
-        [plane, high, c],
-        [plane, high, a],
-        faces.side,
-        [begin, 0, end, 0, end, 1, begin, 1],
-      );
-    for (let i = 0; i < wide; i++) {
-      if (open[i + wide * k] === "0") continue;
-      const [left, right] = [from(i), to(i + 1, wide)];
-      mesh.quad(
-        [left, high, front],
-        [right, high, front],
-        [right, high, back],
-        [left, high, back],
-        faces.tread,
-      );
-    }
-  }
   return all.map((mesh) => mesh.finish());
 }
 
@@ -210,9 +267,11 @@ function outline(shape, half, tall) {
   return points;
 }
 
-/** A block of `w` units, whose lower left corner at the back is 0. */
-export function blockMesh(shape, w, h) {
-  const mesh = new Mesh();
+/**
+ * A block of `w` units, whose lower left corner at the back is 0. The `mesh` can
+ * already have what stands on it.
+ */
+export function blockMesh(shape, w, h, mesh = new Mesh()) {
   const [back, front] = [inset, 1 - inset];
   const rounded = shape === "pill" || shape === "round";
   // It stands under the flat part of its underside.

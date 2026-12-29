@@ -4,11 +4,14 @@
 // where two of them meet. Everything counts in units, see platforms.ts.
 import type { Point } from "./layout";
 import {
+  bodyHeight,
+  figureSize,
   inset,
   linkReach,
   lip,
   nameSize,
   type Plan,
+  shapeOfBlock,
   shorten,
   spatialView,
   textWidth,
@@ -114,8 +117,17 @@ export class Streets {
     for (const b of blocks)
       cells(b, b.w, 1, (cell) => {
         this.solid[cell] = 1;
+        this.roof[cell] = b.y + bodyHeight(b.node) - lip;
+      });
+    for (const b of blocks) {
+      const { high, half } = figureSize(b.node);
+      if (!high) continue;
+      const left = Math.floor(b.x + b.w / 2 - half);
+      const right = Math.ceil(b.x + b.w / 2 + half);
+      cells({ x: left, z: b.z }, right - left, 1, (cell) => {
         this.roof[cell] = b.y + b.h - lip;
       });
+    }
     // The name on the front of a tray is never crossed.
     for (const slab of slabs)
       if (slab.kind === "tray" && slab.label)
@@ -185,7 +197,9 @@ export class Streets {
 
   /** Where links meet a node: its front, its sides and the edge behind it. */
   nodePorts(index: number): Port[] {
-    const { x, z, w, y, h, node } = this.plan.blocks[index];
+    const { x, z, w, y, node } = this.plan.blocks[index];
+    const h = bodyHeight(node);
+    const { half } = figureSize(node);
     const left = 2 * (x + this.room.left),
       back = 2 * (z + this.room.back);
     const ports: Port[] = [
@@ -194,8 +208,8 @@ export class Streets {
     ];
     // Keep front and rear arrivals on the full-height part of the block.
     // On a pointed or pill-shaped end, each corner cuts away half its height.
-    const cut =
-      !node.hub && (node.kind === "diamond" || node.kind === "circle");
+    const shape = shapeOfBlock(node);
+    const cut = shape === "diamond" || shape === "circle";
     const margin = cut ? Math.ceil(h - lip + 2 * inset) : 1;
     for (let i = left + margin; i <= left + 2 * w - margin; i++) {
       const cost = 0.2 * Math.abs(i - left - w);
@@ -203,6 +217,9 @@ export class Streets {
       // Behind a block a link only shows if it arrives at its top.
       const level = this.leaving(i, back, 3);
       const over = Math.abs(level - y - h) <= 0.25;
+      // From above it would come down through the figure.
+      if (level > y + h - lip && Math.abs(i - left - w) / 2 < half + linkReach)
+        continue;
       ports.push({ i, j: back, way: 3, cost: cost + (over ? 0 : 6) });
     }
     return ports;
