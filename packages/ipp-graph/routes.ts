@@ -112,13 +112,13 @@ export class Streets {
       });
     this.roof = this.level.slice();
     for (const b of blocks)
-      cells(b, b.w, b.w, (cell) => {
+      cells(b, b.w, b.d, (cell) => {
         this.solid[cell] = 1;
       });
     for (const b of blocks)
       for (const { x, w, near, far, top } of solids(b.node)) {
         const [left, right] = [Math.floor(b.x + x), Math.ceil(b.x + x + w)];
-        const front = b.z + b.w;
+        const front = b.z + b.d;
         const [back, end] = [Math.floor(front - far), Math.ceil(front - near)];
         cells({ x: left, z: back }, right - left, end - back, (cell) => {
           this.roof[cell] = b.y + top;
@@ -193,19 +193,22 @@ export class Streets {
 
   /** Where links meet a node: its front, its sides and the edge behind it. */
   nodePorts(index: number): Port[] {
-    const { x, z, w, y, node } = this.plan.blocks[index];
+    const { x, z, w, d, y, node } = this.plan.blocks[index];
     const h = bodyHeight(node);
     const left = 2 * (x + this.room.left),
       back = 2 * (z + this.room.back);
     const ports: Port[] = [];
     // The middle of each side is best.
-    for (let n = 1; n < 2 * w; n++) {
-      const cost = 0.2 * Math.abs(n - w);
+    for (let n = 1; n < 2 * d; n++) {
+      const cost = 0.2 * Math.abs(n - d);
       ports.push(
         { i: left + 2 * w, j: back + n, way: 0, cost },
         { i: left, j: back + n, way: 1, cost },
-        { i: left + n, j: back + 2 * w, way: 2, cost },
       );
+    }
+    for (let n = 1; n < 2 * w; n++) {
+      const cost = 0.2 * Math.abs(n - w);
+      ports.push({ i: left + n, j: back + 2 * d, way: 2, cost });
       // Behind a block a link only shows if it arrives at its top.
       const level = this.leaving(left + n, back, 3);
       const over = level - y - h >= -0.25;

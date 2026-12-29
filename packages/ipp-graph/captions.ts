@@ -68,13 +68,13 @@ export function corners({ text, at: [x, y, z], size }: Written): Point[] {
 export function placeCaptions(
   links: readonly { text: string; path: Point[] }[],
   names: readonly Written[],
-  { blocks, width }: Plan,
+  { blocks, slabs, width }: Plan,
 ): (Written | undefined)[] {
   if (!links.some(({ text }) => text)) return [];
   const lines = links.map(({ path }) => pieces(path));
   const solid = blocks.flatMap((block) =>
     solids(block.node).map(({ x, w, near, far, top }): Point[] => {
-      const front = block.z + block.w;
+      const front = block.z + block.d;
       return [
         [block.x + x + inset, block.y, front - near - inset],
         [block.x + x + w - inset, block.y + top, front - far + inset],
@@ -120,7 +120,18 @@ export function placeCaptions(
     });
     places.sort((a, b) => a.cost - b.cost);
     for (const { at } of places) {
-      if (at[0] < 0 || at[0] + w > width) continue;
+      const [x, y, z] = at;
+      if (x < 0 || x + w > width) continue;
+      // Beside a step there is no space for it.
+      const within = slabs.some(
+        (s) =>
+          s.high > y - height / 2 &&
+          x < s.x + s.w &&
+          x + w > s.x &&
+          z > s.z &&
+          z < s.z + s.d,
+      );
+      if (within) continue;
       const found = { text, at, size: captionSize };
       const rects = views.map((view) => cover(view, corners(found)));
       const free = rects.every(

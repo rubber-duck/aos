@@ -4,17 +4,17 @@ import type { Kind } from "./kinds";
 import { type Memory, type Point, type Route, settle } from "./layout";
 import type { EdgeState, Graph, Links, NodeState } from "./model";
 import {
+  type Block,
   bodyHeight,
+  figureSize,
   inset,
   labelSize,
   layer,
-  lip,
-  type Block,
-  figureSize,
   lineHeight,
+  lip,
   nameLines,
-  shorten,
   type Slab,
+  shorten,
   textWidth,
   tile,
   trayName,
@@ -190,9 +190,9 @@ export function graphView(
   }
   const volumes: GraphVolume[] = [];
   const blocks = plan.blocks.map((block): GraphBlock => {
-    const { node, x, y, z, w } = block;
+    const { node, x, y, z, w, d } = block;
     const h = bodyHeight(node);
-    const front = z + w - inset + 0.02;
+    const front = z + d - inset + 0.02;
     const size = labelSize(node);
     // Whatever else is said about it, that it waits for the user comes first.
     const state = urgent.has(node.id) ? "attention" : node.state;
@@ -232,7 +232,7 @@ export function graphView(
     return {
       id: node.id,
       at: [x, y, z],
-      size: [w, h, w],
+      size: [w, h, d],
       lit: litNode(node.id),
       ...(node.emphasis && { emphasis: node.emphasis }),
       ...(state && { state }),
@@ -274,13 +274,13 @@ function reported(states: readonly (EdgeState | undefined)[]) {
 
 /** What a block fills in the World, without the gap around it. */
 function solid(
-  { x, y, z, w, h }: Block,
+  { x, y, z, w, h, d }: Block,
   world: (p: Point) => Point,
   step: number,
 ) {
   const tall = h - lip;
   return {
-    at: world([x + w / 2, y + tall / 2, z + w / 2]),
-    size: [w - 2 * inset, tall, w - 2 * inset].map((n) => n * step) as Point,
+    at: world([x + w / 2, y + tall / 2, z + d / 2]),
+    size: [w - 2 * inset, tall, d - 2 * inset].map((n) => n * step) as Point,
   };
 }

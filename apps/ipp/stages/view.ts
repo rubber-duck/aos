@@ -91,8 +91,8 @@ const widths = { small: 6, medium: 8, large: 12 };
 const tall = { small: 4, medium: 6.5, large: 8.5 };
 const spaces: Record<string, [number, number, number]> = {
   small: [11, 8, 8],
-  medium: [19, 12, 12],
-  large: [28, 16, 17],
+  medium: [19, 11, 10],
+  large: [24, 13, 14],
 };
 /** A floor has at most 32 cells, with one on each side of what is on it. */
 const widest = 30;

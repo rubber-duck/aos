@@ -32,6 +32,7 @@ import {
   shine,
   shining,
 } from "./shade.js";
+import { shellGlsl } from "./solid.js";
 import { tileGlass } from "./tile-glass.js";
 
 /** What a part is. */
@@ -61,6 +62,7 @@ ${groundBreath}
 ${shine}
 ${arrivalClock}
 ${figureMotion}
+${shellGlsl}
 flat out vec3 rimLight;
 flat out vec3 faceLight;
 // How much it is a part of what the user looks at, and how much of a plate.
@@ -72,6 +74,8 @@ flat out float level;
 out vec2 plan;
 // The light of a part that moves.
 out float working;
+// How much a bent face looks at the viewer. It is 0 at its outline.
+out float facing;
 void materialVertex() {
   vec3 p=a_position;
   float face=faceIn(a_color.z), tone=a_color.y;
@@ -85,6 +89,8 @@ void materialVertex() {
   Shine s=Shine(vec3(0.),vec3(0.));
   float up=0., since=age-arrivalRise, nth=0.;
   working=0.;
+  facing=1.;
+  vec2 lanes=a_color.xy;
   if(step_) {
     // The stack grows out of the ground it stands on. Its top layer takes the
     // others along, and leaves each where it belongs.
@@ -99,7 +105,12 @@ void materialVertex() {
     // Of a foot only the upper edge goes up. The block stands on it.
     if(${is("foot")}) p.y+=a_color.y>.5?max(0.,up):0.;
     else p.y+=up;
-    if(${is("glass")} || ${is("core")}) {
+    if(${is("shell")}) {
+      vec3 ray=normalize(vec3(u_mvp[0].z,u_mvp[1].z,u_mvp[2].z));
+      facing=dot(shellNormal(a_color.x),ray.y>0.?ray:-ray);
+      lanes.x=shellAway(a_color.x);
+    }
+    if(${is("glass")} || ${is("core")} || ${is("shell")}) {
       vec3 at=vec3(.5*p_dimensions.x,p_figure.y,.5*p_dimensions.z);
       vec3 q=(a_position-at)/p_figure.x;
       tone=toneIn(a_color.y);
@@ -134,9 +145,9 @@ void materialVertex() {
   // In a stack that goes from layer to layer.
   level=mix(1.,.5+.4*groundSwell(place+vec2(0.,2.4*nth)),awake()*(1.-groundLost()));
   v_position=step_?(u_model*vec4(p,1.)).xyz:p;
-  v_color=vec3(a_color.x,tone,face/16.);
+  v_color=vec3(lanes.x,tone,face/16.);
   v_normal=lookOnGround();
-  v_uv=a_color.xy;
+  v_uv=lanes;
   // What has sunk into the step below does not show.
   v_weight=p_kind==1.?p.y:1.;
 }`,
@@ -151,6 +162,7 @@ flat in vec3 eye;
 flat in float level;
 in vec2 plan;
 in float working;
+in float facing;
 vec4 finished(vec3 c, vec3 glow) {
   float lamp=mix(1.,.55,groundLost());
   ippSetEmission(glow*lamp);
@@ -187,10 +199,12 @@ vec4 materialFragment() {
   // How far the nearest edge is, in units and in pixels.
   float away, pixels;
   vec2 size=p_dimensions.xy;
-  bool core=${is("core")}, figure=core || ${is("glass")};
+  bool core=${is("core")}, shell=${is("shell")}, figure=core || shell || ${is("glass")};
   if(figure) {
     away=uv.x;
     pixels=away/max(.00001,length(vec2(dFdx(away),dFdy(away))));
+    // What is round has a line where it turns away.
+    if(shell) pixels=min(pixels,max(0.,facing)/max(.00001,length(vec2(dFdx(facing),dFdy(facing)))));
   } else if(${is("cut")}) {
     vec2 a=abs(uv-.5)*size, h=.5*size, q=a-h+p_line.x;
     away=p_line.x==0.

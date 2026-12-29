@@ -267,8 +267,8 @@ test("a Stage node keeps its style and binding through the semantic drawing", ()
   assert.match(semantic.source, /@emphasis high: Policy, Model/);
   assert.match(semantic.source, /@size small: Context, Dispatch/);
   for (const size of [
-    [19, 12, 12],
-    [28, 16, 17],
+    [19, 11, 10],
+    [24, 13, 14],
   ]) {
     const { view, pressed } = graphElement({
       id: "flow",

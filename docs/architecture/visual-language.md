@@ -69,8 +69,8 @@ There are three strengths. Something is **fresh** when it has just happened and 
 | Conversation that broke off | Red like any other failed turn, whatever the reason. The message that nobody can account for keeps the broken outline |
 | Transfer | A row of lit tiles from one floor to the other, for as long as it runs |
 | Link in a diagram | A row of small tiles that point to where it leads, dim teal and still. A dashed one misses every second tile, and one without a direction has square tiles. While something runs over it, white grows toward the target in each tile. If it failed, its end is torn and red |
-| Node of a diagram | A square block of 3 × 3 tiles with its name on the front, and on it a [figure](../../packages/ipp-graph/README.md#what-a-node-is) of what it is, such as a database, an agent or a sound. The figure stands on the block without anything in between. It is a small machine or building of the same dark glass: boxes on the grid with a gap between them, and light in a few places, such as a lamp, a window or a core. All blocks of a graph have the same size. Only a node that asks for another one has 2 × 2 or 4 × 4 tiles |
-| What a node does | Its block and its figure say it together. A figure is still, like all matter, until its node works: then a light climbs it, and its own parts move along the grid: tiles go around, drawers come out, bars play and the lamps of a server blink. It floats above its block while it waits for you, and hops once when it is done |
+| Node of a diagram | A block of tiles, 3 wide and 2 deep, with its name on the front, and on it a [figure](../../packages/ipp-graph/README.md#what-a-node-is) of what it is, such as a database, an agent or a sound. The figure stands on the block without anything in between. It is of the same dark glass, [one idea in a few pure shapes](#the-figures-of-a-diagram), and one part of it is light. All blocks of a graph have the same size. Only a node that asks for another one has 2 × 2 or 4 × 3 tiles |
+| What a node does | Its block and its figure say it together. A figure is still, like all matter, until its node works: then a light climbs it, and its own parts move as they would in reality: a gear turns, the bars of a voice play, a queue moves on and the lamps of a server blink. It floats above its block while it waits for you, and hops once when it is done |
 | Step of a diagram | A part of the floor that stands higher: a stack of the same tiles on the same grid, made of the same glass. It rises layer by layer. In a graph that is too large for that, a tile is half as wide, or a quarter. Behind the name of a step the tiles are one plate |
 | Failed node of a diagram | Its block lies lower, straight and in its place, with a red rim, and its figure is still |
 | Floor opens | A light runs from its owner, and tiles rise from where it arrives. It closes the other way round |
@@ -81,6 +81,18 @@ There are three strengths. Something is **fresh** when it has just happened and 
 | Stage that cannot be drawn | A failed floor without content. The Shell says why on a card, which stays upright |
 | Crashed application | Its floor lies broken and dark, with some of its tiles deeper than others. Its panel sinks a little and stays upright |
 | Lost connection | The ground is dark, flat and still, and the World stays open. When the connection is back, the ground wakes up from the middle |
+
+## The figures of a diagram
+
+All figures come from one system, so that they look like one set and not like a collection:
+
+- **One idea.** A figure is the shortest answer to what this thing is: a gear, a padlock, three discs. It has as few shapes as possible, usually two or three, and what does not help to recognize it is left out.
+- **Pure shapes.** Outlines with a thickness, discs, balls and cones. Corners and curves are really round. Nothing is put together from small boxes, and no surface has a pattern on it.
+- **Lines only on edges.** There is a thin line where a shape has an edge and around what is round, and nowhere else.
+- **The same hand.** All fill the same space, about ten cells of the figure's own grid wide and seven high. Strokes and gaps are equally strong in all of them.
+- **One light.** One part is light, and it is the one that says most: the eyes of an agent, the keyhole of a lock, the first in a queue.
+- **Upright.** A figure stands straight. A slope is only where the sign itself has one, such as a roof, a tick or a play sign.
+- **Its own motion.** At work it does what the real thing does, and nothing else.
 
 ## Lines that stay
 
@@ -94,6 +106,6 @@ Finished steps begin at the left. A message arrives in the middle, open question
 
 - **The World** is drawn by [materials](../../apps/ipp/grid/materials.js) that share the [light](../../apps/ipp/grid/shade.js), the [ground](../../apps/ipp/web/ground.mjs) and one [description of a tile](../../apps/ipp/grid/tiles.js). What a tile does has a module for each cause: [work](../../apps/ipp/grid/work.js), [waiting](../../apps/ipp/grid/waiting.js), [doors](../../apps/ipp/grid/door.js), [pointer](../../apps/ipp/grid/hand.js), [voice](../../apps/ipp/grid/voice.js) and [arrival](../../apps/ipp/grid/arrival.js).
 - **Motion runs on IPP's clock**, as [springs and clips](../../apps/ipp/grid/drive.jsx) on the parameters of a material. The actor only decides what is shown next, so a busy one cannot make a light stutter.
-- **A diagram** adds one material for its [steps and blocks](../../apps/ipp/grid/diagram-glass.js) and one for its [links](../../apps/ipp/grid/link-glass.js). The [figures](../../apps/ipp/grid/models.js) are built from [boxes on a lattice](../../apps/ipp/grid/solid.js) of twelve cells along each side of a block, and can be told apart by their outline alone. [One module](../../apps/ipp/grid/motion.js) has all ways in which their parts move. What its nodes and links do is what an agent says, so all of it is weaker than on a floor.
+- **A diagram** adds one material for its [steps and blocks](../../apps/ipp/grid/diagram-glass.js) and one for its [links](../../apps/ipp/grid/link-glass.js). The [figures](../../apps/ipp/grid/models.js) are built with [one kit](../../apps/ipp/grid/solid.js) of outlines and round bodies. [One module](../../apps/ipp/grid/motion.js) has all ways in which their parts move. What its nodes and links do is what an agent says, so all of it is weaker than on a floor.
 - **Panels, the Shell and Chat** use the [theme](../../apps/ipp/grid/cyber-theme.js) and its [paint](../../apps/ipp/grid/cyber-paint.js). One [ground](../../apps/ipp/grid/ground.jsx) draws every control, its press, its steps and the line around the focus, so the same thing looks the same in all of them. [Marks](../../apps/ipp/grid/marks.js) are the shapes of a floor for a list.
 - **The [bench](../../scripts/js/world-bench.mjs)** draws the World with the real IPP and nothing else around it, for tests and for looking at an effect. A [flat bench](../../scripts/js/flat-bench.mjs) does the same for panels and controls.

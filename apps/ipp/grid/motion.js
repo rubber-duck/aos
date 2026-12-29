@@ -6,8 +6,9 @@
 //   done       it hops once
 //   error      it is still, and its block has sunk
 //
-// Nothing turns or leans. Parts go up and down or along the grid, from one place
-// to the next, like the tiles of a floor.
+// Parts go up and down or along the grid, from one place to the next like the
+// tiles of a floor. A wheel clicks on by an eighth, so it always comes to rest as
+// it was. Only what turns in reality does: a wheel, a hand of a clock, a needle.
 //
 // Everything runs on `idle`, one number that a clip of IPP drives, and fades in
 // with the light of the state. Without it a figure is as it was drawn. That is
@@ -30,22 +31,23 @@ export const moves = {
   slide: 3,
   /** Rises from what is below, the more the higher `by` is. */
   spread: 4,
-  /** Gets lower and higher from its foot at `at`, `by` later. */
+  /** Gets lower and higher around the height of `at`, `by` later. */
   play: 5,
   /** Goes on to the right by `by`, where the next one was. `at` is its middle. */
   advance: 6,
   /** Falls by `by` and comes back at the top. `at` is its middle. */
   drop: 7,
-  /** Is the part `by` of a square ring around `at`, and goes on to the next. */
-  ring: 8,
+  /** Is a wheel around `at`, seen from the front. It clicks on by an eighth. */
+  turn: 8,
+  /** Is the hand of a clock around `at`. It goes all the way round in eighths. */
+  hand: 9,
+  /** Is a needle around `at`. It swings by up to `by` of a quarter to each side. */
+  swing: 10,
   /** Goes from side to side by `by`. */
-  sway: 9,
+  sway: 11,
   /** An eye with its middle at `at`. It looks around and blinks. */
-  look: 10,
+  look: 12,
 };
-/** How far the middles of a ring are from its own, and how many it has. */
-export const ringReach = 2.45;
-export const ringParts = 8;
 /** `by` of a way that needs a measure, in cells of the lattice. */
 export const cells = (n) => n / 4;
 
@@ -81,9 +83,6 @@ float beat(float later) {
 }
 // From one place to the next, with a rest at each of them.
 float pace(float seconds_) { return smoothstep(.35,.9,fract(p_idle*seconds_)); }
-// A place on a square ring, from the upper left one clockwise.
-float ringSide(float s) { return clamp(2.-abs(mod(s+1.,8.)-4.),-1.,1.); }
-vec2 ringAt(float s) { return ${glsl(ringReach)}*vec2(ringSide(s),ringSide(s+2.)); }
 float figureMove(inout vec3 p, vec4 move) {
   float alive=awake()*(1.-groundLost());
   float works=alive*smoothstep(0.,${glsl(0.9 * claimed)},p_states.x);
@@ -101,21 +100,29 @@ float figureMove(inout vec3 p, vec4 move) {
     p.y+=1.1*by*(.5-.5*cos(turn_*p_idle*${rounds(3.2)}))*works;
     light=beat(.6*by);
   } else if(${is("play")}) {
-    float at=.6+.4*sin(turn_*(p_idle*${rounds(1.2)}+by))*sin(turn_*(p_idle*${rounds(3.1)}+2.*by));
+    float at=.7+.3*sin(turn_*(p_idle*${rounds(1.2)}+by))*sin(turn_*(p_idle*${rounds(3.1)}+2.*by));
     p.y=move.z+from.y*mix(1.,at,works);
   } else if(${is("advance")}) {
     // The last one goes as the next one comes.
     float x=move.y+far*works*pace(${rounds(1.6)});
-    p=vec3(x,move.z,0.)+vec3(from,p.z)*(1.-smoothstep(3.9,5.6,abs(x)));
+    float size=1.-smoothstep(3.9,5.6,abs(x));
+    p=vec3(x,move.z,0.)+vec3(from,p.z)*size*step(.2,size);
   } else if(${is("drop")}) {
     float at=fract(p_idle*${rounds(1.5)}+.37*move.y);
     float there=mix(1.,smoothstep(0.,.2,at)*(1.-smoothstep(.75,1.,at)),works);
     p.xy=move.yz+from*there;
     p.y-=far*at*at*works;
     light=1.;
-  } else if(${is("ring")}) {
-    float s=8.*by;
-    p.xy+=(ringAt(s+pace(${rounds(1.1)}))-ringAt(s))*works;
+  } else if(${is("turn")}) {
+    float at=.125*turn_*pace(${rounds(1.1)})*works;
+    p.xy=move.yz+vec2(from.x*cos(at)+from.y*sin(at),from.y*cos(at)-from.x*sin(at));
+  } else if(${is("hand")} || ${is("swing")}) {
+    float t=p_idle*${glsl(8 * Math.round(idleSeconds / 1.1 / 8))};
+    float at=.125*turn_*(mod(floor(t),8.)+smoothstep(.55,.9,fract(t)));
+    if(${is("swing")})
+      at=.25*turn_*by*sin(turn_*p_idle*${rounds(2.3)})*(.65+.35*sin(turn_*p_idle*${rounds(0.9)}));
+    at*=works;
+    p.xy=move.yz+vec2(from.x*cos(at)+from.y*sin(at),from.y*cos(at)-from.x*sin(at));
   } else if(${is("sway")}) {
     p.x+=far*sin(turn_*p_idle*${rounds(1.1)})*works;
     light=.5;

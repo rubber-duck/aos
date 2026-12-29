@@ -84,7 +84,7 @@ export function nameLines(node: Placed): string[] {
 }
 /** How many letters one line on a block can have. */
 const lettersOn = (node: Placed) =>
-  Math.floor((sideOf(node) - 0.32) / textWidth("a", labelSize(node)) + 1e-6);
+  Math.floor((widthOf(node) - 0.32) / textWidth("a", labelSize(node)) + 1e-6);
 /** How much space a placement leaves. The fit goes from roomy to tight. */
 export type Room = {
   /** Units between two nodes in a row. */
@@ -116,8 +116,8 @@ export type Block = {
   node: Placed;
   x: number;
   z: number;
-  /** It is as deep as it is wide. */
   w: number;
+  d: number;
   /** The level it stands on, and its height. */
   y: number;
   h: number;
@@ -154,9 +154,14 @@ type Tier = { trays: Tray[]; w: number; d: number };
 type Option = { tiers: Tier[]; w: number; d: number };
 type Gap = (a: Placed, b: Placed) => number;
 
-/** A node stands on this many units each way: two, three or four tiles. */
-const sides = { small: 4, medium: 6, large: 8 };
-const labels = { small: 0.56, medium: nameSize, large: 1 };
+/** How wide and how deep a node is, in units: 2 × 2, 3 × 2 or 4 × 3 tiles. */
+const spans = { small: [4, 4], medium: [6, 4], large: [8, 6] };
+// Letters get smaller until the longest word of a graph fits.
+const labels = {
+  small: [0.7, 0.62, 0.56],
+  medium: [nameSize, 0.7, 0.62, 0.56],
+  large: [1, 0.9, nameSize, 0.7],
+};
 // How high the block itself is, for names on one line, on two and on three.
 const heights = {
   small: [1, 1.5, 2],
@@ -168,26 +173,28 @@ function sizeOf({ nodeSize = "medium", compact }: Placed) {
   if (!compact) return nodeSize;
   return nodeSize === "large" ? "medium" : "small";
 }
-export const sideOf = (node: Placed) => sides[sizeOf(node)];
-export const labelSize = (node: Placed) => labels[sizeOf(node)];
+export const widthOf = (node: Placed) => spans[sizeOf(node)][0];
+export const depthOf = (node: Placed) => spans[sizeOf(node)][1];
+export const labelSize = (node: Placed) =>
+  labels[sizeOf(node)][node.finer ?? 0];
 export const bodyHeight = (node: Placed) =>
   heights[sizeOf(node)][(node.lines ?? 1) - 1];
 /**
  * The space that a figure has on its block, in units: how high it can be, and
  * how far it reaches from the middle to each side and to the front and the back.
- * A block has twelve cells of a lattice along each side, see solid.js.
+ * A figure counts in cells, which are as large as its block allows, see solid.js.
  */
 export function figureSize(node: Placed) {
   if (!node.figure) return { high: 0, half: 0, deep: 0 };
-  const cell = sideOf(node) / 12;
+  const cell = Math.min(widthOf(node), 1.25 * depthOf(node)) / 12;
   return { high: snap(7 * cell, 0.25), half: 5 * cell, deep: 4 * cell };
 }
 function heightOf(node: Placed) {
   return bodyHeight(node) + figureSize(node).high;
 }
 
-/** How many lines the names have, for each size a node can ask for. */
-export type Lines = Map<string, number>;
+/** How the names look, for each size a node can ask for. */
+export type Lines = Map<string, { count: number; finer: number }>;
 /**
  * All blocks of a graph are equally high. If one name needs a second line, there
  * is space for one on all of them. That stays so when the name gets shorter:
@@ -199,13 +206,26 @@ export function setLines(
   before?: Lines,
 ): Lines {
   const all: Lines = new Map(before);
+  const wordy = (node: Placed) =>
+    wrap(node.label, 1).some(
+      (word) => Array.from(word).length > lettersOn(node),
+    );
   for (const node of nodes) {
     node.compact = compact;
     const size = sizeOf(node);
-    const count = Math.min(mostLines, wrap(node.label, lettersOn(node)).length);
-    all.set(size, Math.max(all.get(size) ?? 1, count));
+    const { count, finer } = all.get(size) ?? { count: 1, finer: 0 };
+    node.finer = finer;
+    while (node.finer < labels[size].length - 1 && wordy(node)) node.finer++;
+    all.set(size, { count, finer: node.finer });
   }
-  for (const node of nodes) node.lines = all.get(sizeOf(node));
+  for (const node of nodes) {
+    const size = sizeOf(node);
+    const { count, finer } = all.get(size) ?? { count: 1, finer: 0 };
+    node.finer = finer;
+    const own = Math.min(mostLines, wrap(node.label, lettersOn(node)).length);
+    all.set(size, { count: Math.max(count, own), finer });
+  }
+  for (const node of nodes) node.lines = all.get(sizeOf(node))?.count;
   return all;
 }
 
@@ -214,18 +234,19 @@ function fill(nodes: Placed[], limit: number, gap: Gap): Row[] {
   const rows: Row[] = [];
   let row: Row | undefined;
   for (const node of nodes) {
-    const w = sideOf(node),
+    const w = widthOf(node),
+      d = depthOf(node),
       h = heightOf(node);
     const last = row?.seats.at(-1);
     const x = last && row ? row.w + gap(last.node, node) : 0;
     if (!row || (last && x + w > limit)) {
-      row = { seats: [{ node, x: 0, w, h }], w, h, d: w };
+      row = { seats: [{ node, x: 0, w, h }], w, h, d };
       rows.push(row);
     } else {
       row.seats.push({ node, x, w, h });
       row.w = x + w;
       row.h = Math.max(row.h, h);
-      row.d = Math.max(row.d, w);
+      row.d = Math.max(row.d, d);
     }
   }
   return rows;
@@ -236,12 +257,13 @@ function fill(nodes: Placed[], limit: number, gap: Gap): Row[] {
  * reaches from `near` to `far` behind the front of the block.
  */
 export function solids(node: Placed) {
-  const w = sideOf(node),
+  const w = widthOf(node),
+    d = depthOf(node),
     body = bodyHeight(node);
   const { high, half, deep } = figureSize(node);
-  const all = [{ x: 0, w, near: 0, far: w, top: body - lip }];
+  const all = [{ x: 0, w, near: 0, far: d, top: body - lip }];
   if (!high) return all;
-  const [x, near] = [w / 2 - half, w / 2 - deep];
+  const [x, near] = [w / 2 - half, d / 2 - deep];
   all.push({
     ...{ x, w: 2 * half, near, far: near + 2 * deep },
     top: body + high - lip,
@@ -274,7 +296,7 @@ function rowFoot(row: Row) {
   };
   return Math.min(...row.seats.map(low));
 }
-function depthOf(rows: Row[], room: Room, front: number, back: number) {
+function rowsDepth(rows: Row[], room: Room, front: number, back: number) {
   return lanes(rows, room, front).reduce(
     (sum, n, i) => sum + n + rows[i].d,
     tiles(back),
@@ -291,7 +313,7 @@ function trayOptions(
   gap: Gap,
   serial: boolean,
 ): Tray[] {
-  const widths = nodes.map(sideOf);
+  const widths = nodes.map(widthOf);
   const widest = Math.max(...widths);
   const outer = Math.max(
     0,
@@ -305,7 +327,7 @@ function trayOptions(
     w: tiles(
       Math.max(outer, Math.max(...rows.map((r) => r.w)) + 2 * room.margin),
     ),
-    d: depthOf(rows, room, room.lane, room.back),
+    d: rowsDepth(rows, room, room.lane, room.back),
   });
   if (serial && room.upright) return [tray(fill(nodes, widest, gap))];
   const options: Tray[] = [];
@@ -474,7 +496,7 @@ class Builder {
       }
       for (const { node, x, w, h } of row.seats) {
         const at = { x: area.x + left + x, z: plane, y: level };
-        const block = { node, ...at, w, h };
+        const block = { node, ...at, w, h, d: depthOf(node) };
         this.blocks.push(block);
         seen.push(...occluders(block));
       }
@@ -560,7 +582,7 @@ class Builder {
       width,
       depth,
       height: Math.max(0, ...this.blocks.map((b) => b.y + b.h)),
-      blocks: this.blocks.map((b) => turn(b, b.w)),
+      blocks: this.blocks.map((b) => turn(b, b.d)),
       slabs: this.slabs.map((s) => turn(s, s.d)),
       platforms: platforms.map((s) => turn(s, s.d)),
       order,
@@ -730,7 +752,7 @@ export function placeNodes(
   const placed = ranks.flat().map((n) => n.id);
   const { direction } = graph;
   const inner = width - 2 * room.margin;
-  if (nodes.some((n) => sideOf(n) > inner)) return;
+  if (nodes.some((n) => widthOf(n) > inner)) return;
   const rows: Row[] = [];
   const horizontal = direction === "LR" || direction === "RL";
   if (direction === "BT") ranks.reverse();
@@ -750,17 +772,18 @@ export function placeNodes(
         const seats = columns.flatMap(({ nodes, x, w }) => {
           const node = nodes[i];
           if (!node) return [];
-          const own = sideOf(node);
+          const own = widthOf(node);
           const at = x + tile * Math.floor((w - own) / 2 / tile);
           return [{ node, x: at, w: own, h: heightOf(node) }];
         });
-        const most = (key: "w" | "h") => Math.max(...seats.map((s) => s[key]));
-        rows.push({ seats, w, h: most("h"), d: most("w") });
+        const h = Math.max(...seats.map((s) => s.h));
+        const d = Math.max(...seats.map((s) => depthOf(s.node)));
+        rows.push({ seats, w, h, d });
       }
       columns = [];
     };
     for (const rank of ranks) {
-      const w = Math.max(...rank.map(sideOf));
+      const w = Math.max(...rank.map(widthOf));
       const last = columns.at(-1);
       let x = 0;
       if (last) {
@@ -791,7 +814,7 @@ export function placeNodes(
     };
   const own = Math.max(...rows.map((r) => r.w)) + 2 * room.margin;
   const wide = tiles(own);
-  const deep = depthOf(rows, room, 0, 0);
+  const deep = rowsDepth(rows, room, 0, 0);
   if (deep > depth || wide > width) return;
   const builder = new Builder(room);
   const area = { x: 0, z: 0, w: wide, d: deep };

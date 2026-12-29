@@ -7,7 +7,7 @@ import { height, longestWay, springs, travel } from "../web/language.mjs";
 import { leaving, opening, rise, settle } from "./arrival.js";
 import { blockMesh, layersOf, symbolMesh } from "./diagram-mesh.js";
 import { figuredMesh } from "./models.js";
-import { lattice } from "./solid.js";
+import { cellOf } from "./solid.js";
 import { claimed } from "./work.js";
 
 // A block comes when its tile is almost in place, and the links follow.
@@ -58,7 +58,7 @@ export function partsOf(view, steps, wires) {
         dimensions: [w, h - blockLip, d],
         above: figure?.high ?? 0,
         // How large a cell of its figure is, and where that stands.
-        figure: [w / lattice, h - blockLip],
+        figure: [cellOf([w, h, d]), h - blockLip],
         state: stateOf(block),
         line: [
           cornerRadius(shape, h - blockLip),

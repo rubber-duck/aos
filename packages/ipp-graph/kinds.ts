@@ -13,49 +13,49 @@ type About = {
 const table = {
   // What runs.
   service: {
-    figure: "eight cubes around a core of light",
+    figure: "a hexagon around its core",
     words: "microservice backend",
     loose: "component module system app application",
   },
   server: {
-    figure: "a rack of four units with lamps",
+    figure: "three units with a lamp each",
     words: "host machine vm",
   },
   worker: {
-    figure: "a wheel of tiles around a lit hub",
+    figure: "a gear",
     words: "job engine processor runner daemon cron",
     loose: "process task step build",
   },
   function: {
-    figure: "a lambda in steps",
+    figure: "a lambda",
     words: "lambda",
     loose: "handler method",
   },
   api: {
-    figure: "blocks of light between two brackets",
+    figure: "a ball of light between curly braces",
     words: "endpoint graphql grpc",
     loose: "rest",
   },
   gateway: {
-    figure: "a gate with bars of light",
+    figure: "an arch with light in it",
     words: "ingress proxy loadbalancer balancer",
   },
   router: {
-    figure: "a tower with four lit arms",
+    figure: "a flat box with two antennas",
     words: "switch dispatcher wifi",
   },
   network: {
-    figure: "a cube that is linked to three others",
+    figure: "three linked balls",
     words: "vpc lan",
     loose: "mesh",
   },
   cluster: {
-    figure: "a pyramid of cubes",
+    figure: "seven hexagons close together",
     words: "kubernetes k8s fleet swarm",
     loose: "pool group",
   },
   container: {
-    figure: "a freight container",
+    figure: "a freight container with lit doors",
     words: "docker pod containerimage dockerimage",
   },
   package: {
@@ -63,37 +63,37 @@ const table = {
     words: "parcel bundle artifact delivery shipment",
     loose: "library dependency release",
   },
-  cloud: { figure: "stacked slabs with rain of light", words: "aws gcp azure" },
+  cloud: { figure: "a cloud", words: "aws gcp azure" },
   chip: {
-    figure: "a chip with its pins and a cooler",
+    figure: "a chip with its pins",
     words: "cpu gpu tpu hardware",
     loose: "compute device",
   },
 
   // Where things are kept.
   database: {
-    figure: "a stack of three discs with light between them",
+    figure: "three discs with light between them",
     words: "db sql postgres postgresql mysql sqlite mongodb warehouse",
     loose: "table data",
   },
   store: {
-    figure: "a wall of drawers",
+    figure: "a box with a lid",
     words: "storage inventory registry archive",
     loose: "repository",
   },
-  bucket: { figure: "a crate full of light", words: "s3 blobstore datalake" },
+  bucket: { figure: "a bucket full of light", words: "s3 blobstore datalake" },
   cache: {
-    figure: "slabs that get smaller up to a light",
+    figure: "a memory module",
     words: "redis memcached",
     loose: "memory layer stack",
   },
   queue: {
-    figure: "blocks in a line in front of a gate",
+    figure: "four plates in a row, the first one lit",
     words: "inbox mailbox outbox backlog kafka rabbitmq",
     loose: "topic bus stream buffer",
   },
   file: {
-    figure: "a sheet with lines and one behind it",
+    figure: "a page with lines",
     words: "document pdf",
     loose: "report text page contract invoice",
   },
@@ -103,22 +103,22 @@ const table = {
     loose: "project",
   },
   book: {
-    figure: "a row of books",
+    figure: "a book with a bookmark",
     words: "docs documentation manual wiki handbook",
     loose: "knowledge library",
   },
-  filter: { figure: "a funnel in steps with a drop of light", words: "funnel" },
+  filter: { figure: "a funnel with a drop of light", words: "funnel" },
   search: { figure: "a magnifying glass", words: "searchindex lookup" },
 
   // Who does it.
   actor: { figure: "a pawn" },
   agent: {
-    figure: "a robot with lit eyes",
+    figure: "a head with two eyes",
     words: "aiagent assistant bot chatbot robot copilot",
     loose: "ai",
   },
   model: {
-    figure: "a lattice of cells, some of them lit",
+    figure: "a spark",
     words: "llm aimodel languagemodel neuralnetwork gpt claude gemini",
     loose: "ai inference",
   },
@@ -138,14 +138,17 @@ const table = {
     loose: "utility skill",
   },
   plug: {
-    figure: "a plug with lit pins",
+    figure: "a plug with two pins",
     words: "plugin connector adapter integration extension",
   },
-  stage: { figure: "tiles with a screen", loose: "floor scene canvas" },
+  stage: {
+    figure: "a round stage with a ball of light",
+    loose: "floor scene canvas",
+  },
 
   // What people see and hear.
   sound: {
-    figure: "the bars of a wave",
+    figure: "the bars of a voice",
     words: "audio music speech tts speaker",
     loose: "voice",
   },
@@ -156,7 +159,7 @@ const table = {
 
   // What happens.
   message: {
-    figure: "an envelope",
+    figure: "a speech bubble with three dots",
     words: "email mail notification sms letter",
     loose: "chat request",
   },
@@ -173,12 +176,12 @@ const table = {
   },
   alert: { figure: "a bell", words: "alarm bell", loose: "warning" },
   flag: {
-    figure: "a flag of tiles",
+    figure: "a flag",
     words: "milestone goal",
     loose: "end start",
   },
   decision: {
-    figure: "a diamond in steps",
+    figure: "a diamond",
     words: "approval",
     loose: "choice condition rule",
   },
@@ -189,7 +192,11 @@ const table = {
   },
 
   // What keeps it safe.
-  lock: { figure: "a padlock", words: "auth login", loose: "permission" },
+  lock: {
+    figure: "a padlock",
+    words: "auth authentication login vault",
+    loose: "permission",
+  },
   key: {
     figure: "a key",
     words: "apikey secret credential password",
@@ -200,10 +207,13 @@ const table = {
     words: "security",
     loose: "policy guard",
   },
-  wall: { figure: "a wall of bricks with light behind it", words: "firewall" },
+  wall: {
+    figure: "a wall of bricks with light in its joints",
+    words: "firewall",
+  },
 
   // Where people work with it.
-  web: { figure: "a globe of discs", words: "internet www website cdn" },
+  web: { figure: "a globe", words: "internet www website cdn" },
   browser: { figure: "a window with a bar", words: "webapp frontend ui" },
   terminal: {
     figure: "a screen with a prompt",
@@ -216,24 +226,30 @@ const table = {
     figure: "angle brackets and a slash",
     words: "sourcecode script compiler",
   },
-  repository: { figure: "a branch", words: "repo git github gitlab" },
-  settings: { figure: "sliders", words: "config configuration preferences" },
+  repository: {
+    figure: "a trunk with a branch",
+    words: "repo git github gitlab",
+  },
+  settings: {
+    figure: "three sliders",
+    words: "config configuration preferences",
+  },
 
   // What it amounts to.
   gauge: {
-    figure: "the lit cells of a dial",
+    figure: "a dial with a needle",
     words: "monitoring telemetry metrics dashboard",
     loose: "monitor health limit",
   },
   chart: {
-    figure: "four bars",
+    figure: "three columns",
     words: "analytics statistics",
     loose: "report",
   },
-  payment: { figure: "a card", words: "billing checkout stripe" },
-  shop: { figure: "a stall with an awning", words: "storefront webshop" },
+  payment: { figure: "a bank card", words: "billing checkout stripe" },
+  shop: { figure: "a shop with an awning", words: "storefront webshop" },
   company: {
-    figure: "three buildings with lit windows",
+    figure: "a tower with lit windows",
     words: "office bank factory",
   },
   home: { figure: "a house", words: "house" },

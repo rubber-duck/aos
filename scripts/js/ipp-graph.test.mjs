@@ -4,6 +4,8 @@ import { after, before, test } from "node:test";
 import { build } from "esbuild";
 import {
   blockMesh,
+  faceLanes,
+  faces,
   stepMeshes,
   symbolMesh,
 } from "../../apps/ipp/grid/diagram-mesh.js";
@@ -12,8 +14,6 @@ import {
   partsOf,
   raised,
 } from "../../apps/ipp/grid/diagram-parts.js";
-import { figuredMesh, models } from "../../apps/ipp/grid/models.js";
-import { moves } from "../../apps/ipp/grid/motion.js";
 import {
   headLength,
   linkFaces,
@@ -21,10 +21,21 @@ import {
   longest,
   reach,
 } from "../../apps/ipp/grid/link-mesh.js";
+import { figuredMesh, models } from "../../apps/ipp/grid/models.js";
+import { moves } from "../../apps/ipp/grid/motion.js";
+import {
+  cellOf,
+  circle,
+  panel,
+  rect,
+  Solid,
+  soft,
+  stroke,
+} from "../../apps/ipp/grid/solid.js";
 import { claimed } from "../../apps/ipp/grid/work.js";
-import { pickControl } from "../../apps/ipp/web/navigation.mjs";
 import { homeView, tileSize } from "../../apps/ipp/web/ground.mjs";
 import { height } from "../../apps/ipp/web/language.mjs";
+import { pickControl } from "../../apps/ipp/web/navigation.mjs";
 import { boxProjection } from "../../apps/ipp/web/projection.mjs";
 import { openDiagrams } from "./diagram-bench.mjs";
 import { launchBrowser } from "./launch-browser.mjs";
@@ -914,8 +925,8 @@ test("A graph that does not fit closes its gaps first, then goes on in a new lin
       `${size}`,
     );
   // Even a very long graph keeps names that can be read.
-  assert.ok(measure(chain(60), [28, 16, 17]).tile >= 0.5);
-  assert.ok(measure(chain(60), [28, 16, 17], false).tile >= 0.5);
+  assert.ok(measure(chain(60), [24, 13, 14]).tile >= 0.5);
+  assert.ok(measure(chain(60), [24, 13, 14], false).tile >= 0.5);
 });
 
 // Names have to be readable where the World opens, whatever stands around them.
@@ -939,12 +950,12 @@ test("Nothing hides or crosses a name in the opening view of a desktop and a pho
       [390, 844],
     ])
       for (const options of [
-        { size: [28, 16, 17] },
-        { size: [19, 12, 12] },
+        { size: [24, 13, 14] },
+        { size: [19, 11, 10] },
         { size: [11, 8, 8] },
-        { size: [28, 16, 17], mode: "flat" },
+        { size: [24, 13, 14], mode: "flat" },
       ]) {
-        if (name === "systems" && (options.mode || options.size[0] < 28))
+        if (name === "systems" && (options.mode || options.size[0] < 24))
           continue;
         const [, , , yaw, pitch, cells] = homeView(width, height);
         const [y, p] = [yaw, pitch].map((n) => (n * Math.PI) / 180);
@@ -1025,7 +1036,7 @@ test("Nothing hides or crosses a name in the opening view of a desktop and a pho
         for (const [i, a] of names.entries())
           for (const b of names.slice(i + 1)) assert.ok(apart(a, b), about);
         // A floor is seen from closer than this once the user goes there.
-        if (name !== "systems" && options.size[0] === 28)
+        if (name !== "systems" && options.size[0] === 24)
           for (const node of graph.nodes) {
             const label = labels.find((l) => l.text === node.label);
             const pixels = (height / cells) * step * label.size;
@@ -1156,12 +1167,16 @@ test("Every kind has a figure of its own that stays in its place and has no colo
       ),
     );
   };
-  const plain = cornersOf(figuredMesh([6, h, 6])).length;
-  // The sides of a small, a medium and a large block.
+  const plain = cornersOf(figuredMesh([6, h, 4])).length;
+  // A small, a medium and a large block.
   for (const { kind } of kinds)
-    for (const side of [4, 6, 8]) {
-      const cell = side / 12;
-      const mesh = figuredMesh([side, h, side], { kind });
+    for (const [w, d] of [
+      [4, 4],
+      [6, 4],
+      [8, 6],
+    ]) {
+      const cell = cellOf([w, h, d]);
+      const mesh = figuredMesh([w, h, d], { kind });
       const corners = cornersOf(mesh);
       assert.ok(corners.length > plain + 60, kind);
       for (const [x, y, z, ...lanes] of corners) {
@@ -1181,19 +1196,108 @@ test("Every kind has a figure of its own that stays in its place and has no colo
         // The space that the layout keeps free for it.
         assert.ok(y <= foot + 7 * cell + 1e-4, `${kind} is too high: ${y}`);
         assert.ok(
-          Math.abs(z - side / 2) <= 4 * cell + 1e-4,
+          Math.abs(z - d / 2) <= 4 * cell + 1e-4,
           `${kind} is too deep: ${z}`,
         );
         assert.ok(
-          Math.abs(x - side / 2) <= 5 * cell + 1e-4,
+          Math.abs(x - w / 2) <= 5 * cell + 1e-4,
           `${kind} is too wide: ${x}`,
         );
       }
-      if (side === 6) drawn.add(Buffer.from(mesh).toString("base64"));
+      if (w === 6) drawn.add(Buffer.from(mesh).toString("base64"));
     }
   assert.equal(drawn.size, kinds.length);
   // The others only have the light that climbs every figure.
   assert.ok(moving.size > kinds.length / 2, `${moving.size}`);
+});
+
+test("A figure covers what its outline does, also with holes and thin rims", () => {
+  const areaOf = (points) =>
+    Math.abs(
+      points.reduce((sum, [x, y], i) => {
+        const [r, t] = points[(i + 1) % points.length];
+        return sum + (x * t - r * y) / 2;
+      }, 0),
+    );
+  const u = [
+    [0, 0],
+    [6, 0],
+    [6, 6],
+    [4, 6],
+    [4, 2],
+    [2, 2],
+    [2, 6],
+    [0, 6],
+  ];
+  for (const [name, outline, ...holes] of [
+    ["ring", circle(0, 0, 3), circle(0, 0, 2)],
+    ["thin ring", circle(0, 0, 3), circle(0, 0, 2.9)],
+    ["frame", panel(0, 0, 8, 6, 1), rect(1, 1, 3, 5), rect(4, 1, 7, 5)],
+    ["fork", u],
+    ["round fork", soft(u, 0.4)],
+    ["bar", rect(0, 0, 0.1, 5)],
+    [
+      "line",
+      stroke(
+        soft(
+          [
+            [0, 0],
+            [4, 0],
+            [4, 5],
+          ],
+          1.5,
+          true,
+        ),
+        0.6,
+        true,
+      ),
+    ],
+  ]) {
+    const solid = new Solid();
+    solid.plate(outline, 0, 1, holes);
+    const corner = (n) => solid.vertices.slice(6 * n, 6 * n + 6);
+    let area = 0;
+    const lines = [];
+    for (let i = 0; i < solid.indices.length; i += 3) {
+      const all = solid.indices.slice(i, i + 3).map(corner);
+      if (all.some(([, , z]) => z !== 1)) continue;
+      const [[a, b], [c, d], [e, f]] = all;
+      // Each triangle looks to the front, so none covers another one.
+      const part = ((c - a) * (f - b) - (e - a) * (d - b)) / 2;
+      assert.ok(part > -1e-6, `${name} ${part}`);
+      area += part;
+      lines.push(...all.map((p) => p[3]));
+    }
+    const wanted = holes.reduce((n, h) => n - areaOf(h), areaOf(outline));
+    assert.ok(Math.abs(area - wanted) < 1e-3, `${name} ${area} ${wanted}`);
+    assert.ok(Math.max(...lines) > 0, name);
+  }
+});
+
+test("A curve has no lines on it, and an edge has one", () => {
+  // How many faces of a body look like one piece without an edge in between.
+  const edges = (make) => {
+    const solid = new Solid();
+    make(solid);
+    const { shell, glass } = faces;
+    const kinds = new Set();
+    for (let n = 0; n < solid.count; n++)
+      kinds.add(Math.floor(solid.vertices[6 * n + 5] * faceLanes + 1e-5));
+    return [kinds.has(shell), kinds.has(glass)];
+  };
+  // A ball is all curve, a box all edges, and a disc has both.
+  assert.deepEqual(
+    edges((m) => m.ball(0, 3, 0, 2)),
+    [true, false],
+  );
+  assert.deepEqual(
+    edges((m) => m.plate(rect(0, 0, 4, 4), 0, 1)),
+    [false, true],
+  );
+  assert.deepEqual(
+    edges((m) => m.plate(circle(0, 0, 2), 0, 1)),
+    [true, true],
+  );
 });
 
 test("A graph of an older package still has its stores and symbols", () => {
@@ -1282,13 +1386,13 @@ test("What a node is comes from its kind, then from the last word of its name", 
   assert.equal(renamed("Cache"), "cache");
 });
 
-test("All blocks of a graph are squares of one size, and all of it consists of whole tiles of the floor", () => {
+test("All blocks of a graph have one size, and all of it consists of whole tiles of the floor", () => {
   const whole = (n) => Math.abs(n - Math.round(n)) < 1e-9;
   for (const [name, text] of Object.entries(graphs))
     for (const space of [
       [11, 8, 8],
-      [19, 12, 12],
-      [28, 16, 17],
+      [19, 11, 10],
+      [24, 13, 14],
     ]) {
       const graph = parseMermaid(text);
       const origin = [3, 0, -5];
@@ -1299,19 +1403,19 @@ test("All blocks of a graph are squares of one size, and all of it consists of w
       for (const { id, at, size } of blocks) {
         const own = asked.get(id) ?? "medium";
         sizes.set(own, new Set([...(sizes.get(own) ?? []), size.join(" x ")]));
-        assert.equal(size[0], size[2]);
-        for (const n of [at[0], at[2], size[0]]) assert.ok(whole(n / tile));
+        for (const n of [at[0], at[2], size[0], size[2]])
+          assert.ok(whole(n / tile));
       }
       for (const [own, all] of sizes)
         assert.equal(all.size, 1, `${name} ${own}: ${[...all]}`);
 
       // A tile is a cell of the floor, or a half or a quarter of one.
       assert.ok(whole(1 / (tile * step)), `${name} ${tile} ${step}`);
-      if (space[0] === 28 && name !== "systems") {
-        // Where there is space, a node covers three by three of them.
+      if (space[0] === 24 && name !== "systems") {
+        // Where there is space, a node covers three by two of them.
         assert.equal(tile * step, 1, name);
         const plain = blocks.find((b) => !asked.get(b.id));
-        assert.equal(plain.size[0] * step, 3, name);
+        assert.deepEqual([plain.size[0] * step, plain.size[2] * step], [3, 2]);
       }
       for (const { id, x, z, w, d, low, high } of slabs) {
         for (const n of [x, z, w, d])
@@ -1337,8 +1441,8 @@ test("All blocks of a graph are squares of one size, and all of it consists of w
   assert.deepEqual(
     view.blocks.map((b) => b.size),
     [
-      [6, 2.75, 6],
-      [6, 2.75, 6],
+      [6, 2.75, 4],
+      [6, 2.75, 4],
     ],
   );
   const heights = lines.map((l) => l.at[1]);
@@ -1348,7 +1452,7 @@ test("All blocks of a graph are squares of one size, and all of it consists of w
   );
   // It stays that way when the name gets shorter for a while.
   const short = named({ nodes: [{ id: "a" }, { id: "b" }] }, view);
-  assert.deepEqual(short.blocks[0].size, [6, 2.75, 6]);
+  assert.deepEqual(short.blocks[0].size, [6, 2.75, 4]);
 
   // The tiles of a step are those of a floor: with a gap, and never askew.
   const [step] = stepMeshes({

@@ -37,7 +37,7 @@ A node can have a `state` and so can a link. Leave it out when nothing is going 
 
 | `state` | Node | Link |
 | --- | --- | --- |
-| `busy` | It works. It lies a little lower with a white rim, and its figure moves: tiles go around, bars play, drawers come out, and a light climbs it | Something runs over it now |
+| `busy` | It works. It lies a little lower with a white rim, and its figure moves: a gear turns, the bars of a voice play, an eye blinks, and a light climbs it | Something runs over it now |
 | `attention` | It waits for the user. It stands up in amber, and its figure floats above the block |  |
 | `error` | It failed. It lies lower with a red rim, and its figure is still | It failed. Its end is torn and red |
 | `done` | It finished well. It has a green face, and its figure hops once |  |
@@ -71,7 +71,7 @@ const now: Graph = {
 - **`plain` is a block without a figure**, whatever its name says.
 - **A node stays what it was** while its name changes and says nothing else, as long as you pass the last view.
 
-The [list](kinds.ts) has all words, and the [World](../../apps/ipp/grid/models.js) has the figures. A new kind needs an entry in both.
+The [list](kinds.ts) has all words, and the [World](../../apps/ipp/grid/models.js) has the figures. A new kind needs an entry in both, and its figure follows [the rules for all of them](../../docs/architecture/visual-language.md#the-figures-of-a-diagram).
 
 ## Mermaid input
 
@@ -117,7 +117,7 @@ flowchart LR
 | `@order A, B` | Places these first within their row, in this order |
 | `@hub A` | Places a node at the front of its platform. `none` leaves the order to the links |
 | `@kind database: A, B` | Says [what these nodes are](#what-a-node-is). `plain` leaves out the figure |
-| `@size large: A, B` | Gives these nodes a larger block, name and figure than the others. Choose `small` (2 × 2 tiles), `medium` (3 × 3, the default) or `large` (4 × 4) |
+| `@size large: A, B` | Gives these nodes a larger block, name and figure than the others. Choose `small` (2 × 2 tiles), `medium` (3 × 2, the default) or `large` (4 × 3) |
 | `@emphasis high: A, B` | Brightens a block and its rim. Use `low` to mute the block and its label |
 | `@spacing 1.5` | Scales the distance between platforms |
 | `@links auto`, `all` or `bundled` | Chooses how links between platforms are drawn |
@@ -127,7 +127,7 @@ Annotations can come before the nodes they name. A mistake, such as an unknown n
 ## Data and placement
 
 - A [graph](model.ts) accepts nodes, optional groups and edges. Give nodes and groups distinct nonempty string IDs. Labels default to IDs. A `group` references its parent by ID. Nested groups pack under their outermost group.
-- All blocks are square, and nothing but the figure on it says what a node is. The node's `shape` only counts if neither its [kind](#what-a-node-is) nor its name says that: a `cylinder` has a database on it and a `diamond` a decision. The other shapes have no figure. A shape given as the `kind`, as in older graphs, still works.
+- All blocks are boxes, and nothing but the figure on it says what a node is. The node's `shape` only counts if neither its [kind](#what-a-node-is) nor its name says that: a `cylinder` has a database on it and a `diamond` a decision. The other shapes have no figure. A shape given as the `kind`, as in older graphs, still works.
 - Edges reference existing nodes with `source` and `target`. Optional fields include `label`, `dotted`, `arrow` (`forward`, `both`, `none`) and [`state`](#what-a-graph-does). The reader and layout have no fixed node, edge or group counts. Large graphs take more time and memory to route and draw. When embedding a scene, account for the host’s message budget for hit volumes. An empty node list is valid.
 - `direction` defaults to `LR`. Other directions are `RL`, `TD`, `TB` and `BT`. `arrange(graph, spatial, depth, { origin, size })` returns nodes, enclosures and routes in cells of the floor, and the `step` they are built with. Use `arrange(graph, false)` for a flat layout.
 - `graphView` returns plain data: blocks, slabs, links, labels and hit volumes. `origin` is the lower corner at the back and defaults to the corner of the Area. `size` sets width, height and depth in cells. X points right, Y up and Z toward the viewer. Use `mode: "flat"` to put everything on the floor. For a camera hint use `graphCenter(options)` and the angles in `spatialView`.
@@ -139,9 +139,10 @@ Annotations can come before the nodes they name. A mistake, such as an unknown n
 
 | Part | Size |
 | --- | --- |
-| Node | 3 × 3 tiles. All nodes are equally high: enough for one line of text, or for two or three if one of the names needs them |
-| Small and large nodes | 2 × 2 and 4 × 4 tiles, each with names of its own size |
-| Figure | As wide as five sixths of its block, and up to seven twelfths as high. It stands on the block without anything in between |
+| Node | 3 tiles wide and 2 deep. All nodes are equally high: enough for one line of text, or for two or three if one of the names needs them |
+| Name | One size of letters for all nodes. They are smaller if a word would not fit otherwise |
+| Small and large nodes | 2 × 2 tiles, and 4 wide and 3 deep, each with names of its own size |
+| Figure | About 2 tiles wide and 1½ high on a normal block, and never over its edge. It stands on the block without anything in between |
 | Platform and step | Whole tiles wide and deep. A step is a stack of tiles, each half as high as it is wide (`view.layer`) |
 | Link | Runs along the gaps or the middle of the tiles |
 
@@ -153,9 +154,9 @@ All blocks have the same gaps and rims as the tiles. Names are on the front of t
 2. No texts on links and no space behind the platforms.
 3. A new line for what is too long, or rows across the direction of the graph.
 4. Lower steps and narrower streets.
-5. All of that again with smaller blocks: 2 × 2 tiles for a node, and 3 × 3 for a large one.
+5. All of that again with smaller blocks: 2 × 2 tiles for a node, and 3 × 2 for a large one.
 
-If nothing fits, the tile is halved. If links would lie on each other, the next tries are made too, and the layout with the fewest of them is used. Nodes and platforms never overlap or leave `size`. `view.step` is the size of a unit in cells, half a cell at most. A node and the gap beside it need four cells, so plan about 16 × 12 cells for six nodes. In a graph that would not fit otherwise a few long names are cut.
+If nothing fits, the tile is halved. If links would lie on each other, the next tries are made too, and the layout with the fewest of them is used. Smaller gaps are also used where they make a much lower flight of steps. Nodes and platforms never overlap or leave `size`. `view.step` is the size of a unit in cells, half a cell at most. A node and the gap beside it need four cells, so plan about 15 × 8 cells for six nodes. In a graph that would not fit otherwise a few long names are cut.
 
 **A graph that changes keeps its picture.** With the last view, the library first tries the same unit, the same gaps and the same order:
 

@@ -2,8 +2,8 @@
 // units of the graph's own lattice, one per tile. Y starts at the foot of a
 // part. The color lanes hold U, V and what a face is, see `faces`.
 import {
-  blockLip as lip,
   cornerRadius,
+  blockLip as lip,
   quarterSegments,
   storeLayers,
   tileSize,
@@ -28,6 +28,8 @@ export const faces = {
   glass: 8,
   // A part of a figure that is light, such as a lamp or a window.
   core: 9,
+  // Glass that is bent. Its first lane also says which way it looks.
+  shell: 10,
 };
 /** How many faces the lane has space for. What is left of it is for motion. */
 export const faceLanes = 16;

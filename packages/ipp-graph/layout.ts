@@ -44,6 +44,8 @@ export type Placed = Omit<Node, "size"> & {
   hub?: boolean;
   /** How many lines its name can have. */
   lines?: number;
+  /** By how many steps its letters are smaller than they could be. */
+  finer?: number;
   /** It has less space than it asked for. */
   compact?: boolean;
 };
@@ -409,10 +411,17 @@ export function settle(
       const corner = center(plan, space, step);
       const seat = { room, plan, step, corner, space, compact, lines };
       if (!direct) return seat;
+      if (best && !best.network?.overlaps) {
+        // Less space between the nodes is only worth it for a much lower one.
+        if (!layered && !room.upright) break;
+        if (plan.height > 0.7 * best.plan.height) continue;
+        const lower = network(seat, all, 1);
+        if (lower) best = { ...seat, network: lower };
+        continue;
+      }
       // Links that would lie on each other need more space.
       const found = network(seat, all, best?.network?.overlaps);
       if (found) best = { ...seat, network: found };
-      if (found?.overlaps === 0) break;
     }
     return best;
   }
@@ -517,7 +526,9 @@ export function settle(
     const moved = new Map(
       plan.blocks.map((b) => {
         const own = known.get(b.node.id);
-        const same = own && own.w === b.w && own.h === b.h;
+        const same =
+          own &&
+          [own.w, own.h, own.d].every((n, k) => n === [b.w, b.h, b.d][k]);
         return [b.node.id, same && [b.x - own.x, b.y - own.y, b.z - own.z]];
       }),
     );
@@ -538,8 +549,8 @@ export function settle(
     return JSON.stringify([
       step,
       ...corner.map((n, k) => [n - space[k][0], space[k][1] - n]),
-      plan.blocks.map(({ node, x, y, z, w, h }) => [
-        ...[node.id, node.shape, node.figure, node.hub, x, y, z, w, h],
+      plan.blocks.map(({ node, x, y, z, w, h, d }) => [
+        ...[node.id, node.shape, node.figure, node.hub, x, y, z, w, h, d],
       ]),
       plan.slabs.map(({ label, ...slab }) => [slab, wordsOn({ label })]),
       names,
@@ -560,9 +571,9 @@ export function settle(
     (corner[1] + y) * step,
     (corner[2] + z) * step,
   ];
-  for (const { node, x, y, z, w, h } of plan.blocks) {
-    node.at = world([x + w / 2, y + h / 2, z + w / 2]);
-    node.size = [w * step, h * step, w * step];
+  for (const { node, x, y, z, w, h, d } of plan.blocks) {
+    node.at = world([x + w / 2, y + h / 2, z + d / 2]);
+    node.size = [w * step, h * step, d * step];
   }
   return {
     graph,
