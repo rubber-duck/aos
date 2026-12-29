@@ -1,9 +1,8 @@
 // Places a graph on the World's floor as a flight of steps. Everything here
-// counts in units. A unit is one cell of the floor, or a half, a quarter and so
-// on when the graph is too large for that. Widths and depths are whole units
-// and heights are quarters. The edges of steps are also those of whole tiles of
-// the floor, so a graph stands on the grid of the World and not on one of its
-// own.
+// counts in units. A tile has two of them, and it is as large as one of the
+// floor, or a half, a quarter and so on when the graph is too large for that.
+// Whatever stands here covers whole tiles, so a graph stands on the grid of the
+// World and not on one of its own. Heights are quarters of a unit.
 import {
   byId,
   chosenOrder,
@@ -20,11 +19,25 @@ export const spatialView = { yaw: 17, pitch: 24 };
 const sight = Math.tan((spatialView.pitch * Math.PI) / 180);
 
 /** The size of names and of captions on links, in units, and their advance. */
-export const nameSize = 0.66,
+export const nameSize = 0.8,
   captionSize = 0.5;
+/** The size of the name of a tray. */
+export const trayName = 0.66;
 const advance = 0.54,
   longest = 23;
-// The bottom of a name on a front that is one unit high.
+/** How many units a tile has along X and Z. */
+export const tile = 2;
+const snap = (n: number, step: number) => Math.ceil((n - 1e-6) / step) * step;
+/** Up to the next whole tile. */
+const tiles = (n: number) => snap(n, tile);
+/**
+ * Whatever is higher than the floor is a stack of flat tiles, and each of them
+ * is this high.
+ */
+export const layer = 0.5;
+/** Up to the next whole layer. */
+const layers = (n: number) => snap(n, layer);
+// The bottom of a name on the front of a tray, from one unit below its top.
 const foot = 0.2;
 /** From one line of a name to the next, for letters of the size 1. */
 export const lineHeight = 0.92;
@@ -43,28 +56,36 @@ export function shorten(text: string, most = longest) {
 export function textWidth(text: string, size = nameSize) {
   return Array.from(text).length * advance * size;
 }
-/** A name on two lines that are as short as possible, if it has a gap. */
-function halves(text: string) {
-  let best = [text];
-  const longer = (lines: string[]) =>
-    Math.max(...lines.map((line) => Array.from(line).length));
-  for (const { index } of text.matchAll(
-    /(?<=\S)\s+(?=\S)|(?<=\w[-_/.:])(?=\w)/g,
-  )) {
-    const lines = [text.slice(0, index), text.slice(index).trimStart()];
-    if (longer(lines) < longer(best)) best = lines;
+/** A name on lines of at most `most` letters, broken where it has a gap. */
+function wrap(text: string, most: number) {
+  const parts = text.split(/(?<=\S)(?=\s+\S)|(?<=\w[-_/.:])(?=\w)/);
+  const lines = [""];
+  for (const part of parts) {
+    const line = lines[lines.length - 1] + part;
+    if (Array.from(line.trim()).length <= most || !lines[lines.length - 1])
+      lines[lines.length - 1] = line.trimStart();
+    else lines.push(part.trimStart());
   }
-  return best;
+  return lines;
 }
+/** Names have at most this many lines, and end in dots after that. */
+const mostLines = 3;
 /** The lines of the name on the front of a block. */
 export function nameLines(node: Placed): string[] {
-  const { label, wide = 0, lines } = node;
-  const letter = textWidth("a", labelSize(node));
-  const most = Math.floor((wide - padding(node)) / letter + 1e-6);
-  const all =
-    lines === 1 || Array.from(label).length <= most ? [label] : halves(label);
-  return all.map((line) => shorten(line, Math.min(longest, Math.max(4, most))));
+  const most = lettersOn(node);
+  const all = wrap(node.label, most);
+  const lines = all.slice(0, node.lines ?? 1);
+  const last = lines.length - 1;
+  return lines.map((line, i) =>
+    // The rest of a name that is too long is only hinted at.
+    i === last && all.length > lines.length
+      ? shorten(`${line}...`.padEnd(most + 1, "."), most)
+      : shorten(line, most),
+  );
 }
+/** How many letters one line on a block can have. */
+const lettersOn = (node: Placed) =>
+  Math.floor((sideOf(node) - 0.32) / textWidth("a", labelSize(node)) + 1e-6);
 /** How much space a placement leaves. The fit goes from roomy to tight. */
 export type Room = {
   /** Units between two nodes in a row. */
@@ -90,20 +111,13 @@ export type Room = {
   wrap?: boolean;
   /** Everything stands on the floor. */
   flat: boolean;
-  /** How many units one tile has along X and Z. */
-  tile: number;
-  /**
-   * Units that rows without a platform stand further to the right. A step only
-   * moves by whole tiles, so what is on it can stay where it was with this.
-   */
-  shift?: number;
 };
-const wholeTiles = (n: number, { tile }: Room) => Math.ceil(n / tile) * tile;
 
 export type Block = {
   node: Placed;
   x: number;
   z: number;
+  /** It is as deep as it is wide. */
   w: number;
   /** The level it stands on, and its height. */
   y: number;
@@ -134,130 +148,92 @@ export type Plan = {
 };
 
 type Seat = { node: Placed; x: number; w: number; h: number };
-type Row = { seats: Seat[]; w: number; h: number };
+type Row = { seats: Seat[]; w: number; h: number; d: number };
 // Rows are listed from the back to the front.
 type Tray = { id: string; title: string; rows: Row[]; w: number; d: number };
 type Tier = { trays: Tray[]; w: number; d: number };
 type Option = { tiers: Tier[]; w: number; d: number };
 type Gap = (a: Placed, b: Placed) => number;
 
-/** How high the block itself is, which has the name on its front. */
-export function bodyHeight({ nodeSize, lines }: Placed) {
-  const [one, two] = heights[nodeSize ?? "medium"];
-  return lines === 2 ? two : one;
+/** A node stands on this many units each way: two, three or four tiles. */
+const sides = { small: 4, medium: 6, large: 8 };
+const labels = { small: 0.56, medium: nameSize, large: 1 };
+// How high the block itself is, for names on one line, on two and on three.
+const heights = {
+  small: [1, 1.5, 2],
+  medium: [1.25, 2, 2.75],
+  large: [1.5, 2.5, 3.5],
+};
+/** Its size, which is one less where a graph has to save space. */
+function sizeOf({ nodeSize = "medium", compact }: Placed) {
+  if (!compact) return nodeSize;
+  return nodeSize === "large" ? "medium" : "small";
 }
-const heights = { small: [0.75, 1.25], medium: [1, 1.5], large: [1.5, 2] };
+export const sideOf = (node: Placed) => sides[sizeOf(node)];
+export const labelSize = (node: Placed) => labels[sizeOf(node)];
+export const bodyHeight = (node: Placed) =>
+  heights[sizeOf(node)][(node.lines ?? 1) - 1];
+/** How high the plinth is that a figure stands on. */
+export const plinth = 0.25;
+/** How far it reaches from the middle. Links can end beside it. */
+export const plateOf = (node: Placed) => sideOf(node) / 2 - 0.6;
+/**
+ * All blocks are squares, so that they fill their tiles. The plinth on them says
+ * how a node acts: a disc for whoever acts on its own, a second one on it where
+ * something begins or ends, and eight sides where ways part. All else stands on
+ * a square.
+ */
+export type Plinth = "square" | "disc" | "discs" | "octagon";
+export function plinthOf({ shape, figure }: Placed): Plinth {
+  const plain = shape === "box" || shape === "cylinder";
+  return plinths[figure && plain ? shapeOf(figure) : shape] ?? "square";
+}
+const plinths: Record<string, Plinth> = {
+  round: "disc",
+  circle: "discs",
+  diamond: "octagon",
+};
 /**
  * The figure on a block: how large it is drawn, how much space it has above the
- * block, and how far it reaches to each side of the middle.
+ * block with its plinth, and how far it reaches from the middle to each side
+ * and to the front and the back.
  */
-export function figureSize({ nodeSize, figure }: Placed) {
-  if (!figure) return { scale: 0, high: 0, half: 0 };
-  const scale = nodeSize === "small" ? 0.75 : nodeSize === "large" ? 1.25 : 1;
-  return { scale, high: snap(1.25 * scale, 0.25), half: 0.88 * scale };
-}
-/** The shape a block is drawn with. A cylinder is a figure on a box. */
-export function shapeOfBlock({ shape, figure }: Placed) {
-  if (figure && (shape === "box" || shape === "cylinder"))
-    return shapeOf(figure);
-  return shape === "cylinder" ? "box" : shape;
-}
-export function labelSize({ nodeSize }: Placed) {
-  return nodeSize === "small" ? 0.58 : nodeSize === "large" ? 0.84 : nameSize;
+export function figureSize(node: Placed) {
+  const half = plateOf(node);
+  if (!node.figure) return { scale: 0, high: plinth, half, deep: half };
+  const scale = 0.46 * sideOf(node);
+  return {
+    scale,
+    high: plinth + snap(1.25 * scale, 0.25),
+    half: 0.88 * scale,
+    deep: 0.6 * scale,
+  };
 }
 function heightOf(node: Placed) {
   return bodyHeight(node) + figureSize(node).high;
 }
-/** What the sides of a block need beside its name. */
-function padding(node: Placed) {
-  // How far the ends are cut away where the name is highest.
-  const up = (0.35 + (node.lines === 2 ? lineHeight / 2 : 0)) * labelSize(node);
-  const shape = shapeOfBlock(node);
-  const half = (bodyHeight(node) - lip) / 2;
-  const cut =
-    shape === "diamond"
-      ? up
-      : shape === "circle"
-        ? half - Math.sqrt(half * half - up * up)
-        : 0;
-  return 0.32 + 2 * cut;
-}
-/** The top of a pointed block is as much shorter as it is high. */
-function endsOf(node: Placed) {
-  const shape = shapeOfBlock(node);
-  const part = shape === "diamond" ? 1 : shape === "circle" ? 0.4 : 0;
-  return part * bodyHeight(node);
-}
-const widthOf = ({ wide = 2 }: Placed) => wide;
 
-/** The size of the blocks of a graph, for each size a node can ask for. */
-export type Boxes = Map<
-  string,
-  { wide: number; lines: 1 | 2; crowded?: boolean }
->;
-// A block that is wider than this has its name on two lines if that saves as
-// much as the second line costs.
-const slender = 5;
+/** How many lines the names have, for each size a node can ask for. */
+export type Lines = Map<string, number>;
 /**
- * Gives all blocks of a graph the same width and height, so that they stand in
- * rows and columns like the tiles. Only one that asks for another size has it.
- * No block gets smaller than it was `before`: otherwise a number that goes up
- * and down would move everything beside it each time. In a `crowded` graph a few
- * long names are cut, as they would make every block wider.
+ * All blocks of a graph are equally high. If one name needs a second line, there
+ * is space for one on all of them. That stays so when the name gets shorter:
+ * otherwise a number that goes up and down would move everything each time.
  */
-export function sizeBlocks(
+export function setLines(
   nodes: Placed[],
-  before?: Boxes,
-  crowded = false,
-): Boxes {
-  const boxes: Boxes = new Map();
-  const need = (node: Placed, lines: 1 | 2) => {
-    const sized = { ...node, lines };
-    const texts = lines === 1 ? [node.label] : halves(node.label);
-    const text = Math.max(
-      ...texts.map((t) => textWidth(shorten(t), labelSize(node))),
-    );
-    // A figure stands on the flat part of its block.
-    const under = 2 * figureSize(node).half + endsOf(sized);
-    return Math.ceil(Math.max(2, under, text + padding(sized)) - 1e-6);
-  };
-  for (const size of ["medium", "small", "large"]) {
-    const own = nodes.filter((n) => (n.nodeSize ?? "medium") === size);
-    const last = before?.get(size);
-    if (!own.length) {
-      if (last) boxes.set(size, last);
-      continue;
-    }
-    if (last?.crowded) {
-      boxes.set(size, last);
-      continue;
-    }
-    const [one, two] = ([1, 2] as const).map((lines) => {
-      const all = own.map((node) => need(node, lines)).sort((a, b) => a - b);
-      return all[Math.ceil((crowded ? 0.9 : 1) * all.length) - 1];
-    });
-    // A name that would be cut on one line gets a second one as well.
-    const cut = own.some(
-      ({ label }) => shorten(label) !== label && halves(label).length > 1,
-    );
-    const helps = crowded ? two < one : one > slender && two < one - 1;
-    const lines = last?.lines === 2 || cut || helps ? 2 : 1;
-    const wide = Math.max(
-      lines === 2 ? two : one,
-      last?.wide ?? 0,
-      // A large one is never narrower than the others.
-      (size === "large" && boxes.get("medium")?.wide) || 0,
-    );
-    boxes.set(size, { wide, lines, ...(crowded && { crowded }) });
-  }
-  setBlocks(nodes, boxes);
-  return boxes;
-}
-export function setBlocks(nodes: Placed[], boxes: Boxes) {
+  compact: boolean,
+  before?: Lines,
+): Lines {
+  const all: Lines = new Map(before);
   for (const node of nodes) {
-    const box = boxes.get(node.nodeSize ?? "medium");
-    if (box) Object.assign(node, { wide: box.wide, lines: box.lines });
+    node.compact = compact;
+    const size = sizeOf(node);
+    const count = Math.min(mostLines, wrap(node.label, lettersOn(node)).length);
+    all.set(size, Math.max(all.get(size) ?? 1, count));
   }
+  for (const node of nodes) node.lines = all.get(sizeOf(node));
+  return all;
 }
 
 // Fill rows like lines of text.
@@ -265,45 +241,69 @@ function fill(nodes: Placed[], limit: number, gap: Gap): Row[] {
   const rows: Row[] = [];
   let row: Row | undefined;
   for (const node of nodes) {
-    const w = widthOf(node),
+    const w = sideOf(node),
       h = heightOf(node);
     const last = row?.seats.at(-1);
     const x = last && row ? row.w + gap(last.node, node) : 0;
     if (!row || (last && x + w > limit)) {
-      row = { seats: [{ node, x: 0, w, h }], w, h };
+      row = { seats: [{ node, x: 0, w, h }], w, h, d: w };
       rows.push(row);
     } else {
       row.seats.push({ node, x, w, h });
       row.w = x + w;
       row.h = Math.max(row.h, h);
+      row.d = Math.max(row.d, w);
     }
   }
   return rows;
 }
 
 /**
- * Units in front of each row, from the back to the front. A row ends where a
- * tile does.
+ * What a block hides: a wide part with its name and a narrow one above. Each
+ * reaches from `near` to `far` behind the front of the block.
  */
+export function solids(node: Placed) {
+  const w = sideOf(node),
+    body = bodyHeight(node);
+  const { high, half, deep } = figureSize(node);
+  const all = [{ x: 0, w, near: 0, far: w, top: body - lip }];
+  const [x, near] = [w / 2 - half, w / 2 - deep];
+  all.push({
+    ...{ x, w: 2 * half, near, far: near + 2 * deep },
+    top: body + high - lip,
+  });
+  return all;
+}
+/** Units in front of each row, from the back to the front. */
 function lanes(rows: Row[], room: Room, front: number) {
   return rows.map((row, i) => {
     const before = rows[i + 1];
+    if (!before) return front;
     // On a flat floor only distance keeps the names behind a row in sight.
-    const clear =
-      before && room.flat ? Math.ceil((before.h - rowFoot(row)) / sight) : 0;
-    const lane = before ? Math.max(room.lane, clear) : front;
-    return wholeTiles(lane + 1, room) - 1;
+    const clear = room.flat
+      ? Math.max(
+          ...before.seats.flatMap(({ node }) =>
+            solids(node).map(
+              ({ top, far }) => (top - rowFoot(row)) / sight + far,
+            ),
+          ),
+        ) - before.d
+      : 0;
+    return tiles(Math.max(room.lane, clear));
   });
 }
+/** Where the lowest name in a row begins. */
 function rowFoot(row: Row) {
-  const low = ({ node }: Seat) =>
-    node.nodeSize === "small" ? 0.05 : node.lines === 2 ? 0.15 : foot;
+  const low = ({ node }: Seat) => {
+    const down = (((node.lines ?? 1) - 1) * lineHeight) / 2 + 0.45;
+    return (bodyHeight(node) - lip) / 2 - down * labelSize(node);
+  };
   return Math.min(...row.seats.map(low));
 }
 function depthOf(rows: Row[], room: Room, front: number, back: number) {
   return lanes(rows, room, front).reduce(
-    (sum, n) => sum + n + 1,
-    wholeTiles(back, room),
+    (sum, n, i) => sum + n + rows[i].d,
+    tiles(back),
   );
 }
 
@@ -317,20 +317,19 @@ function trayOptions(
   gap: Gap,
   serial: boolean,
 ): Tray[] {
-  const widths = nodes.map(widthOf);
+  const widths = nodes.map(sideOf);
   const widest = Math.max(...widths);
   const outer = Math.max(
     0,
     // Links to a whole platform end on its front, beside the name.
-    Math.ceil(textWidth(shorten(title)) + 0.36) + (room.open ? 2 : 0),
+    textWidth(shorten(title), trayName) + 0.36 + (room.open ? tile : 0),
   );
   const tray = (rows: Row[]) => ({
     id,
     title,
     rows,
-    w: wholeTiles(
+    w: tiles(
       Math.max(outer, Math.max(...rows.map((r) => r.w)) + 2 * room.margin),
-      room,
     ),
     d: depthOf(rows, room, room.lane, room.back),
   });
@@ -342,9 +341,9 @@ function trayOptions(
     let low = widest,
       high = full;
     while (low < high) {
-      const mid = Math.floor((low + high) / 2);
+      const mid = tile * Math.floor((low + high) / 2 / tile);
       if (fill(nodes, mid, gap).length <= count) high = mid;
-      else low = mid + 1;
+      else low = mid + tile;
     }
     const rows = fill(nodes, low, gap);
     const option = tray(rows);
@@ -356,11 +355,7 @@ function trayOptions(
 }
 
 // The flattest way to stand the trays of a platform in a width.
-function platformOption(
-  trays: Tray[][],
-  limit: number,
-  groove: number,
-): Option | undefined {
+function platformOption(trays: Tray[][], limit: number): Option | undefined {
   let best: Option | undefined;
   const most = Math.max(...trays.map((options) => options.length));
   for (let level = 0; level < most; level++) {
@@ -368,9 +363,9 @@ function platformOption(
     for (const options of trays) {
       const tray = options[Math.min(level, options.length - 1)];
       const tier = tiers.at(-1);
-      if (tier && tier.w + groove + tray.w <= limit) {
+      if (tier && tier.w + tile + tray.w <= limit) {
         tier.trays.push(tray);
-        tier.w += groove + tray.w;
+        tier.w += tile + tray.w;
         tier.d = Math.max(tier.d, tray.d);
       } else tiers.push({ trays: [tray], w: tray.w, d: tray.d });
     }
@@ -396,7 +391,7 @@ function bandOptions(
 ): { platform: Platform; option: Option }[][] | undefined {
   const choices = band.map(({ platform, at }) => {
     const options: Option[] = [];
-    for (let w = 1; w <= width; w++) {
+    for (let w = tile; w <= width; w += tile) {
       const option = at(w);
       const last = options.at(-1);
       if (option && (!last || option.d < last.d)) options.push(option);
@@ -433,15 +428,10 @@ function bandOptions(
 
 type Span = { x: number; w: number };
 type Occluder = Span & { t: number; top: number };
-/** What a block hides: a wide part with its name and a narrow one above. */
-export function occluders({ node, x, w, z, y }: Block): Occluder[] {
-  const t = z + 1,
-    top = y + bodyHeight(node);
-  const { high, half } = figureSize(node);
-  const all = [{ x, w, t, top: top - lip }];
-  if (high)
-    all.push({ x: x + w / 2 - half, w: 2 * half, t, top: top + high - lip });
-  return all;
+function occluders({ node, x, z, y }: Block): Occluder[] {
+  return solids(node).map((s) => ({
+    ...{ x: x + s.x, w: s.w, t: z + s.far, top: y + s.top },
+  }));
 }
 /**
  * The lowest level at a distance `t` that everything in front leaves in sight,
@@ -457,7 +447,6 @@ function clear(blocks: Occluder[], t: number, span?: Span) {
     return beside ? most : Math.max(most, o.top - sight * far);
   }, -Infinity);
 }
-const snap = (n: number, step: number) => Math.ceil((n - 1e-6) / step) * step;
 
 // Turns options into places. `t` runs from the front edge to the back, so
 // that a step only ever depends on what stands in front of it.
@@ -491,15 +480,14 @@ class Builder {
     for (let i = rows.length - 1; i >= 0; i--) {
       const row = rows[i];
       const plane = t + deep[i];
-      const { shift = 0 } = room;
       const left =
         centered === undefined
           ? room.margin
-          : Math.floor((centered - row.w) / 2) + shift;
+          : tile * Math.floor((centered - row.w) / 2 / tile);
       if (i < rows.length - 1 && !room.flat) {
         const need =
           clear(seen, plane, { x: area.x + left, w: row.w }) - rowFoot(row);
-        const high = snap(Math.max(level + room.rise, need), 0.25);
+        const high = layers(Math.max(level + room.rise, need));
         const d = area.z + area.d - t;
         const step = {
           ...area,
@@ -516,7 +504,7 @@ class Builder {
         this.blocks.push(block);
         seen.push(...occluders(block));
       }
-      t = plane + 1;
+      t = plane + row.d;
     }
     return level;
   }
@@ -532,7 +520,7 @@ class Builder {
     const { tiers, w, d } = option;
     const parts = tiers.reduce((sum, s) => sum + s.trays.length, 0);
     // Trays that belong together share a low deck.
-    const low = parts > 1 ? base + 0.25 : base;
+    const low = parts > 1 ? base + layer : base;
     const { id, label } = platform;
     const deck: Slab = {
       id,
@@ -556,7 +544,7 @@ class Builder {
       let left = x,
         extra = w - tier.w;
       for (const [i, tray] of tier.trays.entries()) {
-        const more = wholeTiles(extra / (tier.trays.length - i), room);
+        const more = tiles(extra / (tier.trays.length - i));
         extra -= more;
         const area = { x: left, z: t, w: tray.w + more, d: tier.d };
         const level = reached
@@ -565,7 +553,7 @@ class Builder {
         const need = clear(before, t, area) - foot + 1;
         // The surface in front must not hide the name either.
         const over = reached.length ? level + 0.75 : low;
-        const high = low + snap(Math.max(1, over - low, need - low), 0.25);
+        const high = low + layers(Math.max(1, over - low, need - low));
         const slab = {
           id: `${id}/${tray.id}`,
           kind: "tray" as const,
@@ -575,7 +563,7 @@ class Builder {
         const rows = { id: slab.id, rows: tray.rows };
         const last = this.rows(rows, area, high, room.lane, before);
         levels.push({ x: left, w: area.w, level: last });
-        left += area.w + room.tile;
+        left += area.w + tile;
       }
       reached.push(...levels);
       before = [...before, ...this.blocks.slice(first).flatMap(occluders)];
@@ -598,7 +586,7 @@ class Builder {
       width,
       depth,
       height: Math.max(0, ...this.blocks.map((b) => b.y + b.h)),
-      blocks: this.blocks.map((b) => turn(b, 1)),
+      blocks: this.blocks.map((b) => turn(b, b.w)),
       slabs: this.slabs.map((s) => turn(s, s.d)),
       platforms: platforms.map((s) => turn(s, s.d)),
       order,
@@ -616,7 +604,7 @@ function captionGap(edges: Edge[], room: Room): Gap {
           key,
           Math.max(
             words.get(key) ?? 0,
-            Math.ceil(textWidth(shorten(label), captionSize) + 0.7),
+            tiles(textWidth(shorten(label), captionSize) + 0.7),
           ),
         );
   return (a, b) => Math.max(room.gap, words.get(`${a.id}\n${b.id}`) ?? 0);
@@ -633,8 +621,8 @@ export function placePlatforms(
 ): Plan | undefined {
   const room = {
     ...around,
-    street: wholeTiles(around.street, around),
-    avenue: wholeTiles(around.avenue, around),
+    street: tiles(around.street),
+    avenue: tiles(around.avenue),
   };
   const labels = new Map(graph.groups.map((g) => [g.id, g.label]));
   const order = new Map(graph.layout?.order?.map((id, i) => [id, i]));
@@ -678,7 +666,7 @@ export function placePlatforms(
         return trayOptions(t.id, t.title, t.nodes, room, gap, t.serial);
       });
   };
-  const side = room.open ? room.tile : 0;
+  const side = room.open ? tile : 0;
   const bands = [];
   for (const band of bandsOf(platforms, relations, graph)) {
     const lines = bandOptions(
@@ -686,7 +674,7 @@ export function placePlatforms(
         const trays = traysOf(platform);
         return {
           platform,
-          at: (w: number) => platformOption(trays, w, room.tile),
+          at: (w: number) => platformOption(trays, w),
         };
       }),
       width - 2 * side,
@@ -717,7 +705,7 @@ export function placePlatforms(
     if (!front) {
       const need = clear(seen, t + street) - foot;
       const open = room.open ? clear(seen, t + street / 2) : 0;
-      base = snap(Math.max(builder.level, need, open), 0.25);
+      base = layers(Math.max(builder.level, need, open));
       builder.slab({
         id: `street-${i}`,
         kind: "street",
@@ -730,7 +718,7 @@ export function placePlatforms(
         high: base,
       });
     }
-    let x = Math.floor((wide - spans[i]) / 2 / room.tile) * room.tile;
+    let x = tile * Math.floor((wide - spans[i]) / 2 / tile);
     for (const item of line) {
       places.set(
         item.platform.id,
@@ -768,7 +756,7 @@ export function placeNodes(
   const placed = ranks.flat().map((n) => n.id);
   const { direction } = graph;
   const inner = width - 2 * room.margin;
-  if (nodes.some((n) => widthOf(n) > inner)) return;
+  if (nodes.some((n) => sideOf(n) > inner)) return;
   const rows: Row[] = [];
   const horizontal = direction === "LR" || direction === "RL";
   if (direction === "BT") ranks.reverse();
@@ -788,16 +776,17 @@ export function placeNodes(
         const seats = columns.flatMap(({ nodes, x, w }) => {
           const node = nodes[i];
           if (!node) return [];
-          const own = widthOf(node);
-          const at = x + Math.floor((w - own) / 2);
+          const own = sideOf(node);
+          const at = x + tile * Math.floor((w - own) / 2 / tile);
           return [{ node, x: at, w: own, h: heightOf(node) }];
         });
-        rows.push({ seats, w, h: Math.max(...seats.map((s) => s.h)) });
+        const most = (key: "w" | "h") => Math.max(...seats.map((s) => s[key]));
+        rows.push({ seats, w, h: most("h"), d: most("w") });
       }
       columns = [];
     };
     for (const rank of ranks) {
-      const w = Math.max(...rank.map(widthOf));
+      const w = Math.max(...rank.map(sideOf));
       const last = columns.at(-1);
       let x = 0;
       if (last) {
@@ -827,7 +816,7 @@ export function placeNodes(
       order: [],
     };
   const own = Math.max(...rows.map((r) => r.w)) + 2 * room.margin;
-  const wide = wholeTiles(own + (room.shift ?? 0), room);
+  const wide = tiles(own);
   const deep = depthOf(rows, room, 0, 0);
   if (deep > depth || wide > width) return;
   const builder = new Builder(room);

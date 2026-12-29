@@ -37,10 +37,10 @@ A node can have a `state` and so can a link. Leave it out when nothing is going 
 
 | `state` | Node | Link |
 | --- | --- | --- |
-| `busy` | It works. It lies a little lower with a white rim | Something runs over it now |
-| `attention` | It waits for the user. It stands up in amber |  |
-| `error` | It failed. It lies lower with a red rim | It failed. Its end is torn and red |
-| `done` | It finished well. It has a green face |  |
+| `busy` | It works. It lies a little lower with a white rim, and its figure moves: wheels turn, bars play, or a light climbs it | Something runs over it now |
+| `attention` | It waits for the user. It stands up in amber, and its figure floats above the block |  |
+| `error` | It failed. It lies lower with a red rim, and its figure is still | It failed. Its end is torn and red |
+| `done` | It finished well. It has a green face, and its figure hops once |  |
 
 ```ts
 const now: Graph = {
@@ -117,7 +117,7 @@ flowchart LR
 | `@order A, B` | Places these first within their row, in this order |
 | `@hub A` | Places a node at the front of its platform. `none` leaves the order to the links |
 | `@kind database: A, B` | Says [what these nodes are](#what-a-node-is). `plain` leaves out the figure |
-| `@size large: A, B` | Gives these nodes a larger block, name and figure than the others. Choose `small`, `medium` (default) or `large` |
+| `@size large: A, B` | Gives these nodes a larger block, name and figure than the others. Choose `small` (2 × 2 tiles), `medium` (3 × 3, the default) or `large` (4 × 4) |
 | `@emphasis high: A, B` | Brightens a block and its rim. Use `low` to mute the block and its label |
 | `@spacing 1.5` | Scales the distance between platforms |
 | `@links auto`, `all` or `bundled` | Chooses how links between platforms are drawn |
@@ -127,7 +127,7 @@ Annotations can come before the nodes they name. A mistake, such as an unknown n
 ## Data and placement
 
 - A [graph](model.ts) accepts nodes, optional groups and edges. Give nodes and groups distinct nonempty string IDs. Labels default to IDs. A `group` references its parent by ID. Nested groups pack under their outermost group.
-- The node's `shape` is that of its block. `box` has square corners and `round` has rounded corners. To fit labels, `diamond` uses a hexagon and `circle` a pill. A `cylinder` is a box with a database on it. Without a shape the [kind](#what-a-node-is) decides: whoever acts on its own, such as an agent or a user, stands on a round block, and a decision or a gateway on a pointed one. A shape given as the `kind`, as in older graphs, still works.
+- All blocks are square. The node's `shape` is that of the plinth between the block and its figure: `box` is square, `round` a disc, `circle` two discs on each other and `diamond` an octagon. A `cylinder` has a database on it. Without a shape the [kind](#what-a-node-is) decides: whoever acts on its own, such as an agent or a user, stands on a disc, and a decision or a gateway on an octagon. A shape given as the `kind`, as in older graphs, still works.
 - Edges reference existing nodes with `source` and `target`. Optional fields include `label`, `dotted`, `arrow` (`forward`, `both`, `none`) and [`state`](#what-a-graph-does). The reader and layout have no fixed node, edge or group counts. Large graphs take more time and memory to route and draw. When embedding a scene, account for the host’s message budget for hit volumes. An empty node list is valid.
 - `direction` defaults to `LR`. Other directions are `RL`, `TD`, `TB` and `BT`. `arrange(graph, spatial, depth, { origin, size })` returns nodes, enclosures and routes in cells of the floor, and the `step` they are built with. Use `arrange(graph, false)` for a flat layout.
 - `graphView` returns plain data: blocks, slabs, links, labels and hit volumes. `origin` is the lower corner at the back and defaults to the corner of the Area. `size` sets width, height and depth in cells. X points right, Y up and Z toward the viewer. Use `mode: "flat"` to put everything on the floor. For a camera hint use `graphCenter(options)` and the angles in `spatialView`.
@@ -135,31 +135,32 @@ Annotations can come before the nodes they name. A mistake, such as an unknown n
 
 ## On the grid
 
-**A graph stands on the cells of the floor, whatever `origin` you pass.** It is built in units. A unit is one cell, or a half, a quarter and so on if the graph is large. Its steps have the same tiles as the floor, on the same grid. Only if there is no space for that does a tile get half as wide, or a quarter. `view.tile` says how many units it has.
+**A graph stands on the cells of the floor, whatever `origin` you pass.** Everything in it covers whole tiles, on the same grid as those of the floor. A tile is one cell, or a half, a quarter and so on if the graph is large. `graphView` counts in units, and a tile always has two of them (`view.tile`).
 
-| Part | Size in units |
+| Part | Size |
 | --- | --- |
-| Node | One deep and one high. All nodes are as wide as the longest name needs, in whole units. If that is more than five and it saves at least two, long names have two lines and all blocks are one and a half high |
-| Figure | Up to one and a quarter high and one and three quarters wide, in the middle of its block |
-| Small and large nodes | The same among themselves: three quarters and one and a half high. A large one is never narrower than the others |
-| Platform and step | Whole tiles wide and deep. Heights count in quarters of a unit |
-| Link | Runs along the gaps or the middle of the tiles, on half units |
+| Node | 3 × 3 tiles. All nodes are equally high: enough for one line of text, or for two or three if one of the names needs them |
+| Small and large nodes | 2 × 2 and 4 × 4 tiles, each with names of its own size |
+| Figure | Up to three fifths of a tile high for each tile that its block is wide, in the middle of the block |
+| Platform and step | Whole tiles wide and deep. A step is a stack of flat tiles, each a quarter as high as it is wide (`view.layer`) |
+| Link | Runs along the gaps or the middle of the tiles |
 
-All blocks have the same gaps and rims as the tiles, whatever their shape. Names are on the front of the blocks, and the name of a platform is on its front step. Rows further back stand higher, so nothing in front covers a name. Links go around the figures.
+All blocks have the same gaps and rims as the tiles. Names are on the front of the blocks, and the name of a platform is on its front step. Rows further back stand higher, so nothing in front covers a name. Links go around the figures.
 
-**The largest unit that fits is used.** For each unit the library tries these in order:
+**The largest tile that fits is used.** For each size of a tile the library tries these in order:
 
-1. Wide gaps, then gaps of one unit.
+1. Wide gaps, then gaps of one tile.
 2. No texts on links and no space behind the platforms.
 3. A new line for what is too long, or rows across the direction of the graph.
 4. Lower steps and narrower streets.
+5. All of that again with smaller blocks: 2 × 2 tiles for a node, and 3 × 3 for a large one.
 
-If nothing fits, the unit is halved. If links would lie on each other, the next smaller unit is tried too, and the layout with the fewest of them is used. Nodes and platforms never overlap or leave `size`. `view.step` tells you the unit. When the World opens, names can be read on a desktop from a unit of half a cell, and on a phone from a whole cell. Below that people have to zoom in, and in a graph that would not fit otherwise a few long names are cut.
+If nothing fits, the tile is halved. If links would lie on each other, the next tries are made too, and the layout with the fewest of them is used. Nodes and platforms never overlap or leave `size`. `view.step` is the size of a unit in cells, half a cell at most. A node and the gap beside it need four cells, so plan about 16 × 12 cells for six nodes. In a graph that would not fit otherwise a few long names are cut.
 
 **A graph that changes keeps its picture.** With the last view, the library first tries the same unit, the same gaps and the same order:
 
 - If no name or text on a link needs more space than before, everything stays. Blocks do not become smaller either, or a number that goes up and down would move its neighbors each time.
-- If a box grows, or a node or link is new, only what has to move does. A new node goes in front or behind, wherever fewer others move. Links between boxes that stayed keep their way, unless something is in it now.
+- If the blocks get higher, or a node or link is new, only what has to move does. A new node goes in front or behind, wherever fewer others move. Links between boxes that stayed keep their way, unless something is in it now.
 - If there is no space for it, or more links would lie on each other than before, the graph is laid out from the start. The same happens when you change the direction, the [annotations](#layout-annotations) or the size.
 
 A text on a link is left out where it would cover something. It stays in the data, in `connections` and in the Mermaid that an assistant reads.
@@ -199,8 +200,8 @@ const detail = graphView(graph, {
 });
 ```
 
-Use `inferDepthLayers` from `@ipp/graph` to reuse a plan across filtered views. An app can also supply `depth.layers` directly. Each layer has an `id`, `label` and `nodeIds`. Assign every visible node once. Absent IDs are ignored. `spacing` scales the streets between platforms, rounded to whole units, and defaults to 1. A `slice` keeps the nominated layer and links with both endpoints on it. `arrange(graph, true, depth)` returns decks in `boxes`, module `trays`, `layers`, individual `paths` and inter-platform `bundles`. Each bundle's `links` indexes `paths` in both directions. Its `source` and `target` are a stable pair of layer IDs, with direction retained on each original path.
+Use `inferDepthLayers` from `@ipp/graph` to reuse a plan across filtered views. An app can also supply `depth.layers` directly. Each layer has an `id`, `label` and `nodeIds`. Assign every visible node once. Absent IDs are ignored. `spacing` scales the streets between platforms, rounded to whole tiles, and defaults to 1. A `slice` keeps the nominated layer and links with both endpoints on it. `arrange(graph, true, depth)` returns decks in `boxes`, module `trays`, `layers`, individual `paths` and inter-platform `bundles`. Each bundle's `links` indexes `paths` in both directions. Its `source` and `target` are a stable pair of layer IDs, with direction retained on each original path.
 
 In spatial mode `links: "auto"` bundles dense connections and multi-module platforms. `links: "all"` draws the individual paths. `links: "bundled"` draws only connections between platforms, so a single platform can have no visible cables. [Links](routes.ts) lie on the tiles, climb the front of a step and walk around blocks and names. Each run follows one world axis. Set `focus` to obtain the node's visible `connections` in edge order. Pass a zero-based `connection` to show that route alone with the same framing. Use the returned connection's `label` in the host UI.
 
-An individual path ends at the grid boundary of a block. The router keeps front and rear ports clear of the cut corners on diamonds and circles. The [World mesh](../../apps/ipp/grid/link-mesh.js) fits the last half cell to the block on both ends. It extends to flat faces, bends to the widest point of a shaped side or turns down onto the roof from a higher step. Arrow tips touch the surface, including both tips of a two-way link. Bundles keep their platform endpoints.
+An individual path ends at the grid boundary of a block, on any of its four sides. The [World mesh](../../apps/ipp/grid/link-mesh.js) closes the gap to the block on both ends, or turns down onto its roof from a higher step. Arrow tips touch the surface, including both tips of a two-way link. Bundles keep their platform endpoints.

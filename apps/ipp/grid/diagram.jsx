@@ -13,7 +13,7 @@ import {
   Transform,
 } from "@ipp/react";
 import { Style, Text } from "@ipp/react/gui";
-import { blockLip, idleSeconds } from "../web/ground.mjs";
+import { idleSeconds } from "../web/ground.mjs";
 import { seconds, springs, strength } from "../web/language.mjs";
 import { untilBuilt } from "./arrival.js";
 import { Glass, light } from "./controls.jsx";
@@ -37,6 +37,17 @@ function Mesh({ id, data }) {
 
 /** How long a spring needs at most until nothing of its motion shows. */
 const restMs = 1500;
+/** Stays true for as long as something still calms down. */
+function useLonger(on) {
+  const [longer, setLonger] = useState(on);
+  if (on && !longer) setLonger(true);
+  useEffect(() => {
+    if (on) return;
+    const timer = setTimeout(() => setLonger(false), restMs);
+    return () => clearTimeout(timer);
+  }, [on]);
+  return on || longer;
+}
 /**
  * Like `useDriven`, for the many parts that hardly ever move: IPP only has a
  * spring for a number while that is not where it began.
@@ -84,13 +95,19 @@ function Part({ id, meshes, member, group, back, lost, services }) {
     // Where the clip begins that brings it or takes it away.
     appear: group.leaves ? 1 : 0,
     ...(kind === "step"
-      ? { base, tile: part.tile }
+      ? { base, tile: part.tile, top: values.top }
       : {
           lights: [...all("lights.", "xyz"), back],
           states: all("states.", "xyzw"),
         }),
     ...(kind === "block" || kind === "sign"
-      ? { kind: forms[kind], raise: values.raise, line, base: part.above }
+      ? {
+          kind: forms[kind],
+          raise: values.raise,
+          line,
+          base: part.above,
+          ...(part.figure && { figure: part.figure }),
+        }
       : {}),
   };
   const [x = 0, y = 0, z = 0] = all("Transform.", "xyz");
@@ -122,6 +139,24 @@ function Springs({ id, children }) {
   return all.length > 0 && <Entity id={`${id} springs`}>{all}</Entity>;
 }
 
+/** What the parts of a figure move by for as long as its node is in a state. */
+function Clock({ id, on, targets, contract }) {
+  if (!useLonger(on)) return null;
+  return (
+    <Run
+      id={id}
+      contract={contract}
+      targets={targets}
+      looping
+      keys={{
+        idle: [
+          [0, 0],
+          [idleSeconds, 1],
+        ],
+      }}
+    />
+  );
+}
 /** A mesh that several parts share. The name says all about its shape. */
 function Shared({ id, make }) {
   const data = useMemo(make, [id]);
@@ -389,6 +424,19 @@ function Graph({ id, view, last, onGone, services }) {
               />
             ),
         )}
+      {!reduced &&
+        all.map(
+          (m) =>
+            m.part.figure && (
+              <Clock
+                key={m.id}
+                id={`${prefix}clock-${m.id}`}
+                on={!!m.part.state}
+                targets={ids([m])}
+                contract={contract}
+              />
+            ),
+        )}
       {!reduced && breathing.length > 0 && (
         <Run
           id={`${prefix}breath`}
@@ -407,11 +455,11 @@ function Graph({ id, view, last, onGone, services }) {
   );
 }
 
-/** The user's line around the front of the block in focus. It runs to the next. */
+/** The user's line around the block in focus. It runs to the next. */
 function FocusLine({ to, shown, services }) {
-  const { x, y, z, wide, tall, step } = to;
+  const { x, y, z, wide, deep, tile } = to;
   const place = [x, y, z].map((n) => useDriven(services, n, springs.turn));
-  const size = [wide, tall].map((n) => useDriven(services, n, springs.turn));
+  const size = [wide, deep].map((n) => useDriven(services, n, springs.turn));
   const level = useDriven(services, shown ? strength.steady + 0.1 : 0, {
     ...springs.turn,
     from: 0,
@@ -428,34 +476,34 @@ function FocusLine({ to, shown, services }) {
         place={{ x: place[0].value, y: place[1].value, z: place[2].value }}
         tint={light.you}
         low={dark}
-        high={[size[0].value, size[1].value, 0]}
-        edge={[apart * step, thin * step]}
+        high={[size[0].value, 0, size[1].value]}
+        edge={[apart * tile, thin * tile]}
         shown={level.value}
       />
       {place.map((n, i) => (
         <Fragment key={i}>{n.drive([[id, `Transform.${"xyz"[i]}`]])}</Fragment>
       ))}
       {size.map((n, i) => (
-        <Fragment key={i}>{n.drive([[id, `high.${"xy"[i]}`]])}</Fragment>
+        <Fragment key={i}>{n.drive([[id, `high.${"xz"[i]}`]])}</Fragment>
       ))}
       {level.drive([[id, "shown"]])}
     </>
   );
 }
-/** Where the line stands, in cells of the Area. */
+/** Where the line lies, in cells of the Area: on the tiles, like one around a floor. */
 function focusOf(views) {
-  for (const { focus, blocks, corner, step } of views) {
+  for (const { focus, blocks, corner, step, tile = 1 } of views) {
     const block = blocks.find((b) => b.id === focus);
     if (!block) continue;
-    const { at, size } = block;
-    const [x, y, z] = [
-      at[0] + inset,
-      at[1] + raised(block).to,
-      at[2] + 1 - inset,
-    ].map((n, i) => corner[i] + step * n);
-    const wide = step * (size[0] - 2 * inset),
-      tall = step * (size[1] - blockLip);
-    return { x, y, z, wide, tall, step };
+    const {
+      at,
+      size: [w, , d = 1],
+    } = block;
+    const [x, y, z] = [at[0] + inset, at[1], at[2] + inset].map(
+      (n, i) => corner[i] + step * n,
+    );
+    const [wide, deep] = [w, d].map((n) => step * (n - 2 * inset));
+    return { x, y: y + 0.01, z, wide, deep, tile: tile * step };
   }
 }
 

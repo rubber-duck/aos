@@ -5,7 +5,7 @@
 import { blockLip, cornerRadius } from "../web/ground.mjs";
 import { height, longestWay, springs, travel } from "../web/language.mjs";
 import { leaving, opening, rise, settle } from "./arrival.js";
-import { blockMesh, symbolMesh } from "./diagram-mesh.js";
+import { blockMesh, layersOf, symbolMesh } from "./diagram-mesh.js";
 import { figuredMesh } from "./models.js";
 import { claimed } from "./work.js";
 
@@ -22,7 +22,7 @@ const late = {
  * that it goes `to` and the spring that takes it there.
  */
 export function partsOf(view, steps, wires) {
-  const { step, tile = 1, size, slabs, blocks, links } = view;
+  const { step, tile = 1, layer, size, slabs, blocks, links } = view;
   const [x, z] = [size[0] / 2, size[2] / 2];
   return [
     ...slabs.map((slab) => ({
@@ -31,24 +31,35 @@ export function partsOf(view, steps, wires) {
       home: [slab.x - x, slab.z - z],
       meshes: steps.get(slab.id),
       dimensions: [slab.w, slab.high - slab.low, slab.d],
-      tile,
-      numbers: placed([slab.x, slab.low, slab.z]),
+      tile: [tile, layersOf(slab, layer).layer],
+      numbers: {
+        ...placed([slab.x, slab.low, slab.z]),
+        top: { to: slab.high - slab.low, ...springs.turn },
+      },
       low: slab.low,
       below: under(slab, slabs),
     })),
     ...blocks.flatMap((block) => {
-      const { id, at, shape, figure, symbol, emphasis } = block;
-      const [w, h] = block.size;
+      const { id, at, figure, plinth, symbol, emphasis } = block;
+      // One of an older package has another front, and it is one unit deep.
+      const { shape = "box" } = block;
+      const [w, h, d = 1] = block.size;
+      const above = figure?.high ?? plinth?.high ?? 0;
       const part = {
         kind: "block",
         name: `node ${id}`,
-        home: [at[0] + w / 2 - x, at[2] + 0.5 - z],
+        home: [at[0] + w / 2 - x, at[2] + d / 2 - z],
         // Blocks of one shape share a mesh.
-        shared: [shape, w, h, figure?.kind, figure?.scale].join("-"),
+        shared: [
+          ...[shape, w, h, d, figure?.kind, figure?.scale, plinth?.shape],
+        ].join("-"),
         make: () =>
-          figure ? figuredMesh(shape, w, h, figure) : blockMesh(shape, w, h),
-        dimensions: [w, h - blockLip, 1],
-        above: figure?.high ?? 0,
+          plinth ? figuredMesh([w, h, d], block) : blockMesh(shape, w, h, d),
+        dimensions: [w, h - blockLip, d],
+        above,
+        // How large its figure is, and where that stands.
+        figure: [figure?.scale ?? 1, h - blockLip + (plinth?.high ?? 0)],
+        state: stateOf(block),
         line: [
           cornerRadius(shape, h - blockLip),
           emphasis === "high" ? 1 : emphasis === "low" ? -1 : 0,

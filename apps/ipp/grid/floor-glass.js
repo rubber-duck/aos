@@ -2,10 +2,10 @@
 // shader places each tile and gives it its light, see tiles.js. So all that is
 // left for the fragments is glass, and light in one shape.
 
-import { ground, groundBreath } from "../web/ground.mjs";
+import { ground, groundBreath, idleSeconds } from "../web/ground.mjs";
 import { arrivalClock } from "./arrival.js";
-import { basics, helpers, lightOf, rgb, shining } from "./shade.js";
-import { tileGlass } from "./tile-glass.js";
+import { basics, glsl, helpers, lightOf, rgb, shining } from "./shade.js";
+import { tileGlass, tileHeight } from "./tile-glass.js";
 import { tileMotion, tileParameters } from "./tiles.js";
 
 const varyings = (way) => `
@@ -15,6 +15,8 @@ flat ${way} vec4 tileLook;  // how high it stands, plate, empty, and 1 while it 
 flat ${way} vec3 eye;
 flat ${way} float faceOf;
 ${way} vec2 plan;           // the place on the floor, from its middle
+${way} float down;          // how far below the top of its tile, in layers
+flat ${way} vec2 stack;      // how many layers it has, and how much a light climbs them
 `;
 export const floorGlass = {
   parameters: {
@@ -40,7 +42,10 @@ void materialVertex() {
   Tile t=tileState(middle,p_dimensions.xz,(u_model*vec4(middle.x,0.,middle.y,1.)).xz-.5,max(0.,under));
   vec2 corner=vertex.xz-middle;
   vertex.y+=t.lift+p_raise;
+  // Only the top of a post goes up. What it leaves behind is a stack of tiles.
   if(a_position.y>0.) vertex.y+=t.post;
+  stack=vec2((p_dimensions.y+t.post)/${glsl(tileHeight)},t.climb*awake()*(1.-groundLost()));
+  down=a_position.y>0.?0.:stack.x;
   vertex.xz=middle+corner*t.size+t.behind;
   gl_Position=t.hidden?vec4(2.,2.,2.,1.):u_mvp*vec4(vertex,1.);
   tileRim=t.shine.rim;
@@ -86,13 +91,24 @@ vec4 materialFragment() {
   vec2 uv=v_color.xy;
   vec2 dim=top?p_dimensions.xz:(across?p_dimensions.zy:p_dimensions.xy);
   growingFace(uv,dim);
+  vec2 fp=pixelSpan(uv);
+  float own=1.;
+  if(!top) {
+    uv.y=1.-fract(down);
+    fp.y=pixelSpan(vec2(down)).y;
+    dim.y=${glsl(tileHeight)};
+    if(down>.5 && down<stack.x-.5) own=.45;
+  }
   // A plate has no seams.
-  TileGlass t=tileGlass(top,across,uv,dim,plan+.5*p_dimensions.xz,v_normal,
+  TileGlass t=tileGlass(top,across,uv,fp,own,dim,plan+.5*p_dimensions.xz,v_normal,
     mix(${rgb("line")},p_tint,.4),tileLook.x,tileLook.y,tileLook.z);
   vec3 c=t.color;
   // The light that this tile holds.
   vec3 glow;
-  c+=shining(tileRim,tileFace,t.outline,top,uv.y,glow);
+  // Tile by tile it climbs what waits for the user, and rests on top of it.
+  float after=fract(p_idle*${glsl(Math.round(idleSeconds / 3.2))})*3.2-.13*floor(stack.x-down);
+  float climbs=1.+.9*stack.y*smoothstep(0.,.08,after)*exp(-2.6*max(0.,after));
+  c+=shining(tileRim*climbs,tileFace*climbs,t.outline,top,uv.y,glow);
   // Work that is finished has become one plate. It keeps a thin edge.
   vec3 plate=${lightOf("done")}*tileLook.y*steadyLight*(.75*t.edge+.1*t.rim);
   c+=plate;

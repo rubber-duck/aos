@@ -267,8 +267,8 @@ test("a Stage node keeps its style and binding through the semantic drawing", ()
   assert.match(semantic.source, /@emphasis high: Policy, Model/);
   assert.match(semantic.source, /@size small: Context, Dispatch/);
   for (const size of [
-    [14, 6.5, 8],
-    [20, 9, 11],
+    [19, 12, 12],
+    [28, 16, 17],
   ]) {
     const { view, pressed } = graphElement({
       id: "flow",
@@ -277,7 +277,8 @@ test("a Stage node keeps its style and binding through the semantic drawing", ()
       size,
     });
     assert.equal(view.links.length, 6);
-    assert.equal(new Set(view.blocks.map((b) => b.shape)).size, 4);
+    const plinths = new Set(view.blocks.map((b) => b.plinth.shape));
+    assert.equal(plinths.size, 4);
     const block = (id) => view.blocks.find((b) => b.id === id);
     const label = (text) => view.labels.find((l) => l.text === text);
     // Their names say what these are, and nobody knows what a priority is.
@@ -293,7 +294,7 @@ test("a Stage node keeps its style and binding through the semantic drawing", ()
     assert.ok(label("You + actors").size > label("Context").size);
     const policy = view.volumes.findLast((v) => v.nodeId === "Policy");
     assert.equal(elements.get(pressed(policy)), "flow/Policy");
-    assert.equal(policy.shape, "hexagon");
+    assert.equal(policy.shape, "box");
     assert.ok(
       policy.size[1] > view.volumes.find((v) => v.nodeId === "Context").size[1],
     );

@@ -2,7 +2,7 @@
 
 **Accepted on 29 December 2026.** Everything that lights up or moves in AOS says something true, and the same thing looks the same in the World, on a panel, in a diagram and in the Shell. This page has the rules. The numbers are in [language.mjs](../../apps/ipp/web/language.mjs), and every effect takes them from there.
 
-**Matter is dark and still, and light is an event.** A tile is a place, a floor is an application or an agent, and a block is a thing. None of them glows by itself. Light appears because something happened, starts where it happened and cools down to a trace.
+**Matter is dark and still, and light is an event.** A tile is a place, a floor is an application or an agent, and a block is a thing. Tiles are flat, and whatever is higher is a stack of them. None of them glows by itself. Light appears because something happened, starts where it happened and cools down to a trace.
 
 ## Color says who or what
 
@@ -61,7 +61,7 @@ There are three strengths. Something is **fresh** when it has just happened and 
 | Progress | The same cells as the steps, on a panel |
 | Finished | From the last step on, the tiles lock into one plate with a green edge. It is gone once you have looked. On a Stage only its agent says so, so there the edge cools by itself |
 | Failed | The tiles of that step break. They calm down once you have looked, and stay. On a panel its cell is crossed out instead |
-| Waits for you | A path of amber tiles leads from the front edge to what waits, and its first tile stands up as a flag. Others that wait have a lower flag. After you have looked, the path is a trace. Your answer runs back along it in cyan |
+| Waits for you | A path of amber tiles leads from the front edge to what waits, and its first tile stands up as a flag, on a stack of tiles that a light climbs from time to time. Others that wait have a lower flag. After you have looked, the path is a trace. Your answer runs back along it in cyan |
 | Message | A light runs from floor to floor. A tile at its door goes down where it arrives |
 | Open question | A thin line stays between both, with an open mark at the asking side, until the answer comes back along it |
 | Failed message | The line is torn, and the door of the receiver broken |
@@ -69,14 +69,15 @@ There are three strengths. Something is **fresh** when it has just happened and 
 | Conversation that broke off | Red like any other failed turn, whatever the reason. The message that nobody can account for keeps the broken outline |
 | Transfer | A row of lit tiles from one floor to the other, for as long as it runs |
 | Link in a diagram | A row of small tiles that point to where it leads, dim teal and still. A dashed one misses every second tile, and one without a direction has square tiles. While something runs over it, white grows toward the target in each tile. If it failed, its end is torn and red |
-| Node of a diagram | A block with its name, and on it a [figure](../../packages/ipp-graph/README.md#what-a-node-is) of what it is, such as a database, an agent or a sound. The block is round for whoever acts on its own and pointed where ways part. The figure is of the same glass and always still. It takes the light of its block, so what the node does looks the same with and without one. All blocks of a graph have the same width and height. Only a node that asks for another size has it |
-| Step of a diagram | A part of the floor that stands higher. It has the same tiles on the same grid, made of the same glass. In a graph that is too large for that, a tile is half as wide, or a quarter. Behind the name of a step the tiles are one plate |
-| Failed node of a diagram | Its block lies lower, straight and in its place, with a red rim |
+| Node of a diagram | A square block of 3 × 3 tiles with its name on the front, and on it a [figure](../../packages/ipp-graph/README.md#what-a-node-is) of what it is, such as a database, an agent or a sound. The figure stands on a plinth: a disc for whoever acts on its own, an octagon where ways part, and a square for all others. All blocks of a graph have the same size. Only a node that asks for another one has 2 × 2 or 4 × 4 tiles |
+| What a node does | Its block and its figure say it together. A figure is still, like all matter, until its node works: then its own parts move, such as wheels, bars or the lights of a server, or a light climbs it. It floats above its block while it waits for you, and hops once when it is done |
+| Step of a diagram | A part of the floor that stands higher: a stack of the same flat tiles on the same grid, made of the same glass. It rises layer by layer. In a graph that is too large for that, a tile is half as wide, or a quarter. Behind the name of a step the tiles are one plate |
+| Failed node of a diagram | Its block lies lower, straight and in its place, with a red rim, and its figure is still |
 | Floor opens | A light runs from its owner, and tiles rise from where it arrives. It closes the other way round |
 | Owner of a floor | A dim line over the ground, only for the floor that has the focus or the pointer |
 | Reading | White marks at the rows an agent has read. They cool |
 | Pointing | An agent that points at something: a white frame around it, and a white line that ends there |
-| Voice | Tiles rise with the loudness, cyan for you and white for an agent |
+| Voice | Tiles rise in stacks with the loudness, cyan for you and white for an agent |
 | Stage that cannot be drawn | A failed floor without content. The Shell says why on a card, which stays upright |
 | Crashed application | Its floor lies broken and dark, with some of its tiles deeper than others. Its panel sinks a little and stays upright |
 | Lost connection | The ground is dark, flat and still, and the World stays open. When the connection is back, the ground wakes up from the middle |
@@ -93,6 +94,6 @@ Finished steps begin at the left. A message arrives in the middle, open question
 
 - **The World** is drawn by [materials](../../apps/ipp/grid/materials.js) that share the [light](../../apps/ipp/grid/shade.js), the [ground](../../apps/ipp/web/ground.mjs) and one [description of a tile](../../apps/ipp/grid/tiles.js). What a tile does has a module for each cause: [work](../../apps/ipp/grid/work.js), [waiting](../../apps/ipp/grid/waiting.js), [doors](../../apps/ipp/grid/door.js), [pointer](../../apps/ipp/grid/hand.js), [voice](../../apps/ipp/grid/voice.js) and [arrival](../../apps/ipp/grid/arrival.js).
 - **Motion runs on IPP's clock**, as [springs and clips](../../apps/ipp/grid/drive.jsx) on the parameters of a material. The actor only decides what is shown next, so a busy one cannot make a light stutter.
-- **A diagram** adds one material for its [steps and blocks](../../apps/ipp/grid/diagram-glass.js) and one for its [links](../../apps/ipp/grid/link-glass.js). The [figures](../../apps/ipp/grid/models.js) are plain volumes with a thin line around each, that can be told apart by their outline alone. What its nodes and links do is what an agent says, so all of it is weaker than on a floor.
+- **A diagram** adds one material for its [steps and blocks](../../apps/ipp/grid/diagram-glass.js) and one for its [links](../../apps/ipp/grid/link-glass.js). The [figures](../../apps/ipp/grid/models.js) are plain volumes with a thin line around each, that can be told apart by their outline alone. [One module](../../apps/ipp/grid/motion.js) has all ways in which their parts move. What its nodes and links do is what an agent says, so all of it is weaker than on a floor.
 - **Panels, the Shell and Chat** use the [theme](../../apps/ipp/grid/cyber-theme.js) and its [paint](../../apps/ipp/grid/cyber-paint.js). One [ground](../../apps/ipp/grid/ground.jsx) draws every control, its press, its steps and the line around the focus, so the same thing looks the same in all of them. [Marks](../../apps/ipp/grid/marks.js) are the shapes of a floor for a list.
 - **The [bench](../../scripts/js/world-bench.mjs)** draws the World with the real IPP and nothing else around it, for tests and for looking at an effect. A [flat bench](../../scripts/js/flat-bench.mjs) does the same for panels and controls.

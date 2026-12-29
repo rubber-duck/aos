@@ -90,10 +90,12 @@ const pageOfRows = 8;
 const widths = { small: 6, medium: 8, large: 12 };
 const tall = { small: 4, medium: 6.5, large: 8.5 };
 const spaces: Record<string, [number, number, number]> = {
-  small: [9, 7, 5],
-  medium: [14, 10, 8],
-  large: [20, 14, 11],
+  small: [11, 8, 8],
+  medium: [19, 12, 12],
+  large: [28, 16, 17],
 };
+/** A floor has at most 32 cells, with one on each side of what is on it. */
+const widest = 30;
 type Size = keyof typeof widths;
 const sizeOf = (value: unknown): Size =>
   Object.hasOwn(widths, String(value)) ? (value as Size) : "medium";
@@ -150,6 +152,10 @@ export class StageView {
   private before: StagePresses = {};
   /** No space for graphs here, so the panel lists them. */
   private flat = false;
+  /** The floor is on a screen that is higher than it is wide. */
+  private narrow = false;
+  /** How wide a graph can be, in cells. */
+  private room = widest;
   private offered = "";
   /** What was drawn last. A press is about that. */
   private drawn = 0;
@@ -316,6 +322,14 @@ export class StageView {
     const names = graph.nodes.map((n) => n.id);
     const own = this.focus?.graph === id ? this.focus.node : undefined;
     const focus = own !== undefined && names.includes(own) ? own : undefined;
+    const [long, height, short] = spaces[sizeOf(element.size)];
+    // A phone is higher than it is wide, and so is the floor on it.
+    const [width, depth] = this.narrow ? [short, long] : [long, short];
+    const size: [number, number, number] = [
+      Math.min(width, this.room),
+      height,
+      depth,
+    ];
     const what = {
       id,
       label: String(element.label ?? id),
@@ -325,7 +339,7 @@ export class StageView {
       selected: focus ?? selected,
       attention,
       origin,
-      size: spaces[sizeOf(element.size)],
+      size,
     };
     const of = JSON.stringify(what);
     const last = this.graphs.get(id);
@@ -384,6 +398,10 @@ export class StageView {
     return { placed, width, depth, high, content, panel };
   }
   private plan(panel: number, screen: Screen) {
+    // Beside a panel there is less space for a graph.
+    const { error } = this;
+    const written = stageContent(this.tree, { error }).content.length;
+    this.room = widest - (written ? panel + 1 : 0);
     const alone = this.spread(0);
     if (!alone.content.length) return { ...alone, page: undefined };
     const plan = this.spread(panel);
@@ -449,6 +467,7 @@ export class StageView {
     if (!head) return;
     this.changed = false;
     const { compact, font, reduced, contract } = screen;
+    this.narrow = compact;
     const { stage } = tree;
     const size = sizeOf(stage.size);
     const most = compact ? widths.medium : widths[size];

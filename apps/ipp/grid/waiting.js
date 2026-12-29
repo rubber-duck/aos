@@ -61,12 +61,13 @@ bool columnIn(vec2 bits, float column) {
   return mod(floor(half_/exp2(mod(column,16.))),2.)>.5;
 }
 ${waitPath}
-// A raised tile. It holds its light like a lamp for as long as it stands, and
-// breathes with the ground.
+// A tile on a stack of them. It holds its light like a lamp for as long as it
+// stands, and the light climbs the stack, see floor-glass.js.
 void waitFlag(inout Tile t, float up, float strength) {
   float stands=clamp(3.*up,0.,1.);
   t.lift=mix(t.lift,max(0.,t.lift),stands);
-  t.post=max(t.post,up*(1.+.04*sin(6.2831853*16.*p_idle)));
+  t.post=max(t.post,up);
+  t.climb=max(t.climb,stands);
   t.calm=max(t.calm,stands);
   shine(t.shine,waitsLight,strength*stands,2.4);
 }

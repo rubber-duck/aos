@@ -66,7 +66,7 @@ const worldClips = {
       "raise",
       ...vec("states", "xyzw"),
       ...vec("lights", "xyzw"),
-      ...vec("high", "xy"),
+      ...vec("high", "xyz"),
       "work.z",
       ...vec("waitWay", "xyw"),
       ...vec("waitFlag", "xw"),
@@ -86,6 +86,7 @@ const worldClips = {
       ...vec("level", "xy"),
       "shown",
       "lost",
+      "top",
     ],
   },
   // Ways are longer than anything else that moves.

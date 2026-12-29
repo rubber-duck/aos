@@ -58,7 +58,8 @@ export const tileParameters = {
 export const tileMotion = `${shine}
 struct Tile {
   float lift;   // from its place, in cells
-  float post;   // how much higher only its top is
+  float post;   // how much higher only its top is, on a stack of other tiles
+  float climb;  // how much its light climbs that stack
   float size;   // of its cell
   vec2 behind;  // from its place along X and Z
   float level;  // how high it stands in the breath of the ground, 0 to 1
@@ -109,6 +110,7 @@ Tile tileState(vec2 middle, vec2 size, vec2 place, float under) {
   Tile t;
   t.lift=0.;
   t.post=0.;
+  t.climb=0.;
   t.size=${glsl(tileSize)};
   t.behind=vec2(0.);
   t.calm=0.;

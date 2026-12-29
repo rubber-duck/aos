@@ -13,6 +13,7 @@ import {
   raised,
 } from "../../apps/ipp/grid/diagram-parts.js";
 import { figuredMesh, models } from "../../apps/ipp/grid/models.js";
+import { moves } from "../../apps/ipp/grid/motion.js";
 import {
   headLength,
   linkFaces,
@@ -83,8 +84,8 @@ test("direct graph data has defaults and each view owns its placement and node I
     options,
   );
   assert.deepEqual(graph, before);
+  assert.deepEqual(a.volumes.map((v) => v.nodeId).sort(), ["jobs", "worker:1"]);
   for (const [i, v] of a.volumes.entries()) {
-    assert.equal(v.nodeId, graph.nodes[i].id);
     assert.equal(
       v.action,
       reordered.volumes.find((r) => r.nodeId === v.nodeId).action,
@@ -290,7 +291,9 @@ test("Flowchart axes reverse, flat mode unfolds groups and cycles terminate", ()
       const down = spatial && axis === 2 ? -sign : 0;
       assert.equal(Math.sign(c.at[1] - a.at[1]), down);
     }
-    assert.ok(arrange(graph, false).nodes.every((n) => n.at[1] === 0.5));
+    assert.ok(
+      arrange(graph, false).nodes.every((n) => n.at[1] === n.size[1] / 2),
+    );
   }
   const graph = parseMermaid(sample);
   const scene = arrange(graph, true);
@@ -323,8 +326,7 @@ test("Flowchart axes reverse, flat mode unfolds groups and cycles terminate", ()
   );
 });
 
-const blockOf = ({ shape, size, figure }) =>
-  figure ? figuredMesh(shape, ...size, figure) : blockMesh(shape, ...size);
+const blockOf = (block) => figuredMesh(block.size, block);
 // Every mesh that the World builds from a view.
 function meshes(view) {
   return [
@@ -428,13 +430,13 @@ function checkTips(view) {
           ),
         `${link.id}: detached head at ${id}`,
       );
-      const { at, shape, size } = view.blocks.find((block) => block.id === id);
+      const { at, size } = view.blocks.find((block) => block.id === id);
       const local = at.map((x, i) => tip[i] - x);
       // The block alone. A link never ends at what stands on it.
-      const solid = triangles(blockMesh(shape, ...size));
+      const solid = triangles(blockMesh("box", ...size));
       assert.ok(
         solid.some((t) => touches(local, t)),
-        `${link.id}: tip at ${local} misses ${id} (${shape} ${size})`,
+        `${link.id}: tip at ${local} misses ${id} (${size})`,
       );
     };
     if (link.arrow !== "none") check(link.nodes[1], length);
@@ -833,15 +835,16 @@ test("Everything lies on the lattice of the floor, apart from each other and ins
             {},
             { origin, size },
           );
-          // A unit is a cell, a half, a quarter and so on.
-          assert.ok(step <= 1 && Number.isInteger(Math.log2(step)), about);
+          // A tile is as large as one of the floor, or a half, a quarter and so on.
+          assert.ok(step <= 1 / 2 && Number.isInteger(Math.log2(step)), about);
           const space = box(origin ?? [0, 0, 0], size ?? [32, 32, 32]);
           const on = (n, part) => Number.isInteger(n / (step * part));
           const solids = nodes.map(around),
             slabs = steps.map(around);
           for (const { low, high } of [...solids, ...slabs]) {
             assert.ok(within({ low, high }, space), about);
-            for (const k of [0, 2]) assert.ok(on(low[k], 1) && on(high[k], 1));
+            // Whatever stands there covers whole tiles, which have two units.
+            for (const k of [0, 2]) assert.ok(on(low[k], 2) && on(high[k], 2));
             assert.ok(on(low[1], 1 / 4) && on(high[1], 1 / 4), about);
           }
           for (const { path } of [...paths, ...bundles]) {
@@ -882,7 +885,7 @@ test("Everything lies on the lattice of the floor, apart from each other and ins
         }
 });
 
-test("A graph that does not fit closes its gaps first, then goes on in a new line, and halves its unit at last", () => {
+test("A graph that does not fit closes its gaps first, then goes on in a new line, has smaller blocks after that, and halves its tiles at last", () => {
   const chain = (count) =>
     parseMermaid(
       `flowchart LR\n${Array.from({ length: count }, (_, i) => `n${i}`).join("-->")}`,
@@ -890,17 +893,29 @@ test("A graph that does not fit closes its gaps first, then goes on in a new lin
   const measure = (graph, size, spatial = true) => {
     const { step, nodes } = arrange(graph, spatial, {}, { size });
     const [a, b] = nodes;
-    return { step, gap: (b.at[0] - a.at[0] - a.size[0]) / step };
+    return {
+      // In cells of the floor, like the space.
+      tile: 2 * step,
+      block: a.size[0],
+      gap: b.at[0] - a.at[0] - a.size[0],
+      lines: new Set(nodes.map((n) => n.at[2])).size,
+    };
   };
-  assert.deepEqual(measure(chain(4), [16, 4, 4]), { step: 1, gap: 2 });
-  assert.deepEqual(measure(chain(4), [13, 4, 4]), { step: 1, gap: 1 });
-  assert.equal(measure(chain(4), [6, 4, 1.5]).step, 0.5);
-  const lines = arrange(chain(10), true, {}, { size: [22, 10, 16] });
-  assert.equal(lines.step, 1);
-  assert.equal(new Set(lines.nodes.map((n) => n.at[2])).size, 2);
+  for (const [size, tile, block, gap, lines] of [
+    [[20, 4, 5], 1, 3, 2, 1],
+    [[17, 4, 5], 1, 3, 1, 1],
+    [[9, 4, 9], 1, 3, 1, 2],
+    [[13, 4, 4], 1, 2, 1, 1],
+    [[9, 4, 3], 0.5, 1.5, 0.5, 1],
+  ])
+    assert.deepEqual(
+      measure(chain(4), size),
+      { tile, block, gap, lines },
+      `${size}`,
+    );
   // Even a very long graph keeps names that can be read.
-  assert.ok(measure(chain(60), [22, 10, 16]).step >= 0.5);
-  assert.ok(measure(chain(60), [22, 10, 16], false).step >= 0.5);
+  assert.ok(measure(chain(60), [28, 16, 17]).tile >= 0.5);
+  assert.ok(measure(chain(60), [28, 16, 17], false).tile >= 0.5);
 });
 
 // Names have to be readable where the World opens, whatever stands around them.
@@ -924,12 +939,13 @@ test("Nothing hides or crosses a name in the opening view of a desktop and a pho
       [390, 844],
     ])
       for (const options of [
-        { size: [24, 9, 12] },
-        { size: [30, 12, 22] },
-        { size: [13, 6.5, 8] },
-        { size: [24, 9, 12], mode: "flat" },
+        { size: [28, 16, 17] },
+        { size: [19, 12, 12] },
+        { size: [11, 8, 8] },
+        { size: [28, 16, 17], mode: "flat" },
       ]) {
-        if (name === "systems" && options.size[0] !== 30) continue;
+        if (name === "systems" && (options.mode || options.size[0] < 28))
+          continue;
         const [, , , yaw, pitch, cells] = homeView(width, height);
         const [y, p] = [yaw, pitch].map((n) => (n * Math.PI) / 180);
         const ray = [
@@ -945,25 +961,29 @@ test("Nothing hides or crosses a name in the opening view of a desktop and a pho
         const { step, blocks, slabs, labels } = view;
         const about = [name, width, options.size, options.mode].join(" ");
         const solids = [
-          ...blocks.map(({ at, size: [w, h] }) =>
+          ...blocks.map(({ at, size: [w, h, d] }) =>
             box(
               [at[0] + inset, at[1], at[2] + inset],
-              [w - 2 * inset, h - 1 / 16, 1 - 2 * inset],
+              [w - 2 * inset, h - 1 / 16, d - 2 * inset],
             ),
           ),
           // The figures, as they are drawn.
-          ...blocks
-            .filter((b) => b.figure)
-            .map((b) => {
-              const points = triangles(blockOf(b)).flat();
-              const top = points.filter(([, y]) => y > b.size[1] - 1 / 16);
+          ...blocks.flatMap((b) => {
+            const points = triangles(blockOf(b)).flat();
+            const foot = b.size[1] - 1 / 16 + 1e-6;
+            // A figure is narrower than what it stands on.
+            return [foot, foot + b.plinth.high].flatMap((from) => {
+              const above = points.filter(([, y]) => y > from);
+              if (!above.length) return [];
               const [low, high] = ["min", "max"].map((f) =>
                 [0, 1, 2].map(
-                  (k) => Math[f](...top.map((p) => p[k])) + b.at[k],
+                  (k) => Math[f](...above.map((p) => p[k])) + b.at[k],
                 ),
               );
-              return { low, high };
-            }),
+              if (from === foot) high[1] = b.at[1] + foot + b.plinth.high;
+              return [{ low, high }];
+            });
+          }),
           ...slabs.map((s) =>
             box(
               [s.x + inset, s.low, s.z + inset],
@@ -1006,12 +1026,13 @@ test("Nothing hides or crosses a name in the opening view of a desktop and a pho
         });
         for (const [i, a] of names.entries())
           for (const b of names.slice(i + 1)) assert.ok(apart(a, b), about);
-        // Check the height of every node label, including compact text.
-        if (name !== "systems" && options.size[0] === 24)
+        // A floor is seen from closer than this once the user goes there.
+        if (name !== "systems" && options.size[0] === 28)
           for (const node of graph.nodes) {
             const label = labels.find((l) => l.text === node.label);
             const pixels = (height / cells) * step * label.size;
-            const minimum = width > height ? 25 : node.size === "small" ? 7 : 8;
+            const least = width > height ? 17 : 4.8;
+            const minimum = node.size === "small" ? 0.7 * least : least;
             assert.ok(pixels > minimum, `${about}: ${node.label} ${pixels}`);
           }
       }
@@ -1050,18 +1071,21 @@ test("A press hits a node exactly where it is drawn, for every shape", () => {
       origin: [0.3, 0, 0.7],
       size: [24, 9, 12],
     });
-    // A graph of an older package can still have a store.
-    const old = { id: "old", shape: "store", at: [2, 0, 3], size: [4, 1.5] };
-    const tall = (size) => [size[0] - 0.08, size[1] - 1 / 16, 0.92];
-    view.volumes.push({
-      ...{ nodeId: old.id, action: old.id, shape: old.shape },
-      at: old.at.map(
-        (n, k) =>
-          view.corner[k] + view.step * (n + [2, tall(old.size)[1] / 2, 0.5][k]),
-      ),
-      size: tall(old.size).map((n) => n * view.step),
-    });
-    for (const { id, shape, at, size } of [...view.blocks, old]) {
+    // Those of an older package have other fronts, and are one unit deep.
+    const size = [4, 1.5];
+    const old = ["box", "store", "pill", "round", "hexagon"].map((shape) => ({
+      ...{ id: `old ${shape}`, shape, at: [2, 0, 3], size },
+    }));
+    const tall = [size[0] - 0.08, size[1] - 1 / 16, 0.92];
+    for (const { id, shape, at } of old)
+      view.volumes.push({
+        ...{ nodeId: id, action: id, shape },
+        at: at.map(
+          (n, k) => view.corner[k] + view.step * (n + [2, tall[1] / 2, 0.5][k]),
+        ),
+        size: tall.map((n) => n * view.step),
+      });
+    for (const { id, shape = "box", at, size } of [...view.blocks, ...old]) {
       const { action, ...volume } = view.volumes.findLast(
         (v) => v.nodeId === id,
       );
@@ -1117,45 +1141,65 @@ test("A press hits a node exactly where it is drawn, for every shape", () => {
         }
       assert.ok(inside > 200 && outside > 50, `${shape} ${inside} ${outside}`);
     }
-    assert.equal(new Set(view.blocks.map((b) => b.shape)).size, 4);
   }
 });
 
 test("Every kind has a figure of its own that stays in its place and has no color", () => {
   assert.deepEqual(kinds.map((k) => k.kind).sort(), Object.keys(models).sort());
-  const drawn = new Set();
+  const drawn = new Set(),
+    moving = new Set();
+  const [w, h, d] = [6, 1.25, 6];
+  const plinth = { shape: "square", high: 0.25, wide: 2.4 };
+  const foot = h - 1 / 16 + plinth.high;
+  const cornersOf = (mesh) => {
+    const view = new DataView(mesh.buffer);
+    return Array.from({ length: view.getUint32(8, true) }, (_, i) =>
+      Array.from({ length: 6 }, (_, k) =>
+        view.getFloat32(16 + 24 * i + 4 * k, true),
+      ),
+    );
+  };
+  const plain = cornersOf(figuredMesh([w, h, d], { plinth })).length;
   for (const { kind } of kinds)
-    for (const scale of [0.75, 1, 1.25]) {
-      const mesh = figuredMesh("box", 4, 1, { kind, scale });
-      const view = new DataView(mesh.buffer);
-      const count = view.getUint32(8, true);
-      const plain = new DataView(blockMesh("box", 4, 1).buffer);
-      assert.ok(count > plain.getUint32(8, true) + 60, kind);
-      for (let i = 0; i < count; i++) {
-        const [x, y, z, ...lanes] = Array.from({ length: 6 }, (_, k) =>
-          view.getFloat32(16 + 24 * i + 4 * k, true),
-        );
+    for (const scale of [1.84, 2.76, 3.68]) {
+      const mesh = figuredMesh([w, h, d], { figure: { kind, scale }, plinth });
+      const corners = cornersOf(mesh);
+      assert.ok(corners.length > plain + 60, kind);
+      for (const [x, y, z, ...lanes] of corners) {
         assert.ok(
           lanes.every((n) => n >= 0 && n <= 1),
           `${kind} has a lane outside of its range`,
         );
+        if (y <= foot + 1e-6) continue;
+        // How its part moves, and around what, is in the rest of the third lane.
+        const code = Math.round(((lanes[2] * 16) % 1) * 65536);
+        const way = Math.floor(code / 4096);
+        assert.ok(Object.values(moves).includes(way), `${kind} ${way}`);
+        if (way) moving.add(kind);
+        // What is next in a queue is not there until the queue moves on.
+        const middle = Math.floor((code % 4096) / 64) / 32 - 1;
+        if (way === moves.advance && Math.abs(middle) > 0.9) continue;
         // The space that the layout keeps free for it.
-        assert.ok(y <= 1 + 1.25 * scale, `${kind} is too high: ${y}`);
-        assert.ok(z >= 0.0399 && z <= 0.9601, `${kind} is too deep: ${z}`);
-        if (y > 0.94)
-          assert.ok(
-            Math.abs(x - 2) <= 0.88 * scale,
-            `${kind} is too wide: ${x}`,
-          );
+        assert.ok(y <= foot + 1.25 * scale + 1e-4, `${kind} is too high: ${y}`);
+        assert.ok(
+          Math.abs(z - d / 2) <= 0.6 * scale + 1e-4,
+          `${kind} is too deep: ${z}`,
+        );
+        assert.ok(
+          Math.abs(x - w / 2) <= 0.88 * scale + 1e-4,
+          `${kind} is too wide: ${x}`,
+        );
       }
-      if (scale === 1) drawn.add(Buffer.from(mesh).toString("base64"));
+      if (scale === 1.84) drawn.add(Buffer.from(mesh).toString("base64"));
     }
   assert.equal(drawn.size, kinds.length);
+  // The others only have the light that climbs every figure.
+  assert.ok(moving.size > kinds.length / 2, `${moving.size}`);
 });
 
 test("A graph of an older package still has its stores and symbols", () => {
   const view = graphView({ nodes: [{ id: "a", kind: "plain" }] }, frame);
-  const [block] = view.blocks;
+  const [{ plinth, ...block }] = view.blocks;
   const symbol = { name: "web", strokes: [[0, 0, 1, 1]], at: [1, 1, 1] };
   const old = {
     ...block,
@@ -1222,11 +1266,11 @@ test("What a node is comes from its kind, then from the last word of its name", 
   assert.deepEqual(
     graphView({ nodes }, frame)
       .blocks.sort((a, b) => (a.id < b.id ? -1 : 1))
-      .map((b) => [b.shape, b.figure?.kind]),
+      .map((b) => [b.plinth.shape, b.figure?.kind]),
     [
-      ["pill", undefined],
-      ["hexagon", "user"],
-      ["round", "user"],
+      ["discs", undefined],
+      ["octagon", "user"],
+      ["disc", "user"],
     ],
   );
 
@@ -1241,39 +1285,49 @@ test("What a node is comes from its kind, then from the last word of its name", 
   assert.equal(renamed("Cache"), "cache");
 });
 
-test("All blocks of a graph have one size, and steps consist of whole tiles of the floor", () => {
+test("All blocks of a graph are squares of one size, and all of it consists of whole tiles of the floor", () => {
+  const whole = (n) => Math.abs(n - Math.round(n)) < 1e-9;
   for (const [name, text] of Object.entries(graphs))
-    for (const size of [
-      [24, 9, 12],
-      [14, 10, 8],
-      [30, 12, 22],
+    for (const space of [
+      [11, 8, 8],
+      [19, 12, 12],
+      [28, 16, 17],
     ]) {
       const graph = parseMermaid(text);
       const origin = [3, 0, -5];
-      const view = graphView(graph, { id: name, origin, size });
-      const { step, tile, blocks, slabs, corner } = view;
+      const view = graphView(graph, { id: name, origin, size: space });
+      const { step, tile, layer, blocks, slabs, corner } = view;
       const asked = new Map(graph.nodes.map((n) => [n.id, n.size]));
       const sizes = new Map();
-      for (const { id, size } of blocks) {
+      for (const { id, at, size } of blocks) {
         const own = asked.get(id) ?? "medium";
         sizes.set(own, new Set([...(sizes.get(own) ?? []), size.join(" x ")]));
+        assert.equal(size[0], size[2]);
+        for (const n of [at[0], at[2], size[0]]) assert.ok(whole(n / tile));
       }
       for (const [own, all] of sizes)
         assert.equal(all.size, 1, `${name} ${own}: ${[...all]}`);
 
-      const whole = (n) => Math.abs(n - Math.round(n)) < 1e-9;
       // A tile is a cell of the floor, or a half or a quarter of one.
       assert.ok(whole(1 / (tile * step)), `${name} ${tile} ${step}`);
-      if (step === 1 || (step === 0.5 && size[0] > 14))
+      if (space[0] === 28 && name !== "systems") {
+        // Where there is space, a node covers three by three of them.
         assert.equal(tile * step, 1, name);
-      for (const { id, x, z, w, d } of slabs)
+        const plain = blocks.find((b) => !asked.get(b.id));
+        assert.equal(plain.size[0] * step, 3, name);
+      }
+      for (const { id, x, z, w, d, low, high } of slabs) {
         for (const n of [x, z, w, d])
           assert.ok(whole(n / tile), `${name} ${id}`);
+        // And it is a stack of layers that are all equally high.
+        for (const n of [low, high])
+          assert.ok(whole(n / layer), `${name} ${id}`);
+      }
       for (const k of [0, 2])
         assert.ok(whole(corner[k] / (tile * step)), `${name} ${corner}`);
     }
 
-  // One long name makes no block much wider. It has two lines instead.
+  // A long name makes no block wider. It has more lines instead.
   const long = "Customer notification service";
   const nodes = [{ id: "a", label: long }, { id: "b" }];
   const named = (graph, before) => graphView(graph, frame, before);
@@ -1281,30 +1335,41 @@ test("All blocks of a graph have one size, and steps consist of whole tiles of t
   const lines = view.labels.filter((l) => l.node === "a");
   assert.deepEqual(
     lines.map((l) => l.text),
-    ["Customer", "notification service"],
+    ["Customer", "notification", "service"],
   );
   assert.deepEqual(
     view.blocks.map((b) => b.size),
     [
-      [8, 1.5],
-      [8, 1.5],
+      [6, 2.75, 6],
+      [6, 2.75, 6],
     ],
   );
-  const [high, low] = lines.map((l) => l.at[1]);
-  assert.ok(high > low);
+  const heights = lines.map((l) => l.at[1]);
+  assert.deepEqual(
+    heights,
+    heights.toSorted((a, b) => b - a),
+  );
   // It stays that way when the name gets shorter for a while.
   const short = named({ nodes: [{ id: "a" }, { id: "b" }] }, view);
-  assert.deepEqual(short.blocks[0].size, [8, 1.5]);
+  assert.deepEqual(short.blocks[0].size, [6, 2.75, 6]);
 
   // The tiles of a step are those of a floor: with a gap, and never askew.
   const [step] = stepMeshes({
     size: [4, 1, 2],
     slabs: [{ id: "s", x: 0, z: 0, w: 4, d: 2, low: 0, high: 1 }],
     tile: 2,
+    layer: 0.5,
   }).get("s");
-  const top = triangles(step).filter((t) => t.every(([, y]) => y === 1));
+  const all = triangles(step);
+  const top = all.filter((t) => t.every(([, y]) => y === 1));
   const edges = new Set(top.flat().map(([x]) => x.toFixed(2)));
   assert.deepEqual([...edges].sort(), ["0.08", "1.92", "2.08", "3.92"]);
+  // Between two layers there is one too.
+  const front = all.filter((t) =>
+    t.every(([, , z]) => z.toFixed(2) === "1.92"),
+  );
+  const levels = new Set(front.flat().map(([, y]) => y.toFixed(3)));
+  assert.deepEqual([...levels].sort(), ["0.000", "0.500", "0.535", "1.000"]);
 });
 
 test("Links go around the figures and end at the block below them", () => {
@@ -1317,21 +1382,23 @@ test("Links go around the figures and end at the block below them", () => {
       if (view.bundled) continue;
       // A dashed one can have a gap before its head.
       checkTips({ ...view, links: view.links.filter((l) => !l.dotted) });
-      const figures = view.blocks.flatMap(({ id, at, size: [w, h], figure }) =>
-        figure
-          ? [
-              {
-                id,
-                low: [at[0] + w / 2 - 0.8 * figure.scale, at[1] + h, at[2]],
-                high: [
-                  at[0] + w / 2 + 0.8 * figure.scale,
-                  at[1] + h + figure.high,
-                  at[2] + 1,
-                ],
-              },
-            ]
-          : [],
+      const stands = new Set(
+        view.blocks.filter((b) => b.figure).map((b) => b.id),
       );
+      // A press on it is one on its node, so its space is there as a volume.
+      const figures = view.volumes
+        .filter(
+          (v, i, all) =>
+            stands.has(v.nodeId) &&
+            all.findIndex((w) => w.nodeId === v.nodeId) === i,
+        )
+        .map(({ nodeId, at, size }) => {
+          const [low, high] = [-0.5, 0.5].map((part) =>
+            at.map((n, k) => (n + part * size[k] - view.corner[k]) / view.step),
+          );
+          return { id: nodeId, low, high };
+        });
+      assert.equal(figures.length, stands.size);
       for (const [link, { data }] of linkMeshes(view))
         for (const corners of triangles(data)) {
           const [low, high] = ["min", "max"].map((f) =>
@@ -1411,8 +1478,8 @@ test("Mermaid group ancestry, dependency order and positions survive source reor
   assert.deepEqual(places(graph), places(other));
   const spaced = arrange(graph, true, { spacing: 2 });
   const avenue = ([a, b]) => b.at[0] - a.at[0] - (a.size[0] + b.size[0]) / 2;
-  assert.equal(avenue(scene.boxes), 3);
-  assert.equal(avenue(spaced.boxes), 6);
+  assert.equal(avenue(scene.boxes), 2);
+  assert.equal(avenue(spaced.boxes), 4);
 });
 
 test("Explicit plans work for filtered views and slices remove absent routes and hit targets", () => {
@@ -1587,8 +1654,8 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
   // Node IDs in a bundle describe membership, not individual terminals.
   assert.deepEqual(linkMeshes(view), linkMeshes({ ...view, blocks: [] }));
   assert.deepEqual(
-    new Set(view.blocks.map((b) => b.shape)),
-    new Set(["box", "round"]),
+    new Set(view.blocks.map((b) => b.plinth.shape)),
+    new Set(["square", "disc"]),
   );
   assert.ok(view.blocks.filter((b) => b.figure).length > 20);
   const incident = graph.edges.filter(
@@ -1795,8 +1862,8 @@ test("layout annotations stay comments and choose platforms, rows, order and hub
   const near = arrange({ ...graph, layout: { ...graph.layout, spacing: 1 } });
   const street = ({ boxes: [back, front] }) =>
     front.at[2] - back.at[2] - (front.size[2] + back.size[2]) / 2;
-  assert.equal(street(near), 2);
-  assert.equal(street(placed), 3);
+  assert.equal(street(near), 1);
+  assert.equal(street(placed), 2);
   // Options from the host still win.
   assert.deepEqual(arrange(graph, true, { spacing: 1 }), near);
 
@@ -2043,6 +2110,60 @@ test("A graph on a floor rises, changes in place and goes, without a gap", async
 
   await world.draw();
   await partsWhen(world, (parts) => !parts.size);
+  assert.deepEqual(world.errors, []);
+});
+
+test("A figure moves for as long as its node is in a state, and never without motion", async (t) => {
+  for (const reduced of [false, true]) {
+    const world = await openDiagrams({ ...seen, browser, reduced });
+    t.after(() => world.close());
+    // Where the clock is that moves the figures of these nodes.
+    const clocks = async (names) => {
+      const parts = await partsWhen(world, (parts) => parts.size);
+      return names.map((name) => parts.get(`node ${name} 1`).idle ?? 0);
+    };
+    await world.draw(storage({ parser: "busy" }));
+    await world.wait(0.5);
+    const first = await clocks(["parser", "db"]);
+    await world.wait(0.2);
+    const second = await clocks(["parser", "db"]);
+    assert.equal(first[1], 0);
+    assert.equal(second[1], 0);
+    if (reduced) assert.deepEqual([first[0], second[0]], [0, 0]);
+    else assert.ok(second[0] !== first[0], `${first} ${second}`);
+
+    // It calms down first, and then it is as it was drawn.
+    await world.draw(storage());
+    if (!reduced) await partsWhen(world, (p) => !p.get("node parser 1").idle);
+    assert.deepEqual(await clocks(["parser", "db"]), [0, 0]);
+    assert.deepEqual(world.errors, []);
+  }
+});
+
+test("A step that gets higher or lower stays the same step", async (t) => {
+  const world = await openDiagrams({ ...seen, browser });
+  t.after(() => world.close());
+  const graph = (label) => ({
+    mermaid: `flowchart TD
+      a["${label}"] --> b[Orders]`,
+    ...{ id: "g", size: [12, 8, 12] },
+  });
+  const stands = (parts) => parts.size && [...parts.values()].every(there);
+  await world.draw(graph("Mail"));
+  const before = await partsWhen(world, stands);
+  const steps = (parts) =>
+    [...parts].filter(([name]) => name.startsWith("step "));
+  assert.ok(steps(before).length > 0);
+  // Three lines need higher blocks, so what is behind them moves up.
+  await world.draw(graph("Customer notification service"));
+  const after = await partsWhen(
+    world,
+    (parts) =>
+      stands(parts) &&
+      steps(parts).some(([name, { top }]) => top > before.get(name)?.top + 0.4),
+  );
+  for (const [name, { entity }] of steps(before))
+    assert.equal(after.get(name).entity, entity, name);
   assert.deepEqual(world.errors, []);
 });
 

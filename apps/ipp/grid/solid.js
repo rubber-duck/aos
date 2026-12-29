@@ -2,16 +2,16 @@
 // face knows how far every point of it is from the nearest edge, so one shader
 // can draw the same thin line around any shape, see diagram-glass.js. The color
 // lanes hold that distance, with a half more on something round, how much light
-// the face takes, and what it is.
+// the face takes, and what it is. The last two also say how it moves while its
+// node is at work, see motion.js.
 //
 // X is right, Y is up and Z points to the viewer. An outline is a list of X and
 // Y, counterclockwise as the viewer sees it.
-import { faces, Mesh } from "./diagram-mesh.js";
+import { faceLanes, faces, Mesh } from "./diagram-mesh.js";
+import { moves, packed } from "./motion.js";
 
 /** Further away from an edge than this, all of a face looks the same. */
 const margin = 0.12;
-/** How far something round reaches to the front and to the back. */
-const deepest = 0.42;
 /** Two faces that meet at a sharper angle have a line between them. */
 const crease = Math.cos((32 * Math.PI) / 180);
 
@@ -148,12 +148,32 @@ export class Solid extends Mesh {
   /** Where the next parts go: `at` plus their place times `scale`. */
   at = [0, 0, 0];
   scale = [1, 1, 1];
+  motion = packed(moves.still);
+
+  /**
+   * What `make` adds moves like this while the node is at work. `at` is the
+   * middle of the motion, and `by` its phase or measure, from 0 to 63/64.
+   */
+  moving(way, { at, by }, make) {
+    this.motion = packed(way, at, by);
+    make();
+    this.motion = packed(moves.still);
+  }
 
   /**
    * One flat face, counterclockwise from the outside. `lines` says which of its
    * edges have a line. `normals` are for one that is part of something round.
    */
-  face(points, { lines = true, normals, tone, kind = faces.glass } = {}) {
+  face(
+    points,
+    {
+      lines = true,
+      normals,
+      tone,
+      kind = faces.glass,
+      motion = this.motion,
+    } = {},
+  ) {
     const all = points.map((p) =>
       p.map((n, k) => this.at[k] + this.scale[k] * n),
     );
@@ -191,7 +211,12 @@ export class Solid extends Mesh {
       return p.map((n, k) => n + x * across[k] + y * up[k]);
     });
     const add = (p, away, tone) =>
-      this.vertices.push(...p, round + away, tone, kind / 8);
+      this.vertices.push(
+        ...p,
+        round + away,
+        (Math.round(127 * tone) + motion.by) / 128,
+        (kind + motion.way) / faceLanes,
+      );
     for (const [i, p] of corners.entries()) {
       if (!line[i]) continue;
       const j = (i + 1) % corners.length;
@@ -223,8 +248,8 @@ export class Solid extends Mesh {
     this.face(outline.map((p) => at(p, front)));
     this.face(outline.map((p) => at(p, back)).reverse());
     for (const [i, p] of outline.entries()) {
-      // Nobody ever sees it from below.
-      if (out[i][1] < -0.95) continue;
+      // Nobody ever sees it from below, unless it turns.
+      if (out[i][1] < -0.95 && !this.motion.side) continue;
       const j = (i + 1) % count;
       const q = outline[j];
       const normal = (corner, other) =>
@@ -233,6 +258,7 @@ export class Solid extends Mesh {
       this.face([at(p, front), at(p, back), at(q, back), at(q, front)], {
         lines: [sharp[i], true, sharp[j], true],
         normals: [a, a, b, b],
+        motion: this.motion.side ?? this.motion,
       });
     }
   }
@@ -242,12 +268,12 @@ export class Solid extends Mesh {
 
   /**
    * What a lathe makes of a profile: radius and height, from the foot to the
-   * top. With a few flat sides it is a pillar or a crystal. One that is deeper
-   * than a block is an oval.
+   * top. With a few flat sides it is a pillar or a crystal, with a side in
+   * front.
    */
-  lathe(profile, { x = 0, z = 0, sides = 20, flat = false, deep } = {}) {
-    const wide = Math.max(...profile.map(([r]) => r));
-    const squash = Math.min(1, (deep ?? deepest) / wide);
+  lathe(profile, { x = 0, z = 0, sides = 20, flat = false } = {}) {
+    // It is round, whatever the scale of depth is.
+    const squash = this.scale[0] / this.scale[2];
     const slopes = profile.slice(1).map(([r, y], i) => {
       const [s, t] = profile[i];
       return unit([y - t, s - r]);

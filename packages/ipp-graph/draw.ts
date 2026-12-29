@@ -7,16 +7,21 @@ import {
   bodyHeight,
   inset,
   labelSize,
+  layer,
   lip,
-  nameSize,
+  type Plinth,
+  plateOf,
+  plinth,
+  plinthOf,
   type Block,
   figureSize,
   lineHeight,
   nameLines,
-  shapeOfBlock,
   shorten,
   type Slab,
   textWidth,
+  tile,
+  trayName,
 } from "./platforms";
 
 export type GraphOptions = {
@@ -55,15 +60,15 @@ export type GraphVolume = {
  * is there for what the pointer is on, and for the links of that.
  */
 type Lit = { lit: number; hand?: "over" | "pressed" };
-type Shape = "box" | "round" | "hexagon" | "pill";
 export type GraphBlock = Lit & {
   id: string;
-  shape: Shape;
-  /** Its lower left corner at the back, and its width and height. */
+  /** Its lower left corner at the back, and its width, height and depth. */
   at: Point;
-  size: [number, number];
-  /** What stands on it, how large it is drawn and how much space it has. */
+  size: Point;
+  /** What stands on it, how large that is drawn and how much space it has. */
   figure?: { kind: Kind; scale: number; high: number };
+  /** What that stands on, and how far it reaches from the middle. */
+  plinth?: { shape: Plinth; high: number; wide: number };
   state?: NodeState;
   emphasis?: "high" | "low";
 };
@@ -98,12 +103,6 @@ export function graphCenter({
 /** The layout of each view, for the one that follows it. */
 const layouts = new WeakMap<object, Memory>();
 
-const shapes: Record<string, Shape> = {
-  round: "round",
-  diamond: "hexagon",
-  circle: "pill",
-};
-
 /**
  * Prepares a graph as plain data. Slabs, blocks, links and labels count in
  * units of `step` cells from `corner`. Volumes are in cells, like the origin.
@@ -120,7 +119,7 @@ export function graphView(
   if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id))
     throw Error("Invalid graph view ID");
   if (mode !== "flat" && mode !== "spatial") throw Error("Invalid graph mode");
-  const { plan, step, tile, edges, layers, world, memory, ...layout } = settle(
+  const { plan, step, edges, layers, world, memory, ...layout } = settle(
     graph,
     mode === "spatial",
     options.depth ?? {},
@@ -193,13 +192,13 @@ export function graphView(
   for (const { kind, label, x, z, d, high } of plan.slabs) {
     if (kind !== "tray" || !label) continue;
     const at: Point = [x + 0.3, high - 0.5, z + d - inset + 0.02];
-    labels.push({ text: shorten(label), at, size: nameSize, tone: "neutral" });
+    labels.push({ text: shorten(label), at, size: trayName, tone: "neutral" });
   }
   const volumes: GraphVolume[] = [];
   const blocks = plan.blocks.map((block): GraphBlock => {
     const { node, x, y, z, w } = block;
     const h = bodyHeight(node);
-    const front = z + 1 - inset + 0.02;
+    const front = z + w - inset + 0.02;
     const size = labelSize(node);
     // Whatever else is said about it, that it waits for the user comes first.
     const state = urgent.has(node.id) ? "attention" : node.state;
@@ -221,41 +220,41 @@ export function graphView(
       ];
       labels.push({ node: node.id, text, at, size, tone });
     }
-    const shape = shapes[shapeOfBlock(node)] ?? "box";
-    const { scale, high, half } = figureSize(node);
+    const { scale, high, half, deep } = figureSize(node);
     const named = {
       viewId: id,
       nodeId: node.id,
       action: `graph:${id}:${node.id}`,
       tip: node.label,
     };
-    if (high) {
+    if (node.figure) {
       const above = { ...block, y: y + h, h: high };
       const { at, size } = solid(above, world, step);
-      size[0] = 2 * half * step;
+      [size[0], size[2]] = [2 * half * step, 2 * deep * step];
       volumes.push({ ...named, at, size, shape: "box" });
     }
     const body = solid({ ...block, h }, world, step);
-    volumes.push({ ...named, ...body, shape });
+    volumes.push({ ...named, ...body, shape: "box" });
     return {
       id: node.id,
-      shape,
       at: [x, y, z],
-      size: [w, h],
+      size: [w, h, w],
       lit: litNode(node.id),
       ...(node.emphasis && { emphasis: node.emphasis }),
       ...(state && { state }),
       ...(node.figure && { figure: { kind: node.figure, scale, high } }),
+      plinth: { shape: plinthOf(node), high: plinth, wide: plateOf(node) },
     };
   });
   for (const caption of placeCaptions(captions, labels, plan))
     if (caption) labels.push({ ...caption, tone: "neutral" });
   const view = {
     id,
-    /** The size of a unit in cells: 1, 1/2, 1/4 and so on. */
+    /** The size of a unit in cells: 1/2, 1/4 and so on. */
     step,
-    /** How many units a tile of a step has along X and Z. */
+    /** How many units a tile has along X and Z, and a layer of a step along Y. */
     tile,
+    layer,
     corner: world([0, 0, 0]),
     size: [plan.width, plan.height, plan.depth] as Point,
     ...(focus !== undefined && { focus }),
@@ -288,7 +287,7 @@ function solid(
 ) {
   const tall = h - lip;
   return {
-    at: world([x + w / 2, y + tall / 2, z + 0.5]),
-    size: [w - 2 * inset, tall, 1 - 2 * inset].map((n) => n * step) as Point,
+    at: world([x + w / 2, y + tall / 2, z + w / 2]),
+    size: [w - 2 * inset, tall, w - 2 * inset].map((n) => n * step) as Point,
   };
 }

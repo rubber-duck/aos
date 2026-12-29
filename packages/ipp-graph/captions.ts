@@ -5,8 +5,8 @@ import {
   captionSize,
   inset,
   linkReach,
-  occluders,
   type Plan,
+  solids,
   textWidth,
 } from "./platforms";
 
@@ -73,10 +73,13 @@ export function placeCaptions(
   if (!links.some(({ text }) => text)) return [];
   const lines = links.map(({ path }) => pieces(path));
   const solid = blocks.flatMap((block) =>
-    occluders(block).map(({ x, w, top }): Point[] => [
-      [x + inset, block.y, block.z + 1 - inset],
-      [x + w - inset, top, block.z + inset],
-    ]),
+    solids(block.node).map(({ x, w, near, far, top }): Point[] => {
+      const front = block.z + block.w;
+      return [
+        [block.x + x + inset, block.y, front - near - inset],
+        [block.x + x + w - inset, block.y + top, front - far + inset],
+      ];
+    }),
   );
   const taken = views.map((view) => [
     ...solid.map((b) => cover(view, b)),

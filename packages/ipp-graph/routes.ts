@@ -5,16 +5,13 @@
 import type { Point } from "./layout";
 import {
   bodyHeight,
-  figureSize,
-  inset,
   linkReach,
-  lip,
-  nameSize,
   type Plan,
-  shapeOfBlock,
   shorten,
+  solids,
   spatialView,
   textWidth,
+  trayName,
 } from "./platforms";
 
 const yaw = Math.tan((spatialView.yaw * Math.PI) / 180);
@@ -115,19 +112,18 @@ export class Streets {
       });
     this.roof = this.level.slice();
     for (const b of blocks)
-      cells(b, b.w, 1, (cell) => {
+      cells(b, b.w, b.w, (cell) => {
         this.solid[cell] = 1;
-        this.roof[cell] = b.y + bodyHeight(b.node) - lip;
       });
-    for (const b of blocks) {
-      const { high, half } = figureSize(b.node);
-      if (!high) continue;
-      const left = Math.floor(b.x + b.w / 2 - half);
-      const right = Math.ceil(b.x + b.w / 2 + half);
-      cells({ x: left, z: b.z }, right - left, 1, (cell) => {
-        this.roof[cell] = b.y + b.h - lip;
-      });
-    }
+    for (const b of blocks)
+      for (const { x, w, near, far, top } of solids(b.node)) {
+        const [left, right] = [Math.floor(b.x + x), Math.ceil(b.x + x + w)];
+        const front = b.z + b.w;
+        const [back, end] = [Math.floor(front - far), Math.ceil(front - near)];
+        cells({ x: left, z: back }, right - left, end - back, (cell) => {
+          this.roof[cell] = b.y + top;
+        });
+      }
     // The name on the front of a tray is never crossed.
     for (const slab of slabs)
       if (slab.kind === "tray" && slab.label)
@@ -199,28 +195,21 @@ export class Streets {
   nodePorts(index: number): Port[] {
     const { x, z, w, y, node } = this.plan.blocks[index];
     const h = bodyHeight(node);
-    const { half } = figureSize(node);
     const left = 2 * (x + this.room.left),
       back = 2 * (z + this.room.back);
-    const ports: Port[] = [
-      { i: left + 2 * w, j: back + 1, way: 0, cost: 0 },
-      { i: left, j: back + 1, way: 1, cost: 0 },
-    ];
-    // Keep front and rear arrivals on the full-height part of the block.
-    // On a pointed or pill-shaped end, each corner cuts away half its height.
-    const shape = shapeOfBlock(node);
-    const cut = shape === "diamond" || shape === "circle";
-    const margin = cut ? Math.ceil(h - lip + 2 * inset) : 1;
-    for (let i = left + margin; i <= left + 2 * w - margin; i++) {
-      const cost = 0.2 * Math.abs(i - left - w);
-      ports.push({ i, j: back + 2, way: 2, cost });
+    const ports: Port[] = [];
+    // The middle of each side is best.
+    for (let n = 1; n < 2 * w; n++) {
+      const cost = 0.2 * Math.abs(n - w);
+      ports.push(
+        { i: left + 2 * w, j: back + n, way: 0, cost },
+        { i: left, j: back + n, way: 1, cost },
+        { i: left + n, j: back + 2 * w, way: 2, cost },
+      );
       // Behind a block a link only shows if it arrives at its top.
-      const level = this.leaving(i, back, 3);
-      const over = Math.abs(level - y - h) <= 0.25;
-      // From above it would come down through the figure.
-      if (level > y + h - lip && Math.abs(i - left - w) / 2 < half + linkReach)
-        continue;
-      ports.push({ i, j: back, way: 3, cost: cost + (over ? 0 : 6) });
+      const level = this.leaving(left + n, back, 3);
+      const over = level - y - h >= -0.25;
+      ports.push({ i: left + n, j: back, way: 3, cost: cost + (over ? 1 : 6) });
     }
     return ports;
   }
@@ -464,7 +453,7 @@ export class Streets {
 /** How many units the name on the front of a tray takes from its left edge. */
 export function wordsOn({ label }: { label: string }) {
   // The name begins a little to the right, see draw.ts, and a link has a width.
-  return label ? 0.35 + textWidth(shorten(label), nameSize) + linkReach : 0;
+  return label ? 0.35 + textWidth(shorten(label), trayName) + linkReach : 0;
 }
 
 /** Drop points that repeat or lie between two others. */
