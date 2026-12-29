@@ -786,6 +786,13 @@ async fn send_stream(
     access: Option<&crate::filesystem::StreamAccess>,
 ) -> Result<()> {
     let ticket = streams.take(name, access)?;
+    // Whoever reads needs a ticket, except on trusted links.
+    let reader = access.map_or(&ticket.request.from, |access| &access.subject);
+    let shown = streams.context.host.transfer(
+        &ticket.request,
+        &ticket.producer.actor.address,
+        &reader.address,
+    );
     streams.activity(
         "stream.opened",
         "Stream service opened the separate binary channel",
@@ -842,6 +849,7 @@ async fn send_stream(
         }
         None => transfer.await,
     };
+    shown.end(result.is_ok());
     match &result {
         Ok(()) => streams.terminal(
             &ticket,

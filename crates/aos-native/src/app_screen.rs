@@ -172,7 +172,7 @@ pub fn target(host: &Host) -> Result<access::Target> {
             access::Action {
                 action: "shell.focus",
                 title: "Highlight on the screen",
-                effect: "Draw brackets and one short note over the applications on the screen that sends the prompt. Escape removes them.",
+                effect: "Draw a frame and one short note over the applications on the screen that sends the prompt. Escape removes them.",
             },
             access::Action {
                 action: "shell.reveal",

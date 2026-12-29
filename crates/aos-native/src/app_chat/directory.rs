@@ -105,17 +105,45 @@ impl Drop for Endpoint {
     }
 }
 
+/// What reaches a conversation from the host itself, without a message.
+pub(super) enum Input {
+    /// Whose hand it was, the words for the agent, and what they are about.
+    Answer((String, String, Value)),
+    Spoken(voice::Spoken),
+    /// The voice agent looks back at what was said here.
+    Recall(smol::channel::Sender<Value>),
+}
+
 pub(super) struct Room {
     _membership: crate::authorization::access::Membership,
     pub(super) login: String,
     pub(super) endpoint: Endpoint,
     pub(super) feed: feed::Feed,
-    summary: Value,
+    pub(super) summary: Value,
     pub(super) row: Value,
     pub(super) change: u64,
-    answers: smol::channel::Sender<(String, String, Value)>,
+    pub(super) inputs: smol::channel::Sender<Input>,
+    /// The voice conversation whose partner this is. It hears of every turn.
+    pub(super) voice: Option<voice::Outcome>,
     /// Wakes the conversation when a screen of its login has gone.
     nudge: smol::channel::Sender<()>,
+}
+#[cfg(test)]
+impl Room {
+    pub(super) fn for_test(login: &str, actor: Arc<Context>) -> Self {
+        Self {
+            _membership: crate::authorization::access::Membership::for_test(&actor.host),
+            login: login.into(),
+            endpoint: Endpoint::new(actor, &[], None).unwrap(),
+            feed: Default::default(),
+            summary: Default::default(),
+            row: Default::default(),
+            change: 0,
+            inputs: bounded(1).0,
+            voice: None,
+            nudge: bounded(1).0,
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Directory {
@@ -129,6 +157,7 @@ pub(super) struct Directory {
     /// When the result ended that the user last looked at, by conversation.
     pub(super) seen: BTreeMap<String, u64>,
     pub(super) changes: u64,
+    pub(super) traffic: traffic::Traffic,
 }
 
 impl Chat {
@@ -440,7 +469,7 @@ impl Chat {
         let session = self
             .open(&address, &summary, native, &checkpoint, source.as_ref())
             .await?;
-        let (answers, answered) = smol::channel::unbounded();
+        let (inputs, told) = smol::channel::unbounded();
         let (nudge, nudged) = bounded(1);
         let stoppable = session.stoppable;
         let mut conversation = Conversation {
@@ -453,6 +482,8 @@ impl Chat {
             summary: summary.clone(),
             runtime: session,
             source,
+            stages: self.stages.get().cloned(),
+            outcome: None,
             messages: transcript,
         };
         if stoppable {
@@ -518,7 +549,8 @@ impl Chat {
                     summary: conversation.summary.clone(),
                     row: agents::row(&conversation),
                     change,
-                    answers,
+                    inputs,
+                    voice: None,
                     nudge,
                 },
             );
@@ -572,10 +604,10 @@ impl Chat {
                         },
                         smol::future::or(
                             async {
-                                let Ok(answer) = answered.recv().await else {
+                                let Ok(input) = told.recv().await else {
                                     return std::future::pending().await;
                                 };
-                                Some(Err(Some(answer)))
+                                Some(Err(Some(input)))
                             },
                             async {
                                 if nudged.recv().await.is_err() {
@@ -589,11 +621,22 @@ impl Chat {
                 .await;
                 let (command, request) = match next {
                     Some(Ok(message)) => message,
-                    Some(Err(answer)) => {
-                        if let Some(answer) = answer {
-                            conversation.answered(answer);
-                            let _ = conversation.save();
+                    Some(Err(input)) => {
+                        match input {
+                            Some(Input::Answer(answer)) => conversation.answered(answer),
+                            // Access can end while the words are on their way.
+                            Some(Input::Spoken(words)) => {
+                                if chat.may_send(&id, &words.controller) {
+                                    conversation.hear(words);
+                                }
+                            }
+                            Some(Input::Recall(to)) => {
+                                let _ = to.try_send(history::context(&conversation.messages));
+                                continue;
+                            }
+                            None => continue,
                         }
+                        let _ = conversation.save();
                         continue;
                     }
                     None => break,
@@ -606,6 +649,9 @@ impl Chat {
                         }
                         conversation.changed = false;
                         chat.update(&id, &conversation, Some(offset));
+                        if !conversation.pending() {
+                            chat.report(&id, &mut conversation);
+                        }
                     }
                     continue;
                 }
@@ -679,11 +725,16 @@ impl Chat {
         d.rooms.values().any(|r| &r.endpoint.actor.actor == agent)
     }
     pub fn answer(&self, agent: &ActorRef, controller: &str, prompt: String, event: Envelope) {
-        let d = self.directory.lock().unwrap();
-        if let Some(room) = d.rooms.values().find(|r| &r.endpoint.actor.actor == agent) {
-            let _ =
-                room.answers
-                    .try_send((controller.to_owned(), prompt, json!({"events":[event]})));
+        let mut d = self.directory.lock().unwrap();
+        let Some(room) = d.rooms.values().find(|r| &r.endpoint.actor.actor == agent) else {
+            return;
+        };
+        let stage = event.from.address.clone();
+        let answer = (controller.to_owned(), prompt, json!({"events":[event]}));
+        if room.inputs.try_send(Input::Answer(answer)).is_ok() {
+            // Without a controller it was not the user.
+            let namespace = &self.runtime.driver.host.namespace;
+            d.show_answer(namespace, &stage, &agent.address, !controller.is_empty());
         }
     }
     /// Tell every screen of this login. Without an offset the reply is the same.

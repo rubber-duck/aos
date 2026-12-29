@@ -189,6 +189,26 @@ const drawings = {
       ],
     ],
   },
+  // Something is not as it should be. A warning has no light of its own.
+  warning: {
+    shapes: [
+      [
+        [12, 3.5],
+        [21.5, 20],
+        [2.5, 20],
+      ],
+    ],
+    lines: [
+      [
+        [12, 9],
+        [12, 14.5],
+      ],
+      [
+        [12, 16],
+        [12, 18],
+      ],
+    ],
+  },
   shield: {
     shapes: [
       [
@@ -259,6 +279,25 @@ const drawings = {
       [
         [8, 21],
         [16, 21],
+      ],
+    ],
+  },
+  // The same with a line through it.
+  muted: {
+    shapes: [[...arc(12, 6, 3, 180, 360), ...arc(12, 11, 3, 0, 180)]],
+    lines: [
+      arc(12, 11, 7, 0, 180),
+      [
+        [12, 18],
+        [12, 21],
+      ],
+      [
+        [8, 21],
+        [16, 21],
+      ],
+      [
+        [3.5, 3.5],
+        [20.5, 20.5],
       ],
     ],
   },

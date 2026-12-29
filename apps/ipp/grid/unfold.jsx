@@ -27,8 +27,6 @@ const curve = [
     return [hold + seconds, leftOf(seconds)];
   }),
 ];
-// What comes into view also slides, by this much of its height.
-const slide = 0.3;
 const far = 1e5,
   slack = 0.5;
 
@@ -200,18 +198,17 @@ export function useUnfold(parts, flow, page, reduced) {
 }
 
 function Opening({ id, layer, mark, change }) {
-  const { n, shown, from, height, flow, fold } = layer;
+  const { n, shown, from } = layer;
   const held = layer.held !== undefined;
   const ref = useRef();
   const went = useRef(false);
-  const { open } = find(flow, fold);
   const [bindings] = useState(() =>
     [
       [id + "/in", "clip_min_y", from.lead],
       [id + "/in", "clip_max_y", from.edge],
       [id + "/cut", "clip_min_y", from.edge],
       [id + "/below", "y", from.shift],
-      [id + "/content", "y", from.lead + (open ? -slide : slide) * height],
+      [id + "/content", "y", from.lead],
       [id + "/above", "y", from.lead],
       // The arrow turns over.
       ...(mark
@@ -262,7 +259,7 @@ function Opening({ id, layer, mark, change }) {
 }
 
 function Layer({ layer, draw, change }) {
-  const { n, parts, flow, shown, gone = [], moving, height } = layer;
+  const { n, parts, flow, shown, gone = [], moving } = layer;
   const id = "flow-" + n;
   const named = (part) => ({ ...part, id: entityOf(layer, part) });
   const fold = find(flow, layer.fold);
@@ -289,7 +286,7 @@ function Layer({ layer, draw, change }) {
               />
               <Children>
                 <Entity id={id + "/content"}>
-                  <Style y={fold.open ? 0 : -slide * height} />
+                  <Style y={0} />
                   <Children>
                     {draw(inside.map(named))}
                     {gone.length > 0 &&

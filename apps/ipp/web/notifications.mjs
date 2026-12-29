@@ -26,8 +26,8 @@ export async function startNotifications(host, shell) {
         )
           throw Error("Invalid notification");
         // The Shell also reports for an application that cannot do it itself.
-        // It reports what is the case until it takes that back with `gone`, so
-        // the same again only comes first. A message of an actor is always new.
+        // It reports what is the case, so the same again only comes first. A
+        // message of an actor is always new.
         const own = request.from.id === host.driver.actor.id;
         const source = (own && payload.source) || request.from.address;
         const { text } = payload;
@@ -35,10 +35,7 @@ export async function startNotifications(host, shell) {
           ? items.find((i) => i.source === source && i.text === text)
           : undefined;
         const others = items.filter((item) => item !== same);
-        items =
-          own && payload.gone
-            ? others
-            : [same ?? { id: ++serial, source, text }, ...others].slice(0, 3);
+        items = [same ?? { id: ++serial, source, text }, ...others].slice(0, 3);
       } else if (
         type === "app.overlay" &&
         request.from.id === host.driver.actor.id
@@ -51,7 +48,7 @@ export async function startNotifications(host, shell) {
           anchor: "top-right",
           layout: "message",
           items: [
-            { text: name[0].toUpperCase() + name.slice(1), tone: "amber" },
+            { text: name[0].toUpperCase() + name.slice(1) },
             { text },
             { text: "x", action: "clear:" + id },
           ],

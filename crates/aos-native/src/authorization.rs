@@ -632,6 +632,12 @@ async fn respond(ctx: &Context, request: &aos_core::Envelope) -> Result<()> {
             operation,
             &request.message.payload,
         )?;
+        if operation == "request"
+            && reply["existing"] != true
+            && let Some(tell) = access.asks.get()
+        {
+            tell(&request.from);
+        }
         return ctx.reply(request, "auth.result", reply);
     }
     let subject = request.message.payload["subject"]

@@ -36,33 +36,35 @@ impl Answer {
     }
 }
 
-/// Several questions, or one that is typed, are sent together. If the agent
-/// brought no button for that, the screen adds one, which presses the Stage.
-fn submits(tree: &Tree) -> bool {
-    let questions: Vec<_> = tree.iter().filter(|(_, e)| asks(e)).collect();
-    match questions[..] {
-        [] => false,
-        [(_, only)] => only.kind() != "choice" || only.is("multiple"),
-        _ => true,
-    }
-}
 fn buttons(tree: &Tree) -> bool {
     tree.iter().any(|(_, e)| e.kind() == "button")
 }
 
 /// Such a choice is sent when it is picked. Nothing else is.
 fn decides(tree: &Tree, event: &str) -> bool {
-    event == "choose" && !buttons(tree) && !submits(tree)
+    event == "choose" && !buttons(tree) && !tree.submits()
 }
 
 impl Tree {
+    /// Several questions, or one that is typed, are sent together. If the agent
+    /// brought no button for that, the screen adds one, which presses the Stage.
+    pub(super) fn submits(&self) -> bool {
+        let questions: Vec<_> = self.iter().filter(|(_, e)| asks(e)).collect();
+        match questions[..] {
+            [] => false,
+            [(_, only)] => only.kind() != "choice" || only.is("multiple"),
+            _ => true,
+        }
+    }
     pub fn asks(&self) -> bool {
         self.iter().any(|(_, e)| asks(e) || e.kind() == "button")
     }
     /// Whether the last update answered what it changed of the questions, or
-    /// asks something. Nothing if it was not about any of them.
-    pub fn settled(&self, change: &Change) -> Option<bool> {
-        let changed = change.set.keys().filter_map(|id| self.elements.get(id));
+    /// asks something. Nothing if it was not about any of them. `result` says
+    /// whether an element only shows what came of a press.
+    pub fn settled(&self, change: &Change, result: impl Fn(&str) -> bool) -> Option<bool> {
+        let changed = change.set.keys().filter(|id| !result(id));
+        let changed = changed.filter_map(|id| self.elements.get(id));
         let questions = changed.filter(|e| asks(e) || e.kind() == "button");
         questions.fold(None, |settled, element| {
             // Writing down what the user said answers a question. Anything
@@ -286,7 +288,7 @@ impl Tree {
             return Err("This is not available right now.".into());
         }
         let allowed = self.interaction(element) == Some(event)
-            || (event == "press" && id == ROOT && submits(self));
+            || (event == "press" && id == ROOT && self.submits());
         if !allowed {
             return Err(format!("A {} cannot do that", element.kind()));
         }

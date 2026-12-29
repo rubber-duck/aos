@@ -1,5 +1,5 @@
 import type { ObjectValue } from "@aos";
-import type { FloorState } from "@ipp/area";
+import type { FloorState, FloorWork } from "@ipp/area";
 import { currentStep } from "./tool-log";
 
 export type Provider = {
@@ -59,6 +59,8 @@ export type Waiting = {
   text: string;
   /** It answers something the agent put on the screen. */
   answer?: boolean;
+  /** The voice agent wrote it, from what it heard the user say. */
+  spoken?: boolean;
   /** Somebody has it open. It keeps its place until they are done. */
   editing?: boolean;
   next?: boolean;
@@ -67,6 +69,9 @@ export type Waiting = {
 export function pending(status: string) {
   return ["sending", "accepted", "streaming"].includes(status);
 }
+/** The last turn broke off, or nobody can say how it ended. */
+export const broken = (status: string) =>
+  ["failed", "unavailable", "interrupted", "unknown"].includes(status);
 
 export class ChatModel {
   view:
@@ -326,22 +331,53 @@ export class ChatModel {
     this.model = model.id;
   }
   /**
-   * What the floor shows. Trouble counts in the open chat and where the user has
-   * not seen it yet. Any chat that works makes the floor busy.
+   * What the floor shows. The open chat comes first while it works. Then trouble
+   * counts, in the open chat and where the user has not seen it yet. Any other
+   * chat that works makes the floor busy.
    */
   get floor(): FloorState | null {
+    if (this.active && pending(this.active.status)) return "busy";
     const shown = this.chats.filter(
       (chat) => chat === this.active || this.unread.has(chat.id),
     );
-    const any = (...statuses: string[]) =>
-      shown.some((chat) => statuses.includes(chat.status));
-    if (any("failed", "unavailable")) return "error";
-    if (any("interrupted", "unknown")) return "attention";
+    if (shown.some((chat) => broken(chat.status))) return "error";
     // After a stop the user knows. Anything else that holds them back is news.
     if (shown.some((chat) => chat.held && chat.status === "completed"))
       return "attention";
     if (this.chats.some((chat) => pending(chat.status))) return "busy";
     return this.unread.size || this.finished ? "done" : null;
+  }
+  /** Whether the user has looked at everything that the floor tells of. */
+  get seen(): boolean {
+    return !this.unread.size && !this.finished;
+  }
+  /**
+   * The steps of the open chat in its current or its last turn, as the server
+   * counts them. Nothing while the floor tells about another chat.
+   */
+  get work(): FloorWork | null {
+    const chat = this.active;
+    if (!chat) return null;
+    const works = pending(chat.status);
+    const failed = broken(chat.status);
+    if (this.floor !== (works ? "busy" : failed ? "error" : "done"))
+      return null;
+    const last = this.messages[this.messages.length - 1] ?? {};
+    return {
+      done: Number(last.steps ?? 0),
+      running: works && currentStep(last) !== undefined,
+    };
+  }
+  /**
+   * The control that messages of the open chat wait for. The user knows of those
+   * that wait because of a stop.
+   */
+  get holds(): string | undefined {
+    const chat = this.active;
+    const item = this.queue.find(({ held }) => held && held !== "stopped");
+    if (!item || !chat || pending(chat.status)) return undefined;
+    const single = item.held === "confirm" || item.held === "unsure";
+    return single ? `now:${item.id}` : "continue";
   }
   agent(chat: Chat) {
     const provider = this.providers.find((p) => p.id === chat.provider);

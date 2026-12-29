@@ -5,6 +5,7 @@
 import type { Point } from "./layout";
 import {
   inset,
+  linkReach,
   lip,
   nameSize,
   type Plan,
@@ -445,7 +446,8 @@ export class Streets {
 
 /** How many units the name on the front of a tray takes from its left edge. */
 export function wordsOn({ label }: { label: string }) {
-  return label ? textWidth(shorten(label), nameSize) + 0.4 : 0;
+  // The name begins a little to the right, see draw.ts, and a link has a width.
+  return label ? 0.35 + textWidth(shorten(label), nameSize) + linkReach : 0;
 }
 
 /** Drop points that repeat or lie between two others. */

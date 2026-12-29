@@ -1,17 +1,32 @@
 import type { Context, ObjectValue } from "@aos";
 import { graphElement } from "@aos/semantic-ipp";
-import { type Placed, type StageRefusal, StageTree } from "@aos/stage";
+import {
+  type Placed,
+  type StagePresses,
+  type StageRefusal,
+  StageTree,
+} from "@aos/stage";
 import {
   drawScrolled,
   graphOf,
   hintOf,
   nextInput,
   pressed,
+  progressOf,
   type Rows,
+  repeats,
   type Scroll,
+  settles,
   stageContent,
+  waitingAt,
 } from "@aos/stage/draw";
-import { type FloorState, openArea } from "@ipp/area";
+import {
+  type FloorAnswer,
+  type FloorState,
+  type FloorWork,
+  openArea,
+  type Placement,
+} from "@ipp/area";
 import { createGraphScene, spatialView } from "@ipp/graph";
 import type { IppClient, IppHostClient } from "@ipp/sdk";
 import { contribute, type Viewpoint, type Widget } from "@ipp/shell";
@@ -51,15 +66,25 @@ type Head = {
   at?: [number, number] | null;
   /** Where there is a good place for a new one. */
   beside?: { x: number; z: number };
+  /** The floor of its agent. */
+  owner?: string;
+  /** It was here before this screen. */
+  restored?: boolean;
   waiting: boolean;
   fresh: Record<string, number>;
   heard: { id: string; on: string[] }[];
   refusal?: StageRefusal | null;
+  /** What became of the last press of each control. */
+  presses: StagePresses;
+  /** The connection to the agent is lost, so nothing here is current. */
+  lost: boolean;
 };
 type Floor = Awaited<ReturnType<typeof openArea<IppClient>>>;
 type Table = Rows & { asked?: string };
 
 const units = 60;
+/** Where the panel stands on its floor: its first column, and what it faces. */
+const stand = { left: 1, row: 2 };
 const pageOfRows = 8;
 // Cells: how wide the panel is, and the space for a graph.
 const widths = { small: 6, medium: 8, large: 12 };
@@ -80,6 +105,8 @@ const placesOf = (nodes: Place[] = []): Place[] =>
     ...(at && { at }),
     ...(children && { children: placesOf(children) }),
   }));
+/** What the floor goes without until its content is gone. */
+const sides = ["width", "depth"];
 // The floor shows its title with the plain characters of its font.
 const plain = (title: string) =>
   title
@@ -117,6 +144,10 @@ export class StageView {
   private focus?: { graph: string; node: string };
   private error?: string;
   private placed?: string;
+  /** What the floor was told last. */
+  private told: Partial<Placement> = {};
+  /** The presses that were there when it began to wait. */
+  private before: StagePresses = {};
   /** No space for graphs here, so the panel lists them. */
   private flat = false;
   private offered = "";
@@ -134,15 +165,19 @@ export class StageView {
   apply(news: ObjectValue) {
     this.arriving.push(news);
     if (news.more === true) return;
-    // Elements, listeners and live table versions form one revision.
+    // Elements, listeners, presses and live table versions form one revision.
     const heads = this.arriving.map((part) => part.stage as unknown as Head);
     for (const part of this.arriving) this.tree.apply(part as never);
     this.arriving = [];
+    const waited = this.head?.waiting;
     const head = {
       ...(news.stage as unknown as Head),
       heard: heads.flatMap((part) => part.heard),
       fresh: Object.fromEntries(
         heads.flatMap((part) => Object.entries(part.fresh)),
+      ),
+      presses: Object.fromEntries(
+        heads.flatMap((part) => Object.entries(part.presses ?? {})),
       ),
     };
     for (const [id, table] of this.tables) {
@@ -151,10 +186,13 @@ export class StageView {
         this.tables.set(id, { offset: table.offset, rows: [] });
     }
     this.head = head;
+    if (head.waiting && !waited) this.before = head.presses;
     this.changed = true;
     this.error = head.refusal?.text;
     for (const id of this.graphs.keys())
       if (this.tree.get(id)?.type !== "graph") this.graphs.delete(id);
+    for (const id of this.tables.keys())
+      if (!this.tree.get(id)) this.tables.delete(id);
     if (this.typing && this.tree.get(this.typing)?.type !== "input")
       this.typing = undefined;
   }
@@ -221,7 +259,18 @@ export class StageView {
     }
     const did = pressed(this.tree, action);
     if (!did) return;
-    if ("act" in did) return { revision, ...did.act };
+    if ("act" in did) {
+      const presses = this.head?.presses ?? {};
+      if (repeats(this.tree, presses, did.act)) return;
+      // The control goes down with the hand. The Shell knows the rest.
+      if (this.head && settles(this.tree, did.act)) {
+        const { id, value } = did.act;
+        const held = { id: "", state: "held" as const, value };
+        this.head = { ...this.head, presses: { ...presses, [id]: held } };
+        this.changed = true;
+      }
+      return { revision, ...did.act };
+    }
     this.changed = true;
     if ("edit" in did) this.typing = did.edit;
     else {
@@ -247,6 +296,12 @@ export class StageView {
     const act = { revision: this.drawn, id, event: "type", value };
     return same ? {} : { act };
   }
+  /** The user looks at something else, so nothing here has the focus. */
+  leave() {
+    if (!this.focus) return;
+    this.focus = undefined;
+    this.changed = true;
+  }
   // Element IDs can have characters that a key of the Shell cannot.
   private key(id: string) {
     const inputs = this.tree.all().filter((e) => e.type === "input");
@@ -260,12 +315,14 @@ export class StageView {
     if (!graph.nodes.length) return;
     const names = graph.nodes.map((n) => n.id);
     const own = this.focus?.graph === id ? this.focus.node : undefined;
-    const focus = own !== undefined && names.includes(own) ? own : selected;
+    const focus = own !== undefined && names.includes(own) ? own : undefined;
     const what = {
       id,
       label: String(element.label ?? id),
       graph,
       focus,
+      // The agent's choice stands back while the user looks at something else.
+      selected: focus ?? selected,
       attention,
       origin,
       size: spaces[sizeOf(element.size)],
@@ -322,12 +379,68 @@ export class StageView {
       // One without nodes is neither drawn nor listed yet.
       flat: (id) => !placed.has(id) && !!this.tree.children(id).length,
       error: this.error,
+      presses: this.head?.presses,
     });
     return { placed, width, depth, high, content, panel };
   }
-  private plan(panel: number) {
+  private plan(panel: number, screen: Screen) {
     const alone = this.spread(0);
-    return alone.content.length ? this.spread(panel) : alone;
+    if (!alone.content.length) return { ...alone, page: undefined };
+    const plan = this.spread(panel);
+    return { ...plan, page: this.lay(plan, screen) };
+  }
+  /** What the floor says about the Stage. */
+  private status(page?: ReturnType<StageView["lay"]>) {
+    const { waiting = false } = this.head ?? {};
+    const runs = this.tree.all().filter((e) => e.type === "progress");
+    const steps = runs.map(progressOf);
+    const over = ({ value, done, total, running }: (typeof steps)[0]) =>
+      total
+        ? (done ?? 0) >= total
+        : value === 1 || (done !== undefined && running === false);
+    const state: FloorState | null = waiting
+      ? "attention"
+      : steps.some((s) => s.failed)
+        ? "error"
+        : steps.every(over)
+          ? null
+          : "busy";
+    // The floor has one row for steps. It shows those that go on.
+    const counted = steps.filter((s) => s.done !== undefined);
+    const now = counted.find((s) => !over(s)) ?? counted.at(-1);
+    const work: FloorWork | null = now
+      ? {
+          done: now.done ?? 0,
+          ...(now.total && { total: now.total }),
+          ...(now.running !== undefined && { running: now.running }),
+        }
+      : null;
+    const waits = waiting
+      ? [
+          {
+            id: this.address,
+            row: stand.row,
+            column: page
+              ? stand.left +
+                waitingAt(this.tree, page.drawing.elements, {
+                  units,
+                  width: page.surface.width / units,
+                  presses: this.before,
+                })
+              : 0,
+          },
+        ]
+      : [];
+    return { state, work, waits };
+  }
+  /** Whether a press of the user ended the wait. */
+  private answer(): FloorAnswer | undefined {
+    if (!this.told.waits?.length || this.head?.waiting) return;
+    const { presses = {} } = this.head ?? {};
+    const answered = Object.keys(presses).some(
+      (id) => presses[id].id !== this.before[id]?.id,
+    );
+    return answered ? { id: this.address } : undefined;
   }
 
   /** Nothing if there is no free place for it in the World. */
@@ -339,21 +452,16 @@ export class StageView {
     const { stage } = tree;
     const size = sizeOf(stage.size);
     const most = compact ? widths.medium : widths[size];
-    const title = String(stage.title ?? "Stage");
-    const state: FloorState | null = head.waiting
-      ? "attention"
-      : tree.all().some((e) => e.type === "progress" && e.value !== 1)
-        ? "busy"
-        : null;
 
     this.flat = false;
-    let plan = this.plan(most);
+    let plan = this.plan(most, screen);
+    let status = this.status(plan.page);
     const spec = () => ({
       width: plan.width,
       depth: plan.depth,
       elevation: 0.75,
-      title: plain(title),
-      state,
+      title: plain(this.title),
+      ...status,
     });
     const at = head.at ? { x: head.at[0], z: head.at[1] } : head.beside;
     const smaller = async <T>(attempt: () => Promise<T>) => {
@@ -363,11 +471,13 @@ export class StageView {
         if (!/free|room/i.test(String(error)) || !plan.placed.size) throw error;
         // A list of the nodes still fits where the graph does not.
         this.flat = true;
-        plan = this.plan(most);
+        plan = this.plan(most, screen);
+        status = this.status(plan.page);
         return await attempt();
       }
     };
     const place = JSON.stringify(head.at);
+    let shrinks = false;
     try {
       if (!this.area)
         this.area = await smaller(() =>
@@ -375,18 +485,37 @@ export class StageView {
             ...spec(),
             ...at,
             allowFallback: true,
+            connectTo: head.owner ?? null,
+            restored: head.restored === true,
           }),
         );
       else {
         const area = this.area;
-        const { allocation } = area;
-        const change = Object.entries(spec()).filter(
-          ([key, value]) => allocation[key as "width"] !== value,
-        );
-        if (change.length)
+        const answer = this.answer();
+        // Only what is new, since saying a state again is news to the floor.
+        const change = () =>
+          Object.fromEntries(
+            Object.entries(spec()).filter(
+              ([key, value]) =>
+                !(shrinks && sides.includes(key)) &&
+                JSON.stringify(this.told[key as "width"]) !==
+                  JSON.stringify(value),
+            ),
+          );
+        // The floor goes from below its content only once that is gone.
+        const { width, depth } = area.allocation;
+        shrinks =
+          plan.width <= width &&
+          plan.depth <= depth &&
+          plan.width + plan.depth < width + depth;
+        if (answer || Object.keys(change()).length)
           await smaller(() =>
-            // If it does not fit where it is, it moves as little as it can.
-            area.configure(ctx, { ...spec(), allowFallback: true }),
+            area.configure(ctx, {
+              ...change(),
+              ...(answer && { answer }),
+              // If it does not fit where it is, it moves as little as it can.
+              allowFallback: true,
+            }),
           );
         // Another screen moved it. The place can be taken on this one.
         if (head.at && this.placed !== place)
@@ -397,17 +526,18 @@ export class StageView {
       return;
     }
     this.placed = place;
+    this.told = spec();
     const { area } = this;
 
     const { panel } = plan;
     if (this.pane && this.pane.width !== panel) await this.takeDown();
-    const { planes, height } = panel
-      ? await this.write(area, screen, title, plan)
+    const { planes, height } = plan.page
+      ? await this.write(area, screen, panel, plan.page)
       : { planes: [], height: 0 };
 
     const views = [...plan.placed].flatMap(([id, origin]) => {
       const graph = this.graph(id, origin);
-      return graph ? [graph.view] : [];
+      return graph ? [{ ...graph.view, lost: head.lost }] : [];
     });
     if (views.length || this.scene) {
       this.scene ??= await createGraphScene(
@@ -419,6 +549,7 @@ export class StageView {
       await this.scene.render(font, views);
     }
     this.drawn = head.revision;
+    if (shrinks) await area.configure(ctx, spec());
     const high = Math.max(height, plan.high, 1);
     const whole = {
       id: "all",
@@ -464,12 +595,15 @@ export class StageView {
     if (!area) return;
     const { allocation } = area;
     const { width, depth, address } = allocation;
+    // Nobody can answer it here, and nothing on it goes on.
+    const broken = { state: "error", work: null, waits: [] } as const;
+    this.told = { ...this.told, ...broken, waits: [] };
     // What is broken can also refuse to close.
     await Promise.allSettled([
       scene?.render(font, []).finally(() => scene.close()),
       this.takeDown(),
       contribute(ctx, address, [], []),
-      area.configure(ctx, { state: "error" }),
+      area.configure(ctx, { ...broken, waits: [] }),
     ]);
     return {
       stage: this.address,
@@ -486,27 +620,14 @@ export class StageView {
     this.pane = undefined;
     await pane?.window.clear().finally(() => pane.window.close());
   }
-  /** Draws the panel. It is as tall as what is on it. */
-  private async write(
-    area: Floor,
-    screen: Screen,
-    title: string,
+  private get title() {
+    return String(this.tree.stage.title ?? "Stage");
+  }
+  /** Lays out the panel. It is as tall as what is on it. */
+  private lay(
     { content, panel }: ReturnType<StageView["spread"]>,
+    { compact }: Screen,
   ) {
-    const { compact, font, icons, reduced, contract } = screen;
-    this.pane ??= {
-      width: panel,
-      window: await ippGrid.createWindow(
-        screen.host,
-        area.world,
-        contract,
-        font,
-        reduced,
-        icons,
-        { width: panel },
-      ),
-    };
-
     const { ink } = ippGrid;
     const width = panel * units;
     const limit = units * (compact ? 12 : tall[sizeOf(this.tree.stage.size)]);
@@ -519,7 +640,7 @@ export class StageView {
       compact,
     };
     const body = windowHeader(surface, {
-      title,
+      title: this.title,
       actions: [{ action: "close", label: "Close", icon: "closeIcon" }],
     });
     const pad = 16;
@@ -548,6 +669,27 @@ export class StageView {
       color: ink.page,
       finish: "page",
     });
+    return { surface, drawing, height };
+  }
+  /** Draws the panel. */
+  private async write(
+    area: Floor,
+    { host, contract, font, reduced, icons }: Screen,
+    panel: number,
+    { surface, drawing, height }: ReturnType<StageView["lay"]>,
+  ) {
+    this.pane ??= {
+      width: panel,
+      window: await ippGrid.createWindow(
+        host,
+        area.world,
+        contract,
+        font,
+        reduced,
+        icons,
+        { width: panel },
+      ),
+    };
     const { planes } = await this.pane.window.render({
       ...surface,
       elements: drawing.elements,
@@ -621,11 +763,11 @@ export class StageView {
     return contribute(ctx, this.area.address, widgets, views);
   }
   async close(ctx: Context) {
-    try {
-      await Promise.all([this.scene?.close(), this.pane?.window.close()]);
-    } finally {
-      await this.area?.close(ctx);
-      this.area = undefined;
-    }
+    const content = () =>
+      Promise.all([this.scene?.close(), this.pane?.window.close()]);
+    const { area } = this;
+    this.area = undefined;
+    if (area) await area.close(ctx, content);
+    else await content();
   }
 }

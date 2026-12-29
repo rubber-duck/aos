@@ -4,6 +4,7 @@ import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
 import { contribute, notify } from "@ipp/shell";
 import { openArea } from "@ipp/area";
 
+declare function setTimeout(callback: () => void, delay: number): number;
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
 declare const ippGrid: {
   palette: Record<string, string>;
@@ -32,15 +33,13 @@ async function open(ctx: Context) {
     depth: 5,
     elevation: 1.25,
     color: ippGrid.palette.accent,
-    connector: ippGrid.palette.accent,
   });
   scene = await ippGrid.createScene(area.world, contract, true, host);
 }
 
 async function close(ctx: Context) {
-  await scene?.close();
+  await area?.close(ctx, async () => scene?.close());
   scene = undefined;
-  await area?.close(ctx);
   area = undefined;
 }
 
@@ -101,6 +100,7 @@ export default defineActor<ObjectValue>({
       "probe.configure": message(["incoming"], "Update placement"),
       "probe.notify": message(["incoming"], "Post a test notification"),
       "probe.close": message(["incoming"], "Release the instance"),
+      "probe.crash": message(["incoming"], "Break without a chance to close"),
       "probe.open": message(["incoming"], "Reopen the instance"),
       "app.input": message(["incoming"], "Rename the sample"),
       "app.overlay": message(["incoming"], "Switch detail target"),
@@ -134,6 +134,10 @@ export default defineActor<ObjectValue>({
     else if (type === "probe.notify") await notify(ctx, "Ready");
     else if (type === "app.overlay" && payload.action === "select")
       selected = !selected;
+    else if (type === "probe.crash")
+      setTimeout(() => {
+        throw Error("The probe broke");
+      }, 0);
     else if (type === "probe.close") await close(ctx);
     else if (type === "probe.open" && !area) await open(ctx);
     else throw Error("Unsupported probe command");

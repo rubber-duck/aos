@@ -24,7 +24,9 @@ export function overlayCanvas(host, createOverlay, input, reducedMotion) {
       height,
       JSON.stringify([
         overlay.hint,
-        overlay.live,
+        // The lists of agents and of what waits change without a revision.
+        overlay.parts,
+        overlay.lost,
         overlay.marks,
         overlay.cards,
       ]),

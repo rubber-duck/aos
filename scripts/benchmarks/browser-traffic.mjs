@@ -32,14 +32,16 @@ async function measure({ operation, observe }) {
     if (observe) {
       const traffic = watchTraffic(host, "/server", {
         isAgent: () => false,
-        inFront: () => null,
+        placeOf: (path) => path,
         show(signals) {
-          for (const { from, to, reply, failed } of signals) {
+          // Every question goes the same way and is answered.
+          for (const { kind, from, to } of signals) {
             displayed = true;
             if (
-              failed ||
-              from !== (reply ? "/apps/probe" : "/apps/sender") ||
-              to !== (reply ? "/apps/sender" : "/apps/probe")
+              kind !== "answer" &&
+              (kind !== "ask" ||
+                from !== "/apps/sender" ||
+                to !== "/apps/probe")
             )
               invalid = true;
           }
@@ -105,8 +107,8 @@ async function measure({ operation, observe }) {
     )
       throw Error("Unexpected number of traffic notices");
     if (core({ op: "pending" })) throw Error("Unfinished deliveries");
-    // Let the Shell flush its 40 ms batch outside the measured interval.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Let the last batch for the World leave outside the measured interval.
+    await new Promise((resolve) => setTimeout(resolve, 300));
     if (invalid || displayed !== (visible && observe))
       throw Error("Unexpected traffic display");
     for (const counts of [calls, notices])

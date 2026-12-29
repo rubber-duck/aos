@@ -44,13 +44,17 @@ const {
   messageParts,
   nextInput,
   parseMermaid,
+  drawScrolled,
   pressed,
+  repeats,
   sends,
+  settles,
   StageTree,
   StageView,
   stageContent,
   stageNodes,
   startStages,
+  waitingAt,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
 );
@@ -158,7 +162,8 @@ test("a graph is drawn from its elements and keeps what still holds", () => {
       in: "map",
       status: "slow",
       attention: true,
-      to: ["map/db", { id: "map/gone" }],
+      state: "busy",
+      to: [{ id: "map/db", state: "error" }, { id: "map/gone" }],
     },
     { id: "map/data", type: "group", label: "Data", in: "map" },
     {
@@ -177,7 +182,14 @@ test("a graph is drawn from its elements and keeps what still holds", () => {
   assert.deepEqual(ids(graph.nodes), ["web", "db"]);
   assert.equal(graph.nodes[0].label, "Web · slow");
   assert.equal(graph.nodes[1].group, "data");
-  assert.deepEqual(graph.edges, [{ source: "web", target: "db" }]);
+  assert.equal(graph.nodes[0].state, "busy");
+  assert.deepEqual(graph.edges, [
+    { source: "web", target: "db", state: "error" },
+  ]);
+  // An assistant reads what the user sees of it.
+  const [read] = stageNodes(tree);
+  assert.equal(read.state.failed, "Web -> events-db");
+  assert.equal(read.children[0].state.state, "busy");
   assert.equal(graph.layout, undefined);
   assert.deepEqual([attention, selected], [["web"], "db"]);
   assert.equal(elements.get("db"), "map/db");
@@ -186,6 +198,7 @@ test("a graph is drawn from its elements and keeps what still holds", () => {
   const [list] = stageContent(tree, { flat: () => true }).content;
   assert.deepEqual(ids(list.children), ["map/web", "map/data"]);
   assert.equal(list.children[0].detail, "to events-db, map/gone");
+  assert.equal(list.children[0].state, "busy");
 });
 
 test("every node of a graph has a name of its own", () => {
@@ -401,16 +414,22 @@ test("a long Stage reaches the application that draws it in any script", async (
   }
 });
 
-test("a new grid gets the full Stage including listeners and live table versions", async () => {
+test("a new grid gets the full Stage including listeners, presses and live table versions", async () => {
   const { feed, news } = await shellStages();
   const address = "Jobs";
   const ids = Array.from({ length: 270 }, (_, i) => `i${i}-${"x".repeat(220)}`);
   const heard = ids.map((id) => ({ id, on: ["open"] }));
   const fresh = Object.fromEntries(ids.map((id, i) => [id, i]));
+  const presses = Object.fromEntries(
+    ids.map((id) => [id, { id: `p-${id}`, state: "unknown" }]),
+  );
+  const part = (list, from, to) =>
+    Object.fromEntries(Object.entries(list).slice(from, to));
   const slice = (from, to) => ({
     address,
     heard: heard.slice(from, to),
-    fresh: Object.fromEntries(Object.entries(fresh).slice(from, to)),
+    fresh: part(fresh, from, to),
+    presses: part(presses, from, to),
   });
   for (let i = 0; i < ids.length; i += 45) {
     const set = Object.fromEntries(
@@ -438,6 +457,7 @@ test("a new grid gets the full Stage including listeners and live table versions
   assert.equal(view.tree.size, ids.length + 1);
   assert.deepEqual(view.head.heard, heard);
   assert.deepEqual(view.head.fresh, fresh);
+  assert.deepEqual(view.head.presses, presses);
 });
 
 test("a late table reply cannot replace the rows of a newer query on the same page", () => {
@@ -524,4 +544,143 @@ test("an element from a newer version still shows its label", () => {
   const [shown] = stageContent(tree).content;
   assert.deepEqual([shown.type, shown.label], ["item", "Later"]);
   assert.ok(parseMermaid("flowchart LR\n a --> b").nodes.length === 2);
+});
+
+/** The parts and controls of a panel, as a theme gets them. */
+function draw(tree, presses) {
+  const surface = {
+    ink: new Proxy({}, { get: (_, name) => name }),
+    parts: [],
+    controls: [],
+  };
+  const area = { x: 0, y: 0, width: 480, height: 900 };
+  const { content } = stageContent(tree, { presses });
+  drawScrolled(surface, area, content, { id: "stage", position: 0 });
+  return surface;
+}
+
+test("a press belongs to its control and adds nothing else", () => {
+  const tree = stage([
+    { id: "where", type: "choice", options: ["One", "Two"], selected: "Two" },
+    { id: "go", type: "button", label: "Go" },
+  ]);
+  const rest = stageContent(tree).content;
+  const presses = {
+    go: { id: "1", state: "failed", reason: "No access" },
+    where: { id: "2", state: "held" },
+  };
+  const [choice, button] = stageContent(tree, { presses }).content;
+  assert.equal(button.press, "failed");
+  assert.equal(button.reason, "No access");
+  assert.deepEqual(choice.pressed, { option: "1", press: "held" });
+  // Nothing at rest says anything, and no element comes or goes.
+  assert.ok(!("press" in rest[1]) && !("pressed" in rest[0]));
+  assert.equal(rest.length, 2);
+  const [still, pressed] = [draw(tree), draw(tree, presses)];
+  const bare = ({ press: _, tip: __, ...part }) => part;
+  assert.deepEqual(pressed.parts.map(bare), still.parts);
+  assert.deepEqual(pressed.controls.map(bare), still.controls.map(bare));
+  for (const list of [pressed.parts, pressed.controls])
+    assert.deepEqual(
+      list.filter((p) => p.press).map((p) => p.press),
+      ["held", "failed"],
+    );
+  assert.equal(pressed.controls.at(-1).tip, "No access");
+  const words = stageNodes(tree, [], undefined, presses);
+  const go = words.find((n) => n.id === "go");
+  assert.equal(go.state.press, "failed");
+  assert.equal(go.state.reason, "No access");
+
+  // The form that the screen sends has no element, so it goes by "stage".
+  const form = stage([{ id: "why", type: "input", label: "Why?" }]);
+  const { content: sent } = stageContent(form, {
+    presses: { stage: { id: "3", state: "unknown" } },
+  });
+  assert.equal(sent.at(-1).label, "Send");
+  assert.equal(sent.at(-1).press, "unknown");
+});
+
+test("the same press cannot be made twice while it is held", () => {
+  const tree = stage([
+    { id: "where", type: "choice", options: ["One", "Two"], selected: "One" },
+  ]);
+  const pick = (value) => ({ id: "where", event: "choose", value });
+  const press = { id: "go", event: "press" };
+  for (const state of ["held", "done", "failed", "unknown"]) {
+    const presses = { go: { state }, where: { state } };
+    assert.equal(repeats(tree, presses, press), state === "held");
+    assert.equal(repeats(tree, presses, pick("One")), state === "held");
+    // Another option is another answer.
+    assert.equal(repeats(tree, presses, pick("Two")), false);
+  }
+  assert.equal(settles(tree, pick("One")), true);
+  assert.equal(settles(tree, { id: "where", event: "type" }), false);
+  // Among other questions a choice only fills in the form.
+  const form = stage([
+    { id: "where", type: "choice", options: ["One", "Two"] },
+    { id: "why", type: "input", label: "Why?" },
+  ]);
+  assert.equal(settles(form, pick("One")), false);
+  assert.equal(settles(form, { id: "stage", event: "press" }), true);
+});
+
+test("progress is what the agent says, in steps or as a share", () => {
+  const tree = stage([
+    { id: "a", type: "progress", label: "A", done: 3, total: 5 },
+    { id: "b", type: "progress", label: "B", value: 0.4 },
+    { id: "c", type: "progress", label: "C" },
+    { id: "d", type: "progress", label: "D", done: 2, failed: true },
+  ]);
+  const { parts } = draw(tree);
+  const cells = parts.filter((p) => p.finish === "cells");
+  assert.deepEqual(
+    cells.map((c) => [c.done, c.total, c.running, c.failed]),
+    [
+      [3, 5, false, false],
+      [0.4, 1, false, false],
+      // Under way, and nobody knows how far.
+      [0, 0, true, false],
+      [2, 0, false, true],
+    ],
+  );
+  // AOS has seen none of it, so all of it is only claimed.
+  assert.ok(cells.every((c) => c.claimed === true));
+  // Neither a run nor a light: it stands at its value at once.
+  assert.ok(!parts.some((p) => ["run", "glint"].includes(p.finish)));
+  assert.deepEqual(
+    ["3 of 5", "40%", "Working", "2 done"].filter(
+      (words) => !parts.some((p) => p.label === words),
+    ),
+    [],
+  );
+});
+
+test("the next thing to do has a column in front of it", () => {
+  const tree = stage([
+    { id: "row", type: "group", arrange: "row", label: "Pick" },
+    { id: "left", type: "button", label: "Left", in: "row" },
+    { id: "right", type: "button", label: "Right", in: "row" },
+  ]);
+  const at = { units: 60, width: 8 };
+  const drawn = (x, id) => ({ id, at: { x, y: 0, width: 200, height: 40 } });
+  const nodes = [
+    { id: "row", children: [drawn(20, "left"), drawn(260, "right")] },
+    drawn(100, "why"),
+    drawn(0, "stage:send"),
+  ];
+  const now = (presses) => waitingAt(tree, nodes, { ...at, presses });
+  assert.equal(now(), 2);
+  // A pressed one waits for the agent, not for the user.
+  assert.equal(now({ left: { id: "1", state: "held" } }), 6);
+  const right = { ...tree.get("right"), emphasis: "high" };
+  tree.apply({ set: { right } });
+  assert.equal(now(), 6);
+  // A question comes before the buttons, until it has an answer.
+  const why = { type: "input", label: "Why?", order: 9 };
+  tree.apply({ set: { why } });
+  assert.equal(now(), 3);
+  tree.apply({ set: { why: { ...why, value: "So" } } });
+  assert.equal(now(), 6);
+  // Scrolled out of view, it is behind the middle of the panel.
+  assert.equal(waitingAt(tree, [], at), 4);
 });

@@ -87,7 +87,7 @@ function expander(title, content, { open = false, style = "" } = {}) {
     fold.inert = !open;
   }
   const toggle = button("", () => set(!open), "toggle");
-  toggle.append(iconSvg("next"), ...[title].flat());
+  toggle.append(iconSvg("expand"), ...[title].flat());
   toggle.setAttribute("aria-controls", fold.id);
   reveal(fold, element);
   set(open);

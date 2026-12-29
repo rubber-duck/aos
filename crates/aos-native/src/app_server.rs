@@ -418,7 +418,7 @@ pub async fn serve(
             .set(session.clone())
             .map_err(|_| "Duplicate session")?;
         if let Some(voice) = &voice {
-            voice.show(stages.clone()).await;
+            voice.show(stages.clone(), chat.clone()).await?;
         }
         if let Some(chat) = &chat {
             let linked = stages.chat.set(chat.clone()).is_ok();
@@ -432,6 +432,18 @@ pub async fn serve(
         chat.events
             .set(session.clone())
             .map_err(|_| "Duplicate event source")?;
+        if let Some(access) = host.authorization.access.get() {
+            let chat = Arc::downgrade(chat);
+            let asks = move |agent: &aos_core::ActorRef| {
+                if let Some(chat) = chat.upgrade() {
+                    chat.asks(agent);
+                }
+            };
+            access
+                .asks
+                .set(Box::new(asks))
+                .map_err(|_| "Duplicate listener")?;
+        }
     }
     let resource = host.authorization.resource(&session.actor);
     let registry = host

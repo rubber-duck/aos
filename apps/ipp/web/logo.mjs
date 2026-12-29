@@ -1,11 +1,10 @@
 // The AOS mark: four separate parts that form one A. The browser and the
 // native client draw the same lines from here.
 import {
+  groundDepth,
   homeView,
   idleSeconds,
-  packetOn,
-  packetTail,
-  poolAt,
+  lampAt,
   tileLevel,
   tileSize,
 } from "./ground.mjs";
@@ -321,51 +320,28 @@ export function groundScene(area, idle, glow) {
   ].map(Math.floor);
   const [bx, bz] = logoBase(area);
   const half = tileSize / 2;
-  const tiles = [],
-    packets = [];
+  const tiles = [];
   const visible = ([x, y]) =>
     x > -60 && y > -60 && x < area.width + 60 && y < area.height + 60;
   for (let i = left; i <= right; i++)
     for (let j = back; j <= front; j++) {
       const [x, z] = [i + 0.5, j + 0.5];
       if (!visible(project(x, 0, z))) continue;
+      const level = tileLevel(i, j, idle);
+      const y = groundDepth * (level - 1);
       tiles.push({
         points: [
-          project(x - half, 0, z - half),
-          project(x + half, 0, z - half),
-          project(x + half, 0, z + half),
-          project(x - half, 0, z + half),
+          project(x - half, y, z - half),
+          project(x + half, y, z - half),
+          project(x + half, y, z + half),
+          project(x - half, y, z + half),
         ],
-        level: tileLevel(i, j, idle),
-        pool: poolAt(x, z),
-        ring: glow(x - bx, z - bz),
+        level,
+        lamp: lampAt(x, z, view),
+        glow: glow(x - bx, z - bz),
       });
     }
-  // The packets that run in the gaps.
-  const steps = 6;
-  for (const flip of [false, true])
-    for (let n = flip ? left : back; n <= (flip ? right : front); n++) {
-      const packet = packetOn(n, idle);
-      if (!packet) continue;
-      const point = (k) => {
-        const along = packet.at - (packet.way * packetTail * k) / steps;
-        return flip ? [n, along] : [along, n];
-      };
-      for (let k = 0; k < steps; k++) {
-        const [a, b] = [point(k), point(k + 1)];
-        const alpha = (0.03 + 0.97 * poolAt(...a)) * 0.6 * (1 - k / steps);
-        const ends = [project(a[0], 0, a[1]), project(b[0], 0, b[1])];
-        if (alpha > 0.02 && ends.some(visible))
-          packets.push({
-            a: ends[0],
-            b: ends[1],
-            width: k ? 1.6 : 2.4,
-            tint: "cyan",
-            alpha,
-          });
-      }
-    }
-  return { tiles, packets };
+  return tiles;
 }
 /** The light around the mark: of its lit parts and of the passing `waves`. */
 export const logoGlow =
@@ -433,7 +409,7 @@ export function logoScene(
     const body = glass * built * (0.02 + 0.035 * lit + 0.16 * flash);
     // One tile of the part. Like those on the ground, some are brighter.
     const tile = (points, i, j, alpha) => {
-      const level = tileLevel(i + 9 * index, j, idle);
+      const level = tileLevel(i + 9 * index, j, idle) ** 2;
       faces.push({
         points,
         tint,

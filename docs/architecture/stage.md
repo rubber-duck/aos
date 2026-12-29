@@ -171,6 +171,7 @@ An agent asks for anything else with `stage.listen`, and so does any other agent
 - **A successful request replaces all your listeners.** Use `events: []` to clear them. If any binding fails, the Stage keeps the previous set and reports which element and events to check.
 - **Each event has the revision of the Stage after it.** It is not a new `base`, because the agent may not know everything you saw.
 - **For Chat, the Stage sends structured events through the trusted conversation client.** The readable sentence appears once in history alongside `inbox.events`. The provider receives the sender, message ID, cause and payload as data. The label cannot load a skill or set priority. For a click, `observedRevision` is the frame the user acted on. Events that arrive while the agent works wait with [other messages](../../apps/ipp/README.md#stop-wait-and-send-now) and can share one turn.
+- **A press is not over when it is accepted.** It is held until the agent says [what became of it](#what-became-of-a-press).
 - **Text the Stage refused holds a press back**, so the agent never gets an answer without it.
 - **Closing is not an answer.** It starts no turn unless the agent listens for `closed`.
 - **A question at any depth waits for you**, whether it came with `stage.open` or later. It stops waiting when you answer or when an agent writes your answer down in `selected` or `value`. Any other change to a question or a button asks again.
@@ -189,15 +190,59 @@ If an agent has since changed, added, moved or removed any of it, the press is r
 
 The Stage can compare with any earlier revision. Each element keeps the revision at which each of its fields was last written and at which something was last taken out of it, for as long as the element exists. A Stage saved by an earlier version knows only that something was taken out, not what, and then refuses.
 
+## What became of a press
+
+**Accepted is not completed.** A pressed control stays down until the real result is there, and an outcome that nobody knows looks unknown. This holds for buttons, for a choice that is an answer by itself and for the **Send** of the screen, which has the ID `stage`.
+
+The Stage actor on the server owns this state. It keeps the last press of each control with its name, the revision the user saw and one of four states. Every screen gets it with `stages.open` and with each change, so a second or a reloaded screen shows the same.
+
+| State | What is known |
+| --- | --- |
+| `held` | The Stage has accepted the press, and an agent can still say what became of it |
+| `done` | An agent said that what the user wanted has happened |
+| `failed` | An agent said that it has not, and why. Or no agent was there to get the press, or the server could not save it |
+| `unknown` | An agent had the press, and none can say any more what became of it |
+
+The agent says it in the next `stage.update`, on the element that was pressed:
+
+```json
+{ "type": "stage.update", "payload": { "set": [{ "id": "clean", "press": "failed", "reason": "The disk is locked" }] } }
+```
+
+`press` is `working`, `done` or `failed`, and `failed` needs a `reason` of a few words. It is a word about the press and not a field of the element. So it cannot conflict with what others write, needs no `base` and does not count as a change. The `stage.event` of a press names it as `press` and says in `result` how to answer.
+
+| Transition | Why it is sound |
+| --- | --- |
+| Pressed → `held` | The Stage took the press and passes it on. A press with the same name, or a second one while the first is held, is not sent again |
+| `held` → `done` or `failed`, by a word | Only agents that may change the Stage can say it. A word that comes before the agent has got this press means an earlier one and is ignored |
+| `held` → `done`, by a change | An agent that has got the press changes or removes what was pressed. That is its answer. A change by anybody else, or by one that said `working`, is not |
+| `held` → `unknown`, at the end of a turn | The turn that got the press has ended without a word. Nobody else has the task, so waiting for more would be a guess |
+| `working` → `held` beyond the turn | The agent has said that it goes on, and its runtime still waits for something in the same work, such as a job or the answer of another actor. When nothing is left to wait for and no word has come, it is `unknown`. So it is when a turn fails or is stopped. If a runtime does not say what it waits for, the press is held for one more turn |
+| `held` → `unknown` or `failed`, when the agent goes | It is `unknown` if any agent had the press. It is `failed` if none had, because then nobody acted on it |
+| `held` → at rest | The user took the prompt back while it still waited for the agent |
+| `held` → `unknown`, at a restart of the server | The new process cannot know what the old one still did. If the prompt still waits and goes out later, the press is held again |
+| `unknown` or `failed` → another state, by a word | The agent knows better now, for example in its next turn |
+| `done`, `failed`, `unknown` → at rest | `done` ends with the next act of the user on this Stage. The others stay until the control is pressed again or changes |
+
+- **The order is that of the Stage.** It is told that an agent gets a press before the agent has it. The end of a turn goes through the same line as the messages of the agent and names the presses it was about. So it cannot overtake a last word, nor end a press that came later.
+- **An agent that may only read the Stage has no say.** It hears of the press, but what it does with that neither holds nor ends it.
+- **An agent without prompts** has no turns. For an actor that handles `stage.event` itself, the turn is the handling of that message. It has the press when it begins with that, and not when the message arrives.
+- **An agent that knows nothing of this** keeps working. If it changes what was pressed, that is the result. Otherwise the press ends as `unknown`, which is true. A saved Stage without presses opens with all controls at rest.
+- **An answer is complete with the press, and an order is not.** A question on a card therefore goes away at once, and a card with a button of the agent stays until its result.
+
+**Until the server answers, the screen speaks for itself.** It gives the press its name and shows it as `held` at once. If the server refuses it, or if it never left the screen, it is `failed`. If the connection breaks after it was sent, it is `unknown`. Only this screen shows that, since no other one knows about it. The state of the server replaces it as soon as it has a newer one. A decision in [Access control](authorization.md) follows the same rules, with the host in the place of the agent.
+
+**A press changes nothing else on the Stage.** The state belongs to the control and is drawn on it, without a label or a badge. The reason is what the control says when you point at it, and assistants read it.
+
 ## Where it stands and how it looks
 
 A Stage gets a floor in the grid. Graphs stand on the floor, and all other elements are written on a panel beside them.
 
 **The screen draws nothing that the agent did not create.** A Stage with only a graph has no panel, and the floor is as large as what stands on it. The panel shows the title that the agent gave, a button to close it and, if questions have no button of their own, one to send the answers. Who made the Stage is in the list of agents, where you can close it too.
 
-While it asks something, the floor shows `attention` and the Stage counts under **Waiting**. You can move it, and it stays where you put it on every screen.
+While it asks something, the floor shows `attention` and the Stage counts under **Waiting**. A Stage is one thing that waits, so it has one flag. The viewer says in front of which column the next step is, so that the [World](visual-language.md) can lead there: the first question without an answer, or else the most important button. You can move it, and it stays where you put it on every screen.
 
-`"place": "shell"` shows it as a card that follows you instead, for a quick question. A card goes away with your answer and comes back if the agent changes it. A Stage that finds no free floor is shown as a card too.
+`"place": "shell"` shows it as a card that follows you instead, for a quick question. A card goes away with your answer and comes back if the agent changes it. If you press a button of the agent on it, it stays until the agent has said what became of that. A Stage that finds no free floor is shown as a card too.
 
 The agent says what matters, and the screen works out positions and sizes:
 
@@ -207,10 +252,14 @@ The agent says what matters, and the screen works out positions and sizes:
 | `emphasis` | `high` or `low` |
 | `size` | `small`, `medium` or `large`, for an element or the whole Stage |
 | `attention` | The user must not miss this |
+| `state` | On a node of a graph: `busy`, `attention`, `error` or `done`. On a link in `to`: `busy` or `error` |
 | `disabled` | It cannot be used right now |
+| `done`, `total`, `running`, `failed` | The steps of a `progress`, in whole numbers. Leave out a `total` that nobody knows. `value` is a share from 0 to 1 instead |
 | `near` | Place the Stage beside an element you see, by its [number](semantic-view.md#naming-elements) |
 
-On the grid, a graph's `size` sets the space available to the whole diagram. On a node, `size` scales its block and label. The layout may wrap or shrink to fit. A node with `high` emphasis has a brighter surface and rim. With `low` emphasis its surface and label are muted. Graphs also take [Mermaid annotations](../../packages/ipp-graph/README.md#layout-annotations) for these settings, platforms, rows and order. Highlighting belongs to the [Shell](semantic-view.md#highlighting), so it works on Stages too.
+**Progress is what the agent says about itself.** AOS has not seen it, so it is drawn as claimed: at its new value at once, without a run or a light on it. The floor shows the same steps in its front row.
+
+On the grid, a graph's `size` sets the space available to the whole diagram. On a node, `size` scales its block and label. The layout may wrap or shrink to fit. A node with `high` emphasis has a brighter surface and rim. With `low` emphasis its surface and label are muted. A `state` is [what the agent says](../../packages/ipp-graph/README.md#what-a-graph-does) that a node or a link does. The host checks the word and nothing else. Graphs also take [Mermaid annotations](../../packages/ipp-graph/README.md#layout-annotations) for these settings, platforms, rows and order. Highlighting belongs to the [Shell](semantic-view.md#highlighting), so it works on Stages too.
 
 ## Live data
 
@@ -271,8 +320,11 @@ The [service](../../crates/aos-native/src/app_stages.rs) keeps the Stages and th
 
 The update rules are [tested](../../crates/aos-native/src/stage/tests.rs) with several agents that edit at random from outdated copies: no agent overwrites a value it has not seen, no refused update leaves a trace, and a reader of the feed ends up with the same tree.
 
+A press is followed to each of its outcomes on two screens at once, with an agent that answers, one that fails, one that is stopped and a reload in between.
+
 Still missing:
 
+- **Progress in a held button.** An agent can say that it goes on, but not how far it is. That needs a `progress` beside the button.
 - **Pictures.** `image` only shows its label. Pixels do not fit into control messages and need a [named stream](packages.md).
 - **Sharing across machines.** An agent on another host cannot be let into a Stage yet.
 - **Sources for live tables.** Nothing on the application server answers `table.read` yet. The reads, checks and updates are tested against a test actor.
@@ -288,3 +340,4 @@ Still missing:
 1. **An agent that would overwrite what it has not seen is refused.** The alternative is that the last one wins, which loses edits silently.
 2. **Permission to change covers the whole Stage.** Permission for a single subtree would need a change to [authorization](authorization.md).
 3. **The grid is the default place**, with `"place": "shell"` for quick questions.
+4. **A press has an outcome, and silence is one.** An agent that ends its turn without a word leaves `unknown`. Taking the end of a turn for success would tell the user something that nobody has seen.

@@ -1,10 +1,18 @@
 export type Direction = "LR" | "RL" | "TD" | "TB" | "BT";
 export type Shape = "box" | "round" | "diamond" | "cylinder" | "circle";
 export type GraphGroup = { id: string; label?: string; group?: string };
+/**
+ * What an agent or an application says about a node: it works, waits for the
+ * user, failed or finished well. The words are those of a floor.
+ */
+export type NodeState = "busy" | "attention" | "error" | "done";
+/** The same for a link: something runs over it, or it failed. */
+export type EdgeState = "busy" | "error";
 export type GraphNode = GraphGroup & {
   kind?: Shape;
   size?: "small" | "medium" | "large";
   emphasis?: "high" | "low";
+  state?: NodeState;
 };
 export type GraphEdge = {
   source: string;
@@ -12,6 +20,7 @@ export type GraphEdge = {
   arrow?: "forward" | "both" | "none";
   dotted?: boolean;
   label?: string;
+  state?: EdgeState;
 };
 export type Links = "auto" | "all" | "bundled";
 /**
@@ -55,7 +64,18 @@ export function nodeEmphasis(value: string) {
   if (value === "high" || value === "low") return value;
   throw Error("Use high or low for emphasis");
 }
-export type Edge = Required<GraphEdge>;
+export function nodeState(value: string): NodeState {
+  if (["busy", "attention", "error", "done"].includes(value))
+    return value as NodeState;
+  throw Error("Use busy, attention, error or done for the state of a node");
+}
+
+export function edgeState(value: string): EdgeState {
+  if (value === "busy" || value === "error") return value;
+  throw Error("Use busy or error for the state of a link");
+}
+export type Edge = Required<Omit<GraphEdge, "state">> &
+  Pick<GraphEdge, "state">;
 export type Topology = {
   direction: Direction;
   nodes: Node[];
@@ -150,7 +170,7 @@ export function normalize(input: Graph): Topology {
       group,
     })),
     nodes: nodes.map(
-      ({ id, label = id, kind = "box", group = "", size, emphasis }) => {
+      ({ id, label = id, kind = "box", group = "", size, emphasis, state }) => {
         check(id);
         if (group && !parents.has(group)) throw Error("Unknown node group");
         if (!["box", "round", "diamond", "cylinder", "circle"].includes(kind))
@@ -163,19 +183,26 @@ export function normalize(input: Graph): Topology {
           group,
           ...(size !== undefined && { size: nodeSize(size) }),
           ...(emphasis !== undefined && { emphasis: nodeEmphasis(emphasis) }),
+          ...(state !== undefined && { state: nodeState(state) }),
         };
       },
     ),
-    edges: edges.map(
-      ({ source, target, arrow = "forward", dotted = false, label }) => {
-        if (!ids.has(source) || !ids.has(target))
-          throw Error("Unknown edge endpoint");
-        if (!["forward", "both", "none"].includes(arrow))
-          throw Error("Invalid edge arrow");
+    edges: edges.map(({ source, target, state, ...edge }) => {
+      const { arrow = "forward", dotted = false, label } = edge;
+      if (!ids.has(source) || !ids.has(target))
+        throw Error("Unknown edge endpoint");
+      if (!["forward", "both", "none"].includes(arrow))
+        throw Error("Invalid edge arrow");
+      return {
+        source,
+        target,
+        arrow,
+        dotted,
         // Links can come from data that nobody checked, where null means none.
-        return { source, target, arrow, dotted, label: String(label ?? "") };
-      },
-    ),
+        label: String(label ?? ""),
+        ...(state != null && { state: edgeState(state) }),
+      };
+    }),
   };
   if (input.layout) {
     checkLayout(topology, input.layout);

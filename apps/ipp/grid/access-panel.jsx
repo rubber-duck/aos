@@ -16,6 +16,7 @@ import {
   Select,
   Tab,
 } from "./panel-controls.jsx";
+import { createFocus, PanelFocus } from "./panel-focus.jsx";
 import {
   advance,
   Box,
@@ -25,6 +26,7 @@ import {
   Enter,
   Glyph,
   Line,
+  Mark,
   Motions,
   PanelContext,
   Push,
@@ -33,9 +35,9 @@ import {
   Rule,
   STACK,
   small,
+  states,
   Tag,
   tagWidth,
-  tones,
   usePanel,
   Words,
   widthOf,
@@ -105,7 +107,8 @@ const blocks = {
   state: ({ block }) => <State {...block} />,
   quote: ({ block, width }) => (
     <Box kind={ROW} width={width} fit_height margin_top={18}>
-      <Box fill="amber" width={3} height={quoteHeight(block, width - 19)} />
+      {/* The words of an agent. */}
+      <Box fill="text" width={2} height={quoteHeight(block, width - 19)} />
       <Box
         flex={1}
         gap={12}
@@ -215,11 +218,11 @@ const Blocks = ({ blocks: list, width }) =>
     );
   });
 function State({ text, tone }) {
-  const name = tones[tone] ?? "neutral";
+  const { mark, tone: words } = states[tone] ?? { tone };
   return (
     <Box kind={ROW} gap={9} align_items={0}>
-      <Box fill={name} width={9} height={9} align_y={0} />
-      <Line text={text} size={small} tone={name} align_y={0} />
+      <Mark state={mark} />
+      <Line text={text} size={small} tone={words ?? "neutral"} align_y={0} />
     </Box>
   );
 }
@@ -284,7 +287,7 @@ function Fold({ fold, width, pad = 0 }) {
   return (
     <Folding open={fold.open}>
       <Press
-        look="flat"
+        look="menuRow"
         label={fold.title}
         press={fold.press}
         height={48}
@@ -292,7 +295,7 @@ function Fold({ fold, width, pad = 0 }) {
         padding_left={pad}
         width={width}
       >
-        <Glyph name="next" tone="accent" turn={fold.open ? 1 : 0} />
+        <Glyph name="expand" open={fold.open} />
         <Line
           text={fold.title}
           tone={fold.open ? "text" : "neutral"}
@@ -321,7 +324,7 @@ function Grant({ fold, width }) {
   return (
     <Folding open={fold.open} fill="field" edge="line" width={width}>
       <Press
-        look="flat"
+        look="menuRow"
         label={fold.title}
         press={fold.press}
         height={48}
@@ -330,7 +333,7 @@ function Grant({ fold, width }) {
         padding_right={14}
         width={width}
       >
-        <Glyph name="next" tone="accent" turn={fold.open ? 1 : 0} />
+        <Glyph name="expand" open={fold.open} />
         <Line text={fold.title} bold align_y={0} />
         <Line text={on} size={small} tone="neutral" align_y={0} />
         <Push />
@@ -359,20 +362,19 @@ function Entry({ item, width, pad }) {
   const height = 2 * pad + names * body * 1.5 + 1 + under.length * small * 1.5;
   return (
     <Press
-      look="flatRow"
+      look="menuRow"
       label={title}
       press={press}
       selected={current}
       align_items={2}
       fit_width={false}
     >
-      <Box fill="accent" alpha={current ? 1 : 0} width={3} height={height} />
       <Box
         flex={1}
-        fit_height
+        height={height}
         padding_top={pad}
         padding_bottom={pad}
-        padding_left={15}
+        padding_left={18}
         padding_right={15}
       >
         <Box kind={ROW} align_items={0} fit_width={false}>
@@ -390,7 +392,7 @@ function Entry({ item, width, pad }) {
               <Line
                 text={outcome.text}
                 size={small}
-                tone={outcome.tone === "approved" ? "online" : "neutral"}
+                tone={states[outcome.tone]?.tone ?? "neutral"}
               />
             )}
           </Box>
@@ -451,7 +453,7 @@ function List({ list, width, height, flows }) {
       {action && (
         <>
           <Press
-            look="flatRow"
+            look="menuRow"
             label={action.label}
             press={action.press}
             selected={action.current}
@@ -460,12 +462,8 @@ function List({ list, width, height, flows }) {
             padding_left={18}
             fit_width={false}
           >
-            <Glyph name={action.icon} tone="accent" />
-            <Line
-              text={action.label}
-              tone={action.current ? "text" : "accent"}
-              align_y={0}
-            />
+            <Glyph name={action.icon} />
+            <Line text={action.label} align_y={0} />
           </Press>
           <Rule />
         </>
@@ -604,19 +602,21 @@ function Detail({ detail, width, flows }) {
       {detail.note && (
         <Region open={detail.note.open}>
           <Box
-            fill="note"
+            kind={ROW}
+            fill="field"
             width={width}
             fit_height
+            gap={10}
             padding_left={pad}
             padding_right={pad}
             padding_top={12}
             padding_bottom={12}
           >
+            <Glyph name="warning" size={18} align_y={-1} />
             <Words
               text={detail.note.text}
               size={small}
-              tone="amber"
-              width={width - 2 * pad}
+              width={width - 2 * pad - 28}
             />
           </Box>
         </Region>
@@ -643,7 +643,7 @@ function Authority({ top, width }) {
           width={inner}
           fit_height
         >
-          <State text={top.state} tone={top.on ? "approved" : "pending"} />
+          <State text={top.state} tone={top.on ? "approved" : "text"} />
           {!compact && (
             <Line text={top.text} size={small} tone="neutral" align_y={0} />
           )}
@@ -668,8 +668,8 @@ function Notice({ message, width }) {
   return (
     <Enter
       key={message.n}
-      clip={error ? "arrive" : "visit"}
-      fill={error ? "bad" : "good"}
+      clip={error ? "appear" : "visit"}
+      fill="panel"
       edge={tone}
       align_x={0}
       align_y={1}
@@ -680,7 +680,7 @@ function Notice({ message, width }) {
       padding_bottom={9}
       style={{ opacity: 1, layer: 40 }}
     >
-      <Words text={text} width={room} tone={tone} />
+      <Words text={text} width={room} tone={error ? "error" : "text"} />
     </Enter>
   );
 }
@@ -700,7 +700,7 @@ function Header({ page, close, width }) {
         width={width}
         fit_height
       >
-        {!compact && <Glyph name="shield" size={24} tone="accent" />}
+        {!compact && <Glyph name="shield" size={24} />}
         <Line text="Access control" size={size} bold align_y={0} />
         <Push />
         {page.scopes.length > 0 && (
@@ -717,7 +717,7 @@ function Header({ page, close, width }) {
             {page.scopes.map((scope) => (
               <Press
                 key={scope.id}
-                look="flatRow"
+                look="menuRow"
                 label={scope.about}
                 press={scope.press}
                 selected={scope.current}
@@ -738,7 +738,7 @@ function Header({ page, close, width }) {
           </Box>
         )}
         <Press
-          look="flat"
+          look="menuRow"
           label="Close access control"
           press={close}
           width={44}
@@ -771,7 +771,7 @@ function Header({ page, close, width }) {
 
 const headerHeight = (compact) => (compact ? 4 : 8) + 42 + 44 + 1;
 function Page({ page, width, height, close }) {
-  const { compact } = usePanel();
+  const { compact, focus, reduced } = usePanel();
   const tab = page.tabs.find(({ current }) => current).id;
   const { list, detail, top, retry } = page;
   const room = height - headerHeight(compact);
@@ -807,6 +807,7 @@ function Page({ page, width, height, close }) {
       </Box>
       {page.message && <Notice message={page.message} width={width} />}
       <Box edge="edge" width={width} height={height} />
+      <PanelFocus {...{ focus, width, height, reduced }} layer={30} />
     </Box>
   );
 }
@@ -852,6 +853,7 @@ export function createAccessPanel(
   { font, icons, reduced = false, close, stated },
 ) {
   const answers = new Map();
+  const focus = createFocus();
   const skin = cyberGlassSkin(contract);
   const root = createRoot(world, {
     host,
@@ -877,6 +879,7 @@ export function createAccessPanel(
               compact: width < compactBelow,
               stated,
               answers,
+              focus,
             }}
           >
             <Motions contract={contract} />

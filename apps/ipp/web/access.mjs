@@ -19,6 +19,8 @@ export async function startAccess(host, port, invalidate, onRequests, link) {
   const versions = new Map();
   // What waits for a decision on each host, for the Shell's own list.
   const requested = new Map();
+  // How the user decided here, by the address of the request.
+  const decisions = new Map();
   let operate;
   const reading = new Set();
   function publishCount(scope, size, version) {
@@ -180,10 +182,15 @@ export async function startAccess(host, port, invalidate, onRequests, link) {
   port.onmessage = async ({ data }) => {
     const { scope = host.namespace, ...command } = data;
     let error;
+    // The request can be gone before the answer to this is here.
+    const decided = `access:${scope}/${command.id}`;
+    if (["approve", "deny"].includes(command.op))
+      decisions.set(decided, { no: command.op === "deny" });
     try {
       if (!hosts.includes(scope)) throw Error("Unknown authorization host");
       if (command.op !== "read") await operate(scope, "change", command);
     } catch (cause) {
+      decisions.delete(decided);
       error = cause.message;
     }
     try {
@@ -197,6 +204,12 @@ export async function startAccess(host, port, invalidate, onRequests, link) {
     address,
     requests,
     delegation,
+    /** How the user decided about a request on this screen, if so. */
+    decided(address) {
+      const decision = decisions.get(address);
+      decisions.delete(address);
+      return decision;
+    },
     /** Requests that wait for the user, in the words of this host's policy. */
     waiting: () =>
       [...requested].flatMap(([scope, items]) =>

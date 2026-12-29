@@ -1,7 +1,14 @@
 // Finds a place for the words on links. They stand on the tiles next to their
 // own link, where neither another name nor another link gets in the way.
 import type { Point } from "./layout";
-import { captionSize, inset, lip, type Plan, textWidth } from "./platforms";
+import {
+  captionSize,
+  inset,
+  linkReach,
+  lip,
+  type Plan,
+  textWidth,
+} from "./platforms";
 
 type Rect = [left: number, low: number, right: number, high: number];
 
@@ -74,7 +81,7 @@ export function placeCaptions(
     ...names.map((n) => cover(view, corners(n), 0.08)),
   ]);
   const runs = lines.map((line) =>
-    views.map((view) => line.map((piece) => cover(view, piece, 0.1))),
+    views.map((view) => line.map((piece) => cover(view, piece, linkReach))),
   );
   const key = (p: Point) => p.join();
   const used = new Map<string, number>();

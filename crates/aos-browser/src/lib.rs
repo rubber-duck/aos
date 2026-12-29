@@ -500,7 +500,7 @@ impl BrowserCore {
         let s = &self.sources[&actor.id];
         let mut result = json!({
             "active": !s.watches.is_empty(),
-            "screen": s.interested("screen"),
+            "screen": s.observers("screen"),
             "ready": ready,
             "retry": retry,
         });

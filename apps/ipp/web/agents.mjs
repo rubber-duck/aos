@@ -10,15 +10,20 @@ function stepOf({ step, stopping, writing }) {
 export const working = ({ status }) =>
   status === "accepted" || status === "streaming";
 
-/** The state, in the colors of the floors, and a few words about it. */
+/**
+ * The state, in the colors of the floors, and a few words about it. The last
+ * value tells that it failed and the user has seen that.
+ */
 function stateOf(row, ask) {
   if (ask) return ["attention", ask];
   if (working(row)) return ["busy", stepOf(row)];
   const { status, unseen } = row;
+  // After a stop the user knows that messages wait. Anything else is news.
+  if (row.held && status === "completed") return ["attention", "Messages wait"];
   if (status === "failed" || status === "unavailable")
-    return [unseen ? "error" : undefined, "Failed"];
+    return [unseen ? "error" : undefined, "Failed", !unseen];
   if (status === "interrupted" || status === "unknown")
-    return [unseen ? "error" : undefined, "Interrupted"];
+    return [unseen ? "error" : undefined, "Interrupted", !unseen];
   if (status === "conflict") return [undefined, "Read only"];
   if (status === "stopped") return [undefined, "Stopped by you"];
   if (!row.count) return [undefined, "Nothing asked yet"];
@@ -50,12 +55,13 @@ function timeOf(row, now) {
 export function agentList(rows, { windows, asks, current, labels, now }) {
   const agents = rows
     .map((row) => {
-      const [tone, step] = stateOf(row, asks.get(row.path));
+      const [tone, step, broken = false] = stateOf(row, asks.get(row.path));
       return {
         id: row.id,
         title: row.title,
         name: labels.get(row.provider) ?? row.provider,
         tone,
+        broken,
         step,
         time: timeOf(row, now),
         updated: row.updated,
@@ -80,7 +86,7 @@ export function agentList(rows, { windows, asks, current, labels, now }) {
 /**
  * Follows the agents of this login. The server sends every row once and then
  * the ones that change, so a new screen and an open one work the same way.
- * `onMessages` gets who exchanged messages with them on the server.
+ * `onMessages` gets what the messages of these agents do on the server.
  */
 export async function startAgents(host, link, repaint, onMessages) {
   const { alias, session } = link;
@@ -101,7 +107,7 @@ export async function startAgents(host, link, repaint, onMessages) {
         description: "Private updates to the list of agents on this screen",
         messages: {
           "agents.changed": incoming("Add, change or remove one agent"),
-          "agents.messages": incoming("Who just exchanged messages with them"),
+          "agents.messages": incoming("What their messages do"),
         },
       },
       async (request) => {
@@ -111,7 +117,7 @@ export async function startAgents(host, link, repaint, onMessages) {
         )
           throw Error("Unexpected source of agents");
         if (request.message.type === "agents.messages")
-          return onMessages(request.message.payload.messages);
+          return onMessages(request.message.payload);
         const { agent, gone } = request.message.payload;
         if (gone) rows.delete(gone);
         else rows.set(agent.id, agent);

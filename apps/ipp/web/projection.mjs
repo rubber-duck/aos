@@ -34,6 +34,29 @@ export function boxProjection(width, height, view) {
   };
 }
 
+/**
+ * The place on the ground, as X and Z, that is seen at a height `y` of the
+ * screen, straight below or above `to`. It stays between `left` and `right`.
+ */
+export function groundBelow(
+  { width, height },
+  view,
+  [x, z],
+  { y, left, right },
+) {
+  const [tx, ty, tz, yaw, pitch, orthoHeight] = view;
+  const a = (yaw * Math.PI) / 180,
+    b = (pitch * Math.PI) / 180;
+  const ca = Math.cos(a),
+    sa = Math.sin(a);
+  const scale = height / orthoHeight;
+  const across = width / 2 + scale * (ca * (x - tx) - sa * (z - tz));
+  const u = (Math.max(left, Math.min(right, across)) - width / 2) / scale;
+  const v = (y - height / 2) / scale;
+  const deep = (v - Math.cos(b) * ty) / Math.sin(b);
+  return [tx + ca * u + sa * deep, tz - sa * u + ca * deep];
+}
+
 // A window is a vertical plane in its owner's local world. Regions on it are
 // in canvas units and become skewed rectangles under the same camera.
 export function planeProjection(viewport, view, area, pane) {

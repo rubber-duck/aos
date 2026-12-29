@@ -8,6 +8,61 @@ let tools = [],
 const pending = new Map();
 let closeAfterConnect = false;
 let screenAfterConnect = false;
+let talkAfterConnect = false;
+let speakAfterConnect = false;
+let speaks = false;
+// Whom the caller is with in Chat, and what the last one of them answered.
+let partner,
+  answer = "";
+const agentIn = (text) => /"agent":"([^"]+)"/.exec(text)?.[1];
+const said = (role, text) =>
+  send({
+    method: "thread/realtime/transcript/done",
+    params: { threadId: "voice-fixture", role, text },
+  });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// The provider writes down what each side has said, once it is complete.
+async function converse() {
+  talkAfterConnect = false;
+  for (const [role, text] of [
+    ["user", "Which one is almost full?"],
+    ["assistant", "events-db is."],
+  ]) {
+    await sleep(4000);
+    said(role, text);
+  }
+}
+// Pass on what the caller says to the agent they are with.
+async function speak(text) {
+  if (speakAfterConnect) {
+    speakAfterConnect = false;
+    said("user", "What is in the queue?");
+    await callTool("aos_delegate", {
+      prompt: "chat-fixture: What is in the queue?",
+      agent: partner,
+    });
+    said("assistant", "I have asked.");
+  } else if (text.startsWith("News from an agent in Chat.")) {
+    const news = JSON.parse(text.slice(text.indexOf("{")));
+    answer = `${news.outcome}: ${news.text}`;
+    said("assistant", answer);
+  } else if (text.startsWith("The caller is with")) {
+    const before = partner;
+    partner = agentIn(text);
+    if (!partner) return;
+    said("user", "And what did the other one say?");
+    // Words that were still meant for the one before must not land here.
+    const late = await callTool("aos_delegate", {
+      prompt: "chat-fixture: Too late",
+      agent: before ?? "codex/0000000000000000",
+    });
+    const { status } = await callTool("aos_work_status", {});
+    await callTool("aos_delegate", {
+      prompt: `chat-fixture: The other one: ${answer}. Late words: ${late.status}. You: ${status}`,
+      agent: partner,
+    });
+  }
+}
 const callTool = (tool, args) => {
   if (!tools.some((t) => t.name === tool))
     throw new Error("Undeclared voice tool");
@@ -113,6 +168,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     screenAfterConnect = params.transport.sdp.includes(
       "s=browser-fixture-screen",
     );
+    talkAfterConnect = params.transport.sdp.includes("s=browser-fixture-talk");
+    speaks = speakAfterConnect = params.transport.sdp.includes(
+      "s=browser-fixture-partner",
+    );
+    partner = agentIn(params.prompt);
     // Test the browser signaling exchange only. This is not a media peer.
     if (params.transport.sdp.includes("s=browser-fixture"))
       send({
@@ -138,6 +198,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     screenAfterConnect
   )
     void useScreen();
+  else if (
+    method === "thread/realtime/appendText" &&
+    params.role === "developer" &&
+    talkAfterConnect
+  )
+    void converse();
+  else if (
+    method === "thread/realtime/appendText" &&
+    params.role === "developer" &&
+    speaks
+  )
+    void speak(params.text);
   else if (
     method === "thread/realtime/appendText" &&
     /^On your Stage /.test(params.text)

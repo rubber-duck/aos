@@ -1,5 +1,5 @@
 import { iconFont } from "./icons.mjs";
-import { navigation, pickControl } from "./navigation.mjs";
+import { navigation, onFloor, pickControl } from "./navigation.mjs";
 import { overlayCanvas } from "./overlay-canvas.mjs";
 import { present } from "./presentation.mjs";
 
@@ -134,20 +134,23 @@ export async function attachShell({
     if (!closed) opened(latest);
   }
   if (createConversation)
-    conversation = createConversation(
-      (name, payload) =>
-        name === "screen.level"
-          ? draw(() => screen.level(payload))
-          : call(name, payload),
-      (phase) => draw(() => screen.voice(phase)),
+    conversation = createConversation(call, (phase) =>
+      draw(() => screen.voice(phase)),
     );
+  // A conversation has its other end on the server.
+  const talk = (action) => !overlay?.lost && conversation?.[action]();
   function controlAt(x, y) {
     return pickControl(controls, x, y);
   }
   // What the pointer is on answers at once. The Shell's own controls move
-  // here. An application gets one message and moves its own. If it is slow, it
-  // only gets the latest.
-  let hand, touched, telling, untold;
+  // here. An application gets one message and moves its own, and so does the
+  // World for the tiles of a floor. If one is slow, it only gets the latest.
+  let hand, touched;
+  const tell = newest("screen.touch");
+  const tellWorld = newest("screen.hand");
+  const callFor = newest("screen.called");
+  let tile = "{}",
+    called;
   const touchable = (c) =>
     c?.action &&
     !c.editor &&
@@ -158,6 +161,12 @@ export async function attachShell({
   function touch(next) {
     hand = next;
     const under = next && controlAt(next.x, next.y);
+    onTiles(under, next);
+    // A card or a row of what waits: its flag on the floor answers.
+    if (under?.stage !== called) {
+      called = under?.stage;
+      callFor({ stage: called });
+    }
     const target = touchable(under) ? under : undefined;
     const pressed = !!target && next.pressed === true;
     const { action, address, stage, owner, overlay: own } = target ?? {};
@@ -178,16 +187,35 @@ export async function attachShell({
     touched = target && { key, own };
     moved();
   }
-  async function tell(value) {
-    untold = value;
-    if (telling) return;
-    telling = true;
-    while (untold && !closed) {
-      const next = untold;
-      untold = undefined;
-      await call("screen.touch", next).catch(() => {});
+  /** The pointer on the tiles of a floor, in steps that nobody can see. */
+  function onTiles(under, next) {
+    const at = {};
+    if (under?.area) {
+      const { x, z } = onFloor(under, next);
+      const step = (n) => Math.round(8 * n) / 8;
+      at.address = under.address;
+      Object.assign(at, { x: step(x), z: step(z) });
+      at.pressed = next.pressed === true;
     }
-    telling = false;
+    const now = JSON.stringify(at);
+    if (now === tile) return;
+    tile = now;
+    tellWorld(at);
+    moved();
+  }
+  function newest(name) {
+    let telling, untold;
+    return async (value) => {
+      untold = value;
+      if (telling) return;
+      telling = true;
+      while (untold && !closed) {
+        const next = untold;
+        untold = undefined;
+        await call(name, next).catch(() => {});
+      }
+      telling = false;
+    };
   }
   let hoverTimer,
     visibleHint,
@@ -317,7 +345,7 @@ export async function attachShell({
     // Browser capture and playback must begin inside the user's gesture.
     // Pressing anything else keeps the conversation going, so you can point
     // at something while you talk about it.
-    if (target?.voice) return conversation?.toggle();
+    if (target?.voice) return talk(target.voice);
     if (target?.editor) return;
     if (target?.inputAction === "submit") return input.send();
     if (target?.inputAction === "attach") return input.attach();
@@ -450,7 +478,9 @@ export async function attachShell({
       } else if (key === "w") {
         draw(() => screen.act("menu:waiting"));
       } else if (key === "enter" || key === "v") {
-        conversation?.toggle();
+        talk("toggle");
+      } else if (key === "m") {
+        talk("mute");
       } else if (/^[1-9]$/.test(key)) {
         const area = areas[Number(key) - 1];
         if (area) draw(() => screen.view("focus", area.address));

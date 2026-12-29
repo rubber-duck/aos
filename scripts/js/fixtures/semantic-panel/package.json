@@ -8,9 +8,9 @@
   },
   "dependencies": {
     "@aos": "2.0.1",
-    "@aos/semantic-ipp": "2.3.0",
-    "@ipp": "2.2.1",
-    "@ipp/graph": "3.3.0",
+    "@aos/semantic-ipp": "2.4.0",
+    "@ipp": "2.3.0",
+    "@ipp/graph": "3.4.0",
     "@ipp/sdk": "1.1.0"
   }
 }

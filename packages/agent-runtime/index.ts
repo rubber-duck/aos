@@ -582,6 +582,9 @@ export function nativeAgent(provider: Provider, connect: Connect) {
           truncated: answer.length > previewLimit,
           ...(textStream ? { textStream } : {}),
           ...(stopped && status === "cancelled" ? { stopped: true } : {}),
+          ...(review.conversation
+            ? { waiting: review.conversation.waiting() }
+            : {}),
           error,
         });
     } catch (cause) {

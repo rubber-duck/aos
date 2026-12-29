@@ -9,7 +9,8 @@
   --ease: cubic-bezier(0.2, 0, 0, 1);
 }
 /* Built from the tiles of the floor, like the Shell: square, with a thin rim.
-   One question or subject is large, one button is lit, the rest is quiet. */
+   One question or subject is large, one button has a strong rim, the rest is
+   quiet. Cyan is the user's: pointer, focus and choice. */
 * {
   box-sizing: border-box;
 }
@@ -81,19 +82,14 @@ select {
   background: var(--plate);
   border: 1px solid var(--plate-edge);
 }
+/* A block with a front. It rises under the pointer and is a hole while it is
+   pressed. Its top, and so its text, stays where it is. */
 button {
   --front: #10222a;
+  --under: #2a4549;
   box-shadow:
     0 3px 0 var(--front),
-    0 4px 0 #2a4549;
-}
-/* Pressing a block lowers its top. The ground it stands on stays. */
-button:active:enabled {
-  position: relative;
-  top: 2px;
-  box-shadow:
-    0 1px 0 var(--front),
-    0 2px 0 #2a4549;
+    0 4px 0 var(--under);
 }
 input,
 select {
@@ -109,42 +105,35 @@ select,
   cursor: pointer;
 }
 button:hover:enabled {
+  --under: var(--hover-edge);
   background: var(--hover);
   border-color: var(--hover-edge);
+  box-shadow:
+    0 5px 0 var(--front),
+    0 6px 0 var(--under);
+}
+button:active:enabled {
+  background: var(--field);
+  border-color: var(--hover-edge);
+  box-shadow: inset 0 3px 0 #03090c;
 }
 button:disabled {
   opacity: 0.5;
   cursor: default;
 }
 :focus-visible {
-  outline: 2px solid var(--text);
-  outline-offset: 2px;
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 .primary {
-  --front: #2c7f88;
-  background: var(--accent);
-  border-color: #b9fbff;
-  color: var(--page);
+  background: var(--main);
+  border-color: var(--main-edge);
   font-weight: 600;
 }
-.primary:hover:enabled {
-  background: #a3f7ff;
-  border-color: #fff;
-}
 .primary:disabled {
-  --front: #10222a;
   background: var(--plate);
   border-color: var(--plate-edge);
   color: var(--neutral);
-}
-.danger {
-  background: var(--danger);
-  border-color: var(--danger-edge);
-  color: var(--error);
-}
-.danger:hover:enabled {
-  background: #55373d;
-  border-color: var(--error);
 }
 /* Buttons that are part of the page and not blocks on it. */
 nav button,
@@ -173,12 +162,9 @@ input[type="checkbox"] {
   font-size: 13px;
   line-height: 18px;
 }
+/* So many wait for the user. */
 .badge {
-  min-width: 18px;
-  padding: 0 5px;
-  text-align: center;
-  background: var(--amber);
-  color: var(--page);
+  color: var(--amber);
   font-weight: 600;
 }
 .count {
@@ -212,7 +198,6 @@ h1 {
 h1 .icon {
   width: 24px;
   height: 24px;
-  color: var(--accent);
 }
 .context {
   display: flex;
@@ -230,7 +215,7 @@ h1 .icon {
   white-space: nowrap;
 }
 .context button[aria-pressed="true"] {
-  background: var(--focus);
+  background: var(--chosen);
   color: var(--text);
 }
 .close {
@@ -243,22 +228,22 @@ nav {
 }
 nav button {
   min-height: 44px;
-  border-width: 0 0 2px;
+  border-width: 0;
   color: var(--neutral);
-}
-nav button.selected {
-  border-color: var(--accent);
-  color: var(--text);
+  outline-offset: -2px;
 }
 nav button:hover:enabled,
 .filters button:hover:enabled,
 .close:hover:enabled {
   background: #ffffff0a;
   border-color: transparent;
+  box-shadow: none;
   color: var(--text);
 }
+nav button.selected,
 nav button.selected:hover:enabled {
-  border-color: var(--accent);
+  background: var(--chosen);
+  color: var(--text);
 }
 
 /* A list, and what is selected in it. */
@@ -310,14 +295,14 @@ main {
   flex: 1;
   min-height: 44px;
   padding: 10px 4px;
-  border-width: 0 0 2px;
+  border-width: 0;
   color: var(--neutral);
   font-size: 13px;
   outline-offset: -2px;
 }
 .filters [aria-selected="true"],
 .filters [aria-selected="true"]:hover:enabled {
-  border-color: var(--accent);
+  background: var(--chosen);
   color: var(--text);
 }
 .request {
@@ -326,20 +311,19 @@ main {
   grid-template-columns: minmax(0, 1fr) max-content;
   align-items: baseline;
   gap: 2px 8px;
-  padding: 12px 18px 12px 15px;
+  padding: 12px 18px;
   text-align: left;
-  border-width: 0 0 0 3px;
+  border-width: 0;
   outline-offset: -2px;
   overflow-wrap: anywhere;
 }
 .request:hover:enabled {
   background: #ffffff0a;
-  border-color: transparent;
+  box-shadow: none;
 }
 .request[aria-current="true"],
 .request[aria-current="true"]:hover {
-  background: var(--focus);
-  border-color: var(--accent);
+  background: var(--chosen);
 }
 .request strong {
   font-weight: 600;
@@ -366,11 +350,11 @@ main {
   padding: 0 18px;
   border-width: 0 0 1px;
   border-color: var(--line);
-  color: var(--accent);
+  box-shadow: none;
   outline-offset: -2px;
 }
 .new[aria-pressed="true"] {
-  background: var(--focus);
+  background: var(--chosen);
   color: var(--text);
 }
 .reserved {
@@ -432,25 +416,26 @@ main {
   height: 9px;
   background: currentColor;
 }
+/* Green, amber and red are on the mark. Only what waits or was refused says so
+   in its words too. */
 .state.approved,
 .outcome.approved {
-  color: var(--online);
+  color: var(--text);
+}
+.state.approved::before {
+  background: var(--online);
 }
 .state.pending {
   color: var(--amber);
 }
-.state.replaced {
-  color: var(--neutral);
-}
-.state.denied,
-.state.revoked {
+.state.denied {
   color: var(--error);
 }
 /* What the actor says about itself is a quote and not a fact. */
 .statement {
   margin-top: 18px;
   padding: 2px 0 2px 16px;
-  border-left: 3px solid var(--amber);
+  border-left: 2px solid var(--text);
 }
 .statement p + h3 {
   margin-top: 14px;
@@ -596,18 +581,14 @@ main {
 }
 .toggle:hover:enabled {
   background: none;
-  color: var(--text);
-}
-.toggle:active:enabled {
-  position: static;
   box-shadow: none;
+  color: var(--text);
 }
 .toggle .icon {
   flex: none;
-  color: var(--accent);
 }
 .toggle[aria-expanded="true"] .icon {
-  transform: rotate(90deg);
+  transform: scaleY(-1);
 }
 .review > .expander {
   margin-top: 22px;
@@ -648,11 +629,11 @@ main {
   padding: 0 18px;
 }
 .note {
-  background: #2a2620;
+  background: var(--field);
 }
 .note p {
   padding: 12px 32px;
-  color: var(--amber);
+  color: var(--text);
 }
 .authority {
   flex: none;
@@ -674,8 +655,7 @@ main {
   padding: 10px 18px;
   translate: -50%;
   border: 1px solid var(--online);
-  background: #0b2a2a;
-  color: var(--online);
+  background: var(--panel);
   pointer-events: none;
 }
 .message:empty {
@@ -683,26 +663,20 @@ main {
 }
 .message.error {
   border-color: var(--error);
-  background: var(--danger);
   color: var(--error);
 }
 
-/* The window answers the hand like the Shell: up a little, down on a press. */
+/* What opens starts at its title, and what is new fades in where it stays. */
 @media (prefers-reduced-motion: no-preference) {
   button,
   input,
   select {
     transition:
-      transform 0.18s cubic-bezier(0.3, 1.8, 0.5, 1),
       box-shadow 0.18s ease-out,
       background 0.18s,
       border-color 0.18s,
       color 0.18s,
       opacity 0.18s;
-  }
-  .bar button:hover:enabled:not(:active),
-  .row button:hover:enabled:not(:active) {
-    transform: translateY(-1px);
   }
   button:active:enabled {
     transition-duration: 0.05s;
@@ -711,15 +685,9 @@ main {
     transition: grid-template-rows 0.3s var(--ease);
   }
   .inner {
-    transform: translateY(-10px);
     transition:
-      transform 0.3s var(--ease),
       opacity 0.2s,
       visibility 0.3s;
-  }
-  .expander > [aria-expanded="true"] + .fold > .inner,
-  .fold[data-open="true"] > .inner {
-    transform: none;
   }
   .toggle .icon {
     transition: transform 0.3s var(--ease);
@@ -734,22 +702,16 @@ main {
     animation-duration: 0s;
   }
   .message {
-    animation: arrive 0.22s var(--ease);
+    animation: appear 0.22s var(--ease);
   }
   .message:not(.error) {
     animation:
-      arrive 0.22s var(--ease),
+      appear 0.22s var(--ease),
       leave 0.4s 6s ease-in forwards;
   }
   @keyframes appear {
     from {
       opacity: 0;
-    }
-  }
-  @keyframes arrive {
-    from {
-      opacity: 0;
-      transform: translateY(10px);
     }
   }
   @keyframes leave {
@@ -761,13 +723,11 @@ main {
   dialog::backdrop {
     transition:
       opacity 0.2s ease-out,
-      transform 0.2s ease-out,
       overlay 0.2s allow-discrete,
       display 0.2s allow-discrete;
   }
   dialog:not([open]) {
     opacity: 0;
-    transform: translateY(8px);
   }
   dialog:not([open])::backdrop {
     opacity: 0;
@@ -775,7 +735,6 @@ main {
   @starting-style {
     dialog[open] {
       opacity: 0;
-      transform: translateY(14px);
     }
     dialog[open]::backdrop {
       opacity: 0;

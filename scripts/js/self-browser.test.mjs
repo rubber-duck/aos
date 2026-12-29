@@ -13,13 +13,13 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { chromium } from "@playwright/test";
 import inputs from "../../crates/aos-native/src/dev_inputs.json" with {
   type: "json",
 };
 import { studio } from "../self-dev/browser.mjs";
 import { discover } from "../self-dev/config.mjs";
 import { build, identity, verify } from "../self-dev/release.mjs";
+import { launchBrowser } from "./launch-browser.mjs";
 
 async function fixture(home) {
   const config = await discover({ browser: true });
@@ -210,7 +210,7 @@ test("Browser edits both projects, rotates the IPP SDK and world, and retains th
   assert.equal(dev.pid, undefined);
   assert.equal((await release.command("activate", { id: first })).status, 401);
 
-  browser = await chromium.launch({ args: ["--enable-unsafe-swiftshader"] });
+  browser = await launchBrowser();
   const page = await browser.newPage({
     viewport: { width: 1440, height: 940 },
   });

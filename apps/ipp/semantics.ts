@@ -7,7 +7,9 @@ export {
   messageParts,
   nextInput,
   pressed,
+  repeats,
   sends,
+  settles,
   stageContent,
   stageNodes,
 } from "../../packages/stage/draw";

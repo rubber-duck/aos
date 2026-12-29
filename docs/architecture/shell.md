@@ -25,7 +25,7 @@ The order is an estimate. Nothing has been measured yet.
 
 ## Three parts
 
-**Agents, top left.** One row per agent: its task, what it is doing right now and since when, with its windows below. The tile has the same color as the agent's floor: white while it works, amber when it needs you, red when it failed, green when it has finished. The rows are grouped by machine as soon as there is more than one.
+**Agents, top left.** One row per agent: its task, what it is doing right now and since when, with its windows below. The mark in front is the front row of the agent's floor: white cells while it works, an amber flag when it needs you, a red cell that is crossed out when it failed, and a green edge when it has finished. The rows are grouped by machine as soon as there is more than one.
 
 **The World shows the same list in space.** Zoom out and every floor carries a sign with its agent and current step. Press a sign or a row and the camera flies there. This is the normal way to switch, and the list is for when you want text.
 
@@ -45,7 +45,9 @@ The order is an estimate. Nothing has been measured yet.
 - **The shield and Chat's unread dot.** Waiting and the list show the same without a permission of their own.
 - **Notices about things that need you.** They go to Waiting. A notice remains for news that needs no answer.
 
-The eye that shows an assistant is reading your screen stays visible at all times.
+The eye that shows an assistant is reading your screen stays visible at all times, with the names of who reads.
+
+When the connection is lost, one line above the message line says so and since when. The World stays open, and whatever needs the server is dim and does nothing until the connection is back.
 
 ## What it needs
 
@@ -58,7 +60,7 @@ The eye that shows an assistant is reading your screen stays visible at all time
 | Signs on floors | Drawn by the Shell from the feed. Applications supply nothing |
 | Other machines | Waits for [pairing](routing-discovery.md#peer-enrollment-and-removal), which is designed and not built. Until then there is one machine and no group headings |
 
-**An assistant can do the same, with its own permissions.** Each operation is a Shell message, so voice needs no second design. Listing agents gets a role of its own, because it reveals what all of them work on. An assistant that tells another agent something sends it under its own name and never under yours.
+**An assistant can do the same, with its own permissions.** Each operation is a Shell message, so voice needs no second design. Listing agents gets a role of its own, because it reveals what all of them work on. An assistant that tells another agent something sends it under its own name and never under yours. What you say yourself to the [agent in the message line](media-voice.md#the-agent-that-hears-you) is your message, and is marked as spoken.
 
 ## When something breaks
 
@@ -66,14 +68,14 @@ This is built. It holds in the browser and in the native client, which run the s
 
 **An error stays where it happens.** If one application or one Stage cannot open, draw, resize or take an input, the others and the Shell go on. The [part that calls applications](../../apps/ipp/web/apps.mjs) contains the error.
 
-- **An application** gets a notice with its name that says what did not work. One whose worker broke down can still be closed from the list of agents, and its floor goes with it.
-- **A Stage** gets a card in the Shell's own frame that says "This could not be drawn." and why. The card has the title, the agent and the close button of every other card, and nothing that the agent wrote in its content. The floor of the Stage is empty and red. Its next change is drawn again. The viewer draws one Stage per message, so a large one does not take the others with it. The camera and the rest of the Shell never wait for a Stage that takes long to lay out.
+- **An application** gets a notice with its name that says what did not work. One that has crashed gets no notice. Its floor lies [broken and dark](visual-language.md#one-look-for-each-thing) and the list of agents says so, until you close it there.
+- **A Stage** gets a card in the Shell's own frame that says "This could not be drawn." and why. The card has the title, the agent and the close button of every other card, and nothing that the agent wrote in its content. The floor of the Stage is empty, and a tile of its front row breaks like that of any other failure. Its next change is drawn again. If the viewer itself crashes, all Stages on the grid get such a card and their floors fold away. The next change of a Stage starts a new viewer for it. The viewer draws one Stage per message, so a large one does not take the others with it. The camera and the rest of the Shell never wait for a Stage that takes long to lay out.
 
 **A lost link does not end the Shell.** Its windows stay where they are, and you can still look around. The [link](../../apps/ipp/web/server-link.mjs) counts as lost when it closes, or when the server was silent for 15 seconds although it signs a snapshot every two. The same controller then connects again:
 
 - It waits half a second before the first try and twice as long before each later one, up to 30 seconds. It tries at once when the page becomes visible or the network returns.
 - Afterwards every service runs the same routine as at the start. The feeds of agents and Stages send everything again, followed conversations go on from their last cursor, and a layout that changed meanwhile is saved. An agent that is still working on your message can use this screen again.
-- Nothing you do meanwhile counts as sent. A message stays in the line and what you typed on a Stage stays in its field. When the link is lost while something is on its way, the Shell says that it may not have arrived.
+- Nothing you do meanwhile counts as sent. A message stays in the line, with a notice if you try to send it, and what you typed on a Stage stays in its field. When the link is lost while something is on its way, the Shell says that it may not have arrived.
 - A login that has ended needs a new one, and an updated server needs a reload. The Shell says which and does not try again.
 
 [`connection`](../../apps/ipp/web/connection.mjs) holds the state for everything that shows it.

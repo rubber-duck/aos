@@ -28,13 +28,13 @@ export const signals = Object.freeze({
   done: "#2ee89a",
 });
 // The face and the rim of each kind of tile, for pages that CSS draws. They
-// match what the skin of the Shell and of windows paints with light.
+// match what the skin of the Shell and of windows paints with light: everything
+// is glass, the main button has a stronger rim, and cyan is the user's.
 export const plates = Object.freeze({
   panel: ["#08161f", "#3f767d"],
-  plate: ["#1a333d", "#46666b"],
-  hover: ["#24464f", "#5d9da3"],
-  chosen: ["#2b6068", "#66c6d0"],
-  lit: ["#2b5860", "#5d9da3"],
+  plate: ["#152b34", "#46666b"],
+  main: ["#152b34", "#a9c3c6"],
+  hover: ["#19343e", "#74f1fb"],
+  chosen: ["#1f5962", "#74f1fb"],
   field: ["#07161c", "#36494d"],
-  danger: ["#3c3039", "#8a5f62"],
 });

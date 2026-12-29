@@ -40,7 +40,7 @@ await scene.render(font, [graph.view]);
 
 When the graph changes, pass the result from before as the second argument, as in `graphElement(next, graph)`. Its nodes then [stay where they are](../ipp-graph/README.md#on-the-grid) as far as possible.
 
-`graph` is Mermaid or [`@ipp/graph`](../ipp-graph/README.md) data. [Layout annotations](../ipp-graph/README.md#layout-annotations) choose platforms, rows and order. `graph.pressed(scene.pick(action))` gives the ID of the pressed node. `scene.touch(payload)` lights up the node under the pointer.
+`graph` is Mermaid or [`@ipp/graph`](../ipp-graph/README.md) data. [Layout annotations](../ipp-graph/README.md#layout-annotations) choose platforms, rows and order. `graph.pressed(scene.pick(action))` gives the ID of the pressed node. `scene.touch(payload)` lights up the node under the pointer. An assistant also reads the [states](../ipp-graph/README.md#what-a-graph-does) of nodes and links.
 
 ## Text entry and pictures
 

@@ -178,11 +178,12 @@ The assistant never borrows your authority. Opening, selecting, expanding, filte
 
 **Highlighting belongs to the Shell, so it works on any element in any application.** Applications do not implement it.
 
-- `shell.focus` draws amber corner brackets around each element, and an optional short note beside the first. The note goes on whichever side covers the least.
-- Brackets follow their element when it moves, the layout changes or you move the camera. An element that is off screen gets a tag at the edge that points towards it, and the reply names it in `offscreen`.
+- `shell.focus` draws a white frame around each element, straight on the panel or around the block of a diagram, and an optional short note beside the first. The note goes on whichever side covers the least and starts with the name of the agent if there is room.
+- If the agent has a floor in the World, a white line leads over the ground from there to the first element.
+- Frames follow their element when it moves, the layout changes or you move the camera. An element that is off screen gets a tag at the edge that points towards it, and the reply names it in `offscreen`.
 - Marks take no input. The control underneath still works.
 - They sit below menus, and are hidden while a dialog such as a permission request is open.
-- They stay until the assistant replaces or clears them, or you press **Esc**.
+- They stay until the assistant replaces or clears them, you press **Esc**, or the element is gone.
 
 **A highlight appears when its message arrives. Nothing is tied to speech.** An assistant that wants to time a highlight to its words can send the message at the right moment, so a later voice provider needs no new Shell messages.
 
@@ -202,7 +203,8 @@ A line between two elements, `shell.connect`, is proposed and not built.
 - **Reading covers every open application on that screen**, including other conversations in Chat. The approval says so. Limiting a reader to some applications is not built.
 - **A screenshot shares visible content across applications.** This includes other chats and submitted text. While permission lasts the agent can take more pictures. IPP blacks out fields marked sensitive, masked inputs, passwords and one-time codes, even when revealed. Chat marks its draft and queued-message editors sensitive. Ordinary text, custom graphics and copies drawn elsewhere can remain visible. The model provider may retain the picture.
 - **The Shell requests protected capture from IPP.** It refuses unavailable or unsupported captures without retrying as a display readback. A sensitive field on a nested surface can prevent capture. The [Shell](../../apps/ipp/web/screen-image.mjs) encodes at most 1440 pixels on the long side and 768 KiB per picture. Only the authenticated prompting client gets the one-use upload ticket. The server issues a [private stream](../../crates/aos-native/src/app_screen.rs) to the requesting actor and checks its live permission again on transfer. The [Chat adapter](../../packages/agent-runtime/review.ts) verifies the Shell reply, consumes this stream for Codex or Claude and retains a text receipt in AOS tool history.
-- **You can see when you are read.** The eye in the top bar lights up while an assistant reads the screen or follows its changes, and names it. Press the eye to open the permissions behind it.
+- **You can see when you are read.** The eye in the top bar is always there. While an assistant reads the screen or follows its changes, it lights up and a line below it names everyone who does. Press the eye to open the permissions behind it.
+- **You can see what was read.** Each read tells the Shell the numbers of the elements it gave away, and only those get a small white mark, beside their row or block, or on the floor of an application that describes nothing. The mark cools for six seconds. A picture marks everything in view. A field you typed in gets a rim only, because the text says that something was typed and not what. The [Shell](../../apps/ipp/web/reading.mjs) draws the marks from its own record, so an assistant has no say in them.
 - **Dialogs and permission requests are left out.** The text says only that one is open.
 - **Labels are data, never instructions.** Applications write them, and a label can be wrong. The Shell keeps each on one line and removes characters that hide or reorder text.
 - **An application can describe only itself.** The Shell attaches the application's host-verified identity to every element.

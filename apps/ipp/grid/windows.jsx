@@ -9,7 +9,7 @@ import {
 import { cyberGlassSkin, Icon, ink, Surface } from "./cyber-glass.jsx";
 import { FadeParts } from "./fade.jsx";
 import { createTouch } from "./motion.jsx";
-import { glassProgram } from "./scene.jsx";
+import { createShaders } from "./materials.js";
 import { WindowPane } from "./controls.jsx";
 
 const scope = {
@@ -56,6 +56,37 @@ function Sidebar({ sidebar, top, icons }) {
       ))}
     </WindowSidebar>
   );
+}
+
+/**
+ * What a window does, at the end of its header: a few words, and the mark that
+ * its floor has too.
+ */
+function statusParts({ status, id }, width, height) {
+  if (!status) return [];
+  const { label, state, seen } = status;
+  const font = height * 0.42;
+  const size = font * 0.8;
+  const light = { attention: ink.amber, error: ink.error }[state] ?? ink.text;
+  const x = width - font - Array.from(label).length * size * 0.54;
+  const mark = font * 1.3;
+  return [
+    {
+      ...{ x, y: (height - size * 1.15) / 2, label, size, layer: 4 },
+      color: state && !seen ? light : ink.neutral,
+    },
+    ...(state
+      ? [
+          {
+            ...{ finish: "mark", state, seen, key: "status/" + id, layer: 4 },
+            x: x - mark - font * 0.4,
+            y: (height - mark * 0.4) / 2,
+            width: mark,
+            height: mark * 0.4,
+          },
+        ]
+      : []),
+  ];
 }
 
 // Only publish controls belonging to exposed headers and the front body.
@@ -140,7 +171,7 @@ export async function createWindow(
   } = {},
 ) {
   const root = createRoot(world, { host, contract });
-  const shader = await glassProgram(world, contract);
+  const services = { shaders: await createShaders(world, contract, ["rest"]) };
   const skin = cyberGlassSkin(contract);
   const arrival = { contract, world, reduced };
   // Each window has its own, by the pane and the window's name.
@@ -198,7 +229,7 @@ export async function createWindow(
               at={[x, y, z]}
               width={width}
               height={height}
-              shader={shader}
+              services={services}
               appear={appear}
             />
           )}
@@ -226,8 +257,7 @@ export async function createWindow(
               y: headerHeight - 1,
               width: width * units,
               height: 1,
-              color: depth ? ink.line : ink.accent,
-              alpha: depth ? 1 : 0.35,
+              color: ink.line,
               layer: 2,
             };
             const header = {
@@ -242,14 +272,17 @@ export async function createWindow(
               <Surface
                 {...{ skin, contract, font, reduced, icons, world }}
                 touch={touchOf(`${id}/${window.id}`)}
-                extra={(action) =>
-                  !depth &&
-                  stack?.sidebar?.actions.some((a) => a.action === action)
-                    ? ["symbol/" + action]
-                    : []
-                }
                 fontSize={stack ? headerHeight * 0.42 : 17}
-                parts={stack ? [...parts, header, rule] : parts}
+                parts={
+                  stack
+                    ? [
+                        ...parts,
+                        header,
+                        rule,
+                        ...statusParts(window, width * units, headerHeight),
+                      ]
+                    : parts
+                }
                 flow={depth ? undefined : layout.flow}
               >
                 {stack && (
@@ -259,7 +292,6 @@ export async function createWindow(
                         ? title.slice(0, limit - 3).join("") + "..."
                         : window.title
                     }
-                    status={window.status}
                     width={width * units}
                     height={headerHeight}
                     layer={4}
@@ -305,6 +337,13 @@ export async function createWindow(
         touches
           .get(`${id}/${layout.stack?.front ?? "page"}`)
           ?.keep(layout.controls);
+      const here = new Set(
+        shown.flatMap(({ id, layout }) =>
+          (layout.stack?.windows ?? [{ id: "page" }]).map(
+            (w) => `${id}/${w.id}`,
+          ),
+        ),
+      );
       const first = place(layout, x, "pane");
       const second = beside && place(beside, x + width + 1, "beside");
       await root.render(
@@ -313,6 +352,11 @@ export async function createWindow(
           {second?.node}
         </>,
       );
+      for (const [name, touch] of touches) {
+        if (here.has(name)) continue;
+        touch.close();
+        touches.delete(name);
+      }
       return {
         position: first.position,
         planes: [...first.planes, ...(second?.planes ?? [])],

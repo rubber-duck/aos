@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 mod answers;
 pub mod fields;
 mod mermaid;
+mod press;
 pub use answers::Answer;
+pub use press::{End, Press, Presses, State, Word};
 
 /// The Stage itself is an element too, and holds everything at the top.
 pub const ROOT: &str = "stage";
@@ -26,6 +28,10 @@ type Fields = Map<String, Value>;
 struct Write {
     by: String,
     revision: u64,
+    /// The last change that said something, if later ones only reported how
+    /// that is going.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worded: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,7 +93,8 @@ impl Element {
     /// Whether an agent changed what it says after `seen`.
     fn reworded(&self, seen: u64) -> bool {
         let says = |(field, w): (&String, &Write)| {
-            w.by != USER && w.revision > seen && !REPORTS.contains(&field.as_str())
+            let said = w.worded.unwrap_or(w.revision);
+            w.by != USER && said > seen && !REPORTS.contains(&field.as_str())
         };
         !self.reports() && self.writes.iter().any(says)
     }
@@ -128,6 +135,8 @@ pub struct Tree {
 pub struct Change {
     pub set: Fields,
     pub remove: Vec<String>,
+    /// What the writer says about presses. The tree does not keep this.
+    pub said: Vec<(String, Word)>,
 }
 impl Change {
     pub fn is_empty(&self) -> bool {
@@ -203,13 +212,13 @@ fn known(kind: &str) -> Option<&'static [&'static str]> {
         ROOT => &["title", "place", "size"],
         "group" => &["arrange"],
         "item" => &[
-            "kind", "status", "detail", "selected", "cells", "to", "shape",
+            "kind", "status", "detail", "selected", "cells", "to", "shape", "state",
         ],
         "text" | "image" | "button" => &[],
         "link" => &["target"],
         "choice" => &["options", "multiple", "selected"],
         "input" => &["kind", "value", "placeholder"],
-        "progress" => &["value", "status"],
+        "progress" => &["value", "status", "done", "total", "running", "failed"],
         "table" => &["columns", "source", "select", "selected"],
         "graph" => &["direction", "layout"],
         _ => return None,
@@ -227,7 +236,19 @@ const COMMON: [&str; 7] = [
 
 /// Fields that only say how something is going. They can change while the user
 /// decides. Every other one says what a button beside it is about.
-const REPORTS: [&str; 2] = ["status", "attention"];
+const REPORTS: [&str; 3] = ["status", "attention", "state"];
+/// Links without what runs over them.
+fn routes(links: &Value) -> Vec<Value> {
+    let route = |link: &Value| match link {
+        Value::Object(link) => {
+            let mut link = link.clone();
+            link.remove("state");
+            Value::Object(link)
+        }
+        id => json!({"id":id}),
+    };
+    links.as_array().into_iter().flatten().map(route).collect()
+}
 
 fn asks(element: &Element) -> bool {
     match element.kind() {
@@ -241,6 +262,8 @@ fn asks(element: &Element) -> bool {
 struct Patch {
     id: String,
     fields: Fields,
+    /// What became of its last press.
+    said: Option<Word>,
     /// The container it was written in.
     inside: Option<String>,
 }
@@ -258,6 +281,7 @@ fn flatten(value: &Value, inside: Option<&str>, out: &mut Vec<Patch>) -> Result<
     let mut fields = value.as_object().ok_or("Expected an element")?.clone();
     fields.remove("id");
     let children = fields.remove("children");
+    let said = Word::take(&id, &mut fields)?;
     let mut inner = Vec::new();
     if let Some(source) = fields.remove("graph") {
         let source = source.as_str().ok_or("Expected Mermaid text")?;
@@ -276,6 +300,7 @@ fn flatten(value: &Value, inside: Option<&str>, out: &mut Vec<Patch>) -> Result<
     out.push(Patch {
         id: id.clone(),
         fields,
+        said,
         inside: inside.map(str::to_owned),
     });
     for child in children
@@ -305,6 +330,7 @@ impl Edit<'_> {
         Write {
             by: self.by.into(),
             revision: self.next(),
+            worded: None,
         }
     }
     fn base(&self, id: &str) -> u64 {
@@ -382,8 +408,12 @@ impl Edit<'_> {
             if old == value {
                 continue;
             }
-            let write = self.write();
+            let reports = name == "to" && routes(old) == routes(value);
+            let mut write = self.write();
             let element = self.element(id);
+            if reports && let Some(last) = element.writes.get(name) {
+                write.worded = last.worded.or(Some(last.revision));
+            }
             if value.is_null() {
                 element.fields.remove(name);
             } else {
@@ -544,7 +574,9 @@ impl Edit<'_> {
             self.set(id, fields);
         }
         for patch in patches {
-            let Patch { id, fields, inside } = patch;
+            let Patch {
+                id, fields, inside, ..
+            } = patch;
             if !self.tree.elements.contains_key(id) {
                 continue;
             }
@@ -640,7 +672,10 @@ impl Edit<'_> {
             self.set(id, &fields);
         }
         let mut last: BTreeMap<&str, &str> = BTreeMap::new();
-        for Patch { id, fields, inside } in patches {
+        for Patch {
+            id, fields, inside, ..
+        } in patches
+        {
             match inside {
                 Some(parent) => {
                     let after = last.insert(parent, id);
@@ -922,6 +957,12 @@ fn check_fields(id: &str, element: &Element) -> Result<()> {
             {
                 return Err("Progress goes from 0 to 1".into());
             }
+            let steps = |field: &str| fields.get(field).and_then(Value::as_u64);
+            if let (Some(done), Some(total)) = (steps("done"), steps("total"))
+                && done > total
+            {
+                return Err("There are fewer steps in total than done".into());
+            }
         }
         "table"
             if !fields
@@ -949,7 +990,12 @@ impl Tree {
             .keys()
             .map(|name| {
                 let by = by.to_owned();
-                (name.clone(), Write { by, revision: 1 })
+                let write = Write {
+                    by,
+                    revision: 1,
+                    worded: None,
+                };
+                (name.clone(), write)
             })
             .collect();
         let root = Element {
@@ -1129,7 +1175,12 @@ impl Tree {
             edit.undo();
             return Err(error);
         }
-        Ok(Outcome::Applied(edit.commit()))
+        let mut change = edit.commit();
+        let patches = replaced.into_iter().flatten().chain(merged);
+        change.said = patches
+            .filter_map(|p| p.said.map(|word| (p.id, word)))
+            .collect();
+        Ok(Outcome::Applied(change))
     }
 
     fn shown(&self, id: &str, element: &Element, place: bool) -> Value {
@@ -1281,6 +1332,7 @@ impl Tree {
                 .filter(|(_, w)| w.revision > revision && revision > 0)
                 .map(|(id, _)| id.clone())
                 .collect(),
+            said: Vec::new(),
         })
     }
     /// The whole Stage as one inspection view.

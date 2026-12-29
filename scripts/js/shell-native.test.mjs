@@ -423,13 +423,67 @@ test("the Shell runs without a browser: chat, Stages of an agent, and sign-out",
   console.log(`[stage] on the grid within ${Date.now() - began} ms`);
   await shot("native-stage");
 
-  // The same keys as in a browser send at once and stop a turn.
   const shown = (action, there = true) =>
     until(
       ({ controls }) =>
         controls.some((c) => c.action.startsWith(action)) === there,
       `${there ? "" : "no "}${action}`,
     );
+  // What an agent reads and points at looks the same as in a browser.
+  const senses = (what, find) => until((scene) => find(scene.senses), what);
+  for (const role of ["screen-reader", "screen-highlighter"]) {
+    const before = asked.length;
+    await shown("stop:", false);
+    click(editor);
+    await say(`chat-fixture: request role ${role}`);
+    await wait(before + 1);
+  }
+  await shown("stop:", false);
+  const { areas } = client.frame.scene;
+  const stageArea = areas.find((a) => a.owner === "/apps/stages");
+  assert.ok(stageArea, JSON.stringify(areas));
+  click(editor);
+  await say("chat-fixture: shell shell.read {}");
+  // Of a Stage the agent only gets its name here, so its floor has the mark.
+  const marksOf = ({ reading: { marks } }) =>
+    marks.filter((m) => m.area === stageArea.address);
+  const stageMark = await senses("a mark on the floor of the Stage", (told) =>
+    marksOf(told).find((m) => !m.low),
+  );
+  await until(
+    ({ overlay }) =>
+      overlay.parts.some((p) => /is reading your screen$/.test(p.label ?? "")),
+    "the name of who reads",
+  );
+  await shot("native-reading");
+  await shown("stop:", false);
+  click(editor);
+  await say(
+    `chat-fixture: shell shell.read ${JSON.stringify({ element: Number(stageMark.id) })}`,
+  );
+  // A block has its own place and no panel.
+  const block = await senses("a mark at a block of the Stage", (told) =>
+    marksOf(told).find((m) => m.low && m.side === undefined),
+  );
+  await shown("stop:", false);
+  click(editor);
+  await say(
+    `chat-fixture: shell shell.focus ${JSON.stringify({
+      elements: [Number(block.id)],
+      note: "Here",
+    })}`,
+  );
+  const { from } = await senses(
+    "a frame around the block",
+    ({ pointing }) => pointing.things[0]?.id === block.id && pointing,
+  );
+  assert.ok(from && from !== stageArea.address, "a line comes from the agent");
+  await shot("native-pointing");
+  // The first one leaves the message line, the second one clears the frame.
+  input({ type: "key", key: "Escape" }, { type: "key", key: "Escape" });
+  await senses("no frame", ({ pointing }) => !pointing.things.length);
+
+  // The same keys as in a browser send at once and stop a turn.
   await shown("stop:", false);
   click(editor);
   await say("stop-fixture: talk");
@@ -486,7 +540,8 @@ test("a native client outlives a lost link, and finds its conversations when it 
   };
   const said = ({ client }, text, there = true) =>
     client.until(
-      ({ overlay }) => overlay.parts.some((p) => p.label === text) === there,
+      ({ overlay }) =>
+        overlay.parts.some((p) => p.label?.startsWith(text)) === there,
       `${there ? "" : "no "}${text}`,
     );
   const talk = async ({ client }, text) => {

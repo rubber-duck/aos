@@ -98,6 +98,14 @@ export class Conversation {
       (!!this.scope && this.scope === job.scope && !this.posted.has(job.origin))
     );
   }
+  /** The turns for which an answer or an event can still arrive. */
+  waiting() {
+    const jobs = [
+      ...this.jobs.values(),
+      ...[...this.queue, ...this.watches.values()].map(({ job }) => job),
+    ];
+    return [...new Set(jobs.map((job) => job.origin))];
+  }
   get hasUrgent() {
     return this.queue.some(({ job }) => this.eligible(job) && job.urgent);
   }

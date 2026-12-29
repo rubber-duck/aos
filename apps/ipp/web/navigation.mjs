@@ -121,6 +121,17 @@ export function pickControl(controls, x, y) {
   return hit;
 }
 
+/** Where the pointer is on the tiles of a floor, in cells from its middle. */
+export function onFloor({ x, y, width, height, area }, at) {
+  const [dx, dy] = [at.x - x - width / 2, at.y - y - height / 2];
+  const place = (axis, span) =>
+    Math.max(
+      -span / 2,
+      Math.min(span / 2, cells(axis, dx, dy) + (axis[2] * area.h) / 2),
+    );
+  return { x: place(area.axisX, area.w), z: place(area.axisZ, area.d) };
+}
+
 // Pick a gesture owner on pointerdown. A captured pane retains the pointer
 // past its bounds, even if a repaint replaces every projected control.
 // `events` are those of the canvas that nothing above the Shell took.

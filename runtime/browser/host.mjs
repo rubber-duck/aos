@@ -28,6 +28,9 @@ const deferred = () => {
   return { promise, resolve, reject };
 };
 
+// What becomes of a message that was accepted, and of the question that it was.
+const passages = ["route.accepted", "route.enqueued", "route.settled"];
+
 // Only the core's authorized watch set can enable tracing. Compile its
 // selectors when it changes, outside the per-message path. Sampling and
 // per-recipient filtering still run in the core.
@@ -61,7 +64,7 @@ function routerInterest(entry, { traceFilters, watchCount }) {
     return (op) => !excluded.has(op);
   }
   entry.traceRoute = { send: interested(send) };
-  for (const type of [...send, "route.accepted", "route.enqueued"]) {
+  for (const type of [...send, ...passages]) {
     entry.traceRoute[type] = interested([type]);
   }
 }
@@ -188,6 +191,9 @@ export class BrowserHost {
     this.entries = new Map();
     this.peers = new Map();
     this.pending = new Map();
+    // The requests that somebody still waits for, by their ID, and to whom they
+    // went. One leaves `pending` a moment earlier, when its answer arrives.
+    this.asked = new Map();
     this.builds = new Map();
     this.serial = 0;
     this.errors = [];
@@ -215,6 +221,8 @@ export class BrowserHost {
         requested: e.to,
         messageId: e.id,
         reply: !!e.reply_to,
+        // Only what has a waiter here is known to expect an answer.
+        asks: !e.reply_to && this.asked.has(e.id),
         trace: e.trace,
         ...e.trace,
         ...fields,
@@ -223,16 +231,31 @@ export class BrowserHost {
     });
     this.scheduleObservations(this.router);
   }
-  watchRouting(listener, { excludeOperations = [] } = {}) {
+  /**
+   * Whether an answer to the message `id` can still come. It is over once the
+   * sender has stopped waiting, or once the receiver on this host is gone or has
+   * let go of the message without an answer.
+   */
+  awaits(id) {
+    const to = this.asked.get(id);
+    if (!to) return false;
+    if ([...this.peers.keys()].some((alias) => to.startsWith(`${alias}/`)))
+      return true;
+    return !!this.entries.get(to)?.deliveries.has(id);
+  }
+  /**
+   * Reports who sent to whom, which of it asks, and how a question has ended.
+   * Records can get lost when there are too many at once. `onWaits` tells when to
+   * look at `awaits` again for what is still open.
+   */
+  watchRouting(listener, { excludeOperations = [], onWaits } = {}) {
+    this.onWaits = onWaits;
     const entry = this.register(
       this.namespace + "/_traffic",
       actorDescription("traffic", []),
       (event) => {
         const r = event.message.payload.record;
-        if (
-          event.message.type === "_observation" &&
-          ["route.accepted", "route.enqueued"].includes(r.type)
-        )
+        if (event.message.type === "_observation" && passages.includes(r.type))
           listener(r);
       },
       true,
@@ -240,7 +263,7 @@ export class BrowserHost {
     );
     return this.rpc(entry, this.router.actor, "_observe.traces", {
       filter: {
-        kinds: ["route.accepted", "route.enqueued"],
+        kinds: passages,
         excludeOperations,
       },
     }).catch((e) => {
@@ -899,10 +922,18 @@ export class BrowserHost {
     if (pending) {
       this.core({ op: "reply-validate", envelope, peer, token });
       this.pending.delete(envelope.reply_to);
+      const { type, payload } = envelope.message;
+      // One that was cancelled, or whose actor crashed, may have had an effect.
+      if (type !== "error") pending.outcome = "answered";
+      else if (
+        payload.origin !== "host" ||
+        !["delivery-cancelled", "crashed"].includes(payload.code)
+      )
+        pending.outcome = "failed";
       if (!pending.fullReply && envelope.message.type === "error")
         pending.reject(new Error(envelope.message.payload.message));
       else pending.resolve(envelope);
-      this.routingEvent(envelope, "route.accepted");
+      this.routingEvent(envelope, "route.accepted", { settles: true });
       return true;
     }
     return false;
@@ -991,6 +1022,7 @@ export class BrowserHost {
   complete(entry, id, operation = "complete") {
     if (this.core({ op: operation, key: `${entry.actor.id}:${id}` }))
       entry.deliveries.delete(id);
+    if (this.asked.has(id)) this.onWaits?.();
     this.scheduleObservations(entry);
   }
   async flushCancellations() {
@@ -1041,16 +1073,24 @@ export class BrowserHost {
       throw Error("Invalid call deadline");
     const e = this.envelope(entry, to, type, payload, cause),
       waiting = deferred();
+    // The peer can go while the message is still on its way out. The caller
+    // hears of it below, so until then nobody has missed it.
+    waiting.promise.catch(() => {});
     const timer = setTimeout(() => {
       this.pending.delete(e.id);
       waiting.reject(new Error(`Request timed out: ${type}; outcome unknown`));
     }, timeoutMs);
-    this.pending.set(e.id, {
+    const pending = {
       ...waiting,
       to: e.to,
       from: entry.actor.address,
       fullReply,
-    });
+      // Until an answer says otherwise.
+      outcome: "unknown",
+    };
+    this.pending.set(e.id, pending);
+    this.asked.set(e.id, e.to);
+    let accepted = false;
     const abort = () => waiting.reject(signal.reason);
     try {
       this.core({
@@ -1061,6 +1101,7 @@ export class BrowserHost {
         to_id: e.to_id,
       });
       await this.route(e);
+      accepted = true;
       signal?.throwIfAborted();
       signal?.addEventListener("abort", abort, { once: true });
       const reply = await waiting.promise;
@@ -1075,7 +1116,13 @@ export class BrowserHost {
       signal?.removeEventListener("abort", abort);
       clearTimeout(timer);
       this.pending.delete(e.id);
+      this.asked.delete(e.id);
       this.core({ op: "unwait", id: e.id });
+      if (accepted) {
+        const { outcome } = pending;
+        this.routingEvent(e, "route.settled", { asks: true, outcome });
+        this.onWaits?.();
+      }
     }
   }
   call(to, type, payload = {}) {
@@ -1179,6 +1226,7 @@ export class BrowserHost {
           entry.options = options;
         },
         dispatch: (operation) => this.dispatch(entry, operation),
+        crashed: (error) => this.crashed(entry, error),
       });
       entry.worker = worker;
       return entry;
@@ -1186,6 +1234,22 @@ export class BrowserHost {
       if (entry) this.remove(entry);
       throw error;
     }
+  }
+  /** An actor ended by itself. It keeps its address until somebody stops it. */
+  crashed(entry, error) {
+    entry.failure = error;
+    this.errors.push(`${entry.actor.address} crashed: ${error}`);
+    // Whoever waits for its answer would wait in vain.
+    for (const request of entry.deliveries.values())
+      if (!request.reply_to)
+        void this.reply(entry, request, "error", {
+          code: "crashed",
+          message: "The actor has crashed; outcome unknown",
+          origin: "host",
+        }).catch(() => {});
+    // And nobody waits for the answers to its own questions any longer.
+    for (const wait of entry.waits ?? []) wait.abort();
+    this.actorCrashed?.(entry);
   }
   forgetObservers(matches) {
     this.refreshObservers();
@@ -1613,6 +1677,7 @@ export class BrowserHost {
     }
     entry.onFollow?.(false);
     entry.deliveries.clear();
+    this.onWaits?.();
     for (const address of [entry.actor.address]) {
       const old = this.entries.get(address);
       if (old) {

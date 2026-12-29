@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@aos/semantic-vocabulary",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "The elements an assistant can read on screen, independent of what draws them",
   "exports": {
     ".": "./index.ts"

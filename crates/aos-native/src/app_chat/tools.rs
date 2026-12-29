@@ -23,6 +23,8 @@ struct Call {
 pub(super) struct ToolLog {
     calls: Vec<Call>,
     omitted: usize,
+    /// How many steps of this turn are over, also those that are not kept.
+    finished: usize,
 }
 
 /// Control characters, and those that change direction or take no space.
@@ -191,6 +193,8 @@ impl ToolLog {
                 call.reason = reason(&data["reason"]);
             }
             call.elapsed = data["elapsedMs"].as_u64();
+            // A note about progress is not a step.
+            self.finished += usize::from(call.kind != "note");
         }
         true
     }
@@ -223,6 +227,7 @@ impl ToolLog {
             if self.omitted > 0 {
                 reply["toolsOmitted"] = json!(self.omitted);
             }
+            reply["steps"] = json!(self.finished);
         }
         reply
     }
@@ -251,6 +256,8 @@ mod tests {
         assert_eq!(live["tools"][0]["status"], "running");
         assert_eq!(live["tools"][0]["text"], "Asks Jobs to run");
         assert_eq!(log.running(), Some("Asks Jobs to run"));
+        // Only what is over counts as a step.
+        assert_eq!(live["steps"], 1);
         let done = log.attach(json!({"status":"completed"}));
         assert_eq!(
             done["tools"],
@@ -306,6 +313,7 @@ mod tests {
         assert_eq!(calls[1]["elapsedMs"], 19);
         assert_eq!(calls[31]["elapsedMs"], 49);
         assert_eq!(done["toolsOmitted"], 18);
+        assert_eq!(done["steps"], 50);
     }
 
     #[test]
@@ -334,6 +342,11 @@ mod tests {
             &json!({"tool":"aos_update_work","callId":5}),
         );
         assert_eq!(log.running(), Some("Uses brand new"));
+        log.observe(
+            "p.tool-result",
+            &json!({"tool":"aos_update_work","callId":5,"success":true}),
+        );
+        assert_eq!(log.attach(json!({"status":"streaming"}))["steps"], 0);
         log.observe(
             "p.tool-result",
             &json!({"tool":"brand_new","callId":4,"success":false,"reason":"stopped"}),

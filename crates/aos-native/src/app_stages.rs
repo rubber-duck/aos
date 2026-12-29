@@ -10,12 +10,12 @@ use crate::{
     authorization::access,
     js_host::InitialGrant,
     runtime::{Context, Host, Result},
-    stage::{Answer, Change, Outcome, Tree, fields, line},
+    stage::{Answer, Change, End, Outcome, Press, Presses, ROOT, State, Tree, Word, fields, line},
 };
 use aos_core::{ActorRef, Envelope, schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use smol::channel::{Sender, bounded};
+use smol::channel::{Sender, bounded, unbounded};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
@@ -27,6 +27,8 @@ const PATH: &str = "stages";
 const PAGE: u64 = 8;
 /// What fits into one message of 64 KiB, next to its envelope.
 const ROOM: usize = 48_000;
+/// Of that room, what the reasons of failed presses may take.
+const REASONS: usize = 8_000;
 pub const ACTIONS: [&str; 5] = [
     "stages.open",
     "stages.act",
@@ -71,6 +73,9 @@ struct Doc {
     /// What each actor asked to hear, by element.
     #[serde(default)]
     listeners: BTreeMap<String, Vec<Listen>>,
+    /// What became of the last press of each control.
+    #[serde(default)]
+    presses: Presses,
     tree: Tree,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -81,6 +86,23 @@ struct Listen {
 impl Doc {
     fn card(&self) -> bool {
         self.tree.root().text("place") == "shell"
+    }
+    /// Whether this actor may change the Stage, and so answer for a press.
+    fn edits(&self, who: &str) -> bool {
+        self.agent == who || self.guests.get(who) == Some(&true)
+    }
+    /// An agent gets a press now. One that may only read has no say in it.
+    fn heard(&mut self, who: &str, press: &str) -> bool {
+        self.edits(who) && self.presses.heard(who, press)
+    }
+    /// It asks the user for something.
+    fn waits(&self) -> bool {
+        !self.settled && self.tree.asks()
+    }
+    /// A card that has nothing more to say, so the next one can replace it.
+    fn over(&self) -> bool {
+        let answered = self.settled && !self.presses.is_empty();
+        self.card() && (self.hidden || answered && !self.presses.any_held())
     }
     /// Listening to a group covers everything in it.
     fn listens(&self, who: &str, id: &str, event: &str) -> bool {
@@ -96,8 +118,17 @@ struct Member {
     grants: Vec<String>,
     _watch: smol::Task<()>,
 }
+/// Somebody stopped working on these presses.
+struct Ended {
+    agent: String,
+    presses: Vec<String>,
+    how: End,
+}
 struct Stage {
     actor: Arc<Context>,
+    /// Goes through the same loop as messages to this Stage, behind those that
+    /// are already there. A last word is heard before the end of its turn.
+    ends: Sender<Ended>,
     read: InitialGrant,
     change: InitialGrant,
 
@@ -118,6 +149,19 @@ struct Stage {
     /// What each screen tried last, if it did not count. The user reads why
     /// until something else is done.
     refusals: BTreeMap<String, Value>,
+}
+impl Stage {
+    fn ended(&self, agent: &str, how: End) {
+        let presses = self.doc.presses.open(agent, &how);
+        if !presses.is_empty() {
+            let agent = agent.to_owned();
+            let _ = self.ends.try_send(Ended {
+                agent,
+                presses,
+                how,
+            });
+        }
+    }
 }
 struct Viewer {
     workspace: String,
@@ -148,6 +192,8 @@ struct Letter {
     to: ActorRef,
     owner: bool,
     listens: bool,
+    /// Whether it can say what became of a press.
+    answers: bool,
 }
 
 fn stage_description() -> Value {
@@ -173,7 +219,7 @@ fn stage_description() -> Value {
                 }),
                 &[],
             ),
-            "Change any part of this Stage, as a whole or not at all. The reply lists what others changed since your base, and the next base to send. With stage.conflict nothing was changed: decide again with what it lists, and send the base it gives.",
+            "Change any part of this Stage, as a whole or not at all. After a press, say what came of it, such as {\"set\":[{\"id\":\"clean\",\"press\":\"done\"}]}. The reply lists what others changed since your base, and the next base to send. With stage.conflict nothing was changed: decide again with what it lists, and send the base it gives.",
         ),
         (
             "stage.read",
@@ -250,7 +296,8 @@ pub fn describe(description: &mut Value) {
         ),
         (
             "stages.act",
-            json!({"stage":name(),"revision":count(),"id":name(),"event":name(),"value":{}}),
+            json!({"stage":name(),"revision":count(),"id":name(),"event":name(),"value":{},
+                "press":{"type":"string","minLength":1,"maxLength":64}}),
             &["stage", "revision", "id", "event"][..],
         ),
         (
@@ -365,6 +412,14 @@ impl Stages {
             saving: Mutex::default(),
             save,
         });
+        let watched = Arc::downgrade(&stages);
+        let _ = host.authorization.deliveries.begun.set(Box::new(
+            move |agent: &ActorRef, message: &Envelope| {
+                if let Some(stages) = watched.upgrade() {
+                    stages.begun(agent, message);
+                }
+            },
+        ));
         let owner = stages.clone();
         smol::spawn(async move {
             while let Ok(request) = inbox.recv().await {
@@ -418,10 +473,11 @@ impl Stages {
             hidden: false,
             guests: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            presses: Presses::default(),
             tree: Tree::new(&agent.address, title, &payload["elements"], more)?,
         };
         let id = crate::app_server::secret()?[..16].to_owned();
-        let (card, base) = (doc.card(), doc.tree.revision);
+        let (card, base, asks) = (doc.card(), doc.tree.revision, doc.waits());
         let mut stage = self.register(&workspace, &id, doc)?;
         stage.near = payload["near"].as_u64().map(|n| (controller, n));
         stage.dirty = true;
@@ -437,7 +493,7 @@ impl Stages {
             space.insert(id.clone(), stage);
             // The next question of the same agent takes the place of one that
             // has been answered.
-            let done = |s: &Stage| card && s.doc.hidden && s.doc.agent == agent.address;
+            let done = |s: &Stage| card && s.doc.over() && s.doc.agent == agent.address;
             space
                 .iter()
                 .filter(|(_, s)| done(s))
@@ -451,6 +507,9 @@ impl Stages {
         }
         self.follow_sources(&workspace, &id);
         self.changed(&workspace);
+        if asks && let Some(chat) = self.chat.get() {
+            chat.asks(agent);
+        }
         Ok(json!({"stage":address,"actor":opened,"base":base}))
     }
 
@@ -479,10 +538,30 @@ impl Stages {
         };
         let (stages, own) = (Arc::downgrade(self), actor.clone());
         let (workspace, id) = (workspace.to_owned(), id.to_owned());
+        let (ends, ended) = unbounded::<Ended>();
         smol::spawn(async move {
-            while let Ok(request) = inbox.recv().await {
+            // Messages first, so that an end never overtakes a last word.
+            let next = || {
+                smol::future::or(async { inbox.recv().await.map(Ok) }, async {
+                    match ended.recv().await {
+                        Ok(end) => Ok(Err(end)),
+                        // The messages say when this Stage has gone.
+                        Err(_) => std::future::pending().await,
+                    }
+                })
+            };
+            while let Ok(next) = next().await {
                 let Some(stages) = stages.upgrade() else {
                     break;
+                };
+                let request = match next {
+                    Ok(request) => request,
+                    Err(end) => {
+                        stages.presses(&workspace, &id, |doc| {
+                            doc.presses.ended(&end.agent, &end.presses, &end.how)
+                        });
+                        continue;
+                    }
                 };
                 match stages.receive(&own, &workspace, &id, &request).await {
                     Ok(Some((kind, payload))) => {
@@ -500,7 +579,7 @@ impl Stages {
         .detach();
         Ok(Stage {
             actor,
-
+            ends,
             read,
             change,
 
@@ -530,6 +609,87 @@ impl Stages {
         run(stage.ok_or("This Stage has closed")?)
     }
 
+    /// Note what became of a press, for the record and for every screen.
+    fn presses(&self, workspace: &str, id: &str, note: impl FnOnce(&mut Doc) -> bool) {
+        let noted = self.with(workspace, id, |stage| {
+            let noted = note(&mut stage.doc);
+            stage.dirty |= noted;
+            stage.news += u64::from(noted);
+            Ok(noted)
+        });
+        if noted == Ok(true) {
+            self.changed(workspace);
+        }
+    }
+    /// The presses that a prompt brings: which Stage, and which press.
+    fn carried(&self, input: &Value) -> Vec<(String, String, String)> {
+        let spaces = self.spaces.lock().unwrap();
+        let events = input["events"].as_array().into_iter().flatten();
+        events
+            .filter_map(|event| {
+                let press = event["message"]["payload"]["press"].as_str()?;
+                let id = self.id(event["from"]["address"].as_str()?).ok()?;
+                let (workspace, _) = spaces.iter().find(|(_, s)| s.contains_key(&id))?;
+                Some((workspace.clone(), id, press.to_owned()))
+            })
+            .collect()
+    }
+    /// A conversation is about to get this prompt.
+    pub fn heard(&self, agent: &ActorRef, input: &Value) {
+        for (workspace, id, press) in self.carried(input) {
+            self.presses(&workspace, &id, |doc| doc.heard(&agent.address, &press));
+        }
+    }
+    /// An actor without prompts starts to handle a message.
+    fn begun(&self, agent: &ActorRef, message: &Envelope) {
+        if message.message.kind != "stage.event" {
+            return;
+        }
+        let Some(press) = message.message.payload["press"].as_str() else {
+            return;
+        };
+        let Ok(id) = self.id(&message.from.address) else {
+            return;
+        };
+        let place = {
+            let spaces = self.spaces.lock().unwrap();
+            let mut all = spaces.iter();
+            all.find(|(_, s)| s.get(&id).is_some_and(|s| s.actor.actor == message.from))
+                .map(|(workspace, _)| workspace.clone())
+        };
+        if let Some(workspace) = place {
+            self.presses(&workspace, &id, |doc| doc.heard(&agent.address, press));
+        }
+    }
+    /// The user took this prompt back before the conversation got it.
+    pub fn withdrawn(&self, agent: &ActorRef, input: &Value) {
+        for (workspace, id, press) in self.carried(input) {
+            self.presses(&workspace, &id, |doc| {
+                doc.presses.withdrawn(&agent.address, &press)
+            });
+        }
+    }
+    /// A turn of this conversation has ended. Turns that go on with the same
+    /// work, after an actor has answered, share a line. `waiting` has the lines
+    /// that still wait for an answer, if that is known.
+    pub fn ended(
+        &self,
+        agent: &ActorRef,
+        line: &str,
+        completed: bool,
+        waiting: Option<Vec<String>>,
+    ) {
+        let end = End::Turn {
+            line: line.to_owned(),
+            completed,
+            waiting,
+        };
+        let spaces = self.spaces.lock().unwrap();
+        for stage in spaces.values().flat_map(|s| s.values()) {
+            stage.ended(&agent.address, end.clone());
+        }
+    }
+
     /// Give this registration of an actor access to one Stage and no other.
     fn join(
         self: &Arc<Self>,
@@ -539,7 +699,16 @@ impl Stages {
         agent: &ActorRef,
         change: bool,
     ) -> Result<()> {
-        self.leave(stage, &agent.address);
+        let member = stage.members.get(&agent.address);
+        let still = member.is_some_and(|m| m.actor == *agent);
+        if still && (change || !stage.doc.edits(&agent.address)) {
+            // It is there already, and goes on with what it does.
+            if let Some(member) = stage.members.remove(&agent.address) {
+                self.withdraw(&member);
+            }
+        } else {
+            self.leave(stage, &agent.address);
+        }
         let role = if change { &stage.change } else { &stage.read };
         let grants = {
             let mut policy = self.host.authorization.policy.lock().unwrap();
@@ -555,6 +724,7 @@ impl Stages {
                 let _ = stages.with(&workspace, &id, |stage| {
                     if stage.members.get(&actor.address).map(|m| &m.actor) == Some(&actor) {
                         stage.members.remove(&actor.address);
+                        stage.ended(&actor.address, End::Gone);
                         stage.news += 1;
                     }
                     Ok(())
@@ -577,11 +747,15 @@ impl Stages {
         let Some(member) = stage.members.remove(address) else {
             return;
         };
+        self.withdraw(&member);
+        stage.ended(address, End::Gone);
+        stage.news += 1;
+    }
+    fn withdraw(&self, member: &Member) {
         let mut policy = self.host.authorization.policy.lock().unwrap();
         for grant in &member.grants {
             let _ = policy.withdraw_binding("$host", grant);
         }
-        stage.news += 1;
     }
     /// A conversation came back under the same address in the same workspace.
     pub fn adopt(self: &Arc<Self>, workspace: &str, agent: &ActorRef) -> Result<()> {
@@ -643,6 +817,7 @@ impl Stages {
                 .map_err(|e| e.to_string())
                 .and_then(|mut doc: Doc| {
                     doc.tree.mend();
+                    doc.presses.restarted();
                     self.register(workspace, id, doc)
                 });
             match stage {
@@ -768,13 +943,26 @@ impl Stages {
                 return Ok(None);
             }
             "stage.update" => {
-                let reply = self.with(workspace, id, |stage| update(stage, request))?;
+                let (reply, asks) = self.with(workspace, id, |stage| {
+                    let before = stage.doc.waits() || stage.doc.agent != from.address;
+                    let reply = update(stage, request)?;
+                    Ok((reply, !before && stage.doc.waits()))
+                })?;
                 self.follow_sources(workspace, id);
                 self.changed(workspace);
+                if asks && let Some(chat) = self.chat.get() {
+                    chat.asks(from);
+                }
                 return Ok(Some(reply));
             }
             "stage.read" => {
-                let page = self.with(workspace, id, |s| s.doc.tree.read(payload, ROOM))?;
+                let page = self.with(workspace, id, |s| {
+                    let mut page = s.doc.tree.read(payload, ROOM)?;
+                    if page["base"].is_u64() && !s.doc.presses.is_empty() {
+                        page["pressed"] = pressed(&s.doc.presses);
+                    }
+                    Ok(page)
+                })?;
                 return Ok(Some(("stage.page", page)));
             }
             "stage.listen" => {
@@ -868,6 +1056,7 @@ impl Stages {
             // Whoever opened it knows, unless the user closed it.
             if by_user || letter.listens {
                 self.deliver(
+                    workspace,
                     &actor,
                     &mut stage.told,
                     &letter,
@@ -894,10 +1083,24 @@ impl Stages {
             payload["event"].as_str().unwrap_or_default(),
         );
         let seen = payload["revision"].as_u64().unwrap_or(0);
+        // An older screen leaves naming its press to the server.
+        let press = match payload["press"].as_str() {
+            Some(press) => press.to_owned(),
+            None => crate::app_server::secret()?[..16].to_owned(),
+        };
+        let value = &payload["value"];
         let done = self.with(workspace, &id, |stage| {
             let doc = &mut stage.doc;
+            // The same press again, from another screen or because its answer
+            // got lost. The agent hears of it once.
+            if let Some(last) = doc.presses.get(element)
+                && (last.id == press
+                    || last.state() == State::Held && repeats(&doc.tree, element, event, value))
+            {
+                return Ok(None);
+            }
             let base = doc.tree.revision;
-            let answer = match doc.tree.act(seen, element, event, &payload["value"]) {
+            let answer = match doc.tree.act(seen, element, event, value) {
                 Ok(answer) => answer,
                 // Opening a node confirms nothing. It can simply be tried again.
                 Err(why) if matches!(event, "open" | "focus") => return Err(why),
@@ -913,9 +1116,12 @@ impl Stages {
             if stage.refusals.remove(controller).is_some() {
                 stage.news += 1;
             }
+            stage.news += u64::from(doc.presses.forget_done());
             if answer.settles {
                 doc.settled = true;
-                doc.hidden = doc.card();
+                // An answer is complete once it is accepted. What a button of
+                // the agent starts is not, so that card stays until it is.
+                doc.hidden = doc.card() && (event != "press" || element == ROOT);
                 stage.refusals.clear();
                 stage.news += 1;
             }
@@ -924,16 +1130,39 @@ impl Stages {
             let (mut body, text) = tell(stage, &answer);
             body["observedRevision"] = json!(seen);
             let letters = letters(&stage.doc, &stage.members, &answer);
-            Ok((stage.actor.clone(), letters, stage.told.clone(), body, text))
+            if answer.settles {
+                let agents = letters.iter().map(|l| l.to.address.clone());
+                let agents = agents.filter(|who| stage.doc.edits(who));
+                let new = Press::new(press.clone(), seen, agents);
+                stage.doc.presses.put(element, new);
+                body["press"] = json!(press);
+                body["result"] = json!(result(element));
+            }
+            Ok(Some((
+                stage.actor.clone(),
+                letters,
+                stage.told.clone(),
+                body,
+                text,
+            )))
         });
         self.wake(workspace);
-        let (actor, letters, told, body, text) = done?;
+        let Some((actor, letters, told, body, text)) = done? else {
+            return self.standing(workspace, &id, element);
+        };
         // What the user entered is on disk before an agent hears of it.
         let (stages, place, name) = (self.clone(), workspace.to_owned(), id.clone());
-        smol::unblock(move || stages.store(&place, &name)).await?;
+        let stored = smol::unblock(move || stages.store(&place, &name)).await;
+        if let Err(error) = stored {
+            self.presses(workspace, &id, |doc| {
+                doc.presses.failed(&press, "It could not be saved.")
+            });
+            return Err(error);
+        }
         let mut heard = told;
         for letter in letters {
             self.deliver(
+                workspace,
                 &actor,
                 &mut heard,
                 &letter,
@@ -946,7 +1175,27 @@ impl Stages {
             stage.told.append(&mut heard);
             Ok(())
         });
-        Ok(json!({}))
+        self.standing(workspace, &id, element)
+    }
+    /// What the screen that pressed gets as its answer. `news` tells it whether
+    /// what it receives on its subscription is older than this.
+    fn standing(&self, workspace: &str, id: &str, element: &str) -> Result<Value> {
+        self.with(workspace, id, |stage| {
+            let mut reply = json!({"news":stage.news});
+            if let Some(press) = stage.doc.presses.get(element) {
+                reply["press"] = shown(press, true);
+            }
+            Ok(reply)
+        })
+    }
+    /// The titles of the Stages on which this agent waits for the user.
+    pub fn asked(&self, agent: &ActorRef) -> Vec<Value> {
+        let spaces = self.spaces.lock().unwrap();
+        let stages = spaces.values().flat_map(|s| s.values());
+        stages
+            .filter(|s| s.doc.agent == agent.address && s.doc.waits())
+            .map(|s| json!({"for":"answer","title":s.doc.tree.root().text("title")}))
+            .collect()
     }
     /// A conversation hears what happens as its next prompt. Any other actor
     /// takes a message.
@@ -974,7 +1223,8 @@ impl Stages {
         Ok(role)
     }
     async fn deliver(
-        &self,
+        self: &Arc<Self>,
+        workspace: &str,
         actor: &Arc<Context>,
         told: &mut BTreeSet<String>,
         letter: &Letter,
@@ -982,6 +1232,17 @@ impl Stages {
         (payload, text, cause): (&Value, &str, &Envelope),
     ) {
         let agent = &letter.to;
+        // Only those who may change the Stage are asked what became of a press.
+        let mut quiet = payload.clone();
+        let payload = if letter.answers {
+            payload
+        } else {
+            if let Some(quiet) = quiet.as_object_mut() {
+                quiet.remove("press");
+                quiet.remove("result");
+            }
+            &quiet
+        };
         if let Some(chat) = self.prompts(agent) {
             // Closing something is not worth a turn, unless it was asked for.
             if payload["event"] != "closed" || letter.listens {
@@ -997,6 +1258,21 @@ impl Stages {
             }
             return;
         }
+        let press = payload["press"].as_str();
+        let note = |note: &dyn Fn(&mut Doc, &str) -> bool| {
+            if let (Some(press), Ok(id)) = (press, self.id(&actor.actor.address)) {
+                self.presses(workspace, &id, |doc| note(doc, press));
+            }
+        };
+        // This host tells when the agent starts to handle it. On another one
+        // nobody here sees that, and it can answer before the call below returns.
+        let here = self
+            .host
+            .record(&agent.address)
+            .is_ok_and(|r| r.actor == *agent);
+        if !here {
+            note(&|doc, press| doc.heard(&agent.address, press));
+        }
         let result = async {
             let grant = self.mailbox(agent)?;
             if told.insert(agent.id.clone()) {
@@ -1008,11 +1284,49 @@ impl Stages {
                 .await
         }
         .await;
-        // It is saved either way, and the agent can still read it.
-        if let Err(error) = result
-            && (letter.owner || letter.listens)
-        {
-            eprintln!("Could not tell {} what happened: {error}", agent.address);
+        match result {
+            // Handling this message is the turn of an actor without prompts. On
+            // another host nobody here sees when that is over.
+            Ok(message) if press.is_some() && here => {
+                let (stages, workspace) = (Arc::downgrade(self), workspace.to_owned());
+                let (host, agent) = (self.host.clone(), agent.clone());
+                let press = press.unwrap_or_default().to_owned();
+                let stage = actor.actor.address.clone();
+                smol::spawn(async move {
+                    let deliveries = &host.authorization.deliveries;
+                    let completed = deliveries.over(&agent, &message).await;
+                    let Some(stages) = stages.upgrade() else {
+                        return;
+                    };
+                    let how = End::Turn {
+                        line: String::new(),
+                        completed,
+                        waiting: None,
+                    };
+                    let _ = stages.id(&stage).and_then(|id| {
+                        stages.with(&workspace, &id, |stage| {
+                            let _ = stage.ends.try_send(Ended {
+                                agent: agent.address,
+                                presses: vec![press],
+                                how,
+                            });
+                            Ok(())
+                        })
+                    });
+                })
+                .detach();
+            }
+            Ok(_) => (),
+            // It is saved either way, and the agent can still read it.
+            Err(error) => {
+                note(&|doc, press| {
+                    doc.presses.refused(&agent.address, press);
+                    true
+                });
+                if letter.owner || letter.listens {
+                    eprintln!("Could not tell {} what happened: {error}", agent.address);
+                }
+            }
         }
     }
 
@@ -1311,7 +1625,7 @@ impl Stages {
             let head = json!({
                 "address":stage.actor.actor.address,"agent":doc.agent,"gone":!owner,
                 "created":doc.created,"revision":now.0,"at":doc.at,"near":near,
-                "waiting":!doc.settled && doc.tree.asks(),"hidden":doc.hidden,
+                "waiting":doc.waits(),"hidden":doc.hidden,"news":now.1,
                 "refusal":stage.refusals.get(controller)
             });
             changes.extend(screen_parts(stage, head, news, whole));
@@ -1332,7 +1646,7 @@ impl Stages {
 /// the header, which may itself include a long refusal.
 fn screen_parts(stage: &Stage, head: Value, news: Change, whole: bool) -> Vec<Value> {
     let empty = || {
-        json!({"stage":{"address":head["address"],"heard":[],"fresh":{}},
+        json!({"stage":{"address":head["address"],"heard":[],"fresh":{},"presses":{}},
         "set":{}, "remove":[], "more":true, "whole":false})
     };
     let mut part = empty();
@@ -1371,6 +1685,14 @@ fn screen_parts(stage: &Stage, head: Value, news: Change, whole: bool) -> Vec<Va
             part["stage"]["heard"].as_array_mut().unwrap().push(item);
         }
     }
+    let presses = pressed(&stage.doc.presses);
+    for (control, press) in presses.as_object().unwrap() {
+        reserve(
+            &mut part,
+            serde_json::to_vec(&(control, press)).unwrap().len(),
+        );
+        part["stage"]["presses"][control] = press.clone();
+    }
     reserve(&mut part, head.to_string().len());
     part["stage"]
         .as_object_mut()
@@ -1392,7 +1714,9 @@ fn update(stage: &mut Stage, request: &Envelope) -> Result<(&'static str, Value)
     let seen = payload["base"].as_u64().unwrap_or(0);
     let tree = &mut stage.doc.tree;
     let base = tree.revision;
-    let change = match tree.update(by, payload)? {
+    let faces: Vec<_> = stage.doc.presses.iter().map(|(id, _)| id.clone()).collect();
+    let faces: Vec<_> = faces.into_iter().map(|id| (tree.face(&id), id)).collect();
+    let mut change = match tree.update(by, payload)? {
         Outcome::Applied(change) => change,
         Outcome::Conflict(mut conflicts) => {
             let mut reply = tree.news(by, seen, ROOM - 8_000);
@@ -1413,7 +1737,15 @@ fn update(stage: &mut Stage, request: &Envelope) -> Result<(&'static str, Value)
     };
     let reply = tree.news(by, seen, ROOM);
     if !change.is_empty() {
-        if let Some(settled) = tree.settled(&change) {
+        // The result of a press can change what the button says. That does not
+        // ask for anything again.
+        let result = |id: &str| {
+            let held = stage.doc.presses.get(id);
+            tree.get(id).is_some_and(|e| e.kind() == "button")
+                && (held.is_some_and(|p| p.state() == State::Held)
+                    || change.said.iter().any(|(said, _)| said == id))
+        };
+        if let Some(settled) = tree.settled(&change, result) {
             stage.doc.settled = settled;
             if settled {
                 stage.refusals.clear();
@@ -1439,7 +1771,64 @@ fn update(stage: &mut Stage, request: &Envelope) -> Result<(&'static str, Value)
         }
         publish(stage, base, &change, request);
     }
+    // A word about a press goes before what the same update changed.
+    let words = std::mem::take(&mut change.said);
+    let finished = words.iter().any(|(_, word)| *word == Word::Done);
+    let mut noted = false;
+    for (before, id) in faces {
+        let now = stage.doc.tree.face(&id);
+        let presses = &mut stage.doc.presses;
+        noted |= if now.is_none() {
+            presses.removed(&id)
+        } else if now != before && words.iter().all(|(said, _)| *said != id) {
+            presses.changed(by, &id)
+        } else {
+            false
+        };
+    }
+    for (id, word) in words {
+        noted |= stage.doc.presses.said(by, &id, word);
+    }
+    if noted {
+        // What a card started is done, and there is nothing new on it.
+        if finished && change.is_empty() && stage.doc.over() {
+            stage.doc.hidden = true;
+        }
+        stage.dirty = true;
+        stage.news += 1;
+    }
     Ok(("stage.updated", reply))
+}
+/// Whether this asks for what the held press has already asked for. Another
+/// option is another answer.
+fn repeats(tree: &Tree, id: &str, event: &str, value: &Value) -> bool {
+    let picked = tree.get(id).and_then(|e| e.fields.get("selected"));
+    event == "press" || event == "choose" && picked == Some(value)
+}
+/// Tells an agent with the press how it answers for it.
+fn result(id: &str) -> String {
+    let done = json!({"set":[{"id":id,"press":"done"}]});
+    format!(
+        "Send this Stage stage.update {done} when what the user wanted has happened. Use failed with a reason if it did not, or working if you go on after this turn. Otherwise the user sees that nobody knows."
+    )
+}
+fn shown(press: &Press, reason: bool) -> Value {
+    let mut shown = json!({"id":press.id,"state":press.state()});
+    if let Some(why) = press.reason().filter(|_| reason) {
+        shown["reason"] = json!(why);
+    }
+    shown
+}
+/// Every control that was pressed. Reasons come along while there is room.
+fn pressed(presses: &Presses) -> Value {
+    let mut room = REASONS;
+    let all = presses.iter().map(|(control, press)| {
+        let size = press.reason().map_or(0, str::len);
+        let fits = size <= room;
+        room -= if fits { size } else { 0 };
+        (control.clone(), shown(press, fits))
+    });
+    Value::Object(all.collect())
 }
 /// The feed reports each changed element in full, so a reader never merges.
 fn publish(stage: &Stage, base: u64, change: &Change, cause: &Envelope) {
@@ -1464,6 +1853,7 @@ fn letters(doc: &Doc, members: &BTreeMap<String, Member>, answer: &Answer) -> Ve
             to: member.actor.clone(),
             owner,
             listens,
+            answers: doc.edits(address),
         })
     };
     members.iter().filter_map(letter).collect()
@@ -1779,6 +2169,330 @@ mod tests {
             screen.until(&setup.drawn, |s| s.heads.is_empty()).await;
             assert!(host.record(&stage).is_err());
             assert!(stages.documents.keys("home").unwrap().is_empty());
+        });
+    }
+
+    // A press is followed from held to each of its outcomes, on two screens of
+    // the login, by what each of them was sent.
+    #[test]
+    fn both_screens_follow_a_press_to_what_became_of_it() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let (host, stages) = (&setup.host, &setup.stages);
+            let (agent, inbox) = worker(host, "/local/agent");
+            allow(host, &agent, &setup.service(), "stage.open");
+            let _call = setup.launches.call(&agent.actor.id, "screen").unwrap();
+            // The second screen belongs to the same login.
+            setup
+                .launches
+                .connect("tablet", "/browser-2", "login", "home");
+            let (tablet, tablet_drawn) = worker(host, "/local/tablet");
+            allow(
+                host,
+                stages.session.get().unwrap(),
+                &tablet.actor,
+                "stages.changed",
+            );
+            let watch = || {
+                let screen = tablet.actor.clone();
+                stages.view("tablet", "home".into(), screen).unwrap();
+            };
+            watch();
+
+            let open = |title: &str, place: &str| {
+                let plan = json!({"title":title,"place":place,"elements":[
+                    {"id":"clean","type":"button","label":"Free up space"},
+                    {"id":"note","type":"text","label":"92% full"}]});
+                ask(&agent, "/local/stages", "stage.open", plan)
+            };
+            let opened = open("Disk", "grid").await.unwrap();
+            let stage = opened["payload"]["stage"].as_str().unwrap().to_owned();
+            let (mut desk, mut hand) = (Screen::default(), Screen::default());
+            let press_as = |stage: &str, revision: &Value, press: &str| {
+                setup.user(
+                    "stages.act",
+                    json!({"stage":stage,"revision":revision,"id":"clean","event":"press","press":press}),
+                )
+            };
+            let why =
+                |s: &Screen, stage: &str| s.heads[stage]["presses"]["clean"]["reason"].clone();
+            // Wait on both screens for the same state of the same press.
+            macro_rules! both {
+                ($stage:expr, $press:expr, $state:expr) => {{
+                    let same = |s: &Screen| {
+                        let shown = &s.heads[&$stage]["presses"]["clean"];
+                        shown["id"] == $press && shown["state"] == $state
+                    };
+                    let there = |s: &Screen| s.heads.contains_key(&$stage) && same(s);
+                    desk.until(&setup.drawn, there).await;
+                    hand.until(&tablet_drawn, there).await;
+                }};
+            }
+            let say = |word: Value| {
+                let mut patch = word;
+                patch["id"] = json!("clean");
+                ask(&agent, &stage, "stage.update", json!({"set":[patch]}))
+            };
+            let message = || async {
+                loop {
+                    let message = inbox.recv().await.unwrap();
+                    if message.message.kind == "stage.event" {
+                        return message;
+                    }
+                }
+            };
+            desk.until(&setup.drawn, |s| s.heads.contains_key(&stage))
+                .await;
+            assert_eq!(desk.heads[&stage]["presses"], json!({}));
+            let seen = desk.heads[&stage]["revision"].clone();
+
+            // Held at once. A second press, from any screen, tells the agent
+            // nothing new, and neither does the same one sent again.
+            let reply = press_as(&stage, &seen, "one").await.unwrap();
+            assert_eq!(reply["press"], json!({"id":"one","state":"held"}));
+            let turn = message().await;
+            let body = &turn.message.payload;
+            assert_eq!(body["press"], "one");
+            assert!(body["result"].as_str().unwrap().contains("stage.update"));
+            for again in ["one", "two"] {
+                let reply = press_as(&stage, &seen, again).await.unwrap();
+                assert_eq!(reply["press"]["id"], "one");
+            }
+            both!(stage, "one", "held");
+            // It goes on after this turn, so the end of the turn says nothing.
+            say(json!({"press":"working"})).await.unwrap();
+            drop(turn);
+            smol::Timer::after(Duration::from_millis(150)).await;
+            let page = ask(&agent, &stage, "stage.read", json!({})).await.unwrap();
+            assert_eq!(page["payload"]["pressed"]["clean"]["state"], "held");
+            say(json!({"press":"done"})).await.unwrap();
+            both!(stage, "one", "done");
+            // The tree has not changed, and the button can be pressed again.
+            assert_eq!(desk.heads[&stage]["revision"], seen);
+
+            // It fails with a reason, which a screen that opens later gets too.
+            let reply = press_as(&stage, &seen, "three").await.unwrap();
+            assert_eq!(reply["press"]["state"], "held");
+            let turn = message().await;
+            let wrong = say(json!({"press":"failed"})).await.unwrap_err();
+            assert!(wrong.contains("Say why"), "{wrong}");
+            say(json!({"press":"failed","reason":"The disk is locked"}))
+                .await
+                .unwrap();
+            drop(turn);
+            both!(stage, "three", "failed");
+            assert_eq!(why(&desk, &stage), "The disk is locked");
+            hand = Screen::default();
+            watch();
+            both!(stage, "three", "failed");
+            assert_eq!(why(&hand, &stage), "The disk is locked");
+
+            // An update of the button is a result, even in the same moment as
+            // the end of the turn.
+            press_as(&stage, &seen, "four").await.unwrap();
+            let turn = message().await;
+            agent
+                .send_tracked(
+                    stage.as_str(),
+                    "stage.update",
+                    json!({"set":[{"id":"clean","label":"Space is free"}]}),
+                    None,
+                )
+                .await
+                .unwrap();
+            drop(turn);
+            both!(stage, "four", "done");
+            assert_eq!(desk.heads[&stage]["waiting"], false);
+
+            // Changing something else is none. The turn ends, nobody knows.
+            let seen = desk.heads[&stage]["revision"].clone();
+            press_as(&stage, &seen, "five").await.unwrap();
+            let turn = message().await;
+            let other = json!({"set":[{"id":"note","label":"40% full"}]});
+            ask(&agent, &stage, "stage.update", other).await.unwrap();
+            both!(stage, "five", "held");
+            drop(turn);
+            both!(stage, "five", "unknown");
+            assert!(why(&desk, &stage).is_null());
+            // The control goes, and the press goes with it.
+            let gone = json!({"remove":["clean"]});
+            ask(&agent, &stage, "stage.update", gone).await.unwrap();
+            hand.until(&tablet_drawn, |s| s.heads[&stage]["presses"] == json!({}))
+                .await;
+
+            // A card with a button stays until its work is done.
+            let card = open("Card", "shell").await.unwrap()["payload"]["stage"].clone();
+            let card = card.as_str().unwrap().to_owned();
+            desk.until(&setup.drawn, |s| s.heads.contains_key(&card))
+                .await;
+            let seen = desk.heads[&card]["revision"].clone();
+            press_as(&card, &seen, "six").await.unwrap();
+            let turn = message().await;
+            both!(card, "six", "held");
+            assert_eq!(desk.heads[&card]["waiting"], false);
+            assert_eq!(desk.heads[&card]["hidden"], false);
+            let done = json!({"set":[{"id":"clean","press":"done"}]});
+            ask(&agent, &card, "stage.update", done).await.unwrap();
+            drop(turn);
+            both!(card, "six", "done");
+            assert_eq!(desk.heads[&card]["hidden"], true);
+
+            // The agent dies in the middle of it.
+            let last = open("Last", "grid").await.unwrap()["payload"]["stage"].clone();
+            let last = last.as_str().unwrap().to_owned();
+            desk.until(&setup.drawn, |s| s.heads.contains_key(&last))
+                .await;
+            let seen = desk.heads[&last]["revision"].clone();
+            press_as(&last, &seen, "seven").await.unwrap();
+            let turn = message().await;
+            both!(last, "seven", "held");
+            host.remove(&agent.actor).unwrap();
+            both!(last, "seven", "unknown");
+            drop(turn);
+            // Nobody is there to hear the next one, and that is certain.
+            desk.until(&setup.drawn, |s| s.heads[&last]["gone"] == true)
+                .await;
+            press_as(&last, &seen, "eight").await.unwrap();
+            both!(last, "eight", "failed");
+            assert_eq!(why(&desk, &last), "Its agent has ended.");
+        });
+    }
+
+    #[test]
+    fn only_those_who_may_change_a_stage_have_a_say_in_a_press() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let (agent, inbox) = worker(&setup.host, "/local/agent");
+            let (reader, mail) = worker(&setup.host, "/local/reader");
+            allow(&setup.host, &agent, &setup.service(), "stage.open");
+            let _call = setup.launches.call(&agent.actor.id, "screen").unwrap();
+            let plan = json!({"title":"Disk","elements":[
+                {"id":"clean","type":"button","label":"Free up space"}]});
+            let opened = ask(&agent, "/local/stages", "stage.open", plan)
+                .await
+                .unwrap();
+            let stage = opened["payload"]["stage"].as_str().unwrap().to_owned();
+            let guest = json!({"with":reader.actor.address,"as":"reader"});
+            ask(&agent, &stage, "stage.share", guest).await.unwrap();
+            let listen = json!({"events":[{"id":"clean","on":["press"]}]});
+            ask(&reader, &stage, "stage.listen", listen).await.unwrap();
+            let mut screen = Screen::default();
+            screen
+                .until(&setup.drawn, |s| s.heads.contains_key(&stage))
+                .await;
+            let press = |name: &str| {
+                setup.user(
+                    "stages.act",
+                    json!({"stage":stage,"revision":1,"id":"clean","event":"press","press":name}),
+                )
+            };
+            let state = |name: &'static str, word: &'static str| {
+                let stage = stage.clone();
+                move |s: &Screen| {
+                    let shown = &s.heads[&stage]["presses"]["clean"];
+                    shown["id"] == name && shown["state"] == word
+                }
+            };
+            // Whoever only reads hears of it, and is not asked how it went.
+            press("one").await.unwrap();
+            let told = next(&mail, "stage.event").await;
+            assert_eq!(told["id"], "clean");
+            assert!(told["press"].is_null() && told["result"].is_null());
+            // The agent is busy and has not looked into its mailbox. That it
+            // joins once more changes nothing about it.
+            smol::Timer::after(Duration::from_millis(50)).await;
+            screen.until(&setup.drawn, state("one", "held")).await;
+            setup.stages.adopt("home", &agent.actor).unwrap();
+            let turn = inbox.recv().await.unwrap();
+            let word = json!({"set":[{"id":"clean","press":"failed","reason":"It is busy"}]});
+            ask(&agent, &stage, "stage.update", word).await.unwrap();
+            drop(turn);
+            screen.until(&setup.drawn, state("one", "failed")).await;
+            // It goes before it has read the next one, so nothing was done.
+            press("two").await.unwrap();
+            next(&mail, "stage.event").await;
+            screen.until(&setup.drawn, state("two", "held")).await;
+            setup.host.remove(&agent.actor).unwrap();
+            screen.until(&setup.drawn, state("two", "failed")).await;
+        });
+    }
+
+    // What a conversation reports about its prompts and turns. The app tests
+    // run this with a real one.
+    #[test]
+    fn a_press_waits_with_its_prompt_and_a_restart_forgets_what_was_held() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = Setup::new(dir.path()).await;
+            let (agent, inbox) = worker(&setup.host, "/local/agent");
+            allow(&setup.host, &agent, &setup.service(), "stage.open");
+            let _call = setup.launches.call(&agent.actor.id, "screen").unwrap();
+            let plan = json!({"title":"Ask","elements":[
+                {"id":"where","type":"choice","label":"Where?","options":["A","B"]}]});
+            let opened = ask(&agent, "/local/stages", "stage.open", plan)
+                .await
+                .unwrap();
+            let stage = opened["payload"]["stage"].as_str().unwrap().to_owned();
+            let mut screen = Screen::default();
+            screen
+                .until(&setup.drawn, |s| s.heads.contains_key(&stage))
+                .await;
+            let pick = |value: &str| {
+                setup.user(
+                    "stages.act",
+                    json!({"stage":stage,"revision":1,"id":"where","event":"choose","value":value}),
+                )
+            };
+            // An older screen does not name its press. The same option again is
+            // the same answer, and another option is a new one.
+            let first = pick("A").await.unwrap()["press"]["id"].clone();
+            assert!(first.is_string());
+            assert_eq!(pick("A").await.unwrap()["press"]["id"], first);
+            let second = pick("B").await.unwrap()["press"]["id"].clone();
+            assert_ne!(second, first);
+            for value in ["A", "B"] {
+                assert_eq!(next(&inbox, "stage.event").await["value"], value);
+            }
+            screen
+                .until(&setup.drawn, |s| {
+                    s.heads[&stage]["presses"]["where"]["state"] == "unknown"
+                })
+                .await;
+
+            // The conversation gets it as a prompt after all, and works on.
+            let prompt = json!({"events":[{"from":{"address":stage},
+                "message":{"type":"stage.event","payload":{"press":second}}}]});
+            let state = |word: &'static str| {
+                let stage = stage.clone();
+                move |s: &Screen| s.heads[&stage]["presses"]["where"]["state"] == word
+            };
+            setup.stages.heard(&agent.actor, &prompt);
+            screen.until(&setup.drawn, state("held")).await;
+            setup.stages.withdrawn(&agent.actor, &prompt);
+            let working = json!({"set":[{"id":"where","press":"working"}]});
+            ask(&agent, &stage, "stage.update", working).await.unwrap();
+            setup.stages.ended(&agent.actor, "line", true, None);
+            setup.stages.ended(&agent.actor, "another line", true, None);
+            smol::Timer::after(Duration::from_millis(100)).await;
+            assert_eq!(
+                pick("B").await.unwrap()["press"],
+                json!({"id":second,"state":"held"})
+            );
+            // Another process finds the press, but not who worked on it.
+            setup.stages.expire("home");
+            let setup = Setup::new(dir.path()).await;
+            let (stranger, _mail) = worker(&setup.host, "/local/other");
+            setup.stages.adopt("home", &stranger.actor).unwrap();
+            let mut screen = Screen::default();
+            screen
+                .until(&setup.drawn, |s| s.heads.contains_key(&stage))
+                .await;
+            assert_eq!(
+                screen.heads[&stage]["presses"]["where"],
+                json!({"id":second,"state":"unknown"})
+            );
         });
     }
 

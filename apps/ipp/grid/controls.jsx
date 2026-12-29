@@ -1,21 +1,28 @@
-import { ink as colors } from "./cyber-glass.jsx";
+// The parts that everything in the World is made of: a mesh from the grid with
+// one of the materials.
 import { useMemo } from "react";
 import {
   Asset,
   assetRef,
   CustomMaterial,
   Entity,
+  EntityLink,
   MeshInstance,
   Transform,
 } from "@ipp/react";
 import { geometry } from "grid-wasm";
+import { roles } from "../web/language.mjs";
+import { floorReach, groundKinds } from "./ground-glass.js";
+import { authored } from "./materials.js";
+import { restKinds } from "./rest-glass.js";
+import { linearColor } from "./shade.js";
+import { depthOf, lifted } from "./underfoot.js";
 
-export const ice = colors.accent.slice(0, 3),
-  gold = colors.amber.slice(0, 3),
-  coral = colors.error.slice(0, 3);
 const identity = (bytes) => bytes;
-const still = [0, 0, 0];
-const none = [0, 0, 0, 0];
+/** The light of a role from web/language.mjs, for a material. */
+export const light = Object.fromEntries(
+  Object.entries(roles).map(([role, tone]) => [role, linearColor(tone.light)]),
+);
 
 // The Rust result includes the snapped transform. Never apply the unsnapped
 // author coordinates to an IPP entity, even transiently during a React update.
@@ -31,175 +38,188 @@ function compile(spec) {
     part.free();
   }
 }
-const unitBlock = {
-  shape: "block",
-  bounds: { at: [0, 0, 0], size: [1, 1, 1] },
-};
-/** A `shape` of one unit that many parts can share. Each scales it. */
-export function BlockAsset({ id, shape = unitBlock }) {
+const unit = { at: [0, 0, 0], size: [1, 1, 1] };
+const unitBlock = { shape: "block", bounds: unit };
+/**
+ * A `shape` of one unit that many parts can share. Each scales it. All of them
+ * have the same `glass`, if it matters.
+ */
+export function BlockAsset({ id, shape = unitBlock, glass }) {
   const source = JSON.stringify(shape);
-  const { data } = useMemo(() => compile(source), [source]);
+  const data = useMemo(
+    () => lifted(compile(source).data, depthOf(glass)),
+    [source, glass],
+  );
   return <Asset id={id} data={data} encode={identity} kind={1} />;
 }
 
-export function Part({
+/**
+ * One entity with the material `glass`. With `parent` its `place` is on that
+ * entity and moves with it. The other props are the parameters.
+ */
+export function Glass({
   id,
-  shape,
-  shader,
-  tint = ice,
-  form,
-  delay = 0,
-  appear = 1,
-  states = none,
-  carry = still,
-  waves = none,
-  blockAsset,
+  parent,
+  services,
+  glass,
+  mesh,
+  place = {},
+  ...values
 }) {
+  return (
+    <Entity id={id}>
+      {parent && <EntityLink parent={parent} />}
+      <Transform {...place} />
+      <MeshInstance source={assetRef(mesh)} />
+      <CustomMaterial
+        source={services.shaders[glass]}
+        {...authored(glass, values)}
+      />
+    </Entity>
+  );
+}
+/**
+ * A part of the grid. With `blockAsset` it shares that mesh and scales it. A
+ * `shift` along X or Z takes it off the grid.
+ */
+export function Part({ id, shape, blockAsset, glass, shift, ...props }) {
   const source = JSON.stringify(shape);
   const {
     data,
     center: [x, y, z],
     size,
   } = useMemo(() => compile(source), [source]);
-  const name = blockAsset ?? `mesh-${id}`;
+  const deep = depthOf(glass, props.kind);
+  const own = useMemo(() => lifted(data, deep), [data, deep]);
+  const mesh = blockAsset ?? `mesh-${id}`;
   // A flat shape keeps its scale across.
   const [sx, sy, sz] = Array.from(size, (n) => n || 1);
-  const scale = blockAsset ? { sx, sy, sz } : {};
   return (
     <>
-      {!blockAsset && (
-        <Asset id={name} data={data} encode={identity} kind={1} />
-      )}
-      <Entity id={id}>
-        <Transform x={x} y={y} z={z} {...scale} />
-        <MeshInstance source={assetRef(name)} />
-        <CustomMaterial
-          source={shader}
-          alpha_mode={form <= 2 ? 0 : 2}
-          dimensions={size}
-          tint={tint}
-          form={blockAsset && form === 3 ? 3.5 : form}
-          delay={delay}
-          idle={0}
-          pulse={0}
-          appear={appear}
-          carry={carry}
-          states={states}
-          waves={waves}
-        />
-      </Entity>
+      {!blockAsset && <Asset id={mesh} data={own} encode={identity} kind={1} />}
+      <Glass
+        {...props}
+        dimensions={size}
+        id={id}
+        glass={glass}
+        mesh={mesh}
+        place={{
+          x: x + (shift?.x ?? 0),
+          y: y - deep * (blockAsset ? sy : 1),
+          z: z + (shift?.z ?? 0),
+          ...(blockAsset && { sx, sy, sz }),
+        }}
+      />
     </>
   );
 }
 
-// Only the receiving surface is shaded. The opaque slab and every
-// transparent piece retain their existing depth and picking geometry.
-function Footprint({ at, width, depth, form, id, shader, tint, appear }) {
-  return (
-    <Part
-      id={id + "-light"}
-      shader={shader}
-      tint={tint}
-      form={form}
-      appear={appear}
-      shape={{ shape: "plane", at, width, depth }}
-    />
-  );
-}
-
-export function GridArea({ at, size, below = 0, active, ...props }) {
+/**
+ * A floor of tiles with the light it sheds and, if it is raised, what it stands
+ * on. `floor` are the parameters of its tiles alone, and all parts have the
+ * other props in common.
+ */
+export function GridArea({ id, at, size, floor, tint, ...shared }) {
+  const raised = at[1] > 0;
   return (
     <>
       <Part
-        {...props}
+        {...shared}
+        {...floor}
+        id={id}
+        tint={tint}
+        glass="floor"
         shape={{ shape: "tiles", bounds: { at, size } }}
-        form={active ? 1.25 : 1}
       />
-      {/* The floor is drawn here before it rises. A raised one also has a
-          shadow. */}
-      <Footprint
-        {...props}
-        at={[at[0] - 1, below, at[2] - 1]}
-        width={size[0] + 2}
-        depth={size[2] + 2}
-        form={at[1] > below ? 2.625 : 2.5625}
+      <Part
+        {...shared}
+        id={`${id}-light`}
+        tint={tint}
+        glass="ground"
+        kind={groundKinds.around}
+        reach={[floorReach, at[1]]}
+        shape={{
+          shape: "plane",
+          at: [at[0] - floorReach, 0, at[2] - floorReach],
+          width: size[0] + 2 * floorReach,
+          depth: size[2] + 2 * floorReach,
+        }}
       />
-      {at[1] > below && (
+      {raised && (
+        <Part
+          {...shared}
+          id={`${id}-support`}
+          tint={tint}
+          glass="ground"
+          kind={groundKinds.legs}
+          shape={{ shape: "support", bounds: { at, size }, below: 0 }}
+        />
+      )}
+    </>
+  );
+}
+
+// Glass that nothing happens to. Its light on what it stands on has a margin of
+// one cell.
+function Resting({ id, at, size, floor, kind, tint = light.you, ...props }) {
+  return (
+    <>
+      {floor !== undefined && (
         <Part
           {...props}
-          id={`${props.id}-support`}
-          shape={{ shape: "support", bounds: { at, size }, below }}
-          form={3}
+          id={`${id}-light`}
+          tint={tint}
+          glass="rest"
+          kind={restKinds.foot}
+          shape={{
+            shape: "plane",
+            at: [at[0] - 1, floor, at[2] - 1],
+            width: size[0] + 2,
+            depth: size[2] + 2,
+          }}
         />
       )}
-    </>
-  );
-}
-export function Pedestal({ at, size, ...props }) {
-  return (
-    <Part
-      {...props}
-      shape={{ shape: "block", bounds: { at, size } }}
-      form={2}
-    />
-  );
-}
-export function GlassCube({
-  at,
-  size,
-  below,
-  floor = below ?? at[1],
-  ...props
-}) {
-  return (
-    <>
-      <Footprint
-        {...props}
-        at={[at[0] - 1, floor, at[2] - 1]}
-        width={size[0] + 2}
-        depth={size[2] + 2}
-        form={2.75}
-      />
       <Part
         {...props}
-        shape={{
-          shape: below === undefined ? "block" : "shelf",
-          bounds: { at, size },
-          below,
-        }}
-        form={3}
+        id={id}
+        tint={tint}
+        glass="rest"
+        kind={kind}
+        shape={{ shape: "block", bounds: { at, size } }}
       />
     </>
   );
 }
+export const Pedestal = (props) => (
+  <Resting {...props} kind={restKinds.block} />
+);
+export const GlassCube = (props) => (
+  <Resting {...props} kind={restKinds.cube} />
+);
 export function WindowPane({ at, width, height, ...props }) {
   return (
     <Part
       {...props}
+      tint={light.you}
+      glass="rest"
+      kind={restKinds.halo}
       shape={{ shape: "pane", bounds: { at, size: [width, height, 0] } }}
-      form={4}
     />
   );
 }
-export function Port({ on, edge, offset, receiver = false, ...props }) {
-  return (
-    <Part
-      {...props}
-      shape={{ shape: "port", port: { on, edge, offset } }}
-      form={receiver ? 5.25 : 5}
-    />
-  );
-}
-export function Connection({ from, to, via, ...props }) {
-  return (
-    <>
-      <Port {...props} id={`${props.id}-from`} {...from} />
-      <Port {...props} id={`${props.id}-to`} {...to} receiver />
-      <Part
-        {...props}
-        shape={{ shape: "connection", from, to, via }}
-        form={6}
-      />
-    </>
-  );
-}
+
+// All ways share these meshes, so a light starts without waiting for one.
+const flat = { shape: "plane", at: [0, 0, 0], width: 1, depth: 1 };
+const edges = ["front", "right", "back", "left"].map((edge) => [
+  edge,
+  { shape: "drop", port: { on: unit, edge, offset: 0 } },
+]);
+export const WayAssets = () => (
+  <>
+    <BlockAsset id="way-ground" shape={flat} glass="way" />
+    <BlockAsset id="unit-block" />
+    {edges.map(([edge, shape]) => (
+      <BlockAsset key={edge} id={`way-${edge}`} shape={shape} glass="way" />
+    ))}
+  </>
+);

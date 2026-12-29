@@ -33,6 +33,7 @@ export default defineActor<ObjectValue>({
       "stage.show": message(["incoming"], "Add, change or remove a Stage"),
       "stage.rows": message(["incoming"], "Rows of a table on a Stage"),
       "stage.said": message(["incoming"], "Why something did not work"),
+      "stage.left": message(["incoming"], "The user has turned away from it"),
       "app.drawn": message(["outgoing"], "Stages and their controls"),
     },
   },
@@ -71,10 +72,11 @@ export default defineActor<ObjectValue>({
       }
       return answer();
     }
-    if (type === "stage.rows" || type === "stage.said") {
+    if (["stage.rows", "stage.said", "stage.left"].includes(type)) {
       const view = views.get(String(payload.stage));
       if (type === "stage.rows") view?.fill(payload as never);
-      else view?.say(String(payload.text));
+      else if (type === "stage.said") view?.say(String(payload.text));
+      else view?.leave();
       return answer();
     }
     if (type === "app.touch") {
@@ -114,6 +116,9 @@ export default defineActor<ObjectValue>({
     }
     const view = at(payload.instance ?? payload.address);
     if (type === "app.press" || type === "app.input" || type === "app.scroll") {
+      // Only one thing in the World has the focus.
+      if (type === "app.press")
+        for (const other of views.values()) if (other !== view) other.leave();
       if (view)
         await only(view, () => {
           if (type === "app.press")

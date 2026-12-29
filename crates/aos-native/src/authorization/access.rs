@@ -121,6 +121,8 @@ struct Workspace {
     version: u64,
 }
 
+type Listener = Box<dyn Fn(&ActorRef) + Send + Sync>;
+
 pub struct Manager {
     store: crate::app_state::Documents,
     actor: ActorRef,
@@ -129,6 +131,8 @@ pub struct Manager {
     targets: Vec<Target>,
     defaults: Vec<Definition>,
     workspaces: Mutex<BTreeMap<String, Workspace>>,
+    /// Hears which actor has just asked its operator for a role.
+    pub asks: std::sync::OnceLock<Listener>,
 }
 
 pub struct Membership {
@@ -136,6 +140,18 @@ pub struct Membership {
     principal: String,
     id: String,
     grant: Option<String>,
+}
+#[cfg(test)]
+impl Membership {
+    /// Of nothing, for a room without an account.
+    pub fn for_test(host: &Arc<Host>) -> Self {
+        Self {
+            host: host.clone(),
+            principal: String::new(),
+            id: String::new(),
+            grant: None,
+        }
+    }
 }
 impl Drop for Membership {
     fn drop(&mut self) {
@@ -321,6 +337,7 @@ impl Manager {
                 targets,
                 defaults: initial,
                 workspaces: Mutex::default(),
+                asks: Default::default(),
             })
             .map_err(|_| "Access service already installed".into())
     }
@@ -431,6 +448,16 @@ impl Manager {
             id: actor.id.clone(),
             grant: None,
         })
+    }
+
+    /// What this actor asks of its operator, and has no answer to yet.
+    pub fn asked(&self, actor: &ActorRef) -> Vec<Value> {
+        let spaces = self.workspaces.lock().unwrap();
+        let pending = spaces.values().flat_map(|s| &s.pending);
+        pending
+            .filter(|r| r.subject == *actor)
+            .map(|r| json!({"for":"access","role":r.role.name,"purpose":r.purpose}))
+            .collect()
     }
 
     /// Whether both actors work for the same signed-in user right now.

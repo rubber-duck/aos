@@ -89,8 +89,13 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
         const build = await h.getBuild("@test/browser-host", "1.0.0");
         await h.spawn("/js/probe", build);
         const routes = [];
-        const watch = await h.watchRouting(({ type, kind, from, to }) => {
-          routes.push({ type, kind, from, to });
+        const watch = await h.watchRouting((record) => {
+          const { type, kind, from, to, asks, settles, outcome } = record;
+          routes.push(
+            JSON.parse(
+              JSON.stringify({ type, kind, from, to, asks, settles, outcome }),
+            ),
+          );
         });
         const remote = await h.call(`${alias}/probe`, "echo", {
           text: "from browser",
@@ -176,20 +181,22 @@ test("browser Rust host mounts native host, owns actors and routes both ways wit
     );
     assert.equal(result.alias, "/js-2");
     assert.equal(result.remote.text, "from browser");
-    assert.deepEqual(result.routes, [
-      {
-        type: "route.enqueued",
-        kind: "echo",
-        from: "/js/controller",
-        to: "/js-2/probe",
-      },
-      {
-        type: "route.accepted",
-        kind: "result",
-        from: "/js-2/probe",
-        to: "/js/controller",
-      },
-    ]);
+    const sent = { kind: "echo", from: "/js/controller", to: "/js-2/probe" };
+    const [asked, answered, settled] = result.routes;
+    assert.equal(result.routes.length, 3);
+    assert.deepEqual(asked, { type: "route.enqueued", ...sent, asks: true });
+    assert.deepEqual(answered, {
+      type: "route.accepted",
+      kind: "result",
+      from: sent.to,
+      to: sent.from,
+      asks: false,
+      settles: true,
+    });
+    assert.deepEqual(settled, {
+      ...{ type: "route.settled", ...sent },
+      ...{ asks: true, outcome: "answered" },
+    });
     assert.equal(result.relay.text, "back to browser");
     assert.equal(result.largeBytes, 64000);
     assert.ok(result.sentId);
@@ -539,7 +546,7 @@ test("router filters IPP traffic before WASM while independent traces stay compl
     const shown = [];
     const traffic = watchTraffic(h, "/server", {
       isAgent: () => false,
-      inFront: () => null,
+      placeOf: (path) => path,
       show: (signals) => shown.push(...signals),
     });
     await traffic.ready;
@@ -570,7 +577,7 @@ test("router filters IPP traffic before WASM while independent traces stay compl
     });
     const visible = await run("echo");
     await run("echo", { fail: true });
-    // Allow the Shell's existing 40 ms display batch to flush.
+    // The World gets it 40 ms after the first message.
     await new Promise((resolve) => setTimeout(resolve, 60));
     await h.close();
     return {
@@ -591,41 +598,126 @@ test("router filters IPP traffic before WASM while independent traces stay compl
   assert.ok(!result.visible.includes("select"));
   assert.equal(result.visible.filter((op) => op === "accept").length, 1);
   assert.equal(result.visible.filter((op) => op === "trace.send").length, 2);
+  // The question and the notices of it, of its answer and of its end.
   for (const phase of ["begin", "complete"])
-    assert.equal(result.visible.filter((op) => op === phase).length, 3);
+    assert.equal(result.visible.filter((op) => op === phase).length, 4);
   assert.deepEqual(
     result.all.sort(),
     ["route.attempt", "span.started", "route.accepted", "span.ended"]
       .flatMap((type) => [type, type])
+      .concat("route.settled")
       .sort(),
   );
   assert.deepEqual(result.narrow.sort(), ["route.accepted", "span.ended"]);
   assert.deepEqual(
     result.notices,
-    ["echo", "result", "echo", "error"].map((kind, i) => [
-      i + 1,
-      "route.accepted",
-      kind,
-    ]),
+    [
+      ["route.accepted", "echo"],
+      ["route.accepted", "result"],
+      ["route.settled", "echo"],
+      ["route.accepted", "echo"],
+      ["route.accepted", "error"],
+      ["route.settled", "echo"],
+    ].map((notice, i) => [i + 1, ...notice]),
   );
-  const forward = {
-    from: "/apps/sender",
-    to: "/apps/receiver",
-    reply: false,
-    failed: false,
-  };
-  const reply = {
-    from: forward.to,
-    to: forward.from,
-    reply: true,
-    failed: false,
-  };
-  assert.deepEqual(result.shown, [
-    forward,
-    reply,
-    forward,
-    { ...reply, failed: true },
-  ]);
+  const [first, answer, second, failed, ...more] = result.shown;
+  for (const { id, ...rest } of [first, second])
+    assert.deepEqual(rest, {
+      ...{ kind: "ask", by: "agent", count: 1 },
+      ...{ from: "/apps/sender", to: "/apps/receiver" },
+    });
+  assert.notEqual(first.id, second.id);
+  assert.deepEqual(answer, { id: first.id, kind: "answer" });
+  assert.deepEqual(failed, { id: second.id, kind: "failed" });
+  assert.deepEqual(more, []);
+});
+
+test("a question in the browser ends as unknown when its answer cannot come any more", async (t) => {
+  const server = await browserServer();
+  t.after(() => new Promise((r) => server.close(r)));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const result = await page.evaluate(async () => {
+    const { BrowserHost } = await import("/runtime/browser/host.mjs");
+    const { watchTraffic } = await import("/apps/ipp/web/traffic.mjs");
+    const h = await BrowserHost.create({
+      wasmModule: "/work/browser/aos_browser.js",
+      localRoots: ["/apps"],
+      trustedActors: true,
+    });
+    const message = (direction) => ({
+      directions: [direction],
+      description: "Test",
+      schema: { type: "object" },
+    });
+    const spec = {
+      actorType: "fixture",
+      description: "Does not answer",
+      messages: { ask: message("incoming"), result: message("outgoing") },
+    };
+    const sender = h.register("/apps/sender", spec, () => {});
+    let shown = [];
+    const traffic = watchTraffic(h, "/server", {
+      isAgent: () => false,
+      placeOf: (path) => path,
+      show: (signals) => shown.push(...signals),
+    });
+    await traffic.ready;
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    /** What is shown at first, and what more after `then` has happened. */
+    async function ask(name, handler, deadline, then) {
+      const receiver = h.register(`/apps/${name}`, spec, handler);
+      const ended = h
+        .rpc(sender, receiver.actor, "ask", {}, undefined, deadline)
+        .then(
+          () => "answered",
+          (error) => String(error),
+        );
+      await wait(400);
+      const before = shown.map(({ kind }) => kind);
+      shown = [];
+      then?.(receiver);
+      await wait(1700);
+      const after = shown.map(({ kind }) => kind);
+      shown = [];
+      return { before, after, ended };
+    }
+    const forever = () => new Promise(() => {});
+    const cases = {
+      // It is done with the message, and has not answered.
+      silent: await ask("silent", () => {}, 4000),
+      waiting: await ask("waiting", forever, 4000),
+      late: await ask("late", forever, 700),
+      stopped: await ask("stopped", forever, 4000, (entry) => h.remove(entry)),
+      crashed: await ask("crashed", forever, 4000, (entry) =>
+        h.crashed(entry, "broken"),
+      ),
+    };
+    for (const one of Object.values(cases)) one.ended = await one.ended;
+    await wait(400);
+    // The one that waited in vain has reached its deadline by now.
+    const rest = shown.map(({ kind }) => kind);
+    const { errors } = h;
+    await h.close();
+    return { cases, rest, errors };
+  });
+  const { silent, waiting, late, stopped, crashed } = result.cases;
+  for (const one of [waiting, late, stopped, silent, crashed])
+    assert.equal(one.before[0], "ask");
+  assert.deepEqual([...silent.before, ...silent.after], ["ask", "lost"]);
+  assert.deepEqual([...waiting.before, ...waiting.after], ["ask"]);
+  assert.match(waiting.ended, /outcome unknown/);
+  assert.deepEqual([late.before, late.after.includes("lost")], [["ask"], true]);
+  assert.deepEqual(stopped.before, ["ask"]);
+  assert.ok(stopped.after.includes("lost"));
+  // It may have done what it was asked for, so this is not a refusal.
+  assert.deepEqual(crashed.after, ["lost"]);
+  assert.match(crashed.ended, /has crashed/);
+  const all = Object.values(result.cases).flatMap((c) => c.after);
+  assert.equal([...all, ...result.rest].filter((k) => k === "lost").length, 5);
+  assert.deepEqual(result.errors, ["/apps/crashed crashed: broken"]);
 });
 
 test("local observation isolates fan-out and repairs the last update after inbox pressure", async (t) => {
@@ -877,13 +969,17 @@ test("the Shell follow indicator tracks authorized readers independently of gene
     const host = await BrowserHost.create({
       wasmModule: "/work/browser/aos_browser.js",
     });
-    const indicators = [];
+    const indicators = [],
+      given = [];
     const service = await startScreenService(
       host,
-      { read: () => ({ text: "private visual content" }) },
+      { read: () => ({ text: "private visual content", given: [7] }) },
       () => {},
       {
-        reading: { follow: (active) => indicators.push(active) },
+        reading: {
+          follow: (names) => indicators.push(names),
+          light: (numbers) => given.push(numbers),
+        },
       },
     );
     const { actor } = service;
@@ -937,7 +1033,15 @@ test("the Shell follow indicator tracks authorized readers independently of gene
     const finalDenial = await denied();
     const after = indicators.slice();
     await host.close();
-    return { snapshot, before, record, initialDenial, finalDenial, after };
+    return {
+      snapshot,
+      before,
+      record,
+      initialDenial,
+      finalDenial,
+      after,
+      given,
+    };
   });
   assert.doesNotMatch(
     JSON.stringify(result.snapshot),
@@ -947,7 +1051,11 @@ test("the Shell follow indicator tracks authorized readers independently of gene
   assert.match(result.initialDenial, /PermissionDenied/);
   assert.equal(result.record.payload.text, "private visual content");
   assert.match(result.finalDenial, /PermissionDenied/);
-  assert.deepEqual(result.after, [true, false]);
+  // The sign names who follows. What they got is marked for the user, and that
+  // list is not part of what they get.
+  assert.deepEqual(result.after, [["/web/reader"], []]);
+  assert.deepEqual(result.given, [[7]]);
+  assert.equal(result.record.payload.given, undefined);
 });
 
 test("revocation during a checkpoint preserves the committed version and denies subsequent work", async (t) => {

@@ -13,7 +13,13 @@ import {
 } from "@aos/semantic-vocabulary";
 import { type Fold, transcript } from "./transcript";
 import type { ObjectValue } from "@aos";
-import { type Chat, type ChatModel, pending, type Waiting } from "./model";
+import {
+  broken,
+  type Chat,
+  type ChatModel,
+  pending,
+  type Waiting,
+} from "./model";
 import { scaleOf } from "./scale";
 
 export type Scroll = WindowScroll;
@@ -23,28 +29,22 @@ export function stackSize(height: number) {
 }
 
 function panel(chat: Chat, unread: boolean): WindowPanel {
+  const label = {
+    interrupted: "Interrupted",
+    failed: "Failed",
+    unavailable: "Unavailable",
+    unknown: "Check reply",
+    stopped: "Stopped",
+    conflict: chat.mode === "original" ? "Check original" : "Read-only",
+  }[chat.status];
   const status: WindowPanel["status"] = pending(chat.status)
-    ? { label: chat.stopping ? "Stopping" : "Running", tone: "accent" }
+    ? { label: chat.stopping ? "Stopping" : "Running", state: "busy" }
     : chat.held
-      ? { label: chat.queued + " waiting", tone: "amber" }
-      : chat.status === "stopped"
-        ? { label: "Stopped", tone: "neutral" }
-        : chat.status === "interrupted"
-          ? { label: "Interrupted", tone: "amber" }
-          : chat.status === "conflict"
-            ? {
-                label:
-                  chat.mode === "original" ? "Check original" : "Read-only",
-                tone: "error",
-              }
-            : chat.status === "failed" || chat.status === "unavailable"
-              ? {
-                  label: chat.status === "failed" ? "Failed" : "Unavailable",
-                  tone: "error",
-                }
-              : chat.status === "unknown"
-                ? { label: "Check reply", tone: "amber" }
-                : { label: "Ready", tone: "neutral" };
+      ? { label: chat.queued + " waiting", state: "attention" }
+      : {
+          label: label ?? "Ready",
+          ...(broken(chat.status) && { state: "error" }),
+        };
   return {
     id: chat.id,
     title:
@@ -54,11 +54,12 @@ function panel(chat: Chat, unread: boolean): WindowPanel {
     action: "open:" + chat.id,
     status:
       unread && !pending(chat.status)
-        ? {
-            label: status?.tone === "error" ? "Failed !" : "Unread",
-            tone: "amber",
-          }
-        : status,
+        ? status?.state === "error"
+          ? { ...status, label: status.label + " !" }
+          : { label: "Unread", state: "done" }
+        : status?.state === "error"
+          ? { ...status, seen: true }
+          : status,
   };
 }
 function shorten(label: string, n: number) {
@@ -172,7 +173,6 @@ export function chatLayout(
     x: number,
     y: number,
     width: number,
-    tone = ink.text,
   ) {
     const h = portrait ? 54 : 22;
     controls.push({ x, y, width, height: h, action });
@@ -187,8 +187,15 @@ export function chatLayout(
       y + (h - 1 - size * 1.1) / 2,
       label,
       size,
-      tone,
     );
+  }
+  /**
+   * Words that can be pressed. A thin line says so, and they get a ground when
+   * the pointer is over them.
+   */
+  function words(x: number, y: number, label: string, size: number) {
+    text(x, y, label, size);
+    box(x, y + size * 1.22, label.length * size * 0.54, 0.8, ink.neutral, 3);
   }
   box(0, 0, 480, bottom, ink.page, 0, "page");
   function divider(y: number) {
@@ -222,7 +229,12 @@ export function chatLayout(
     const thumb = Math.max(20, (track * capacity) / rows);
     const top = y + ((track - thumb) * offset) / max;
     box(468, y, 4, track, ink.line);
-    box(467, top, 6, thumb, ink.accent, 2);
+    parts.push({
+      ...{ x: 467, y: top, width: 6, height: thumb },
+      color: ink.neutral,
+      alpha: 0.4,
+      layer: 2,
+    });
     const range = { id, position: offset, max, step: pixels };
     controls.push({
       action: "scrollbar",
@@ -293,7 +305,7 @@ export function chatLayout(
     const large = portrait ? 30 : 16;
     const small = portrait ? 21 : 11;
     if (!state.providers.length) {
-      text(16, under + 18, "No providers configured", large, ink.amber);
+      text(16, under + 18, "No providers configured", large, ink.text, true);
       text(
         16,
         under + 18 + large * 1.7,
@@ -338,15 +350,13 @@ export function chatLayout(
     matches.slice(list.first, list.end).forEach((chat, i) => {
       const y = first + i * size;
       const agent = state.agent(chat);
-      box(
-        12,
-        y + 1,
-        445,
-        size - gap,
-        state.cursor === list.first + i ? ink.focus : ink.surface,
-        1,
-        state.cursor === list.first + i ? "current" : "row",
-      );
+      box(12, y + 1, 445, size - gap, ink.surface, 1, "row");
+      if (state.cursor === list.first + i)
+        parts.push({
+          ...{ x: 12, y: y + 1, width: 445, height: size - gap, layer: 7 },
+          finish: "focus",
+          of: chat.id,
+        });
       if (state.confirm === chat.id) {
         const top = y + size * 0.12;
         text(20, top, "Delete this conversation?", title, ink.amber);
@@ -360,7 +370,7 @@ export function chatLayout(
         const wide = portrait ? 80 : 56;
         const at = y + (size - gap - (portrait ? 54 : 22)) / 2 + 1;
         button("cancel", "Keep", 449 - 2 * wide - 8, at, wide);
-        button("delete:" + chat.id, "Delete", 449 - wide, at, wide, ink.amber);
+        button("delete:" + chat.id, "Delete", 449 - wide, at, wide);
         return;
       }
       const close = portrait ? 60 : 34;
@@ -382,13 +392,16 @@ export function chatLayout(
           },
         }),
       );
-      box(
-        16,
-        y + size * 0.2,
-        portrait ? 3 : 2,
-        size * 0.6 - gap / 2,
-        unread || held ? ink.amber : waiting ? ink.text : ink.accent,
-      );
+      const doing = waiting
+        ? "busy"
+        : held
+          ? "attention"
+          : broken(chat.status)
+            ? "error"
+            : unread
+              ? "done"
+              : undefined;
+      const mark = portrait ? 22 : 12;
       const top = y + (size - gap - title * 1.1 - detail * 1.5) / 2;
       const turns = unread
         ? "Unread"
@@ -398,7 +411,15 @@ export function chatLayout(
             ? chat.queued + " waiting"
             : chat.count + " " + (chat.count === 1 ? "turn" : "turns");
       const end = 445 - close + 4;
-      const from = 26;
+      const from = 20 + mark + (portrait ? 12 : 8);
+      parts.push({
+        ...{ x: 20, y: top + title * 0.6 - mark * 0.2 },
+        ...{ width: mark, height: mark * 0.4, finish: "mark", layer: 3 },
+        key: chat.id,
+        ...(doing && { state: doing }),
+        // A failure stays after you have looked, but it is calm.
+        ...(doing === "error" && !unread && { seen: true }),
+      });
       text(
         from,
         top,
@@ -431,7 +452,13 @@ export function chatLayout(
         top + (title - detail) * 0.8,
         turns,
         detail,
-        unread || held ? ink.amber : waiting ? ink.text : ink.neutral,
+        doing === "attention"
+          ? ink.amber
+          : doing === "error"
+            ? ink.error
+            : doing
+              ? ink.text
+              : ink.neutral,
         end,
       );
       controls.push({
@@ -486,10 +513,8 @@ export function chatLayout(
     const list = rows(choices.length, size, under);
     choices.slice(list.first, list.end).forEach(({ id, label }, i) => {
       const y = list.row(state.view + ":" + id, list.first + i);
-      if (id === selected) {
+      if (id === selected)
         box(12, y + 2, 456, size - 5, ink.focus, 1, "current");
-        box(12, y + 2, portrait ? 5 : 3, size - 5, ink.accent, 2);
-      }
       text(
         30,
         y + (size - 1 - font * 1.1) / 2,
@@ -506,7 +531,7 @@ export function chatLayout(
           y + (size - 1 - check) / 2,
           check,
           check,
-          ink.accent,
+          ink.text,
           3,
           "checkIcon",
         );
@@ -554,13 +579,13 @@ export function chatLayout(
         portrait ? 20 : 10.5,
         (width - 8) / (label.length * 0.54),
       );
-      if (active) box(x, top - h, width, h, ink.page, 2, "openTab");
+      if (active) box(x, top - h, width, h, ink.focus, 1, "current");
       text(
         x + (width - size * 0.54 * label.length) / 2,
         top - (h + size * 1.1) / 2,
         label,
         size,
-        active ? ink.accent : ink.neutral,
+        active ? ink.text : ink.neutral,
         active,
       );
       controls.push({
@@ -694,7 +719,6 @@ export function chatLayout(
       top + (portrait ? 45 : 21),
       shorten(details, portrait ? 41 : 74),
       small,
-      ink.accent,
     );
     text(24, top + (portrait ? 76 : 37), item.id, small, ink.neutral);
     divider(portrait ? 218 : 118);
@@ -727,7 +751,7 @@ export function chatLayout(
         lower,
         "New turns will update the original.",
         small,
-        ink.amber,
+        ink.text,
         true,
       );
       text(
@@ -751,7 +775,6 @@ export function chatLayout(
           ? "Archived session · Copy only"
           : "Original is read-only in AOS",
         small,
-        ink.amber,
       );
     }
   }
@@ -800,7 +823,7 @@ export function chatLayout(
         (top + end - arrow) / 2,
         arrow,
         arrow,
-        ink.accent,
+        ink.text,
         3,
         "nextIcon",
       );
@@ -840,7 +863,7 @@ export function chatLayout(
           : info.status === "unsupported"
             ? "This CLI version is unsupported."
             : "Could not load settings.";
-      text(inset, noteY, problem, small, ink.amber);
+      text(inset, noteY, problem, small, ink.text, true);
       rule(providerEnd);
       if (agent.discover)
         text(
@@ -868,7 +891,7 @@ export function chatLayout(
       noteY,
       shorten(detail, portrait ? 39 : 74),
       small,
-      info.listed === false ? ink.amber : ink.neutral,
+      info.listed === false ? ink.text : ink.neutral,
     );
     for (const [id, label, selected, options, y, end] of [
       [
@@ -1043,7 +1066,6 @@ export function chatLayout(
         state: { attention: !!reasons.size },
       }),
     );
-    // Words that can be pressed. They light up like every other control.
     const command = (
       action: string,
       label: string,
@@ -1054,12 +1076,11 @@ export function chatLayout(
       letter = small,
     ) => {
       const width = label.length * letter * 0.54 + (portrait ? 20 : 12);
-      text(
+      words(
         to - width + (portrait ? 10 : 6),
         rowY(h, y, letter),
         label,
         letter,
-        ink.accent,
       );
       const at = { x: to - width, y, width, height: h };
       controls.push({ action, ...at });
@@ -1167,7 +1188,8 @@ export function chatLayout(
         inset,
         two ? y + size * 0.12 : rowY(size, y, font),
         shorten(
-          (item.answer ? "Answer: " : "") + item.text,
+          (item.answer ? "Answer: " : item.spoken ? "Spoken: " : "") +
+            item.text,
           Math.floor(room / (font * 0.54)),
         ),
         font,
@@ -1277,9 +1299,9 @@ export function chatLayout(
     if (state.panel === "history") {
       const row = portrait ? 70 : 31;
       const title = portrait ? 19 : 10.5;
-      text(inset, y, "Stack · " + state.stack.length, title, ink.accent);
+      text(inset, y, "Stack · " + state.stack.length, title, ink.text, true);
       const pinX = portrait ? 280 : 380;
-      text(pinX, y, "Move to first", title, ink.accent);
+      words(pinX, y, "Move to first", title);
       controls.push({
         x: pinX - 6,
         y,
@@ -1316,7 +1338,7 @@ export function chatLayout(
         if ("index" in item) {
           const x = portrait ? 305 : 388;
           text(inset, top + (row - title) / 2, item.title, title, ink.neutral);
-          text(x, top + (row - title) / 2, "Show beside", title, ink.accent);
+          words(x, top + (row - title) / 2, "Show beside", title);
           controls.push({
             x: inset - 6,
             y: top,
@@ -1361,7 +1383,7 @@ export function chatLayout(
         });
         if (!active) {
           const x = portrait ? 305 : 388;
-          text(x, top + (row - title) / 2, "Show beside", title, ink.accent);
+          words(x, top + (row - title) / 2, "Show beside", title);
           controls.push({
             x: x - 10,
             y: top,
@@ -1373,13 +1395,7 @@ export function chatLayout(
         }
       });
       const top = start + recent.length * row;
-      text(
-        inset,
-        top + (row - title * 1.1) / 2,
-        "All chats · Ctrl K",
-        title,
-        ink.accent,
-      );
+      words(inset, top + (row - title * 1.1) / 2, "All chats · Ctrl K", title);
       controls.push({
         x: inset,
         y: top,
@@ -1405,7 +1421,7 @@ export function chatLayout(
       text(inset, y + step * 2, chat.address, size, ink.neutral);
       y += step * 3;
       if (!agent.persistent) {
-        text(inset, y, "Single turn", size, ink.amber);
+        text(inset, y, "Single turn", size);
         y += step;
       }
     }
@@ -1445,6 +1461,7 @@ export function chatLayout(
       agent.label,
       state.expandedTools,
       state.live,
+      state.unread.has(chat.id),
     );
     // Keep room for the speaker on a phone when scrolling through a long reply.
     const available = Math.floor((floor - y - (portrait ? 12 : 6)) / step);
@@ -1484,7 +1501,11 @@ export function chatLayout(
           `message:${chat.id}:${hit.index}`,
           said || "(no text)",
           {
-            kind: mine ? "message from the user" : `reply from ${agent.label}`,
+            kind: mine
+              ? message.spoken
+                ? "message from the user, spoken"
+                : "message from the user"
+              : `reply from ${agent.label}`,
             at: {
               x: content.x,
               y: hit.y,
@@ -1557,13 +1578,13 @@ export function chatLayout(
         tip: "Latest message",
       });
       const pad = size * 0.16;
-      box(x, top, size, size, ink.surface, 5, "knob");
+      box(x, top, size, size, ink.surface, 5, "key");
       box(
         x + pad,
         top + pad,
         size - 2 * pad,
         size - 2 * pad,
-        ink.accent,
+        ink.text,
         7,
         "downIcon",
       );
@@ -1609,7 +1630,7 @@ export function chatLayout(
       y: noticeY + (h - size * 1.1) / 2,
       label: shorten(state.notice, Math.floor((456 - left) / (size * 0.54))),
       size,
-      color: ink.amber,
+      color: ink.text,
       layer: 9,
     });
   }

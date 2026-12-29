@@ -20,15 +20,20 @@ export {
 } from "./mermaid";
 export type {
   Direction,
+  EdgeState,
   Graph,
   GraphEdge,
   GraphGroup,
   GraphLayout,
   GraphNode,
+  NodeState,
   Shape,
 } from "./model";
 export { checkLayout } from "./model";
-export type GraphView = ReturnType<typeof graphView>;
+export type GraphView = ReturnType<typeof graphView> & {
+  /** What it says is no longer current, so it is dark and does not move. */
+  lost?: boolean;
+};
 
 // Handles that only pass through here.
 type World = {
@@ -74,11 +79,15 @@ export async function createGraphScene(
     font: "",
   };
   let shown = next,
-    touched: GraphVolume | undefined;
+    touched: GraphVolume | undefined,
+    pressed = false;
   const pick = (action: unknown, { views } = shown) =>
     views.flatMap((v) => v.volumes).find((v) => v.action === action);
   const draw = ({ views, font }: typeof next) =>
-    scene.render({ font, views: views.map((v) => pointedAt(v, touched)) });
+    scene.render({
+      font,
+      views: views.map((v) => pointedAt(v, touched, pressed)),
+    });
   return {
     async render(font: string, views: readonly GraphView[]) {
       if (new Set(views.map((v) => v.id)).size !== views.length)
@@ -98,11 +107,16 @@ export async function createGraphScene(
       return shown.views.flatMap((v) => v.volumes);
     },
     pick: (action: unknown) => pick(action),
-    /** Lights up what the pointer is on. Takes the payload of `app.touch`. */
-    async touch(at: { action?: unknown } = {}) {
+    /**
+     * What the pointer is on rises, or sinks while it is pressed, and its links
+     * and neighbors come forward. Takes the payload of `app.touch`.
+     */
+    async touch(at: { action?: unknown; pressed?: unknown } = {}) {
       const volume = pick(at.action, next);
-      if (volume?.action === touched?.action) return;
+      const down = !!volume && at.pressed === true;
+      if (volume?.action === touched?.action && down === pressed) return;
       touched = volume;
+      pressed = down;
       await draw(next);
     },
     async close() {
@@ -112,19 +126,36 @@ export async function createGraphScene(
   };
 }
 
-function pointedAt(view: GraphView, touched?: GraphVolume): GraphView {
+function pointedAt(
+  view: GraphView,
+  touched?: GraphVolume,
+  pressed = false,
+): GraphView {
   if (touched?.viewId !== view.id) return view;
   const { nodeId } = touched;
-  const raise = (lit: number, by: boolean) => (by ? Math.max(lit, 0.5) : lit);
+  const near = new Set<string>();
+  for (const { nodes } of view.links)
+    for (let i = 0; i < nodes.length; i += 2) {
+      const ends = nodes.slice(i, i + 2);
+      if (ends.includes(nodeId)) for (const id of ends) near.add(id);
+    }
   return {
     ...view,
-    blocks: view.blocks.map((b) => ({
-      ...b,
-      lit: raise(b.lit, b.id === nodeId),
-    })),
-    links: view.links.map((l) => ({
-      ...l,
-      lit: raise(l.lit, l.nodes.includes(nodeId)),
-    })),
+    blocks: view.blocks.map((b) =>
+      b.id === nodeId
+        ? {
+            ...b,
+            lit: Math.max(b.lit, 0.5),
+            hand: pressed ? ("pressed" as const) : ("over" as const),
+          }
+        : near.has(b.id)
+          ? { ...b, lit: Math.max(b.lit, 0.3) }
+          : b,
+    ),
+    links: view.links.map((l) =>
+      l.nodes.includes(nodeId)
+        ? { ...l, lit: Math.max(l.lit, 0.5), hand: "over" as const }
+        : l,
+    ),
   };
 }

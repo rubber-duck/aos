@@ -19,6 +19,39 @@ const short = (label) => {
     : label;
 };
 
+// Where something is on the floor of its Area, see `Place` in world/room.ts.
+/** A region of a panel, as far as it can be seen there. */
+function onPane(at, { x, y, z, width, height, units }) {
+  const left = Math.max(0, at.x / units),
+    right = Math.min(width, (at.x + at.width) / units);
+  const top = Math.max(0, at.y / units),
+    bottom = Math.min(height, (at.y + at.height) / units);
+  if (left >= right || top >= bottom) return;
+  return {
+    low: [x + left, y + height - bottom, z],
+    high: [x + right, y + height - top, z],
+    side: x,
+    width,
+  };
+}
+/** An element leaves out what is false, so only an empty field says so. */
+const typed = ({ role, state }) => role === "input" && !state?.empty;
+// A whole application is its floor. This stays inside the line of the focus.
+const onFloor = ({ width, depth }) => ({
+  low: [0.2, 0.02, 0.2],
+  high: [width - 0.2, 0.02, depth - 0.2],
+});
+const inSpace = ({ at, size }) => ({
+  low: at.map((n, i) => n - size[i] / 2),
+  high: at.map((n, i) => n + size[i] / 2),
+});
+function around(places) {
+  const [first] = places;
+  const ends = (end, pick) =>
+    first[end].map((_, i) => pick(...places.map((p) => p[end][i])));
+  return { ...first, low: ends("low", Math.min), high: ends("high", Math.max) };
+}
+
 // What the user sees, as text for an assistant. Applications describe their
 // own elements. This adds where each one is on screen, what the user points
 // at, and a short number that stands for it as long as this screen exists.
@@ -31,6 +64,7 @@ export function screenView(identify) {
   let input,
     pointer,
     marked = [],
+    by,
     reveal,
     revision = 0,
     summary = "",
@@ -61,6 +95,10 @@ export function screenView(identify) {
     const { areas, surfaceOf, camera, viewport, active } = input;
     const { stageOf = () => undefined, cards = [] } = input;
     const box = boxProjection(viewport.width, viewport.height, camera);
+    const planeOf = (area, pane) => {
+      const plane = planeProjection(viewport, camera, area, pane);
+      return plane && { rect: plane.rect, place: (at) => onPane(at, pane) };
+    };
     function add(entry) {
       entry.number = numberOf(entry.key);
       entry.children = [];
@@ -76,7 +114,7 @@ export function screenView(identify) {
       return entry;
     }
     // Adds what an actor describes, below `entry`. Graphs stand in the World
-    // as volumes, or lie on a card like everything else.
+    // as volumes, or lie on a panel like everything else.
     function describer(owner, more, volumes = []) {
       const { area } = more;
       function collect(nodes, parent, plane) {
@@ -88,7 +126,9 @@ export function screenView(identify) {
             label: node.label,
             state: node.state,
             parent,
+            ...more,
             rect: node.at && plane ? plane.rect(node.at) : undefined,
+            place: node.at && plane?.place?.(node.at),
           });
           if (node.source) graph(entry, node, plane);
           else collect(node.children ?? [], entry, plane);
@@ -134,6 +174,9 @@ export function screenView(identify) {
               parent: entry,
               ...more,
               rect: rect ?? (own?.at && plane ? plane.rect(own.at) : undefined),
+              place: volume
+                ? inSpace(volume)
+                : own?.at && plane?.place?.(own.at),
               volume,
               state:
                 own?.state || selected
@@ -153,6 +196,8 @@ export function screenView(identify) {
           height: Math.max(...rects.map((r) => r.y + r.height)) - y,
         };
         entry.visible = entry.children.some((c) => c.visible);
+        const inside = entry.children.map((c) => c.place).filter(Boolean);
+        entry.place = inside.length ? around(inside) : undefined;
       }
       return collect;
     }
@@ -183,7 +228,7 @@ export function screenView(identify) {
       const collect = describer(owner, { area }, shown?.volumes);
       if (stage) {
         const [pane] = shown?.planes ?? [];
-        const plane = pane && planeProjection(viewport, camera, area, pane);
+        const plane = pane && planeOf(area, pane);
         app.silent = false;
         collect(readNodes(stage.nodes).nodes, app, plane);
         continue;
@@ -199,8 +244,7 @@ export function screenView(identify) {
         collect(fresh, app, plane);
       };
       for (const pane of shown.planes ?? [])
-        if (pane.elements)
-          report(pane.elements, planeProjection(viewport, camera, area, pane));
+        if (pane.elements) report(pane.elements, planeOf(area, pane));
       report(shown.elements);
     }
     // Cards are drawn by the Shell itself, already in screen coordinates.
@@ -303,6 +347,10 @@ export function screenView(identify) {
     gone.splice(0, gone.length - history);
     summary = header;
     if (changed) revision = at;
+    // What the first lines say by name.
+    next.named = [pointed, ...selected.slice(0, 5)].flatMap((e) =>
+      e ? [e, ...(e.parent ? [e.parent] : [])] : [],
+    );
     current = next;
     return next;
   }
@@ -429,9 +477,16 @@ export function screenView(identify) {
       pointer =
         Number.isFinite(at?.x) && Number.isFinite(at?.y) ? at : undefined;
     },
-    /** Everything, one element in full, or only what changed since a read. */
+    /**
+     * Everything, one element in full, or only what changed since a read.
+     * `given` has the numbers of the elements whose text is in the answer. It
+     * stays here, for the marks that show the user what was given away.
+     */
     read({ element, since, search } = {}, owner) {
-      const { list } = look();
+      const { list, named } = look();
+      const numbersOf = (entries) => [
+        ...new Set([...named, ...entries].map((e) => e.number)),
+      ];
       if (search) {
         const { text = "", limit = 5, cursor } = search;
         const previous = pages.get(cursor);
@@ -466,7 +521,18 @@ export function screenView(identify) {
             offset: offset + limit,
           });
         }
-        return { revision, summary: short(summary), matches, cursor: next };
+        return {
+          revision,
+          summary: short(summary),
+          matches,
+          cursor: next,
+          given: [
+            ...new Set([
+              ...named.map((e) => e.number),
+              ...matches.map((m) => m.element),
+            ]),
+          ],
+        };
       }
       const title = `screen ${revision}`;
       const marks = marked
@@ -491,6 +557,7 @@ export function screenView(identify) {
           const left = gone.filter((g) => g.revision > since);
           return {
             revision,
+            given: numbersOf(changed),
             text: [
               `${title}, changes since ${since}`,
               ...header,
@@ -508,6 +575,7 @@ export function screenView(identify) {
       const roots = root ? [root] : list.filter((e) => !e.parent);
       return {
         revision,
+        given: numbersOf(chosen),
         text: [
           title,
           ...header,
@@ -518,10 +586,47 @@ export function screenView(identify) {
           .join("\n"),
       };
     },
+    /** The numbers of all that is in view, as in a picture of the screen. */
+    visible: () =>
+      compose()
+        .list.filter((e) => e.visible)
+        .map((e) => e.number),
+    /** Which of these `numbers` changed after `revision`. */
+    since: (revision, numbers) =>
+      numbers.filter((n) => known.get(n)?.revision > revision),
+    /**
+     * Where to mark what was given away, see `given` in reading.mjs. If parts
+     * of something are marked, it needs no mark itself.
+     */
+    traces(given) {
+      if (!given.size) return [];
+      const covered = new Set();
+      const found = [];
+      for (const entry of compose().list.toReversed()) {
+        const { number, area, card, rect, place, visible, parent } = entry;
+        const mark = given.get(number);
+        // Without a place of its own, all that is left is the floor.
+        const seen = card ? visible : place || !parent;
+        if (mark && seen && !covered.has(entry)) {
+          covered.add(entry);
+          found.push({
+            id: String(number),
+            n: mark.n,
+            // They only know that something was typed here, not what. A picture
+            // shows it.
+            ...(typed(entry) && !mark.picture && { held: true }),
+            ...(card ? { rect } : { area: area.address, ...place }),
+          });
+        }
+        if (parent && covered.has(entry)) covered.add(parent);
+      }
+      return found.reverse();
+    },
     /** Highlight these elements, replacing the previous highlight. */
-    focus(elements, note) {
+    focus(elements, note, reader) {
       look();
       const entries = [...new Set(elements)].map(find);
+      by = reader;
       marked = entries.map(({ key }, i) => ({
         key,
         note: i === 0 ? note : undefined,
@@ -539,6 +644,10 @@ export function screenView(identify) {
       const entry = compose().byNumber.get(number);
       return entry?.visible ? entry.rect : undefined;
     },
+    /** The address of the agent that highlights. */
+    get by() {
+      return marked.length ? by : undefined;
+    },
     /** Where the highlighted elements are in the frame being drawn. */
     marks() {
       if (!marked.length) return [];
@@ -553,8 +662,15 @@ export function screenView(identify) {
         return entry?.rect
           ? [
               {
+                id: String(entry.number),
                 rect: entry.rect,
                 visible: entry.visible,
+                ...(entry.card
+                  ? { card: true }
+                  : {
+                      area: entry.area.address,
+                      place: entry.place ?? onFloor(entry.area),
+                    }),
                 note,
                 ...(note && { others }),
                 label: entry.label,

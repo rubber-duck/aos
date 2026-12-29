@@ -22,7 +22,12 @@ import {
   useRef,
   useState,
 } from "react";
+import { plates } from "../web/cyber-glass.mjs";
+import { seconds, springs } from "../web/language.mjs";
 import { Icon, palette } from "./cyber-glass.jsx";
+import { DriveAssets, useMoved } from "./drive.jsx";
+import { Cells, Ground } from "./ground.jsx";
+import { markOf } from "./marks.js";
 
 export const [ROW, COLUMN, STACK] = [1, 2, 3];
 export const small = 14,
@@ -35,21 +40,20 @@ const colors = {
   header: "#0f222b",
   bar: "#0c1d26",
   list: "#07131b",
-  panel: "#08161f",
-  edge: "#3f767d",
-  note: "#2a2620",
-  field: "#07161c",
-  good: "#0b2a2a",
-  bad: "#3c3039",
+  panel: plates.panel[0],
+  edge: plates.panel[1],
+  field: plates.field[0],
 };
 const linear = Object.fromEntries(
   Object.entries(colors).map(([name, value]) => [name, glassColor(value)]),
 );
-export const tones = {
-  approved: "online",
-  pending: "amber",
-  denied: "error",
-  revoked: "error",
+/** What a word of the desk is about: its mark, and the tone of its text. */
+export const states = {
+  approved: { mark: "done", tone: "text" },
+  pending: { mark: "attention", tone: "amber" },
+  denied: { mark: "error", tone: "error" },
+  // It is over, so it has no light.
+  revoked: { tone: "neutral" },
 };
 
 export const PanelContext = createContext();
@@ -166,8 +170,6 @@ export function Line({
       <Children>
         {strike("line", 0)}
         {bold && strike("weight", size * 0.055)}
-        {/* Dark letters on a bright ground look thinner than they are. */}
-        {bold && tone === "page" && strike("more", size * 0.028)}
         {under !== undefined && (
           <Box
             fill="text"
@@ -211,25 +213,37 @@ export const Tag = ({ text }) => (
     <Line text={text} size={tagSize} tone="neutral" />
   </Box>
 );
-export const Count = ({ value, badge }) =>
-  badge ? (
-    <Box
-      kind={ROW}
-      fill="amber"
-      padding_left={5}
-      padding_right={5}
-      align_y={0}
-      align_items={0}
-    >
-      <Line text={String(value)} size={small} tone="page" bold lead={1.3} />
-    </Box>
-  ) : (
-    <Line text={String(value)} size={small} tone="neutral" align_y={0} />
-  );
-
-export function Glyph({ name, size = 20, tone = "text", turn, ...layout }) {
+/** A number. With a `badge` that many wait for the user. */
+export const Count = ({ value, badge }) => (
+  <Line
+    text={String(value)}
+    size={small}
+    tone={badge ? "amber" : "neutral"}
+    bold={badge}
+    align_y={0}
+  />
+);
+const mark = { width: 20, height: 8 };
+/** The shape that a floor shows for the same `state`. */
+export function Mark({ state }) {
   const id = useEntityId();
-  const { start, at, moves } = useEnds(turn ?? 0);
+  const { reduced } = usePanel();
+  const { width, ...part } = markOf({ x: 0, y: 0, state, ...mark });
+  const Shape = part.finish === "cells" ? Cells : Ground;
+  return (
+    <Box {...mark} align_y={0} padding_left={part.x}>
+      <Entity key={state} id={id}>
+        <PresentationGate open />
+        <Shape {...{ id, part, width, reduced }} height={mark.height} />
+      </Entity>
+    </Box>
+  );
+}
+
+/** An icon. With `open` it points to where a fold opens, and up once it has. */
+export function Glyph({ name, size = 20, tone = "text", open, ...layout }) {
+  const id = useEntityId();
+  const { start, at, moves } = useEnds(open ? 1 : 0);
   const { icons } = usePanel();
   const [red, green, blue] = linear[tone];
   return (
@@ -237,21 +251,27 @@ export function Glyph({ name, size = 20, tone = "text", turn, ...layout }) {
       <PresentationGate open />
       <Style
         {...{ red, green, blue }}
-        rotation={at * quarter}
+        scale_y={at ? -1 : 1}
         pivot_x={0.5}
         pivot_y={0.5}
       />
       <Layout kind={0} width={size} height={size} align_y={0} {...layout} />
       <Icon id={id} icons={icons} name={`${name}Icon`} size={size} />
-      {turn !== undefined && moves && (
-        <Way target={id} clip="turn" start={start} to={turn} run={swing} />
+      {open !== undefined && moves && (
+        <Way
+          target={id}
+          clip="flip"
+          start={start}
+          to={open ? 1 : 0}
+          run={swing}
+        />
       )}
     </Entity>
   );
 }
 
-const quarter = Math.PI / 2;
-// What moves here: a fold opens, its chevron turns and new content fades in.
+// What moves here: a fold opens below its title, its arrow flips, and new content
+// fades in where it stays.
 export function Motions({ contract }) {
   const clips = useMemo(() => {
     const { GuiLayout, CanvasStyle } = contract;
@@ -262,12 +282,6 @@ export function Motions({ contract }) {
         value: { kind: "f32", value },
       })),
     });
-    const rise = [
-      [0, 10],
-      [0.08, 3],
-      [0.16, 0.7],
-      [0.22, 0],
-    ];
     const way = (component, name, value) => ({
       duration: 1,
       tracks: [
@@ -278,21 +292,24 @@ export function Motions({ contract }) {
       ],
     });
     // Fast at first, then easing into its place.
-    const turn = (value) => ({
-      duration: 0.24,
+    const flip = (value) => ({
+      duration: seconds.turn,
       tracks: [
         track(
           CanvasStyle,
-          "rotation",
-          [0, 0.44, 0.75, 0.94, 1].map((part, i) => [0.06 * i, part * value]),
+          "scale_y",
+          [0, 0.44, 0.75, 0.94, 1].map((part, i, { length }) => [
+            (seconds.turn * i) / (length - 1),
+            part * value,
+          ]),
         ),
       ],
     });
     return {
       "open-on": way(GuiLayout, "height_fraction", 1),
       "open-back": way(GuiLayout, "height_fraction", -1),
-      "turn-on": turn(quarter),
-      "turn-back": turn(-quarter),
+      "flip-on": flip(-2),
+      "flip-back": flip(2),
       appear: {
         duration: 0.18,
         tracks: [
@@ -300,16 +317,6 @@ export function Motions({ contract }) {
             [0, -1],
             [0.18, 0],
           ]),
-        ],
-      },
-      arrive: {
-        duration: 0.22,
-        tracks: [
-          track(CanvasStyle, "opacity", [
-            [0, -1],
-            [0.22, 0],
-          ]),
-          track(CanvasStyle, "y", rise),
         ],
       },
       // A message that everything went well leaves by itself.
@@ -322,13 +329,13 @@ export function Motions({ contract }) {
             [6.2, 0],
             [6.6, -1],
           ]),
-          track(CanvasStyle, "y", rise),
         ],
       },
     };
   }, [contract]);
   return (
     <Entity id="access-motion">
+      <DriveAssets on="flat" contract={contract} />
       {Object.entries(clips).map(([name, clip]) => (
         <AnimationAsset key={name} id={`access-${name}`} clip={clip} />
       ))}
@@ -337,28 +344,29 @@ export function Motions({ contract }) {
 }
 const spring = (animation, away) =>
   animation.motion({
-    mode: { kind: "spring", target: away ? 1 : 0, frequency: 3.4, damping: 1 },
+    mode: { kind: "spring", target: away ? 1 : 0, ...springs.turn },
     min: 0,
     max: 1,
   });
-// IPP has no springs for a rotation, so this one plays its clip back and forth.
+// IPP has no springs for a scale, so this one plays its clip back and forth.
 const swing = (animation, away) => animation.playAtSpeed(away ? 1 : -1);
 /**
  * Moves a field of `target` between its two ends, 0 and 1. The target keeps the
  * end where it started, and the clip adds the way to the other one.
  */
 function Way({ target, clip, start, to, run }) {
-  const ref = useRef();
+  const { ref, lost, move } = useMoved();
   const now = useRef(start);
   useEffect(() => {
-    if (now.current === to) return;
+    if (now.current === to && !lost) return;
     now.current = to;
-    void run(ref.current, to !== start);
-  }, [to, start, run]);
+    move((way) => run(way, to !== start));
+  }, [to, start, run, lost]);
   return (
     <Resources>
       <Entity bindTo={target}>
         <Animation
+          key={lost}
           ref={ref}
           source={assetRef(`access-${clip}-${start ? "back" : "on"}`)}
           autoPlay={false}

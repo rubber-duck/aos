@@ -2,8 +2,29 @@
 // together so they stay aligned across window sizes and camera changes.
 import { agentsButton, agentsPanel, waitingButton } from "./agent-list.mjs";
 import { palette } from "./cyber-glass.mjs";
+import { roles } from "./language.mjs";
 
-const { page: surface, text: ink, accent: cyan, amber, line } = palette;
+const { page: surface, text: ink, neutral, line } = palette;
+const you = roles.you.text,
+  waits = roles.waits.text;
+/** What the Shell itself offers that only the server can do. */
+export const needsServer = (action) =>
+  /^(voice:|agent:|agents:(new|all)$)/.test(action);
+
+/** Who reads this screen, with as many names as fit into `n` characters. */
+function readers(names, n = Number.POSITIVE_INFINITY) {
+  const verb = (count) => (count > 1 ? "are" : "is");
+  for (let shown = names.length; shown > 0; shown--) {
+    const rest = names.length - shown;
+    const some = names.slice(0, shown);
+    const last = rest ? `${rest} more` : some.length > 1 && some.pop();
+    const who = some.join(", ") + (last ? ` and ${last}` : "");
+    const text = `${who} ${verb(names.length)} reading your screen`;
+    if (text.length <= n) return text;
+  }
+  const count = names.length > 1 ? `${names.length} agents` : "An agent";
+  return `${count} ${verb(names.length)} reading`;
+}
 export function overlayLayout(
   {
     widgets,
@@ -17,15 +38,20 @@ export function overlayLayout(
     waiting,
     views,
     page,
+    lost,
   },
   { width, height },
 ) {
+  // Without the server these cannot work, so they do not look as if they did.
+  const still = (action) => !!lost && needsServer(action);
   const parts = [],
     controls = [];
   let layer = 1;
-  // Parts of the same group come and go together, see grid/motion.jsx.
-  let group;
-  const add = (part) => parts.push(group ? { ...part, group } : part);
+  // Parts of the same group come and go together, next to the rectangle that
+  // they come `from`. See grid/motion.jsx.
+  let group, from;
+  const add = (part) =>
+    parts.push(group ? { ...part, group, ...(from && { from }) } : part);
   function box(x, y, w, h, color, alpha = 1, finish) {
     if (w > 0 && h > 0)
       add({
@@ -39,17 +65,24 @@ export function overlayLayout(
         ...(finish ? { finish } : {}),
       });
   }
+  /** What a control stands on. `press` says what became of a press on it. */
+  function ground(x, y, w, h, finish, { press, done, total, running } = {}) {
+    if (w > 0 && h > 0)
+      add({
+        ...{ x, y, w, h, finish, layer, alpha: 1 },
+        ...(press && { press, done, total, running }),
+      });
+  }
   function text(x, y, label, size, color) {
     add({ x, y, label, size, color, layer: layer + 3 });
   }
-  // Progress is a row of tiles. A light runs along them until it is done.
+  // Progress in the cells of a floor. An actor only says how far it is.
   function bar(x, y, w, h, value) {
-    const done = w * Math.max(0, Math.min(1, value));
-    box(x, y, w, h, line, 1, "track");
-    box(x, y, done, h, cyan, 1, "run");
-    if (value < 1) box(x, y, done, h, ink, 1, "glint");
+    const done = Math.max(0, Math.min(1, value));
+    const cells = { done, total: 1, running: value < 1, claimed: true };
+    add({ x, y, w, h, finish: "cells", layer, alpha: 1, ...cells });
   }
-  function panel(x, y, w, h, finish = "sheet") {
+  function panel(x, y, w, h, finish = "dialog") {
     box(x, y, w, h, surface, 1, finish);
     layer++;
   }
@@ -84,24 +117,17 @@ export function overlayLayout(
           : (w * span(item)) / total;
       const primary = tone === "primary",
         selected = tone === "selected";
-      const current = selected && anchor !== "dialog";
       if (action) {
-        if (primary || selected || anchor === "dialog")
-          box(
-            at + 2,
-            y + 4,
-            size - 4,
-            h - 8,
-            cyan,
-            1,
-            current
-              ? "current"
-              : primary && anchor === "dialog"
-                ? "primary"
-                : primary || selected
-                  ? "selected"
-                  : "key",
-          );
+        const finish = selected
+          ? anchor === "dialog"
+            ? "selected"
+            : "current"
+          : primary
+            ? "primary"
+            : anchor === "dialog"
+              ? "key"
+              : item.press && "touch";
+        if (finish) ground(at + 2, y + 4, size - 4, h - 8, finish, item);
         target(anchor, owner, action, at, y, size, h);
       }
       const font = Math.min(
@@ -118,13 +144,7 @@ export function overlayLayout(
         y + (h - font) / 2 - 1,
         label,
         font,
-        action && (primary || selected)
-          ? ink
-          : tone === "amber"
-            ? amber
-            : selected || tone === "accent"
-              ? cyan
-              : ink,
+        tone === "amber" ? waits : tone === "accent" ? you : ink,
       );
       at += size;
     }
@@ -142,10 +162,6 @@ export function overlayLayout(
       ? label
       : label.slice(0, Math.max(1, n - 3)) + "...";
   };
-  // A single lit tile.
-  function dot(x, y, d, color) {
-    add({ x, y, w: d, h: d, color, layer, alpha: 1 });
-  }
   const input = widgets.find((w) => w.layout === "input");
   let left = pad,
     right = width - pad;
@@ -153,13 +169,21 @@ export function overlayLayout(
   // changes under the pointer cannot turn it into something else.
   const pen = {
     box,
+    ground,
     text,
-    dot,
     panel,
+    /** What an agent does, around the height `y`. `key` tells whose it is. */
+    mark: (state, x, y, key, seen = false) =>
+      add({
+        ...{ x, y: y - 4, w: 20, h: 8, layer },
+        ...{ finish: "mark", state, seen, key },
+      }),
     length,
     truncate,
     raise: () => layer++,
+    still,
     press(action, x, y, w, h, tip) {
+      if (still(action)) return;
       target("shell", shell, action, x, y, w, h);
       Object.assign(controls.at(-1), { tray: shell.id, ...(tip && { tip }) });
     },
@@ -178,11 +202,19 @@ export function overlayLayout(
 
   // Icons always reserve one touch target. Changing the count must not
   // displace adjacent controls, even when it crosses the 9+ threshold.
-  function trayIcon(owner, { icon, text: title, action, badge, tone }, x, y) {
+  function trayIcon(owner, item, x, y) {
+    const { icon, text: title, action, badge, tone, names = [] } = item;
+    if (still(action))
+      return box(x + 10, y + 10, 24, 24, line, 1, icon + "Icon");
     const count = typeof badge === "number" && badge > 0;
-    const color = tone === "amber" ? amber : cyan;
-    const lit = badge || ["amber", "accent"].includes(tone);
-    box(x + 10, y + 10, 24, 24, lit ? color : ink, 1, icon + "Icon");
+    const color = { amber: waits, accent: you }[tone] ?? ink;
+    box(x + 10, y + 10, 24, 24, color, 1, icon + "Icon");
+    // The same small white tile as beside what they have read.
+    if (names.length) {
+      layer++;
+      box(x + 30, y + 5, 7, 7, ink);
+      layer += 4;
+    }
     if (badge) {
       layer++;
       if (count) {
@@ -193,17 +225,21 @@ export function overlayLayout(
           y: y + 1,
           w,
           h: 16,
-          color: amber,
+          color: ink,
           alpha: 1,
           layer,
         });
         text(x + 34 - length(value, 14) / 2, y + 1, value, 14, surface);
-      } else dot(x + 30, y + 5, 7, amber);
+      } else box(x + 30, y + 5, 7, 7, ink);
       layer += 4;
     }
     target("top-right", owner, action, x, y, h, h);
     controls.at(-1).tray = owner.id;
-    controls.at(-1).tip = count ? `${title} (${badge})` : title;
+    controls.at(-1).tip = names.length
+      ? readers(names)
+      : count
+        ? `${title} (${badge})`
+        : title;
   }
 
   // What waits for the user has the corner, then come the tray icons. Notices
@@ -231,6 +267,21 @@ export function overlayLayout(
     }
   }
   let stack = trays.length || waiting.count ? trayY + h + 5 : top;
+  // Who reads can always be seen, so the names have a line that nothing else
+  // may use. It is there without names too, and nothing jumps when they come.
+  const sign = trays.flatMap((w) => w.items).find((i) => i.names);
+  let signs = 0;
+  if (sign) {
+    const size = 14;
+    // The button of what waits is higher than an icon.
+    const y = trayY + h - (waiting.count && trayY === top ? -1 : 7);
+    signs = y + 15;
+    stack = Math.max(stack, signs + 4);
+    const taken = menu === "agents" ? Math.min(available, 366) + 12 : 0;
+    const letters = Math.floor((available - taken) / (size * 0.54));
+    const label = sign.names.length && readers(sign.names, letters);
+    if (label) text(width - pad - length(label, size), y, label, size, ink);
+  }
   for (const widget of rightWidgets) {
     const { anchor, items, owner, layout } = widget;
     if (layout === "tray") continue;
@@ -240,11 +291,13 @@ export function overlayLayout(
     const w = Math.min(available, layout === "message" ? 322 : 278);
     const x = width - pad - w;
     group = `notice:${owner.address}/${items[0]?.text}`;
+    // It comes out of the tray.
+    from = { y: top, h };
     panel(x, y, w, h);
     target(anchor, owner, "", x, y, w, h);
     if (layout === "message") {
       const [source, message, close] = items;
-      text(x + 12, y + 3, source.text, 14, amber);
+      text(x + 12, y + 3, source.text, 14, neutral);
       text(x + 12, y + 21, truncate(message.text, w - 58, 16), 16, ink);
       if (close.text === "x")
         box(x + w - 32, y + 12, 20, 20, ink, 1, "closeIcon");
@@ -252,7 +305,7 @@ export function overlayLayout(
       target(anchor, owner, close.action, x + w - h, y, h, h);
     } else row(items, anchor, owner, x + 5, y, w - 10, h);
     layer += 4;
-    group = undefined;
+    group = from = undefined;
   }
 
   // The six logical anchors remain available to actors. Reserve the outer
@@ -312,7 +365,7 @@ export function overlayLayout(
         ? Math.min(54, Math.max(h, span - clip - minEditor))
         : 60;
       // What runs now can be ended from here, next to the way to send.
-      const halt = field.stop ? send - 6 : 0;
+      const halt = field.stop && !lost?.input ? send - 6 : 0;
       const end = x + span;
       panel(x, y, span, bar, "composer");
       if (field.attach) {
@@ -340,51 +393,52 @@ export function overlayLayout(
         span - clip - halt - send,
         bar,
       );
-      Object.assign(controls.at(-1), { editor: field, editorLayer: layer + 2 });
+      Object.assign(controls.at(-1), {
+        editor: field,
+        editorLayer: layer + 2,
+        // The line around what has the keyboard goes around all of it.
+        around: { x, y, w: span, h: bar },
+      });
       if (halt) {
         const at = end - send - halt;
         const { action, label, busy } = field.stop;
-        if (busy)
-          for (let i = 0; i < 3; i++)
-            dot(at + halt / 2 - 10 + i * 8, y + bar / 2 - 2, 4, ink);
-        else {
-          box(at + 6, y + 7, halt - 6, bar - 14, cyan, 1, "key");
-          layer++;
-          box(
-            at + 3 + halt / 2 - 11,
-            y + (bar - 22) / 2,
-            22,
-            22,
-            ink,
-            1,
-            "stopIcon",
-          );
+        // Until it has stopped, the press is held.
+        ground(at + 6, y + 7, halt - 6, bar - 14, "key", {
+          press: busy && "held",
+        });
+        layer++;
+        const icon = { x: at + 3 + halt / 2 - 11, y: y + (bar - 22) / 2 };
+        box(icon.x, icon.y, 22, 22, ink, 1, "stopIcon");
+        if (!busy) {
           target(anchor, owner, action, at, y, halt, bar);
           controls.at(-1).tip = label;
-          layer--;
         }
+        layer--;
       }
-      if (!field.disabled) {
-        // The tile lies inside the bar. A press anywhere around it counts.
-        box(end - send + 7, y + 7, send - 14, bar - 14, cyan, 1, "send");
-        layer++;
-        box(
-          end - send / 2 - 12,
-          y + (bar - 24) / 2,
-          24,
-          24,
-          ink,
-          1,
-          "sendIcon",
-        );
+      // The tile lies inside the bar. A press anywhere around it counts. It
+      // stays down until the last message has been taken. Without the server
+      // what is written here stays and goes out when that is back.
+      const off = !!lost?.input;
+      const finish = off ? "key" : "primary";
+      ground(end - send + 7, y + 7, send - 14, bar - 14, finish, {
+        press: field.disabled && !off && "held",
+      });
+      layer++;
+      box(
+        end - send / 2 - 12,
+        y + (bar - 24) / 2,
+        24,
+        24,
+        off ? line : ink,
+        1,
+        "sendIcon",
+      );
+      if (!field.disabled && !off) {
         target(anchor, owner, field.submit, end - send, y, send, bar);
         Object.assign(controls.at(-1), {
           inputAction: "submit",
           tip: field.label,
         });
-      } else {
-        for (let i = 0; i < 3; i++)
-          dot(end - send / 2 - 10 + i * 8, y + bar / 2 - 2, 4, amber);
       }
       layer += 4;
       continue;
@@ -407,8 +461,31 @@ export function overlayLayout(
     }
     layer += 4;
   }
+  if (lost) {
+    const size = 16;
+    const at = new Date(lost.since).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    const label = [
+      `Connection lost. What you see is from ${at}.`,
+      `Connection lost at ${at}`,
+    ].find((text, i) => i || length(text, size) + 24 < available);
+    const w = length(label, size) + 24;
+    const composer = controls.find((c) => c.editor);
+    const x = composer
+      ? Math.max(pad, composer.x + composer.width / 2 - w / 2)
+      : (width - w) / 2;
+    const y = Math.min(above + h, composer?.y ?? height) - 36;
+    group = "notice:lost";
+    box(x, y, w, 30, surface, 1, "tip");
+    text(x + 12, y + 6, label, size, ink);
+    layer += 4;
+    group = undefined;
+  }
   if (menu === "agents") {
     group = "menu:agents";
+    from = { y: top, h };
     agentsPanel(pen, agents, {
       x: pad,
       y: top + h + 4,
@@ -418,14 +495,17 @@ export function overlayLayout(
       page,
     });
     layer += 4;
-    group = undefined;
+    group = from = undefined;
   }
   if (dialog) {
-    controls.length = 0;
     const { owner, rows, title } = dialog;
+    // It opens from its icon in the tray, if it has one.
+    const icon = controls.find((c) => c.tray && c.owner === owner.address);
+    controls.length = 0;
     group = "veil:dialog";
     box(0, 0, width, height, palette.veil, 0.6);
     group = `dialog:${owner.address}`;
+    from = icon && { y: icon.y, h: icon.height };
     layer++;
     const w = Math.min(444, width - 2 * pad);
     const step = Math.min(54, (height - 112 - 2 * pad) / rows.length);
@@ -439,7 +519,7 @@ export function overlayLayout(
       y + 13,
       owner.address.slice(0, Math.floor((w - 82) / 8)),
       14,
-      cyan,
+      neutral,
     );
     box(x + w - 34, y + 12, 20, 20, ink, 1, "closeIcon");
     target("dialog", owner, "dismiss", x + w - 48, y, 48, 44);
@@ -462,6 +542,9 @@ export function overlayLayout(
     active,
     menu,
     shortcuts,
+    lost,
+    // Cards start below this.
+    signs,
     modal: !!dialog,
   };
 }

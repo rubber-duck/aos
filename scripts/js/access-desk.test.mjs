@@ -112,6 +112,25 @@ test("a decision names the request and whether it may share", () => {
   assert.equal(sent[0].delegable, false);
 });
 
+test("a decision stays down until the host has said what became of it", () => {
+  const { answer, ui } = open();
+  const outcomes = () =>
+    ["deny", "unshared", "approve"].map((id) => ui.action(id).outcome);
+  assert.deepEqual(outcomes(), [undefined, undefined, undefined]);
+  ui.action("deny").press();
+  assert.deepEqual(outcomes(), ["held", undefined, undefined]);
+  answer("This request has changed.");
+  assert.deepEqual(outcomes(), ["failed", undefined, undefined]);
+  ui.action("approve").press();
+  assert.deepEqual(outcomes(), [undefined, undefined, "held"]);
+  // It was sent, and nobody can say whether the host has got it.
+  answer("Peer disconnected; outcome unknown");
+  assert.deepEqual(outcomes(), [undefined, undefined, "unknown"]);
+  // It belongs to that request, not to whatever comes next.
+  ui.choose("/apps/chat");
+  assert.equal(ui.action("approve").outcome, undefined);
+});
+
 test("a new request never takes the place of the one on screen", () => {
   const { state, sent, notify, answer, ui } = open();
   ui.choose("/apps/chat");
@@ -198,6 +217,7 @@ test("sharing is chosen anew for every role and actor", () => {
   assert.equal(option().checked, false);
   option().change(true);
   ui.action("assign").press();
+  assert.equal(ui.action("assign").outcome, "held");
   assert.deepEqual(sent, [
     {
       scope: "/local",
@@ -208,7 +228,15 @@ test("sharing is chosen anew for every role and actor", () => {
       delegable: true,
     },
   ]);
+  // It failed, so the choice is still there and can be tried again.
+  answer("Policy changed");
+  assert.equal(ui.action("assign").outcome, "failed");
+  ui.block("role").change("role:health-check");
+  assert.equal(ui.action("assign").outcome, undefined);
+  ui.block("role").change("role:progress-reporter");
+  ui.action("assign").press();
   answer();
+  assert.equal(ui.action("assign").outcome, undefined);
   assert.equal(ui.block("role").value, undefined);
   // What it has already cannot be given twice.
   ui.choose("/apps/reporter");
@@ -274,7 +302,9 @@ test("withdrawing names one grant, whatever the filter says", () => {
   assert.equal(ui.title(), "No matching grants");
   filter("from").change("2020-01-01");
   ui.action("withdraw").press();
+  assert.equal(ui.action("withdraw").outcome, "held");
   answer();
+  assert.equal(ui.action("withdraw").outcome, undefined);
   desk.page().top.action.press();
   assert.deepEqual(
     sent.map(({ scope, policyVersion, ...rest }) => rest),

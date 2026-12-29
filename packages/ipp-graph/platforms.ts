@@ -27,6 +27,8 @@ const foot = 0.2;
 export const lip = 0.0625;
 /** How far tiles, steps and blocks stay inside of their units on each side. */
 export const inset = 0.04;
+/** From the middle of a link to its edge. */
+export const linkReach = 0.15;
 
 /** Long names end in dots. */
 export function shorten(text: string) {

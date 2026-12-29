@@ -75,6 +75,8 @@ export async function startScreenService(
 ) {
   const address = `${host.namespace}/shell`;
 
+  const readerOf = ({ from, message: { payload } }) =>
+    (from.id === gateway && payload.reader) || from.address;
   let queued;
   const service = host.register(
     address,
@@ -92,18 +94,23 @@ export async function startScreenService(
           throw Error("Only the host Shell can request a protected image");
         reading?.read(payload.reader);
         await uploadScreen(payload.ticket);
+        // A picture gives away everything that is in it.
+        reading?.light(view.visible(), true);
         result = { captured: true };
       } else if (type === "shell.read") {
         const { from } = request;
-        reading?.read((from.id === gateway && payload.reader) || from.address);
-        result = view.read(
+        reading?.read(readerOf(request));
+        const { given, ...answer } = view.read(
           payload,
           from.id === gateway ? payload.searchOwner : from.id,
         );
+        reading?.light(given);
+        result = answer;
       } else if (type === "shell.focus") {
         const { elements, note } = payload;
         const text = note?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
-        if (elements.length) result = view.focus(elements, text || undefined);
+        if (elements.length)
+          result = view.focus(elements, text || undefined, readerOf(request));
         else {
           view.clear();
           result = { focused: [], offscreen: [] };
@@ -132,15 +139,24 @@ export async function startScreenService(
     },
     false,
   );
-  let following = false;
-  const publish = () =>
-    host.publish(service, "screen", "shell.screen.changed", view.read());
-  service.onFollow = (active) => {
-    if (following === active) return;
-    following = active;
-    reading?.follow(active);
-    if (active) void publish();
-    else {
+  let following = [],
+    seen;
+  const publish = () => {
+    const { given, ...text } = view.read();
+    // They get all of it each time, but only what is new to them is a read.
+    reading?.light(seen === undefined ? given : view.since(seen, given));
+    seen = text.revision;
+    return host.publish(service, "screen", "shell.screen.changed", text);
+  };
+  service.onFollow = (followers) => {
+    if (`${followers}` === `${following}`) return;
+    const first = !following.length;
+    following = followers;
+    reading?.follow(followers);
+    // Whoever is new gets all of it.
+    seen = undefined;
+    if (followers.length && first) void publish();
+    else if (!followers.length) {
       clearTimeout(queued);
       queued = undefined;
     }
@@ -149,7 +165,7 @@ export async function startScreenService(
     actor: service.actor,
     address,
     changed() {
-      if (queued || !following) return;
+      if (queued || !following.length) return;
       queued = setTimeout(() => {
         queued = undefined;
         publish().catch((error) => host.errors.push(String(error)));

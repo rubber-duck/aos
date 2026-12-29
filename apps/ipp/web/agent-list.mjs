@@ -1,8 +1,13 @@
-import { palette, signals } from "./cyber-glass.mjs";
+import { palette } from "./cyber-glass.mjs";
+import { roles } from "./language.mjs";
 
-const { text: ink, accent, neutral, line, amber } = palette;
+const { text: ink, neutral, line } = palette;
+/** What is said about a state has its light too, if it asks or failed. */
+const said = { attention: roles.waits.text, error: roles.failed.text };
 const heights = { heading: 30, agent: 54, window: 38, views: 58, rule: 13 };
 const reach = 44;
+/** Titles stand behind the marks of 20 pixels. */
+const indent = 28;
 
 /** What the button says. The most pressing state is the one it shows. */
 function summary({ count }) {
@@ -27,19 +32,19 @@ export function agentsButton(pen, list, { x, y, h, open, compact }) {
   let tile;
   if (state) {
     tile = end;
-    end += 20;
+    end += 30;
     if (!compact) {
       parts.push([end, state.text, 16, neutral]);
       end += pen.length(state.text, 16) + 6;
     }
   }
   const w = Math.ceil(end - x) + 28;
-  pen.box(x, y + 2, w, h - 4, accent, 1, open ? "selected" : "key");
+  pen.ground(x, y + 2, w, h - 4, open ? "selected" : "key");
   pen.raise();
-  pen.box(x + 10, y + 9, 26, 26, accent, 1, "logo");
+  pen.box(x + 10, y + 9, 26, 26, ink, 1, "logo");
   for (const [at, text, size, color] of parts)
     pen.text(at, y + (h - size) / 2 - 1, text, size, color);
-  if (state) pen.dot(tile, y + h / 2 - 5, 10, signals[state.tone]);
+  if (state) pen.mark(state.tone, tile, y + h / 2, "all");
   pen.box(
     end + 2,
     y + (h - 18) / 2,
@@ -56,18 +61,18 @@ export function agentsButton(pen, list, { x, y, h, open, compact }) {
 /** The button at the top right. It is there only while something waits. */
 export function waitingButton(pen, { count, open }, { right, y, h, compact }) {
   const text = compact ? String(count) : `${count} waiting`;
-  const w = Math.ceil(pen.length(text, 18)) + 68;
+  const w = Math.ceil(pen.length(text, 18)) + 72;
   const x = right - w;
-  pen.box(x, y + 2, w, h - 4, amber, 1, "attention");
+  pen.ground(x, y + 2, w, h - 4, open ? "selected" : "attention");
   pen.raise();
-  pen.dot(x + 14, y + h / 2 - 5, 10, signals.attention);
-  pen.text(x + 34, y + (h - 18) / 2 - 1, text, 18, amber);
+  pen.mark("attention", x + 10, y + h / 2, "waiting");
+  pen.text(x + 38, y + (h - 18) / 2 - 1, text, 18, ink);
   pen.box(
     x + w - 28,
     y + (h - 18) / 2,
     18,
     18,
-    amber,
+    ink,
     1,
     open ? "collapseIcon" : "expandIcon",
   );
@@ -131,7 +136,7 @@ export function agentsPanel(pen, list, { x, y, w, bottom, views, page }) {
   pen.press("", x, y, w, total(shown) + 12);
   let at = y + 6;
   const row = (current, h, action, right = 0) => {
-    if (current) pen.box(x + 6, at + 2, w - 12, h - 4, accent, 1, "current");
+    if (current) pen.ground(x + 6, at + 2, w - 12, h - 4, "current");
     pen.press(action, x + 6, at, w - 12 - right, h);
   };
   for (const item of shown) {
@@ -140,16 +145,17 @@ export function agentsPanel(pen, list, { x, y, w, bottom, views, page }) {
     else if (kind === "rule")
       pen.box(x + pad, at + h / 2, w - 2 * pad, 1, line);
     else if (kind === "agent") {
-      const { id, title, name, tone, step, time, current } = item.agent;
+      const { id, title, name, tone, broken, step, time, current } = item.agent;
       row(current, h, `agent:${id}`);
-      pen.dot(x + pad + 2, at + 12, 11, tone ? signals[tone] : line);
-      const left = x + pad + 24;
+      pen.mark(broken ? "error" : tone, x + pad - 2, at + 17, id, broken);
+      const left = x + pad + indent;
       const end = x + w - pad;
       const clock = pen.length(time, 14);
       const space = end - left - clock - 12;
       const by = ` · ${name}`;
       const label = pen.truncate(title, space - pen.length(by, 16), 16);
-      pen.text(left, at + 8, label, 16, ink);
+      const calm = pen.still(`agent:${id}`);
+      pen.text(left, at + 8, label, 16, calm ? neutral : ink);
       pen.text(left + pen.length(label, 16), at + 8, by, 16, neutral);
       pen.text(end - clock, at + 9, time, 14, neutral);
       pen.text(
@@ -157,15 +163,11 @@ export function agentsPanel(pen, list, { x, y, w, bottom, views, page }) {
         at + 30,
         pen.truncate(step, end - left, 14),
         14,
-        tone === "attention"
-          ? amber
-          : tone === "error"
-            ? palette.error
-            : neutral,
+        said[tone] ?? neutral,
       );
     } else if (kind === "window") {
       const { address, title, active, attention } = item.window;
-      const left = x + pad + 24;
+      const left = x + pad + indent;
       row(active, h, `window:${address}`, 38);
       pen.box(left, at + (h - 16) / 2, 16, 16, neutral, 1, "viewsIcon");
       pen.text(
@@ -175,7 +177,7 @@ export function agentsPanel(pen, list, { x, y, w, bottom, views, page }) {
         16,
         ink,
       );
-      if (attention) pen.dot(x + w - 58, at + h / 2 - 4, 8, signals.attention);
+      if (attention) pen.mark("attention", x + w - 62, at + h / 2, address);
       pen.box(x + w - 36, at + (h - 16) / 2, 16, 16, neutral, 1, "closeIcon");
       pen.press(`close:${address}`, x + w - 44, at, 38, h);
     } else if (kind === "views") {
@@ -183,7 +185,7 @@ export function agentsPanel(pen, list, { x, y, w, bottom, views, page }) {
       const each = (w - 2 * pad + 8) / Math.max(3, views.length);
       views.forEach(({ id, label }, i) => {
         const left = x + pad + i * each;
-        pen.box(left, at + 22, each - 8, 32, accent, 1, "key");
+        pen.ground(left, at + 22, each - 8, 32, "key");
         const text = pen.truncate(label, each - 16, 15);
         pen.text(
           left + (each - 8 - pen.length(text, 15)) / 2,
@@ -196,9 +198,10 @@ export function agentsPanel(pen, list, { x, y, w, bottom, views, page }) {
       });
     } else {
       const { icon, label, name, key } = item;
+      const color = pen.still(name) ? line : ink;
       row(false, h, name);
-      pen.box(x + pad, at + (h - 20) / 2, 20, 20, ink, 1, `${icon}Icon`);
-      pen.text(x + pad + 32, at + (h - 16) / 2 - 1, label, 16, ink);
+      pen.box(x + pad, at + (h - 20) / 2, 20, 20, color, 1, `${icon}Icon`);
+      pen.text(x + pad + 32, at + (h - 16) / 2 - 1, label, 16, color);
       if (key) pen.text(x + w - pad - 9, at + (h - 14) / 2, key, 14, neutral);
     }
     at += h;

@@ -10,15 +10,17 @@ import {
   TextInput,
 } from "@ipp/react/gui";
 import { useGuiKit } from "@ipp/react/gui-kit";
+import { FocusLine } from "./ground.jsx";
 
 // The editor lives in the same IPP canvas world as the other Shell widgets.
 // Keep its native entity across unrelated renders, but never across destinations.
-export function ShellInput({ editor, font }) {
+export function ShellInput({ editor, font, page, reduced }) {
   const kit = useGuiKit();
   const { bounds, ref, id, initial, commit, send } = editor;
   const { x, y, width, height, editorLayer, editor: field } = bounds;
   const size = height >= 54 ? 18 : 16;
   const [value, setValue] = useState(initial);
+  const [typing, setTyping] = useState(false);
   const columns = Math.max(1, Math.floor((width - size * 1.6) / (size * 0.54)));
   const twoLines = value.length > columns || value.includes("\n");
   const padding =
@@ -33,38 +35,46 @@ export function ShellInput({ editor, font }) {
       ? field.placeholder
       : field.placeholder.slice(0, columns - 1) + "…";
   return (
-    <Entity id={id} key={id}>
-      <PresentationGate open />
-      <Style x={x} y={y} layer={editorLayer} />
-      <Layout
-        kind={0}
-        width={width}
-        height={height}
-        padding_top={padding}
-        padding_bottom={padding}
-        clip
-      />
-      <Behavior enabled semantic_label={field.placeholder} />
-      <Font source={font} font_size={size} />
-      <Skin
-        theme={kit.theme(
-          field.mode === "line" ? "fieldInput" : "composerInput",
-        )}
-      />
-      <TextInput
-        ref={ref}
-        skin={false}
-        text={initial}
-        sensitive={field.sensitive === true}
-        placeholder={placeholder}
-        multiline={!["search", "line"].includes(field.mode)}
-        onTextCommit={(change) => {
-          setValue(change.value);
-          commit(change);
-        }}
-        onSubmit={send}
-      />
-    </Entity>
+    <>
+      <Entity id={id} key={id}>
+        <PresentationGate open />
+        <Style x={x} y={y} layer={editorLayer} />
+        <Layout
+          kind={0}
+          width={width}
+          height={height}
+          padding_top={padding}
+          padding_bottom={padding}
+          clip
+        />
+        <Behavior enabled semantic_label={field.placeholder} />
+        <Font source={font} font_size={size} />
+        <Skin theme={kit.theme("composerInput")} />
+        <TextInput
+          ref={ref}
+          skin={false}
+          text={initial}
+          sensitive={field.sensitive === true}
+          placeholder={placeholder}
+          multiline={!["search", "line"].includes(field.mode)}
+          onTextCommit={(change) => {
+            setValue(change.value);
+            commit(change);
+          }}
+          onSubmit={send}
+          onFocusChange={({ focused }) => setTyping(focused)}
+        />
+      </Entity>
+      {typing && (
+        <FocusLine
+          id={`${id}-line`}
+          at={bounds.around ?? bounds}
+          layer={editorLayer}
+          {...page}
+          reduced={reduced}
+        />
+      )}
+    </>
   );
 }
 
@@ -224,8 +234,11 @@ export function createShellInput(
         }
         pending.push({ destination, value, stage });
         field.sent = !!(stage || editor.form);
-        const now = field.now && editor.now;
-        field.now = false;
+        // An Enter before can arrive only after the keys that say "now". They
+        // are for the text that was in the line then.
+        const meant = !!field.now && value.startsWith(field.now);
+        if (meant) field.now = undefined;
+        const now = meant && editor.now;
         submit({
           instance,
           revision,
@@ -348,7 +361,7 @@ export function createShellInput(
         .then(async () => {
           await detach?.flushText();
           if (field !== current) return;
-          field.now = now;
+          field.now = now ? (await field.ref.current?.read())?.text : undefined;
           const fence = context?.nativeText?.fence;
           if (fence) {
             const enter = { kind: "key", key: "enter" };

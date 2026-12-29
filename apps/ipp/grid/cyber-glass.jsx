@@ -1,7 +1,7 @@
 import { useMemo, useRef } from "react";
 import { ShellInput } from "./shell-input.jsx";
 import { cyberPaint } from "./cyber-paint.js";
-import { cyberTheme, finishNames } from "./cyber-theme.js";
+import { cyberTheme, finishNames, groundOf } from "./cyber-theme.js";
 import {
   Asset,
   Children,
@@ -25,14 +25,9 @@ import { glassSkin, glassColor } from "@ipp/react/gui-glass";
 import { palette } from "../web/cyber-glass.mjs";
 import { glassLight, icons as drawn } from "../web/icons.mjs";
 import { FadeIn } from "./fade.jsx";
-import {
-  createTouch,
-  Fill,
-  Glint,
-  Groups,
-  MotionAssets,
-  Touches,
-} from "./motion.jsx";
+import { Cells, FocusLine, Ground } from "./ground.jsx";
+import { markOf } from "./marks.js";
+import { createTouch, Groups, MotionAssets, Touches } from "./motion.jsx";
 import { entityOf, Unfold, useUnfold } from "./unfold.jsx";
 
 export { palette };
@@ -49,12 +44,13 @@ export function cyberGlassSkin(contract) {
     palette: {
       background: palette.page,
       surface: palette.surface,
-      primary: palette.accent,
+      // What an agent shows is white, and so are its numbers.
+      primary: palette.text,
       secondary: palette.neutral,
       text: palette.text,
       mutedText: palette.neutral,
       neutral: palette.neutral,
-      warning: palette.amber,
+      warning: palette.text,
       error: palette.error,
     },
     reflectionStrength: 0.58,
@@ -79,7 +75,7 @@ export function cyberGlassSkin(contract) {
     ),
     plots: (scope) => {
       const { frame2d, ...plots } = charts.plots(scope);
-      const [red, green, blue] = ink.amber;
+      const [red, green, blue] = ink.accent;
       return {
         ...plots,
         ...skin.plots(scope),
@@ -172,14 +168,16 @@ function Picture({ id, image, width, height }) {
 
 // Name the entity of each part. Counting every kind by itself keeps the name
 // of a progress bar while the text around it changes. Parts that make way for
-// something that opens count by themselves too.
+// something that opens count by themselves too. A `key` says what a part is
+// about, so its light stays with that when a list changes.
 function named(parts) {
   const counts = {};
-  return parts.map((part) => {
+  return parts.map((given) => {
+    const part = given.finish === "mark" ? markOf(given) : given;
     const kind = part.image
       ? "image"
       : (part.finish ?? (part.label === undefined ? "box" : "text"));
-    const name = `${part.group ?? ""}${part.flow ? "flow" : "part"}-${kind}`;
+    const name = `${part.group ?? ""}${part.flow ? "flow" : "part"}-${kind}${part.key === undefined ? "" : `-${part.key}`}`;
     counts[name] = (counts[name] ?? -1) + 1;
     return { ...part, id: `${name}-${counts[name]}` };
   });
@@ -208,8 +206,7 @@ export function Icon({ id, icons, name, size }) {
 // new one. So a part that is no longer needed turns transparent with that change
 // and waits to be used again. Scrolling makes and removes less this way.
 const most = 400;
-const reusable = ({ image, finish }) =>
-  !image && finish !== "run" && finish !== "glint";
+const reusable = ({ image, finish }) => !image && finish !== "cells";
 function usePool(parts) {
   const pool = useRef(parts);
   return useMemo(() => {
@@ -223,7 +220,7 @@ function usePool(parts) {
   }, [parts]);
 }
 
-function Parts({ font, icons, contract, reduced, ...props }) {
+function Parts({ font, icons, reduced, ...props }) {
   const kit = useGuiKit();
   const parts = usePool(props.parts);
   return parts.map((part) => {
@@ -231,34 +228,25 @@ function Parts({ font, icons, contract, reduced, ...props }) {
     const symbol = Object.hasOwn(drawn, finish);
     // A finish has its own colors, and the part's would tint them.
     const [red, green, blue] =
-      finish === "run"
-        ? ink.accent
-        : part.color === undefined || (finish && !symbol)
-          ? [1, 1, 1]
-          : typeof part.color === "string"
-            ? glassColor(part.color)
-            : part.color;
+      part.color === undefined || (finish && !symbol)
+        ? [1, 1, 1]
+        : typeof part.color === "string"
+          ? glassColor(part.color)
+          : part.color;
     const width = part.width ?? part.w,
       height = part.height ?? part.h;
-    const moving = { id, width, height, contract, reduced };
+    const flat = { id, part, width, height, reduced };
     return (
       <Entity key={id} id={id}>
-        <Style
-          {...{ x, y, red, green, blue, layer, alpha: alpha ?? 1 }}
-          {...(finish === "glint" && {
-            clipped: true,
-            clip_max_x: width,
-            clip_max_y: height,
-          })}
-        />
+        <Style {...{ x, y, red, green, blue, layer, alpha: alpha ?? 1 }} />
         {part.image ? (
           <Picture id={id} image={part.image} width={width} height={height} />
         ) : symbol ? (
           <Icon {...{ id, icons, name: finish, size: width }} />
-        ) : finish === "run" ? (
-          <Fill {...moving} />
-        ) : finish === "glint" ? (
-          <Glint {...moving} theme={kit.theme(finish)} />
+        ) : finish === "cells" ? (
+          <Cells {...flat} />
+        ) : groundOf(part) ? (
+          <Ground {...flat} />
         ) : finish ? (
           <>
             <Layout kind={0} width={width} height={height} />
@@ -280,9 +268,19 @@ function Parts({ font, icons, contract, reduced, ...props }) {
     );
   });
 }
+/** How far the parts reach, with room for a line around the last one. */
+function extentOf(parts) {
+  const far = (at, size, short) =>
+    12 +
+    Math.max(
+      ...parts.map((part) => part[at] + (part[size] ?? part[short] ?? 0)),
+    );
+  return { width: far("x", "width", "w"), height: far("y", "height", "h") };
+}
 // With the `world` of an application, the content fades in on its floor.
-// `touch` says which controls are being touched, and `extra` which entities
-// besides the parts belong to one. `flow` lists what can open on this page.
+// `touch` says which controls are being touched. `flow` lists what can open on
+// this page. One part can have the finish "focus": its rectangle is what has the
+// focus on this page, and `of` tells which thing that is.
 export function Surface({
   skin,
   contract,
@@ -294,14 +292,17 @@ export function Surface({
   children,
   world,
   touch,
-  extra,
   flow,
 }) {
-  const placed = useMemo(() => named(parts), [parts]);
+  const placed = useMemo(
+    () => named(parts.filter((part) => part.finish !== "focus")),
+    [parts],
+  );
+  const focus = parts.find((part) => part.finish === "focus");
   const moved = useMemo(() => placed.filter((part) => part.flow), [placed]);
   const unfold = useUnfold(moved, flow, moved[0]?.group, reduced);
   const draw = (parts, key) => (
-    <Parts key={key} parts={parts} {...{ font, icons, contract, reduced }} />
+    <Parts key={key} parts={parts} {...{ font, icons, reduced }} />
   );
   const content = (
     <>
@@ -317,9 +318,18 @@ export function Surface({
         )}
       </Groups>
       {children}
+      {focus && (
+        <FocusLine
+          id="focus-line"
+          at={focus}
+          layer={focus.layer}
+          {...extentOf(parts)}
+          reduced={reduced}
+        />
+      )}
       {touch && (
         <Touches
-          {...{ touch, extra, reduced, flow }}
+          {...{ touch, reduced }}
           parts={placed}
           entity={(part) =>
             part.flow ? entityOf(unfold.layers.at(-1), part) : part.id
@@ -353,7 +363,13 @@ export function createOverlay(host, world, contract, reduced) {
     render: (parts, font, icons, editor) =>
       root.render(
         <Surface {...{ skin, contract, font, icons, reduced, parts, touch }}>
-          {editor && <ShellInput key={editor.id} editor={editor} font={font} />}
+          {editor && (
+            <ShellInput
+              key={editor.id}
+              page={extentOf(parts)}
+              {...{ editor, font, reduced }}
+            />
+          )}
         </Surface>,
       ),
     close() {

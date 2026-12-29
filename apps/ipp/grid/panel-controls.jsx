@@ -29,6 +29,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { groundOf } from "./cyber-theme.js";
+import { valuesOf } from "./ground.jsx";
+import { Focused } from "./panel-focus.jsx";
 import {
   Box,
   body,
@@ -44,9 +47,51 @@ import {
   widthOf,
 } from "./panel-parts.jsx";
 
+/** The nearest view that scrolls. */
+const ViewContext = createContext();
+
+/**
+ * What a control paints itself, over its theme. The panel draws one line around
+ * whatever has the focus, so the control has none. With a `result` it shows
+ * what became of its press, as `shows` in the theme says.
+ */
+function useOwnParts(result, finish) {
+  const { contract } = useGuiKit();
+  return useMemo(() => {
+    const part = (name) => contract.guiPaintPartIndex({ part: name });
+    const rows = [
+      { part: part("focusRing"), paint: false, color: [0, 0, 0, 0] },
+      ...(result
+        ? [
+            {
+              part: part("background"),
+              paint_data: valuesOf(groundOf({ finish, press: result })),
+            },
+          ]
+        : []),
+    ];
+    return contract.GuiSkin.encodeParts({
+      nextSlot: rows.length,
+      rows: new Map(rows.entries()),
+    });
+  }, [contract, result, finish]);
+}
+/** The line of the panel around the control `id`, while that has the focus. */
+function useFocusLine(id, front) {
+  const { focus } = usePanel();
+  const view = useContext(ViewContext)?.id;
+  const [focused, setFocused] = useState(false);
+  return {
+    onFocusChange: (event) => setFocused(event.focused),
+    line: focused && <Focused {...{ id, view, front, focus }} />,
+  };
+}
+
 /** Whatever can be pressed. The look has a row for each of its states. */
 export function Press({
   look,
+  finish,
+  result,
   label,
   press,
   selected = false,
@@ -60,9 +105,12 @@ export function Press({
   const id = useEntityId();
   const { font, busy } = usePanel();
   const kit = useGuiKit();
+  const parts = useOwnParts(result, finish);
+  const { line, onFocusChange } = useFocusLine(id, finish ? 4 : 0);
   return (
     <Entity id={id}>
       <PresentationGate open />
+      <Bounds />
       <Style opacity={dim ? 0.5 : 1} />
       <Layout
         kind={ROW}
@@ -77,41 +125,51 @@ export function Press({
         focusable={focusable}
         semantic_label={label}
       />
-      <Skin theme={kit.theme(look)} />
+      <Skin theme={kit.theme(result ?? look)} parts={parts} />
       <Button
         ref={handle}
         skin={false}
         label=""
         selected={selected}
         onPress={press}
+        onFocusChange={onFocusChange}
       />
-      <Children>{children}</Children>
+      <Children>
+        {children}
+        {line}
+      </Children>
     </Entity>
   );
 }
+// All of them are glass. The one that the page is about has a stronger rim, and
+// its words say what the others do.
 const looks = {
-  primary: ["solid", "page"],
-  danger: ["amber", "error"],
-  undefined: ["secondary", "text"],
+  primary: { look: "mainButton", finish: "primary" },
+  other: { look: "secondary", finish: "key" },
 };
-/** A block with a label, and the letter of its key underlined. */
+/**
+ * A block with a label, and the letter of its key underlined. Its `outcome` is
+ * what became of its last press.
+ */
 export function Action({ action, height = 44, minWidth = 0, ...layout }) {
-  const { label, style, icon, key, press, disabled } = action;
-  const [look, tone] = looks[style];
+  const { label, style, icon, key, press, disabled, outcome } = action;
   const least = Math.ceil(widthOf(label, body)) + (icon ? 60 : 32);
-  const shown = disabled ? "neutral" : tone;
+  const tone = disabled ? "neutral" : "text";
   return (
     <Press
-      {...{ look, label, press, disabled, height }}
+      {...(looks[style] ?? looks.other)}
+      {...{ label, disabled, height }}
+      result={outcome}
+      press={press}
       dim={disabled}
       {...(!layout.flex && { width: Math.max(minWidth, least) })}
       {...layout}
     >
       <Push />
-      {icon && <Glyph name={icon} tone={shown} margin_right={8} />}
+      {icon && <Glyph name={icon} tone={tone} margin_right={8} />}
       <Line
         text={label}
-        tone={shown}
+        tone={tone}
         bold={style === "primary"}
         align_y={0}
         {...(key && { under: label.toLowerCase().indexOf(key) })}
@@ -131,7 +189,7 @@ export function Tab({ tab, size, height, pad, badge, flex }) {
     (counted ? 18 + widthOf(String(count), small) : 0);
   return (
     <Press
-      look="flat"
+      look="menuRow"
       label={name}
       press={press}
       selected={current}
@@ -142,7 +200,7 @@ export function Tab({ tab, size, height, pad, badge, flex }) {
       <Box
         kind={ROW}
         gap={8}
-        height={height - 2}
+        height={height}
         align_items={0}
         align_x={0}
         padding_left={pad}
@@ -156,12 +214,10 @@ export function Tab({ tab, size, height, pad, badge, flex }) {
         />
         {counted && <Count value={count} badge={badge} />}
       </Box>
-      <Box fill="accent" alpha={current ? 1 : 0} height={2} fit_width={false} />
     </Press>
   );
 }
 
-const ViewContext = createContext();
 export function Scroll({ children, label = "", ...layout }) {
   const id = useEntityId();
   const kit = useGuiKit();
@@ -233,12 +289,15 @@ export function Field({ block, width }) {
   const ref = useRef();
   const { font, busy } = usePanel();
   const kit = useGuiKit();
+  const parts = useOwnParts();
+  const { line, onFocusChange } = useFocusLine(id);
   const [initial] = useState(value);
   return (
     <Box gap={4}>
       <Line text={label} tone={wrong ? "error" : "text"} />
       <Entity id={id}>
         <PresentationGate open />
+        <Bounds />
         <Layout kind={0} width={width} height={40} clip />
         <Font source={font} font_size={body} />
         <Behavior enabled={!busy} semantic_label={label} />
@@ -246,12 +305,14 @@ export function Field({ block, width }) {
           theme={
             value ? kit.controlTheme("textInput") : kit.theme("emptyInput")
           }
+          parts={parts}
         />
         <TextInput
           ref={ref}
           skin={false}
           text={initial}
           placeholder={placeholder}
+          onFocusChange={onFocusChange}
           onTextCommit={(typed) => {
             const kept = typed.value.slice(0, max);
             if (kept !== typed.value)
@@ -259,6 +320,7 @@ export function Field({ block, width }) {
             change(kept);
           }}
         />
+        <Children>{line}</Children>
       </Entity>
     </Box>
   );
@@ -289,6 +351,8 @@ export function Check({ check, width, bold }) {
   const id = useEntityId();
   const { busy, font } = usePanel();
   const kit = useGuiKit();
+  const parts = useOwnParts();
+  const { line, onFocusChange } = useFocusLine(id);
   const room = width - 32;
   return (
     <Box
@@ -299,22 +363,25 @@ export function Check({ check, width, bold }) {
     >
       <Entity id={id}>
         <PresentationGate open />
+        <Bounds />
         <Layout kind={0} width={20} height={20} margin_top={2} />
         <Font source={font} font_size={body} />
         <Behavior enabled={!disabled && !busy} semantic_label={label} />
-        <Skin theme={kit.controlTheme("checkbox")} />
+        <Skin theme={kit.controlTheme("checkbox")} parts={parts} />
         <Checkbox
           skin={false}
           label=""
           checked={checked}
+          onFocusChange={onFocusChange}
           onToggle={({ value, initial }) => {
             // IPP also reports what this page has set itself.
             if (!initial && value !== checked) change(value);
           }}
         />
+        <Children>{line}</Children>
       </Entity>
       <Press
-        look="flat"
+        look="menuRow"
         label={label}
         focusable={false}
         press={() => change(!checked)}

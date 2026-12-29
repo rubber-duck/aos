@@ -11,6 +11,7 @@ mod options;
 mod queue;
 mod tools;
 mod traffic;
+mod voice;
 use crate::{
     app::{LocalHost, actor_role},
     delivery::{Delivery, Inbox},
@@ -82,7 +83,7 @@ pub fn describe(description: &mut Value) {
     description["messages"]["agents.messages"] = schema::definition(
         &["outgoing"],
         json!({"type":"object"}),
-        "Who just exchanged messages with these agents",
+        "What the messages of these agents do: who asks whom, and what became of it",
     );
     description["messages"]["chat.result"] = result_schema();
 }
@@ -131,6 +132,8 @@ struct Session {
     events: Inbox,
     tools: tools::ToolLog,
     request: Option<String>,
+    /// The turns that still wait for an answer, as the last one to end said.
+    waiting: Option<Vec<String>>,
     /// Whether this agent can end a turn. Nothing offers a stop without it.
     stoppable: bool,
 }
@@ -207,6 +210,7 @@ impl Session {
 
             self.request = None;
             let payload = &event.message.payload;
+            self.waiting = Vec::deserialize(&payload["waiting"]).ok();
             if payload["status"] == "completed" {
                 outcome = self.completion(&id, payload).await.ok();
             } else if payload["status"] == "cancelled" && payload["stopped"] == true {
@@ -632,6 +636,7 @@ impl Chat {
             events,
             tools: tools::ToolLog::default(),
             request: None,
+            waiting: None,
             stoppable,
         })
     }
@@ -662,6 +667,10 @@ struct Conversation {
     messages: Vec<Value>,
     runtime: Session,
     source: Option<history::Source>,
+    /// Where presses are kept that reach this conversation as prompts.
+    stages: Option<Arc<crate::app_stages::Stages>>,
+    /// Who waits for the end of the turn that runs, if it was spoken.
+    outcome: Option<voice::Outcome>,
 }
 impl Conversation {
     fn pending(&self) -> bool {
@@ -740,6 +749,10 @@ impl Conversation {
         }
         if done {
             self.settle(&status);
+            let row = self.messages.iter().rev().nth(1);
+            let line = row.and_then(|r| r["inbox"]["origin"].as_str());
+            let line = line.or(self.summary["request"].as_str());
+            self.over(line.unwrap_or_default(), status == "completed");
         }
         Some(offset)
     }
@@ -796,9 +809,9 @@ impl Conversation {
         if !self.may_write(payload["writeTo"].as_str()) {
             return json!({"status":"conflict"});
         }
-        self.say(prompt, controller, &Value::Null).await
+        self.say(prompt, controller, &Value::Null, false).await
     }
-    async fn say(&mut self, prompt: &str, controller: &str, input: &Value) -> Value {
+    async fn say(&mut self, prompt: &str, controller: &str, input: &Value, spoken: bool) -> Value {
         let Ok(mut reply) = self.runtime.send(prompt, controller, input).await else {
             return json!({"status":"unknown"});
         };
@@ -822,6 +835,9 @@ impl Conversation {
             let mut row = json!({"prompt":prompt,"timestamp":accepted});
             if !input.is_null() {
                 row["inbox"] = input.clone();
+            }
+            if spoken {
+                row["spoken"] = json!(true);
             }
             self.messages.push(row);
             self.messages.push(reply.clone());

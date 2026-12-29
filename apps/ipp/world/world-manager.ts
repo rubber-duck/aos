@@ -1,16 +1,27 @@
 import { message, type Context, type Message, type ObjectValue } from "@aos";
 import { storeWorld, type WorldReference } from "@ipp";
-import type { Allocation, FloorState, Placement } from "@ipp/area";
+import type {
+  Allocation,
+  FloorAnswer,
+  FloorState,
+  FloorWait,
+  FloorWork,
+  Placement,
+} from "@ipp/area";
 
 declare const ippGrid: { palette: Record<string, string> };
 const floorStates = ["busy", "attention", "error", "done", null];
+// Chat shows what the host has seen of the agents. What other applications
+// tell about their work is only a claim.
+const observer = "/apps/chat";
 const tint = { type: "string", pattern: "^#[0-9a-fA-F]{6}$" };
 const coordinates: ObjectValue = {
   width: { type: "integer", minimum: 1, maximum: 32 },
   depth: { type: "integer", minimum: 1, maximum: 32 },
   elevation: { type: "number", minimum: 0.25, maximum: 12, multipleOf: 0.25 },
   color: tint,
-  connector: { anyOf: [tint, { type: "null" }] },
+  // Applications from before the line had one color still send this.
+  connector: {},
   connectTo: { anyOf: [{ type: "string", maxLength: 512 }, { type: "null" }] },
   title: { type: "string", minLength: 1, maxLength: 10, pattern: "^[ -~]+$" },
   x: { type: "integer", minimum: -32, maximum: 31 },
@@ -19,6 +30,48 @@ const coordinates: ObjectValue = {
     enum: floorStates,
     description: "What the application is doing, shown by its floor",
   },
+  work: {
+    anyOf: [
+      {
+        type: "object",
+        properties: {
+          done: { type: "integer", minimum: 0 },
+          running: { type: "boolean" },
+          total: { type: "integer", minimum: 0 },
+        },
+        required: ["done"],
+        additionalProperties: false,
+      },
+      { type: "null" },
+    ],
+    description: "The steps of the current work, in the front row of the floor",
+  },
+  waits: {
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        column: { type: "integer", minimum: 0 },
+        row: { type: "integer", minimum: 0 },
+      },
+      required: ["id", "column", "row"],
+      additionalProperties: false,
+    },
+    description:
+      "What waits for the user on the floor, the newest last, with the row in front of it",
+  },
+};
+const answer = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    no: { type: "boolean" },
+    shell: { type: "boolean" },
+  },
+  required: ["id"],
+  additionalProperties: false,
+  description: "How the user answered what is not in `waits` any more",
 };
 
 function action(
@@ -36,13 +89,32 @@ function action(
 export const worldActions = {
   "world.allocate": action(
     "Open an Area: a floor in the World with an IPP world of its own",
-    { ...coordinates, allowFallback: { type: "boolean" } },
+    {
+      ...coordinates,
+      allowFallback: { type: "boolean" },
+      restored: {
+        type: "boolean",
+        description: "The user has had it before, so it does not open again",
+      },
+    },
     ["width", "depth"],
   ),
   // These private actions accept only the Area's own actor as the sender.
   "area.configure": action(
     "Move, resize or decorate this Area",
-    { ...coordinates, allowFallback: { type: "boolean" } },
+    {
+      ...coordinates,
+      answer,
+      allowFallback: { type: "boolean" },
+      seen: {
+        type: "boolean",
+        description: "The user knows this state already",
+      },
+      folded: {
+        type: "boolean",
+        description: "What stands on it folds up, because the Area will close",
+      },
+    },
     [],
   ),
   "area.reposition": action(
@@ -66,9 +138,29 @@ type Attachment = {
   attachment: { id: bigint };
   closed: Promise<void>;
 };
-export type Area = Placement & {
+/** What only the Shell knows about floors. */
+export type Floor = {
+  /** The address of an application, or of one Area. */
+  address: string;
+  /** The application that shows the agent it belongs to. */
+  opener?: string;
+  /** It has crashed, and its floor is what is left. */
+  broken?: boolean;
+};
+export type Area = Omit<Placement, "work"> & {
+  work: (FloorWork & { claimed: boolean }) | null;
+  answer?: FloorAnswer;
+  /** The one of `waits` that the user points at somewhere else. */
+  called?: string;
+  broken: boolean;
   /** When its floor has built up, as Date.now() counts. */
   builtAt: number;
+  /** It stood here before, so it does not open. */
+  restored: boolean;
+  /** What stands on it has folded up. */
+  folded: boolean;
+  /** Its application never got it, so nothing of it is shown. */
+  refused?: boolean;
   id: string;
   address: string;
   owner: string;
@@ -79,6 +171,15 @@ export type Area = Placement & {
   /** The user has turned to it since. Only shows, like `held`. */
   seen: boolean;
   ref: { current: Attachment | null };
+};
+
+/** How long the floor of an Area needs for something, in seconds. */
+export type Times = {
+  build(area: Rect): number;
+  /** To grow out of the floor `before`. */
+  grow(area: Rect, before: Rect): number;
+  /** For what stands on it to fold up. */
+  fold: number;
 };
 
 function fits({ x, z, width, depth }: Rect, occupied: Rect[]) {
@@ -113,26 +214,17 @@ function place(
   const depth = number("depth", current?.depth);
   const elevation = number("elevation", current?.elevation ?? 1);
   const color =
-    p.color === undefined
-      ? (current?.color ?? ippGrid.palette.accent)
-      : p.color;
+    p.color === undefined ? (current?.color ?? ippGrid.palette.line) : p.color;
   if (![width, depth].every((n) => Number.isInteger(n) && n >= 1 && n <= 32))
     throw Error("Area dimensions must be 1–32 whole cells");
   if (!Number.isInteger(4 * elevation) || elevation < 0.25 || elevation > 12)
     throw Error("Elevation must be 0.25–12 in quarter-cell steps");
   if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color))
     throw Error("Expected a #RRGGBB color");
-  const connector =
-    p.connector === undefined ? (current?.connector ?? null) : p.connector;
-  if (
-    connector !== null &&
-    (typeof connector !== "string" || !/^#[0-9a-f]{6}$/i.test(connector))
-  )
-    throw Error("Expected a #RRGGBB connector or null");
   const connectTo =
     p.connectTo === undefined ? (current?.connectTo ?? null) : p.connectTo;
   if (connectTo !== null && typeof connectTo !== "string")
-    throw Error("Invalid trace endpoint");
+    throw Error("Invalid owner");
   const name = owner.split("/").pop() || "App";
   const title =
     p.title === undefined
@@ -154,9 +246,12 @@ function place(
     elevation,
     color,
     title,
-    connector,
     connectTo,
     state,
+    work:
+      p.work === undefined ? (current?.work ?? null) : (p.work as FloorWork),
+    waits:
+      p.waits === undefined ? (current?.waits ?? []) : (p.waits as FloorWait[]),
   };
   let preferredX = -width / 2,
     preferredZ = -depth / 2;
@@ -187,17 +282,26 @@ function place(
   return best;
 }
 
-function allocation({
+function placed({
   ref,
   held: _held,
   said: _said,
   seen: _seen,
+  answer: _answer,
+  called: _called,
+  broken: _broken,
+  restored: _restored,
+  folded: _folded,
+  refused: _refused,
+  work,
   ...spec
-}: Area): Allocation {
+}: Area): Omit<Allocation, "foldSeconds"> {
   const handle = ref.current;
   if (!handle) throw Error("IPP has not acknowledged the spatial attachment");
+  const { claimed: _claimed, ...steps } = work ?? {};
   return {
     ...spec,
+    work: work && (steps as FloorWork),
     receipt: String(handle.attachment.id),
     world: storeWorld(handle.world),
   };
@@ -210,11 +314,21 @@ export class WorldManager {
   readonly positions = new Map<string, number[][]>();
   private byActor = new Map<string, Area>();
   private active?: string;
+  private known = new Map<string, { opener?: string; broken: boolean }>();
+  /** Which owner a floor got from the Shell, by its id. */
+  private openers = new Map<string, string>();
 
-  constructor(private buildSeconds: (area: Placement) => number) {}
+  constructor(private times: Times) {}
 
   get areas() {
     return Array.from(this.byActor.values());
+  }
+  private allocation = (area: Area): Allocation => ({
+    ...placed(area),
+    foldSeconds: this.times.fold,
+  });
+  private steps(work: FloorWork | null, owner: string): Area["work"] {
+    return work && { ...work, claimed: owner !== observer };
   }
   /** The user turns to the floor at this address, or to none. */
   look(address?: string) {
@@ -223,8 +337,53 @@ export class WorldManager {
       if (area.address === address)
         this.byActor.set(id, { ...area, seen: true });
   }
+  /** The user points at something that waits, but not on its floor. */
+  call(address?: string, id?: string) {
+    this.change((area) =>
+      area.address === address || area.owner === address
+        ? { ...area, called: id }
+        : area.called === undefined
+          ? area
+          : { ...area, called: undefined },
+    );
+  }
+  /** All that the Shell knows of floors. Any other one stays as it is. */
+  know(floors: Floor[]) {
+    this.known = new Map(
+      floors.map(({ address, opener, broken = false }) => [
+        address,
+        { opener, broken },
+      ]),
+    );
+    this.change((area) => this.owned(area));
+  }
+  // A floor belongs to the one of the agent that opened it, unless its
+  // application has chosen another one. What the Shell says of a single floor
+  // comes before both.
+  private owned(area: Area): Area {
+    const single = this.known.get(area.address);
+    const known = single ?? this.known.get(area.owner);
+    if (!known) return area;
+    const { opener, broken } = known;
+    const from = this.openers.get(area.id);
+    const own = !single && area.connectTo !== null && area.connectTo !== from;
+    const owner = opener
+      ? this.areas.find((a) => a.owner === opener && a.id !== area.id)
+      : undefined;
+    const connectTo = own ? area.connectTo : (owner?.address ?? null);
+    if (!own) {
+      if (connectTo) this.openers.set(area.id, connectTo);
+      else this.openers.delete(area.id);
+    }
+    return connectTo === area.connectTo && broken === area.broken
+      ? area
+      : { ...area, connectTo, broken };
+  }
+  private change(to: (area: Area) => Area) {
+    for (const [id, area] of this.byActor) this.byActor.set(id, to(area));
+  }
   describe() {
-    return this.areas.map(allocation);
+    return this.areas.map(this.allocation);
   }
   async apply(
     request: Message,
@@ -240,7 +399,7 @@ export class WorldManager {
           a.address === payload.connectTo && this.byActor.get(sender) !== a,
       )
     )
-      throw Error("Expected another live Area as trace endpoint");
+      throw Error("Expected another live Area as its owner");
     if (type === "world.allocate") {
       const owner = request.from.address;
       const saved = this.positions.get(owner)?.[0];
@@ -252,8 +411,10 @@ export class WorldManager {
         owner,
       );
       const serial = ++this.serial;
-      const area: Area = {
+      let area: Area = {
         ...placement,
+        work: this.steps(placement.work, owner),
+        broken: false,
         id: `area-${serial}`,
         address: `${ctx.address}/${serial}`,
         owner,
@@ -262,20 +423,28 @@ export class WorldManager {
         seen: false,
         ref: { current: null },
         builtAt: 0,
+        restored: !!saved || payload.restored === true,
+        folded: false,
       };
+      area = this.owned(area);
       try {
         await render([...this.areas, area]);
-        area.builtAt = Date.now() + 1000 * this.buildSeconds(area);
-        const grant = allocation(area);
+        area.builtAt =
+          Date.now() + (area.restored ? 0 : 1000 * this.times.build(area));
+        const grant = this.allocation(area);
         const actor = await ctx.call(String(ctx.options.areas), "area.create", {
           grant,
           ownerId: sender,
         });
         this.byActor.set(String(actor.id), area);
+        // It can be the one that others belong to.
+        this.change((other) => this.owned(other));
         if (saved) this.positions.get(owner)?.shift();
         return grant;
       } catch (error) {
         const handle = area.ref.current;
+        area.refused = true;
+        this.openers.delete(area.id);
         await render(this.areas);
         await handle?.closed;
         throw error;
@@ -288,8 +457,17 @@ export class WorldManager {
     const others = this.areas.filter((area) => area !== current);
     if (type === "area.release") {
       const handle = current.ref.current;
-      await render(others);
+      // Whatever belonged to it stays, without a line to it.
+      const left = others.map((area) =>
+        area.connectTo === current.address
+          ? { ...area, connectTo: null }
+          : area,
+      );
+      await render(left);
       this.byActor.delete(sender);
+      this.openers.delete(current.id);
+      const loose = new Map(left.map((area) => [area.id, area]));
+      this.change((area) => loose.get(area.id) ?? area);
       await handle?.closed;
       return { id: current.id };
     }
@@ -308,16 +486,27 @@ export class WorldManager {
       // Crossing another Area or the room edge is normal during a drag.
       if (!fits(area, others)) area = { ...current, held };
       if (area.x === current.x && area.z === current.z && held === current.held)
-        return allocation(current);
+        return this.allocation(current);
     } else {
-      area = { ...current, ...place(payload, others, current.owner, current) };
-      if (payload.state !== undefined) {
-        area.said++;
+      const placement = place(payload, others, current.owner, current);
+      area = {
+        ...current,
+        ...placement,
+        work: this.steps(placement.work, current.owner),
+        answer: payload.answer as FloorAnswer | undefined,
+        folded: payload.folded === true || current.folded,
+      };
+      if (payload.state !== undefined) area.said++;
+      const known = new Set(current.waits.map(({ id }) => id));
+      const asks = area.waits.some(({ id }) => !known.has(id));
+      if (payload.state !== undefined || asks)
         area.seen = current.address === this.active;
-      }
+      if (payload.seen === true) area.seen = true;
     }
     await render(this.areas.map((a) => (a === current ? area : a)));
-    const grant = allocation(area);
+    if (area.width > current.width || area.depth > current.depth)
+      area.builtAt = Date.now() + 1000 * this.times.grow(area, current);
+    const grant = this.allocation(area);
     this.byActor.set(sender, area);
     return grant;
   }

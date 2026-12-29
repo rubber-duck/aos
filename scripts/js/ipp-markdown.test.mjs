@@ -354,6 +354,38 @@ test("a twelve-session stack keeps its own order, dismissal, reading position an
   assert.ok(!state.prompt({ address: chats[9].address, prompt: "wrong chat" }));
 });
 
+test("the floor of Chat is amber only for what waits, and a turn that broke off is a failure", () => {
+  const provider = { id: "builder", label: "Builder" };
+  const looks = (chat) => {
+    const state = new ChatModel(
+      [provider],
+      [{ id: "1", provider: "builder", address: "/server/builder/1", ...chat }],
+    );
+    state.active = state.chats[0];
+    return [state.floor, state.seen];
+  };
+  // The user knew of it before the page was loaded again.
+  for (const status of ["failed", "unavailable", "interrupted", "unknown"])
+    assert.deepEqual(looks({ status }), ["error", true], status);
+  assert.deepEqual(looks({ status: "stopped", held: true }), [null, true]);
+  assert.deepEqual(looks({ status: "completed", held: true }), [
+    "attention",
+    true,
+  ]);
+  const state = new ChatModel(
+    [provider],
+    [
+      {
+        ...{ id: "1", provider: "builder", address: "/server/builder/1" },
+        status: "streaming",
+      },
+    ],
+  );
+  state.active = state.chats[0];
+  state.result({ status: "failed", address: "/server/builder/1" });
+  assert.deepEqual([state.floor, state.seen], ["error", false]);
+});
+
 test("provider history drops stale searches and keeps reuse, destination and prompts scoped to a provider", () => {
   const providers = ["one", "two"].map((id) => ({
     id,

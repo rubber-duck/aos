@@ -1,15 +1,15 @@
 {
   "manifestVersion": 1,
   "name": "@aos/stage",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "What agents present and hear on a Stage, and how a screen draws it",
   "exports": {
     ".": "./index.ts",
     "./draw": "./draw.ts"
   },
   "dependencies": {
-    "@aos/semantic-ipp": "^2.3.0",
-    "@aos/semantic-vocabulary": "^1.1.0",
-    "@ipp/graph": "^3.3.0"
+    "@aos/semantic-ipp": "^2.4.0",
+    "@aos/semantic-vocabulary": "^1.2.0",
+    "@ipp/graph": "^3.4.0"
   }
 }

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DEADLINE_EXPIRED: &str = "deadline expired; outcome may be unknown";
 pub async fn wait_until(at: Option<std::time::Instant>) {
     match at {
         Some(at) => {
@@ -27,7 +28,7 @@ pub async fn deadline<T>(
 ) -> Result<T> {
     smol::future::race(future, async move {
         smol::Timer::after(duration).await;
-        Err("deadline expired; outcome may be unknown".into())
+        Err(DEADLINE_EXPIRED.into())
     })
     .await
 }
@@ -128,6 +129,8 @@ struct Pending {
     source: ActorRef,
     target: String,
     target_identity: Option<String>,
+    kind: String,
+    trace: Option<aos_core::observation::Trace>,
     sender: Sender<Result<Envelope>>,
     /// No waiting future owns a dispatch, so the end of its delivery has to
     /// free the entry when no reply came.
@@ -147,15 +150,48 @@ impl Drop for PendingRequest<'_> {
         // Keep the same lock order as route so a late reply cannot slip between
         // removing its waiter and recording that the request has ended.
         let mut pending = self.host.pending.lock().unwrap();
-        pending.remove(&self.id);
+        let unanswered = pending.remove(&self.id);
         let mut completed = self.host.completed_requests.lock().unwrap();
         if completed.len() == 256 {
             completed.pop_front();
         }
         completed.push_back(self.id.clone());
+        drop((completed, pending));
+        if let Some(question) = unanswered {
+            self.host.settled(&self.id, &question, Outcome::Unknown);
+        }
+    }
+}
+/// How a question or a transfer ended, as far as the host has seen it.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Answered,
+    /// An error or a refusal.
+    Failed,
+    /// It may or may not have had an effect.
+    Unknown,
+}
+impl Outcome {
+    fn of(reply: &Envelope) -> Self {
+        let payload = &reply.message.payload;
+        if reply.message.kind != "error" {
+            Self::Answered
+        } else if payload["origin"] == "host"
+            && ["delivery-cancelled", "crashed"]
+                .map(Value::from)
+                .contains(&payload["code"])
+        {
+            Self::Unknown
+        } else {
+            Self::Failed
+        }
     }
 }
 /// Who sent a message that a host accepted, and to whom. Not what it says.
+/// Also a transfer between two actors, from its start to its end.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Passage {
@@ -168,8 +204,59 @@ pub struct Passage {
     pub to: String,
     pub kind: String,
     pub reply: bool,
+    /// The sender waits for an answer, and this host knows it, because it keeps
+    /// the place that the answer goes to. For anything else nobody can tell.
+    #[serde(default)]
+    pub asks: bool,
+    /// It answers somebody who waited for that, and has ended their question.
+    #[serde(default)]
+    pub settles: bool,
+    /// How the question or the transfer `message_id` ended.
+    #[serde(default)]
+    pub outcome: Option<Outcome>,
     /// The recipient belongs to this peer. The message is on its link.
     pub peer: Option<String>,
+}
+impl Passage {
+    fn between(id: &str, from: &str, to: &str, kind: &str) -> Self {
+        Self {
+            message_id: id.into(),
+            requested: to.into(),
+            trace: None,
+            time: crate::observation::now().unix,
+            from: from.into(),
+            to: to.into(),
+            kind: kind.into(),
+            reply: false,
+            asks: false,
+            settles: false,
+            outcome: None,
+            peer: None,
+        }
+    }
+}
+/// A transfer that runs. If it is dropped early, its outcome is unknown.
+pub struct Transfer {
+    host: Arc<Host>,
+    passage: Passage,
+}
+impl Transfer {
+    pub fn end(mut self, success: bool) {
+        self.passage.outcome = Some(if success {
+            Outcome::Answered
+        } else {
+            Outcome::Failed
+        });
+    }
+}
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        let id = &self.passage.message_id;
+        self.host.transfers.lock().unwrap().remove(id);
+        self.passage.outcome.get_or_insert(Outcome::Unknown);
+        self.passage.time = crate::observation::now().unix;
+        self.host.route_event(&self.passage, "stream.closed");
+    }
 }
 pub struct Host {
     pub routing: OnceLock<Arc<crate::observation::Probe>>,
@@ -186,6 +273,7 @@ pub struct Host {
     lifetime_peers: Mutex<BTreeMap<String, std::collections::BTreeSet<String>>>,
     peers: Mutex<BTreeMap<String, ControlLink>>,
     pending: Mutex<BTreeMap<String, Pending>>,
+    transfers: Mutex<std::collections::BTreeSet<String>>,
     completed_requests: Mutex<VecDeque<String>>,
     sequence: AtomicU64,
     pub delivered: AtomicU64,
@@ -221,6 +309,7 @@ impl Host {
             owner_watches: Default::default(),
             lifetime_peers: Mutex::default(),
             pending: Mutex::new(BTreeMap::new()),
+            transfers: Mutex::default(),
             completed_requests: Mutex::new(VecDeque::new()),
             sequence: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
@@ -425,10 +514,7 @@ impl Host {
         let dropped = self.authorization.remove(actor, continuing);
         drop(router);
         self.authorization.deliveries.retired(&dropped);
-        self.pending
-            .lock()
-            .unwrap()
-            .retain(|_, p| p.source != *actor);
+        self.give_up(|question| question.source == *actor);
         Ok(())
     }
     pub fn choose_alias(&self, preferred: &str) -> Result<String> {
@@ -543,10 +629,98 @@ impl Host {
             .unwrap()
             .forget(|a| a.address.starts_with(&format!("{alias}/")));
         self.authorization.policy.invalidate();
-        self.pending
-            .lock()
-            .unwrap()
-            .retain(|_, p| !p.target.starts_with(&format!("{alias}/")));
+        self.give_up(|question| question.target.starts_with(&format!("{alias}/")));
+    }
+    /// Ends the questions that `lost` picks. Nobody knows what became of them.
+    fn give_up(&self, lost: impl Fn(&Pending) -> bool) {
+        let ended: Vec<_> = {
+            let mut pending = self.pending.lock().unwrap();
+            let ids: Vec<_> = pending
+                .iter()
+                .filter(|(_, question)| lost(question))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| pending.remove_entry(&id))
+                .collect()
+        };
+        for (id, question) in ended {
+            self.settled(&id, &question, Outcome::Unknown);
+        }
+        self.authorization.deliveries.finished.notify(usize::MAX);
+    }
+    /// Reports how the question `id` ended. Its type is the one it was asked with.
+    fn settled(&self, id: &str, question: &Pending, outcome: Outcome) {
+        let Some(probe) = self.routing.get() else {
+            return;
+        };
+        if !aos_core::observation::automatic(&question.kind)
+            || !probe.traces()
+            || question.trace.as_ref().is_some_and(|t| t.flags & 1 == 0)
+        {
+            return;
+        }
+        let passage = Passage {
+            outcome: Some(outcome),
+            trace: question.trace.clone(),
+            ..Passage::between(
+                id,
+                &question.source.address,
+                &question.target,
+                &question.kind,
+            )
+        };
+        self.route_event(&passage, "route.settled");
+    }
+    /// Whether an answer to the message `id` can still come, or the transfer
+    /// `id` still runs. It is over once the sender has stopped waiting, or once
+    /// the receiver on this host is gone or has let go of the message without an
+    /// answer. `waits_changed` tells when to look again.
+    pub fn awaits(&self, id: &str) -> bool {
+        if self.transfers.lock().unwrap().contains(id) {
+            return true;
+        }
+        let receiver = {
+            let pending = self.pending.lock().unwrap();
+            let Some(question) = pending.get(id) else {
+                return false;
+            };
+            let here = question
+                .target
+                .strip_prefix(&self.namespace)
+                .is_some_and(|path| path.starts_with('/'));
+            question
+                .target_identity
+                .clone()
+                .filter(|_| here)
+                .map(|id| ActorRef {
+                    address: question.target.clone(),
+                    id,
+                })
+        };
+        receiver.is_none_or(|actor| {
+            self.is_local(&actor) && self.authorization.deliveries.holds(&actor.id, id)
+        })
+    }
+    pub fn waits_changed(&self) -> event_listener::EventListener {
+        self.authorization.deliveries.finished.listen()
+    }
+    /// Reports that bytes begin to run from one actor to another.
+    pub fn transfer(self: &Arc<Self>, request: &Envelope, from: &str, to: &str) -> Transfer {
+        let id = format!("{}:transfer:{}", self.instance, self.next_serial());
+        self.transfers.lock().unwrap().insert(id.clone());
+        let transfer = Transfer {
+            host: self.clone(),
+            passage: Passage {
+                trace: request.trace.clone(),
+                ..Passage::between(&id, from, to, "stream")
+            },
+        };
+        self.route_event(&transfer.passage, "stream.opened");
+        transfer
+    }
+    fn next_serial(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::Relaxed)
     }
     pub fn envelope<'a>(
         &self,
@@ -558,11 +732,7 @@ impl Host {
         reply: bool,
     ) -> Envelope {
         let to = to.into();
-        let id = format!(
-            "{}:{}",
-            from.id,
-            self.sequence.fetch_add(1, Ordering::Relaxed)
-        );
+        let id = format!("{}:{}", from.id, self.next_serial());
         let mut trace = aos_core::observation::Trace::send(
             &id,
             &from.id,
@@ -722,6 +892,10 @@ impl Host {
                 .unwrap()
                 .verify(&envelope, true)?;
         }
+        // Look before anybody can answer.
+        let asks = envelope.reply_to.is_none()
+            && self.routing.get().is_some_and(|probe| probe.traces())
+            && self.pending.lock().unwrap().contains_key(&envelope.id);
         if let Selection::Remote(alias) = selection {
             if envelope.reply_to.is_none()
                 && !matches!(kind, "_observation" | "_ready" | "_unobserve")
@@ -755,7 +929,10 @@ impl Host {
                     .or_default()
                     .insert(alias.clone());
             }
-            let passage = self.passage(&envelope, &envelope.to, Some(&alias));
+            let mut passage = self.passage(&envelope, &envelope.to, Some(&alias));
+            if let Some(passage) = &mut passage {
+                passage.asks = asks;
+            }
             let frame =
                 crate::wire::OutboundFrame::translate(envelope, &mounted, &self.namespace, record)?;
             let (accepted, receipt) = if confirm {
@@ -811,13 +988,18 @@ impl Host {
                 if let Some(token) = token {
                     self.validate_reply_token(&envelope, &request.source, token)?;
                 }
-                let request = pending.remove(reply).unwrap();
-                let passage = self.passage(&envelope, &envelope.to, None);
+                let (question, request) = pending.remove_entry(reply).unwrap();
+                let mut passage = self.passage(&envelope, &envelope.to, None);
+                if let Some(passage) = &mut passage {
+                    passage.settles = true;
+                }
+                let outcome = Outcome::of(&envelope);
                 request
                     .sender
                     .try_send(Ok(envelope))
                     .map_err(|e| e.to_string())?;
                 self.report(passage);
+                self.settled(&question, &request, outcome);
                 self.delivered.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -864,7 +1046,11 @@ impl Host {
             match self.authorization.accept_token(message, &target, token) {
                 Ok(()) => {
                     self.delivered.fetch_add(1, Ordering::Relaxed);
-                    self.report(self.passage(&envelope, &target.address, None));
+                    let mut passage = self.passage(&envelope, &target.address, None);
+                    if let Some(passage) = &mut passage {
+                        passage.asks = asks;
+                    }
+                    self.report(passage);
                 }
                 Err(error) => {
                     if let Some(p) = self.passage(&envelope, &target.address, None) {
@@ -897,15 +1083,16 @@ impl Host {
             return None;
         }
         Some(Passage {
-            message_id: envelope.id.clone(),
             requested: envelope.to.clone(),
             trace: envelope.trace.clone(),
-            time: crate::observation::now().unix,
-            from: envelope.from.address.clone(),
-            to: to.to_owned(),
-            kind: envelope.message.kind.clone(),
             reply: envelope.reply_to.is_some(),
             peer: peer.map(str::to_owned),
+            ..Passage::between(
+                &envelope.id,
+                &envelope.from.address,
+                to,
+                &envelope.message.kind,
+            )
         })
     }
     fn report(&self, passage: Option<Passage>) {
@@ -1078,34 +1265,43 @@ impl Host {
         Ok(grants)
     }
     pub fn transport_error(&self, original: &Envelope, alias: &str, error: String) {
-        if let Some(pending) = self.pending.lock().unwrap().remove(&original.id) {
-            if error == aos_core::ACTOR_GONE {
-                let _ = pending.sender.try_send(Err(error));
-                return;
-            }
-            let peer = self.peer(alias).ok();
-            let envelope = Envelope {
-                trace: original.trace.clone(),
-                id: format!("{}:denied", original.id),
-                from: ActorRef {
-                    id: format!(
-                        "{}:transport",
-                        peer.as_ref().map_or("unknown", |p| p.instance.as_str())
-                    ),
-                    address: format!("{alias}/_registry"),
-                },
-                to: pending.source.address,
-                to_id: Some(pending.source.id),
-                correlation: original.correlation.clone(),
-                causation: Some(original.id.clone()),
-                reply_to: Some(original.id.clone()),
-                message: Message {
-                    kind: "error".into(),
-                    payload: json!({"code":"token-denied","origin":"host","message":error}),
-                },
-            };
-            let _ = pending.sender.try_send(Ok(envelope));
-        }
+        let Some(pending) = self.pending.lock().unwrap().remove(&original.id) else {
+            return;
+        };
+        let peer = self.peer(alias).ok();
+        let envelope = Envelope {
+            trace: original.trace.clone(),
+            id: format!("{}:denied", original.id),
+            from: ActorRef {
+                id: format!(
+                    "{}:transport",
+                    peer.as_ref().map_or("unknown", |p| p.instance.as_str())
+                ),
+                address: format!("{alias}/_registry"),
+            },
+            to: pending.source.address.clone(),
+            to_id: Some(pending.source.id.clone()),
+            correlation: original.correlation.clone(),
+            causation: Some(original.id.clone()),
+            reply_to: Some(original.id.clone()),
+            message: Message {
+                kind: "error".into(),
+                payload: json!({"code":"token-denied","origin":"host","message":error}),
+            },
+        };
+        // The peer may have taken it before its receipt was lost.
+        let outcome = if error == DEADLINE_EXPIRED {
+            Outcome::Unknown
+        } else {
+            Outcome::Failed
+        };
+        let result = if error == aos_core::ACTOR_GONE {
+            Err(error)
+        } else {
+            Ok(envelope)
+        };
+        let _ = pending.sender.try_send(result);
+        self.settled(&original.id, &pending, outcome);
     }
     /// Settles a dispatch whose delivery is over. A reply has already taken the
     /// entry with it, so the sender gets either that reply or this notice.
@@ -1119,6 +1315,9 @@ impl Host {
             return;
         }
         let dispatch = pending.remove(&message.id).unwrap();
+        drop(pending);
+        // It was handled, or not, and nobody said what came of it.
+        self.settled(&message.id, &dispatch, Outcome::Unknown);
         let registry = self.address("_registry");
         let host = self.record(&registry).map_or_else(
             |_| ActorRef {
@@ -1175,11 +1374,13 @@ impl Host {
                     .to_id
                     .clone()
                     .or_else(|| self.record(&to).ok().map(|r| r.actor.id)),
+                kind: kind.clone(),
+                trace: envelope.trace.clone(),
                 sender,
                 dispatched: false,
             },
         );
-        let _pending = PendingRequest { host: self, id };
+        let waiting = PendingRequest { host: self, id };
         let result = match self.route(envelope, None) {
             Ok(()) => {
                 deadline(timeout, async {
@@ -1190,7 +1391,11 @@ impl Host {
                 })
                 .await
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                // Nobody took it, so no question has begun.
+                self.pending.lock().unwrap().remove(&waiting.id);
+                Err(error)
+            }
         };
         match result {
             Err(error) if error == aos_core::ACTOR_GONE => Err(error),
@@ -1282,6 +1487,8 @@ impl Context {
                     source: self.actor.clone(),
                     target: target.address,
                     target_identity: Some(target.id),
+                    kind: envelope.message.kind.clone(),
+                    trace: envelope.trace.clone(),
                     sender: replies.clone(),
                     dispatched: true,
                 },
@@ -1930,6 +2137,31 @@ mod send_tests {
             serde_json::from_str(&receiver.try_recv().unwrap().frame.text).unwrap();
         assert_eq!(transmitted.to, "/longer_native_peer_name/actor");
         assert_eq!(transmitted.from.address, "/local/caller");
+    }
+
+    #[test]
+    fn only_a_refusal_counts_as_failed_and_not_an_actor_that_went_away() {
+        let host = Host::new("/local");
+        let (actor, _) = host
+            .register(
+                "/local/actor",
+                false,
+                schema::description("test", "Test", Default::default()),
+                json!({}),
+            )
+            .unwrap();
+        let of = |kind: &str, payload: Value| {
+            Outcome::of(&host.envelope(&actor.actor, "/local/x", kind, payload, None, false))
+        };
+        assert_eq!(of("result", json!({})), Outcome::Answered);
+        for code in ["crashed", "delivery-cancelled"] {
+            let gone = json!({"code":code,"origin":"host"});
+            assert_eq!(of("error", gone), Outcome::Unknown);
+            // An actor can say anything about itself.
+            assert_eq!(of("error", json!({"code":code})), Outcome::Failed);
+        }
+        let denied = json!({"code":"denied","origin":"host"});
+        assert_eq!(of("error", denied), Outcome::Failed);
     }
 
     #[test]

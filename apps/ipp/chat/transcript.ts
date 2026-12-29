@@ -108,6 +108,31 @@ export type Fold = {
   next?: number;
 };
 
+/**
+ * What became of the last message, in the words of a pressed control. It stays
+ * down while it is on its way and while the agent works on it, and shows the
+ * finished steps from the moment that it was accepted.
+ */
+function sentAs(reply: ObjectValue, unread: boolean): ObjectValue {
+  const status = String(reply.status ?? "");
+  if (status === "sending") return { press: "held" };
+  if (pending(status)) {
+    const steps = (reply.tools ?? []) as { status: string }[];
+    return {
+      press: "held",
+      done:
+        steps.filter((step) => step.status !== "running").length +
+        Number(reply.toolsOmitted ?? 0),
+      running: status === "streaming",
+    };
+  }
+  if (status === "failed" || status === "unavailable")
+    return { press: "failed" };
+  if (["interrupted", "conflict", "unknown"].includes(status))
+    return { press: "unknown" };
+  return unread ? { press: "done" } : {};
+}
+
 export function transcript(
   messages: ObjectValue[],
   portrait: boolean,
@@ -115,6 +140,8 @@ export function transcript(
   expandedTools: ReadonlySet<number> = new Set(),
   /** What the agent does now, for the end of a turn that still runs. */
   live = "",
+  /** The last answer has not been looked at yet. */
+  unread = false,
 ) {
   const scale = scaleOf(portrait);
   const { step, font } = scale;
@@ -225,10 +252,24 @@ export function transcript(
       const hit: (typeof hits)[number] = { index: block.index, y, height };
       if (seen) hits.push(hit);
       const tone = block.prompt
-        ? ink.amber
+        ? ink.accent
         : block.error
           ? ink.error
-          : ink.accent;
+          : ink.text;
+      // The message that was sent last is a press like any other.
+      const sent =
+        block.index === messages.length - 2 && block.prompt && !block.tools
+          ? sentAs(messages[block.index + 1], unread)
+          : undefined;
+      if (sent) {
+        const start = yAt(Math.max(from, block.body)) - 0.35 * step,
+          end = yAt(Math.min(to, block.end)) + 0.8 * step;
+        parts.push({
+          ...{ x: left - 5, y: start, width: width + 10, height: end - start },
+          ...{ finish: "touch", layer: 1, key: "sent" },
+          ...sent,
+        });
+      }
       // Desktop keeps the speaker visible even halfway down a long reply.
       // Phones put it above the content so the body keeps its full width.
       const { tools } = block;
@@ -255,6 +296,24 @@ export function transcript(
           height: tools.fold.rows * step,
         });
       const label = block.prompt ? "You" : block.error ? "AOS" : agent;
+      const message = messages[block.index];
+      const timed =
+        metadata?.index === block.index && metadata.time === message.timestamp;
+      const small = portrait ? 15 : 8.4;
+      // The voice agent wrote these words, from what it heard the user say.
+      // Phones have room beside the name. Elsewhere it stands below, where a
+      // single line gives the place to its time while the pointer is there.
+      const spoken = message.spoken === true;
+      const clockRow = spoken && block.end - block.start > 1 ? 2 : 1;
+      if (spoken && (portrait || !timed || clockRow > 1))
+        parts.push({
+          x: portrait ? speaker + 3 * advance : speaker,
+          y: portrait ? y + 2 : y + step,
+          label: portrait ? " · spoken" : "spoken",
+          color: tone,
+          size: small,
+          layer: 4,
+        });
       rect(
         speaker - (portrait ? 10 : 6),
         y + step * 0.14,
@@ -272,19 +331,15 @@ export function transcript(
         layer: 4,
       });
 
-      if (
-        metadata &&
-        metadata.index === block.index &&
-        metadata.time === messages[block.index].timestamp
-      ) {
+      if (metadata && timed) {
         const clock = String(metadata.clock);
         const date = String(metadata.date);
-        const size = portrait ? 15 : 8.4;
+        const size = small;
         const text = portrait ? date + "  " + clock : clock;
         // Both gutters are reserved, so hover never shifts the body.
         parts.push({
           x: portrait ? 456 - text.length * size * 0.54 : speaker,
-          y: portrait ? y + 2 : y + step,
+          y: portrait ? y + 2 : y + clockRow * step,
           label: text,
           size,
           color: ink.neutral,
@@ -320,13 +375,17 @@ export function transcript(
         if (row >= from && row < to) {
           const size = font * 0.5;
           if (row >= first && row < last) now = yAt(row);
-          rect(
-            left + size * 0.4,
-            yAt(row) + (step - size) / 2 - font * 0.08,
-            size,
-            size,
-            ink.text,
-          );
+          // The place of the next step, as on a floor.
+          parts.push({
+            x: left + size * 0.4,
+            y: yAt(row) + (step - size) / 2 - font * 0.08,
+            width: size,
+            height: size,
+            finish: "cells",
+            running: true,
+            layer: 2,
+            key: "now",
+          });
           parts.push({
             x: left + font * 1.5,
             y: yAt(row),
@@ -366,13 +425,13 @@ export function transcript(
               b - 0.8,
               w,
               0.8,
-              kind === "header" ? ink.accent : ink.line,
+              kind === "header" ? ink.neutral : ink.line,
               kind === "header" ? 0.56 : 0.9,
             );
         }
         if (textRow < from || textRow + 1 > to) continue;
         if (kind === "code") rect(left, lineY, width, step, ink.surface);
-        else if (kind === "quote") rect(left, lineY, 2, step, ink.accent);
+        else if (kind === "quote") rect(left, lineY, 2, step, ink.neutral);
         else if (kind === "rule")
           rect(left, lineY + step / 2, width, 1, ink.line);
         for (const run of runs) {
@@ -382,13 +441,9 @@ export function transcript(
             ? ink.error
             : row.note
               ? ink.neutral
-              : run.code || kind === "code"
-                ? ink.amber
-                : run.link || kind === "heading" || kind === "header"
-                  ? ink.accent
-                  : kind === "quote" || run.strike
-                    ? ink.neutral
-                    : ink.text;
+              : kind === "quote" || run.strike
+                ? ink.neutral
+                : ink.text;
           if (run.code && !tableWidth)
             rect(x - 1, lineY, w + 2, step, ink.surface);
           if (run.link) rect(x, lineY + step - 2, w, 1, color);

@@ -179,7 +179,7 @@ export function toolLog(
       status === "failed"
         ? ink.error
         : status === "unknown"
-          ? ink.amber
+          ? ink.text
           : ink.neutral;
     // Words on the left, and what is quiet or went wrong on the right.
     const write = (
@@ -213,7 +213,7 @@ export function toolLog(
           y: line((lead - 1) / 2) + font * 0.08,
           width: font,
           height: font,
-          color: failed ? ink.error : ink.accent,
+          color: failed ? ink.error : ink.text,
           finish: open ? "collapseIcon" : "expandIcon",
           turns: id,
           layer: 4,

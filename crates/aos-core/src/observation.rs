@@ -699,6 +699,14 @@ impl Source {
     pub fn interested(&self, signal: &str) -> bool {
         self.signals.contains(signal)
     }
+    /// The addresses of everyone who follows `signal`, each once.
+    pub fn observers(&self, signal: &str) -> BTreeSet<&str> {
+        self.watches
+            .iter()
+            .filter(|w| w.signal == signal)
+            .map(|w| w.observer.address.as_str())
+            .collect()
+    }
     /// Host-only preflight for route records created outside the core. The
     /// source still applies the full filter (including sampling) per watch.
     pub fn trace_filters(&self) -> impl Serialize + '_ {

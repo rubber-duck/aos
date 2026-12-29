@@ -23,7 +23,7 @@ In the spatial overview one orthogonal connector between two platforms can repre
 - **Data here, looks there.** `@ipp/graph` says what stands where and imports nothing from the application. The World [draws it](../../apps/ipp/grid/diagram.jsx) with the shader parts, light and arrival of its floors. A new look for the World therefore changes graphs too, without a new version of the package.
 - **Names decide the layout.** Blocks are as wide as their names, steps rise until the names behind are free, and links walk around names. The opening view of the desktop and the phone are both checked. A camera turned far to the side can still hide a name.
 
-Colors keep their meaning in the World: cyan is what you chose, and links that have nothing to do with it step back.
+Everything in a graph follows the [visual language](visual-language.md). A chosen block has a cyan face, its links and neighbors come forward, and the rest steps back. A link says its direction and its kind with the shape of its tiles. An agent can also [say what a node or a link does](../../packages/ipp-graph/README.md#what-a-graph-does), which is drawn weaker than what AOS has seen itself. When a graph changes, only what is new rises and only what is gone goes down.
 
 ## Layout annotations
 

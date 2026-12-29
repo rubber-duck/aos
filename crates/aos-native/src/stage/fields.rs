@@ -24,12 +24,14 @@ pub fn element() -> Value {
             "order":texts(),"hubs":texts(),
             "spacing":{"type":"number","minimum":1},
             "links":{"enum":["auto","all","bundled"]}}});
+    let steps = |least: u8, note: &str| json!({"type":["integer","null"],"minimum":least,"description":note});
     let links = json!({"type":["array","null"],
         "description":"item in a graph: the nodes it points to, by ID or with a label and a style",
         "items":{"type":["string","object"],"required":["id"],"additionalProperties":false,"properties":{
             "id":{"type":"string"},"label":{"type":"string"},"dotted":{"type":"boolean"},
-            "arrow":{"enum":["forward","both","none"],"description":"forward if left out"}}}});
-    json!({
+            "arrow":{"enum":["forward","both","none"],"description":"forward if left out"},
+            "state":{"enum":["busy","error",null],"description":"busy while something runs over it, error if that failed"}}}});
+    let mut all = json!({
         "type":"object","required":["id"],
         "properties":{
             "id":text("Your own name for it, unique on this Stage"),
@@ -43,14 +45,23 @@ pub fn element() -> Value {
             "emphasis":{"enum":["high","low",null],"description":"Highlight or mute a graph node"},
             "size":{"enum":["small","medium","large",null],"description":"On a graph, its available space. On an item in a graph, its block and label size"},
             "arrange":{"enum":["column","row","grid",null],"description":"How a group places its children"},
+            "press":{"enum":["working","done","failed",null],"description":"button, choice: what came of the last press. Use the ID stage for the form that the screen sends. A new label counts as done"},
+            "reason":maybe("With failed: why, in a few words"),
             "status":maybe("item, progress: a few words"),
             "detail":maybe("item: a second line"),
             "kind":maybe("item: your own word, such as database. input: text, number or date"),
             "target":maybe("link: where it leads"),
+        }
+    });
+    let mut more = json!({
             "options":{"type":"array","items":{"type":"string"},"description":"choice"},
             "multiple":flag("choice: several can be picked"),
             "selected":{"type":["string","boolean","array","null"],"items":{"type":"string"},"description":"choice, table: what is picked. item: true for the current one"},
             "value":{"type":["string","number","null"],"description":"progress: 0 to 1, or none while unknown. input: what was typed"},
+            "done":steps(0, "progress: finished steps, instead of value"),
+            "total":steps(1, "progress: all steps, if you know them"),
+            "running":flag("progress: a step runs now"),
+            "failed":flag("progress: a step has failed"),
             "placeholder":maybe("input"),
             "columns":{"type":"array","items":{"type":"string"},"description":"table"},
             "cells":{"type":["array","null"],"items":{"type":"string"},"description":"item in a table: one row"},
@@ -61,9 +72,12 @@ pub fn element() -> Value {
             "direction":{"enum":["LR","RL","TD","TB","BT",null],"description":"graph: comes from its Mermaid"},
             "layout":layout,
             "to":links,
-            "shape":{"enum":["box","round","diamond","cylinder","circle",null]}
-        }
-    })
+            "shape":{"enum":["box","round","diamond","cylinder","circle",null]},
+            "state":{"enum":["busy","attention","error","done",null],"description":"item in a graph: it works, waits for the user, failed or is done"}
+    });
+    let more = more.as_object_mut().unwrap();
+    all["properties"].as_object_mut().unwrap().append(more);
+    all
 }
 
 fn rules(object: &Value) -> Rules {

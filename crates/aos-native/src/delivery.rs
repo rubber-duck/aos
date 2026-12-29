@@ -73,7 +73,12 @@ pub struct Deliveries {
     state: Mutex<State>,
     /// Told when a delivery ends. A dispatch may still wait for its reply.
     pub(crate) host: OnceLock<Weak<Host>>,
+    /// An actor has let go of a message, or its sender waits no longer.
+    pub(crate) finished: event_listener::Event,
+    /// Hears of each message before the code that handles it runs.
+    pub(crate) begun: OnceLock<Begun>,
 }
+pub(crate) type Begun = Box<dyn Fn(&ActorRef, &Envelope) + Send + Sync>;
 impl Deliveries {
     pub fn open(self: &Arc<Self>, actor: ActorRef) -> Inbox {
         let (tx, rx) = bounded(1);
@@ -217,6 +222,10 @@ impl Deliveries {
                 .probe
                 .record(&record.target, &record.envelope, "begin");
         }
+        drop(state);
+        if begin {
+            self.tell_begun(&record);
+        }
         Ok(Some(Delivery(
             Arc::new(Lease {
                 record,
@@ -246,6 +255,11 @@ impl Deliveries {
             Ok(record)
         }
     }
+    fn tell_begun(&self, record: &Record) {
+        if let Some(begun) = self.begun.get() {
+            begun(&record.target, &record.envelope);
+        }
+    }
     pub fn begin(&self, actor: &ActorRef, message: &Envelope) -> Result<()> {
         // Same lock as revoke: a queued cancellation and handler start cannot pass each other.
         let state = self.state.lock().unwrap();
@@ -260,6 +274,9 @@ impl Deliveries {
         record
             .probe
             .record(&record.target, &record.envelope, "begin");
+        let record = record.clone();
+        drop(state);
+        self.tell_begun(&record);
         Ok(())
     }
     pub fn authority(&self, actor: &ActorRef, message: &Envelope) -> Result<Arc<Token>> {
@@ -294,6 +311,21 @@ impl Deliveries {
             Err("Delivery completed before cancellation".into())
         }
     }
+    /// Wait until the recipient is through with a message. Returns whether it
+    /// handled all of it.
+    pub async fn over(&self, actor: &ActorRef, message: &str) -> bool {
+        let key = (actor.id.clone(), message.to_owned());
+        let outstanding = self.state.lock().unwrap().records.get(&key).cloned();
+        if let Some(record) = outstanding {
+            // The signal closes with the record, so do not keep that.
+            let receiver = record.cancel_rx.clone();
+            drop(record);
+            let _ = receiver.recv().await;
+        }
+        let state = self.state.lock().unwrap();
+        let ended = state.history.iter().rev().find(|r| r["id"] == message);
+        ended.is_some_and(|r| r["status"] == json!(Status::Completed))
+    }
     fn remember(state: &mut State, record: &Record) {
         if state.history.len() == 256 {
             state.history.pop_front();
@@ -325,18 +357,23 @@ impl Deliveries {
             drop(status);
             Self::release(&mut state, record);
             Self::remember(&mut state, record);
-            if record.revoked.load(Ordering::Relaxed) {
-                return;
-            }
-            outcome
+            (!record.revoked.load(Ordering::Relaxed)).then_some(outcome)
         };
-        self.ended(&record.envelope, outcome);
+        if let Some(outcome) = outcome {
+            self.ended(&record.envelope, outcome);
+        }
+        self.finished.notify(usize::MAX);
     }
     /// Call this without a lock on the state or the router. The host takes its own.
     fn ended(&self, message: &Envelope, outcome: &str) {
         if let Some(host) = self.host.get().and_then(Weak::upgrade) {
             host.delivery_ended(message, outcome);
         }
+    }
+    /// Whether the actor with the ID `actor` still has the message `id`.
+    pub fn holds(&self, actor: &str, id: &str) -> bool {
+        let key = (actor.to_owned(), id.to_owned());
+        self.state.lock().unwrap().records.contains_key(&key)
     }
     /// Called while the policy lock is held, serializing revocation with acceptance.
     pub fn revoke(&self, binding: &str, mode: RevokeMode) -> Value {
@@ -414,6 +451,7 @@ impl Deliveries {
         for message in dropped {
             self.ended(message, "actor-gone");
         }
+        self.finished.notify(usize::MAX);
     }
     pub fn inspect(&self, actor: Option<&str>) -> Value {
         let state = self.state.lock().unwrap();

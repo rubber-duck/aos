@@ -2,7 +2,13 @@
 // browser's loading.mjs, here as real glass in a World of its own.
 import * as contract from "../ipp/generated.js";
 import { palette } from "../cyber-glass.mjs";
-import { ground, homeView, idleSeconds, tileSize } from "../ground.mjs";
+import {
+  ground,
+  homeView,
+  idleSeconds,
+  tileSize,
+  viewMiddle,
+} from "../ground.mjs";
 import {
   cell,
   colors,
@@ -51,7 +57,7 @@ const faces = {
   ledge: 7,
 };
 const fragment = `
-vec2 span(vec2 p) {
+vec2 pixelSpan(vec2 p) {
   vec2 dx=dFdx(p),dy=dFdy(p);
   return max(vec2(.00001),sqrt(dx*dx+dy*dy));
 }
@@ -60,6 +66,7 @@ float stroke(float pixels, float width) {
 }
 // What the ground of the World is written with.
 float p_idle=0.;
+const float p_lost=0.;
 float spot(float distance, float radius) {
   float d=distance/radius;
   return exp(-d*d);
@@ -79,13 +86,14 @@ vec4 materialFragment() {
     vec4 ring=(vec4(length(from)*${cell.toFixed(4)})-p_radius)/9.;
     vec4 near=vec4(${feet.map((n) => n.toFixed(3))})-from.x;
     float glow=dot(p_wave,exp(-ring*ring))+.8*dot(p_light,exp(-(near*near+from.y*from.y)/5.));
-    vec3 still=p_calm>0.?ground(cells,glow):vec3(0.);
+    groundEye=p_eye;
+    vec3 still=p_calm>0.?ground(cells,p_ray,glow):vec3(0.);
     if(p_calm>=1.) return vec4(still,1.);
     p_idle=p_clock;
-    return vec4(mix(page,mix(ground(cells,glow),still,p_calm),p_shown),1.);
+    return vec4(mix(page,mix(ground(cells,p_ray,glow),still,p_calm),p_shown),1.);
   }
   vec2 at=v_color.xy;
-  vec2 unit=span(at);
+  vec2 unit=pixelSpan(at);
   vec2 low=at/unit,high=(1.-at)/unit;
   bool side=face==${faces.side}. || face==${faces.ledge}.;
   // Two quads share this side. It is inside the part, not an edge.
@@ -101,13 +109,14 @@ vec4 materialFragment() {
   float across=${(size.width / 2).toFixed(2)}+(p_form>1.5?-v_position.x:v_position.x)-${lean.toFixed(5)}*up;
   vec2 cells=vec2(across/${cell.toFixed(4)},up/${row.toFixed(4)})+${((1 - tileSize) / 2).toFixed(3)};
   if(side) cells=vec2(face==${faces.ledge}.?cells.x:cells.y,at.y*2.);
-  vec2 pixel=span(cells);
+  vec2 pixel=pixelSpan(cells);
   vec2 inset=(${(tileSize / 2).toFixed(3)}-abs(fract(cells)-.5))/pixel;
   float inner=min(inset.x,inset.y);
   float tile=clamp(inner+.5,0.,1.);
   float rim=tile*clamp(1.6*p_pixel-inner,0.,1.);
   p_idle=p_clock;
   float level=tileLevel(floor(cells)+vec2(9.*p_form,face));
+  level*=level;
   // Tiles too small to tell apart melt into even glass.
   float near=(1.-smoothstep(.15,.38,max(pixel.x,pixel.y)))*(1.-back)*(side?.55:1.);
   float plate=near*strength*(tile*(.01+.07*level)+rim*(.1+.5*level));
@@ -258,6 +267,9 @@ export function nativeLoading(client, display) {
           calm: "f32",
           origin: "vec4",
           axes: "vec4",
+          // Where the World's camera looks, and which way.
+          eye: "vec3",
+          ray: "vec3",
         },
         backends: { "glsl-es-300": { fragment } },
       });
@@ -320,6 +332,8 @@ export function nativeLoading(client, display) {
             calm: f32(0),
             origin: vec4(0, 0, 0, 0),
             axes: vec4(0, 0, 0, 0),
+            eye: vec3(0, 0, 1),
+            ray: vec3(0, -1, 0),
           }).map(([key, value]) =>
             DynamicProperty.set(entity, CustomMaterial.id, key, value),
           ),
@@ -364,7 +378,9 @@ export function nativeLoading(client, display) {
           i === working ? 0.2 + 0.15 * Math.sin(now() * 5) : level,
         );
         const four = (values) => vec4([0, 1, 2, 3].map((i) => values[i] ?? 0));
-        const under = groundUnder(area, homeView(width, height));
+        const home = homeView(width, height);
+        const under = groundUnder(area, home);
+        const [yaw, pitch] = [home[3], home[4]].map((n) => (n * Math.PI) / 180);
         return [
           Transform.setX(eyes, look[0] + 200 * sa * cb),
           Transform.setY(eyes, look[1] + 200 * sb),
@@ -387,6 +403,16 @@ export function nativeLoading(client, display) {
           ),
           set("ground", "origin", vec4([...under.corner, ...logoBase(area)])),
           set("ground", "axes", vec4(under.axes)),
+          set("ground", "eye", vec3(...viewMiddle(home), home[5])),
+          set(
+            "ground",
+            "ray",
+            vec3(
+              -Math.sin(yaw) * Math.cos(pitch),
+              -Math.sin(pitch),
+              -Math.cos(yaw) * Math.cos(pitch),
+            ),
+          ),
           ...parts.flatMap(({ name }, i) => [
             Transform.setSz(Entity.symbol(name), Math.max(0.01, pose.depth)),
             set(name, "shown", f32(drawn)),

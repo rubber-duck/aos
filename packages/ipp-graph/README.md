@@ -1,6 +1,6 @@
 # @ipp/graph
 
-Embed graph views in an AOS Web world. Add `"@ipp/graph": "3.3.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
+Embed graph views in an AOS Web world. Add `"@ipp/graph": "3.4.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
 
 ## Render and interact
 
@@ -23,11 +23,33 @@ await scene.render(font, [
 
 Include `volumes: scene.volumes` in the app's existing `surface` reply alongside its address, its place in the Area and any window `planes`. On `app.press`, call `scene.pick(payload.action)`. A hit gives `viewId` and `nodeId`. Update your own state, render the next view list and return the updated volumes. An unmatched action can be handled by another component. The viewer sends only hit metadata to the Shell. Keep meshes and IPP handles local.
 
-To light up a node and its links under the pointer, set `touch: true` in the `surface` reply and pass the payload of `app.touch` to `scene.touch(payload)`. Cyan light marks the node in `focus` and fades over when the focus changes.
+To follow the pointer, set `touch: true` in the `surface` reply and pass the payload of `app.touch` to `scene.touch(payload)`. The node under it rises, or sinks while it is pressed, and its links and neighbors come forward.
+
+`focus` puts the user's cyan line around a node, and `selected` gives a node a cyan face. Without `selected`, the node in focus is also the chosen one.
 
 **Pass the last view of a graph that changes**, as in `graphView(jobs, options, last)`. Nodes and links then [stay where they are](#on-the-grid) as far as possible, and a changed text costs next to nothing.
 
-Each render replaces the list. Reuse prepared views for unchanged data. Omit a view to remove it or pass an empty list to clear the scene. View IDs must be unique within the scene and use ASCII letters, digits, underscores or hyphens. Node IDs are local to the graph and survive reordering. Close the scene before releasing the Area and host.
+Each render replaces the list. What stays between two renders is changed in place: new nodes rise, their links grow from the source to the target, and what is gone goes down again. Reuse prepared views for unchanged data. Omit a view to remove it or pass an empty list to clear the scene. View IDs must be unique within the scene and use ASCII letters, digits, underscores or hyphens. Node IDs are local to the graph and survive reordering. Close the scene before releasing the Area and host.
+
+## What a graph does
+
+A node can have a `state` and so can a link. Leave it out when nothing is going on.
+
+| `state` | Node | Link |
+| --- | --- | --- |
+| `busy` | It works. It lies a little lower with a white rim | Something runs over it now |
+| `attention` | It waits for the user. It stands up in amber |  |
+| `error` | It failed. It lies lower and askew with a red rim | It failed. Its end is torn and red |
+| `done` | It finished well. It has a green face |  |
+
+```ts
+const now: Graph = {
+  nodes: [{ id: "worker", state: "busy" }, { id: "db", kind: "cylinder", state: "error" }],
+  edges: [{ source: "worker", target: "db", state: "busy" }],
+};
+```
+
+**A state is what you say, not what AOS has seen.** It has the shapes and colors of a floor but is weaker, and it appears without a light that runs. Set it only when you know it, and clear it when it is over. Nodes listed in the option `attention` look like those with that state. A bundle of links shows `error` before `busy`. Mermaid has no words for a state, so set it on the parsed graph.
 
 ## Mermaid input
 
@@ -82,7 +104,7 @@ Annotations can come before the nodes they name. A mistake, such as an unknown n
 
 - A [graph](model.ts) accepts nodes, optional groups and edges. Give nodes and groups distinct nonempty string IDs. Labels default to IDs. A `group` references its parent by ID. Nested groups pack under their outermost group.
 - The node's `kind` sets its shape. `box` has square corners and `round` has rounded corners. To fit labels, `diamond` uses a hexagon and `circle` a pill. A `cylinder` has two plates above the label. A hub always uses a box.
-- Edges reference existing nodes with `source` and `target`. Optional fields include `label`, `dotted` and `arrow` (`forward`, `both`, `none`). The reader and layout have no fixed node, edge or group counts. Large graphs take more time and memory to route and draw. When embedding a scene, account for the host’s message budget for hit volumes. An empty node list is valid.
+- Edges reference existing nodes with `source` and `target`. Optional fields include `label`, `dotted`, `arrow` (`forward`, `both`, `none`) and [`state`](#what-a-graph-does). The reader and layout have no fixed node, edge or group counts. Large graphs take more time and memory to route and draw. When embedding a scene, account for the host’s message budget for hit volumes. An empty node list is valid.
 - `direction` defaults to `LR`. Other directions are `RL`, `TD`, `TB` and `BT`. `arrange(graph, spatial, depth, { origin, size })` returns nodes, enclosures and routes in cells of the floor, and the `step` they are built with. Use `arrange(graph, false)` for a flat layout.
 - `graphView` returns plain data: blocks, slabs, links, labels and hit volumes. `origin` is the lower corner at the back and defaults to the corner of the Area. `size` sets width, height and depth in cells. X points right, Y up and Z toward the viewer. Use `mode: "flat"` to put everything on the floor. For a camera hint use `graphCenter(options)` and the angles in `spatialView`.
 - Preparing data needs no IPP session. The World [draws](../../apps/ipp/grid/diagram.jsx) it with the tiles, the light and the motion of its own floors, in the browser and in the native client.
@@ -157,4 +179,4 @@ Use `inferDepthLayers` from `@ipp/graph` to reuse a plan across filtered views. 
 
 In spatial mode `links: "auto"` bundles dense connections and multi-module platforms. `links: "all"` draws the individual paths. `links: "bundled"` draws only connections between platforms, so a single platform can have no visible cables. [Links](routes.ts) lie on the tiles, climb the front of a step and walk around blocks and names. Each run follows one world axis. Set `focus` to obtain the node's visible `connections` in edge order. Pass a zero-based `connection` to show that route alone with the same framing. Use the returned connection's `label` in the host UI.
 
-An individual path ends at the grid boundary of a block. The router keeps front and rear ports clear of the cut corners on diamonds and circles. The [World mesh](../../apps/ipp/grid/diagram-mesh.js) fits the last half cell to the block on both ends. It extends to flat faces, bends to the widest point of a shaped side or turns down onto the roof from a higher step. Arrow tips touch the surface, including both tips of a two-way link. Bundles keep their platform endpoints.
+An individual path ends at the grid boundary of a block. The router keeps front and rear ports clear of the cut corners on diamonds and circles. The [World mesh](../../apps/ipp/grid/link-mesh.js) fits the last half cell to the block on both ends. It extends to flat faces, bends to the widest point of a shaped side or turns down onto the roof from a higher step. Arrow tips touch the surface, including both tips of a two-way link. Bundles keep their platform endpoints.

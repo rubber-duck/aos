@@ -173,9 +173,6 @@ export async function present(
     async voice(phase) {
       return draw("screen.voice", { phase });
     },
-    async level(payload) {
-      return draw("screen.level", payload);
-    },
     async view(view, address) {
       return draw("screen.view", { view, address });
     },

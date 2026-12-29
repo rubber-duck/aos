@@ -404,6 +404,39 @@ fn deployment() -> Tree {
 }
 
 #[test]
+fn what_runs_in_a_graph_takes_no_press_away() {
+    let mut tree = open(
+        "/a",
+        json!([
+            {"id":"g","type":"graph","label":"Map","children":[
+                {"id":"a","type":"item","label":"A","to":["b"]},
+                {"id":"b","type":"item","label":"B"}]},
+            {"id":"go","type":"button","label":"Deploy"}
+        ]),
+    );
+    let seen = tree.revision;
+    let runs = json!([{"id":"b","state":"busy"}]);
+    applied(
+        &mut tree,
+        "/a",
+        json!({"set":[{"id":"a","state":"busy","to":runs}]}),
+    );
+    applied(
+        &mut tree,
+        "/a",
+        json!({"set":[{"id":"a","state":"error","to":[{"id":"b","state":"error"}]}]}),
+    );
+    tree.act(seen, "go", "press", &Value::Null).unwrap();
+    // Another way is news, and what it reports later does not hide that.
+    let other = json!([{"id":"b","dotted":true}]);
+    applied(&mut tree, "/a", json!({"set":[{"id":"a","to":other}]}));
+    let other = json!([{"id":"b","dotted":true,"state":"busy"}]);
+    applied(&mut tree, "/a", json!({"set":[{"id":"a","to":other}]}));
+    let why = tree.act(seen, "go", "press", &Value::Null).unwrap_err();
+    assert!(why.contains("just changed"), "{why}");
+}
+
+#[test]
 fn a_press_counts_only_for_what_the_user_saw() {
     let mut tree = deployment();
     tree.act(tree.revision, "host", "choose", &json!("r1"))
@@ -723,6 +756,34 @@ fn listeners_match_actions_and_can_cover_future_children() {
 }
 
 #[test]
+fn a_graph_says_what_its_parts_do() {
+    let mut tree = stores();
+    let say = json!({"set":[{"id":"map/parser","state":"busy",
+        "to":[{"id":"map/events-db","state":"error"}]}]});
+    let change = applied(&mut tree, "/a", say);
+    assert_eq!(change.set["map/parser"]["state"], "busy");
+    assert_eq!(change.set["map/parser"]["to"][0]["state"], "error");
+    let clear = json!({"set":[{"id":"map/parser","state":null}]});
+    let change = applied(&mut tree, "/a", clear);
+    assert!(change.set["map/parser"].get("state").is_none());
+    for (wrong, why) in [
+        (
+            json!({"state":"broken"}),
+            "Use busy, attention, error, done",
+        ),
+        (
+            json!({"to":[{"id":"map/events-db","state":"done"}]}),
+            "to/0/state: Use busy, error",
+        ),
+    ] {
+        let mut set = wrong;
+        set["id"] = json!("map/parser");
+        let error = tree.update("/a", &json!({"set":[set]})).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[test]
 fn mermaid_becomes_elements() {
     let source = "```mermaid\nflowchart TD\n\
         %% @rows edge | core\n\
@@ -1002,4 +1063,272 @@ fn removals_are_remembered_for_a_while() {
     assert!(tree.news("/a", old, 1000)["reread"].is_null());
     let saved: Tree = serde_json::from_value(json!(tree)).unwrap();
     assert_eq!(saved.elements, tree.elements);
+}
+
+/// One press of "clean" by the user, which `/a` will hear of.
+fn pressed() -> Presses {
+    let mut presses = Presses::default();
+    presses.put("clean", Press::new("p1".into(), 1, ["/a".into()]));
+    presses
+}
+fn turn(line: &str, completed: bool) -> End {
+    let line = line.into();
+    End::Turn {
+        line,
+        completed,
+        waiting: None,
+    }
+}
+fn waiting(line: &str, completed: bool, waiting: &[&str]) -> End {
+    End::Turn {
+        line: line.into(),
+        completed,
+        waiting: Some(waiting.iter().map(|w| w.to_string()).collect()),
+    }
+}
+#[track_caller]
+fn stands(presses: &Presses, state: State) {
+    assert_eq!(presses.get("clean").unwrap().state(), state);
+}
+
+#[test]
+fn a_press_is_held_until_somebody_who_heard_it_says_how_it_went() {
+    let mut p = pressed();
+    let now = |p: &Presses| p.open("/a", &turn("", true));
+    // Whatever the agent does before it has heard means something else.
+    assert!(!p.said("/a", "clean", Word::Done));
+    assert!(!p.changed("/a", "clean"));
+    p.ended("/a", &now(&p), &turn("earlier", true));
+    stands(&p, State::Held);
+    assert!(p.heard("/a", "p1"));
+    // Somebody else changes the button. That says nothing about the press.
+    assert!(!p.changed("/b", "clean"));
+    stands(&p, State::Held);
+    assert!(p.said("/a", "clean", Word::Failed("No space".into())));
+    stands(&p, State::Failed);
+    assert_eq!(p.get("clean").unwrap().reason(), Some("No space"));
+    // The end of the turn does not take a word back. The agent may correct it.
+    p.ended("/a", &now(&p), &turn("one", true));
+    stands(&p, State::Failed);
+    assert!(p.said("/a", "clean", Word::Done));
+    stands(&p, State::Done);
+    assert_eq!(p.get("clean").unwrap().reason(), None);
+    assert!(p.forget_done() && p.is_empty());
+
+    // Changing the pressed element is a result as well. The next change is
+    // about something else.
+    let mut p = pressed();
+    p.heard("/a", "p1");
+    assert!(p.changed("/a", "clean"));
+    stands(&p, State::Done);
+    assert!(p.changed("/b", "clean") && p.is_empty());
+}
+
+#[test]
+fn a_press_that_nobody_speaks_for_is_unknown_and_never_guessed() {
+    // The turn ended without a word.
+    let mut p = pressed();
+    p.heard("/a", "p1");
+    let open = p.open("/a", &turn("", true));
+    p.ended("/a", &open, &turn("one", true));
+    stands(&p, State::Unknown);
+    // A later turn can still tell.
+    assert!(p.said("/a", "clean", Word::Done));
+    stands(&p, State::Done);
+
+    // It goes on after its turn, through others, until one says nothing.
+    let mut p = pressed();
+    p.heard("/a", "p1");
+    let end = |p: &mut Presses, line: &str, completed| {
+        let open = p.open("/a", &turn("", true));
+        p.ended("/a", &open, &turn(line, completed));
+    };
+    p.said("/a", "clean", Word::Working);
+    end(&mut p, "one", true);
+    stands(&p, State::Held);
+    // The user talks about something else in between.
+    end(&mut p, "other", true);
+    end(&mut p, "other", false);
+    stands(&p, State::Held);
+    // It no longer counts as an answer when it changes the label meanwhile.
+    assert!(!p.changed("/a", "clean"));
+    p.said("/a", "clean", Word::Working);
+    end(&mut p, "one", true);
+    stands(&p, State::Held);
+    end(&mut p, "one", true);
+    stands(&p, State::Unknown);
+
+    // A stopped turn cannot go on, whatever it said.
+    let mut p = pressed();
+    p.heard("/a", "p1");
+    p.said("/a", "clean", Word::Working);
+    end(&mut p, "one", false);
+    stands(&p, State::Unknown);
+
+    // Another agent that heard it can still answer when the first has gone.
+    let mut p = Presses::default();
+    let both = ["/a".to_owned(), "/b".to_owned()];
+    p.put("clean", Press::new("p1".into(), 1, both));
+    p.heard("/a", "p1");
+    p.heard("/b", "p1");
+    p.ended("/a", &["p1".into()], &End::Gone);
+    stands(&p, State::Held);
+    p.ended("/b", &["p1".into()], &End::Gone);
+    stands(&p, State::Unknown);
+}
+
+#[test]
+fn a_press_is_held_for_as_long_as_its_agent_waits_for_something() {
+    let end = |p: &mut Presses, how: End| {
+        let open = p.open("/a", &how);
+        p.ended("/a", &open, &how);
+    };
+    let working = || {
+        let mut p = pressed();
+        p.heard("/a", "p1");
+        p.said("/a", "clean", Word::Working);
+        p
+    };
+    // It says that it goes on, but there is nothing to go on with.
+    let mut p = working();
+    end(&mut p, waiting("one", true, &[]));
+    stands(&p, State::Unknown);
+
+    // An answer about something else changes nothing.
+    let mut p = working();
+    end(&mut p, waiting("one", true, &["one"]));
+    end(&mut p, waiting("one", true, &["one", "other"]));
+    end(&mut p, waiting("other", false, &["one"]));
+    stands(&p, State::Held);
+    // Another turn gets the answer that it was waiting for, and is silent.
+    end(&mut p, waiting("other", true, &[]));
+    stands(&p, State::Unknown);
+
+    // A stopped turn does not go on, even if an answer is still to come.
+    let mut p = working();
+    end(&mut p, waiting("one", false, &["one"]));
+    stands(&p, State::Unknown);
+}
+
+#[test]
+fn a_turn_that_never_got_a_press_does_not_end_it() {
+    // The agent is busy when the user presses, and the press goes out before
+    // the end of that turn has been worked off.
+    let mut p = pressed();
+    let how = turn("earlier", true);
+    let open = p.open("/a", &how);
+    p.heard("/a", "p1");
+    p.ended("/a", &open, &how);
+    stands(&p, State::Held);
+    // An agent that goes takes along what is on its way.
+    let mut p = pressed();
+    assert_eq!(p.open("/a", &End::Gone), ["p1"]);
+    p.ended("/a", &["p1".into()], &End::Gone);
+    stands(&p, State::Failed);
+
+    // It never got further than the Stage itself.
+    let mut p = pressed();
+    assert!(p.failed("p1", "It could not be saved."));
+    stands(&p, State::Failed);
+    assert!(!p.any_held() && !p.failed("p2", ""));
+}
+
+#[test]
+fn a_press_that_never_left_is_failed_or_taken_back() {
+    // Nobody was there, the mailbox was full, or the agent ended first.
+    let mut p = Presses::default();
+    p.put("clean", Press::new("p1".into(), 1, []));
+    stands(&p, State::Failed);
+    assert!(p.get("clean").unwrap().reason().is_some());
+    let mut p = pressed();
+    p.heard("/a", "p1");
+    p.refused("/a", "p1");
+    stands(&p, State::Failed);
+    let mut p = pressed();
+    p.ended("/a", &["p1".into()], &End::Gone);
+    stands(&p, State::Failed);
+
+    // The user removes the prompt that would have told of it.
+    let mut p = pressed();
+    assert!(p.withdrawn("/a", "p1") && p.is_empty());
+    let mut p = pressed();
+    p.heard("/a", "p1");
+    assert!(!p.withdrawn("/a", "p1"));
+
+    // After a restart nobody knows. A prompt that goes out late is heard.
+    let mut p = pressed();
+    p.restarted();
+    let mut p: Presses = serde_json::from_value(json!(p)).unwrap();
+    stands(&p, State::Unknown);
+    p.heard("/a", "p1");
+    stands(&p, State::Held);
+
+    // The end of a turn belongs to the presses it had, not to a newer one.
+    let mut p = pressed();
+    p.heard("/a", "p1");
+    let old = p.open("/a", &turn("", true));
+    p.put("clean", Press::new("p2".into(), 2, ["/a".into()]));
+    p.heard("/a", "p2");
+    p.ended("/a", &old, &turn("one", true));
+    stands(&p, State::Held);
+}
+
+#[test]
+fn a_word_about_a_press_is_no_field_and_clashes_with_nobody() {
+    let mut tree = stores();
+    let before = json!(tree);
+    let change = applied(
+        &mut tree,
+        "/b",
+        json!({"set":[{"id":"clean","press":"failed","reason":"No\nspace"}]}),
+    );
+    assert!(change.is_empty());
+    assert_eq!(
+        change.said,
+        [("clean".into(), Word::Failed("No space".into()))]
+    );
+    assert_eq!(json!(tree), before);
+    for (patch, why) in [
+        (
+            json!({"id":"clean","press":"ok"}),
+            "working, done or failed",
+        ),
+        (json!({"id":"clean","press":"failed"}), "Say why"),
+    ] {
+        let error = tree.update("/a", &json!({"set":[patch]})).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+    // The Send that a screen adds stands for what it sends.
+    assert_eq!(tree.face(ROOT), None);
+    applied(
+        &mut tree,
+        "/a",
+        json!({"set":[{"id":"why","type":"input","label":"Why?"}]}),
+    );
+    let asked = tree.face(ROOT);
+    let label = json!({"set":[{"id":"why","label":"Why now?"}]});
+    applied(&mut tree, "/a", label);
+    assert!(asked.is_some() && tree.face(ROOT) != asked);
+}
+
+#[test]
+fn progress_counts_steps() {
+    let mut tree = open(
+        "/a",
+        json!([{"id":"p","type":"progress","label":"Move","done":0,"total":3}]),
+    );
+    applied(
+        &mut tree,
+        "/a",
+        json!({"set":[{"id":"p","done":2,"running":true,"failed":null}]}),
+    );
+    for (patch, why) in [
+        (json!({"id":"p","done":4}), "fewer steps"),
+        (json!({"id":"p","done":1.5}), "integer"),
+        (json!({"id":"p","total":0}), "minimum of 1"),
+        (json!({"id":"p","running":"yes"}), "boolean"),
+    ] {
+        let error = tree.update("/a", &json!({"set":[patch]})).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
 }

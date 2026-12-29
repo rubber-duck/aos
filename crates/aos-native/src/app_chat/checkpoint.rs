@@ -2,6 +2,7 @@
 //! survive in the room record. Recovery never replays a prompt.
 use super::*;
 use crate::app_state::ManagedRecord;
+use sha2::{Digest, Sha256};
 
 #[derive(serde::Serialize, Deserialize)]
 pub(super) struct Saved {
@@ -13,6 +14,33 @@ pub(super) struct Saved {
     pub journal: Option<String>,
     #[serde(default)]
     pub queue: Vec<queue::Item>,
+    #[serde(default)]
+    spoken: Vec<(String, u64)>,
+}
+fn digest(message: &Value) -> Option<String> {
+    let prompt = message["prompt"].as_str()?;
+    Some(format!("{:x}", Sha256::digest(prompt)))
+}
+/// Which messages came by voice. A provider's journal knows only the words, so
+/// this keeps what finds them there again, and not the words.
+fn spoken(messages: &[Value]) -> Vec<(String, u64)> {
+    let spoken = messages.iter().filter(|m| m["spoken"] == true);
+    spoken
+        .filter_map(|m| Some((digest(m)?, m["timestamp"].as_u64()?)))
+        .collect()
+}
+/// The same words can also have been typed at another time.
+fn mark_spoken(messages: &mut [Value], spoken: &[(String, u64)]) {
+    for (words, at) in spoken {
+        let same = messages
+            .iter_mut()
+            .filter(|m| m["spoken"].is_null() && digest(m).as_ref() == Some(words));
+        if let Some(message) =
+            same.min_by_key(|m| m["timestamp"].as_u64().unwrap_or(0).abs_diff(*at))
+        {
+            message["spoken"] = json!(true);
+        }
+    }
 }
 pub(super) struct Checkpoint {
     pub record: ManagedRecord,
@@ -60,7 +88,7 @@ impl Conversation {
         }
         let data = json!({"format":2,"package":record.package,"summary":summary,
             "journal":self.source.as_ref().and_then(history::Source::digest),
-            "queue":self.queue.items()});
+            "queue":self.queue.items(),"spoken":spoken(&self.messages)});
         dreams::enqueue(
             &record
                 .state
@@ -263,6 +291,7 @@ impl Chat {
                 // previous transcript accessible without rewriting it.
                 saved.summary["status"] = json!("conflict");
             }
+            mark_spoken(&mut saved.messages, &saved.spoken);
             if interrupted && saved.summary["status"] != "conflict" {
                 saved.summary["status"] = json!("interrupted");
                 saved.summary["ended"] = saved.summary["updated"].clone();
@@ -298,5 +327,27 @@ impl Chat {
         }
         d.loaded.insert(login.into());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spoken_words_are_found_again_in_a_journal_without_keeping_them() {
+        let said = |prompt: &str, at: u64| json!({"prompt":prompt,"timestamp":at});
+        let mut live = [said("Go on", 10), said("Go on", 500), said("Stop", 900)];
+        live[1]["spoken"] = json!(true);
+        let saved = spoken(&live);
+        assert!(!json!(saved).to_string().contains("Go on"));
+        // The journal has its own times, and no word of who wrote it.
+        let mut journal = [said("Go on", 12), said("Go on", 503), said("Stop", 905)];
+        mark_spoken(&mut journal, &saved);
+        let marks: Vec<_> = journal.iter().map(|m| m["spoken"] == true).collect();
+        assert_eq!(marks, [false, true, false]);
+        // It can have lost the message.
+        mark_spoken(&mut journal[2..], &saved);
+        assert!(journal[2]["spoken"].is_null());
     }
 }

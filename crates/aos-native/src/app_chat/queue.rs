@@ -47,6 +47,12 @@ pub(super) struct Item {
     pub write_to: Option<String>,
     #[serde(skip)]
     pub editor: Option<String>,
+    /// The voice agent wrote it, from what it heard the user say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
+    /// Where a voice conversation waits for the one outcome of this message.
+    #[serde(skip)]
+    pub outcome: Option<voice::Outcome>,
 }
 impl Item {
     pub fn new(prompt: &str, controller: &str) -> Result<Self> {
@@ -179,6 +185,7 @@ impl Queue {
                 let mut row = json!({"id":item.id,"text":text});
                 for (name, set) in [
                     ("answer", item.answer),
+                    ("spoken", item.spoken),
                     ("editing", item.editor.is_some()),
                     ("next", self.next.as_ref() == Some(&item.id)),
                 ] {
@@ -266,7 +273,7 @@ impl Conversation {
         };
         let (prompt, controller) = (item.prompt.clone(), item.controller.clone());
         let write_to = item.write_to.clone();
-        let input = item.inbox.clone();
+        let (input, spoken) = (item.inbox.clone(), item.spoken);
         item.editor = None;
         if !self.may_write(write_to.as_deref()) {
             self.keep(&id, Held::Confirm);
@@ -283,13 +290,33 @@ impl Conversation {
             self.keep(&id, Held::Failed);
             return true;
         }
-        if self.say(&prompt, &controller, &input).await["status"] == "accepted" {
-            self.queue.remove(&id);
+        if let Some(stages) = &self.stages {
+            stages.heard(&self.runtime.agent, &input);
+        }
+        let sent = self.say(&prompt, &controller, &input, spoken).await;
+        if sent["status"] == "accepted" {
+            self.outcome = self.queue.remove(&id).and_then(|item| item.outcome);
             self.touch();
         } else {
             self.keep(&id, Held::Unsure);
+            let outcome = self.queue.find(&id).and_then(|item| item.outcome.take());
+            voice::report(outcome.as_ref(), json!({"outcome":"unsure"}));
+            self.over("", false);
         }
         true
+    }
+    /// A turn has ended. What it did not say about a press stays unknown.
+    pub(super) fn over(&self, line: &str, completed: bool) {
+        if let Some(stages) = &self.stages {
+            let waiting = self.runtime.waiting.clone();
+            stages.ended(&self.runtime.agent, line, completed, waiting);
+        }
+    }
+    /// The user keeps this message from the agent.
+    fn withdraw(&self, input: &Value) {
+        if let Some(stages) = &self.stages {
+            stages.withdrawn(&self.runtime.agent, input);
+        }
     }
     fn keep(&mut self, id: &Value, why: Held) {
         self.queue.calm();
@@ -378,22 +405,27 @@ impl Conversation {
                     return json!({"status":"gone"});
                 };
                 item.editor = None;
+                let mut input = Value::Null;
                 if let Some(prompt) = prompt {
                     item.prompt = prompt.into();
-                    item.inbox = Value::Null;
+                    input = item.inbox.take();
                     item.answer = false;
+                    // From here on these are the user's own words.
+                    item.spoken = false;
                     item.write_to = write_to.map(str::to_owned);
                     if item.held == Some(Held::Confirm) {
                         item.held = None;
                     }
                 }
+                self.withdraw(&input);
                 self.touch();
                 json!({"status":"changed"})
             }
             "chat.queue.remove" => {
-                if self.queue.remove(id).is_none() {
+                let Some(item) = self.queue.remove(id) else {
                     return json!({"status":"gone"});
-                }
+                };
+                self.withdraw(&item.inbox);
                 self.touch();
                 json!({"status":"removed"})
             }

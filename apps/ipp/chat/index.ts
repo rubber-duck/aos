@@ -1,6 +1,6 @@
-import { defineActor, message, type ObjectValue } from "@aos";
+import { type Context, defineActor, message, type ObjectValue } from "@aos";
 import { contribute, type Widget, type InputField } from "@ipp/shell";
-import { openArea } from "@ipp/area";
+import { type FloorAnswer, type FloorWait, openArea } from "@ipp/area";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
 import * as contract from "@ipp/sdk";
 import { stackSize, chatLayout, type Scroll } from "./layout";
@@ -35,6 +35,64 @@ let state: ChatModel;
 
 let session: ReturnType<typeof sessions>;
 let compact = false;
+// What waits for the user outside of this window, by the path of its agent, and
+// how the user answered what does not wait any more.
+let asks: { id: string; agent: string }[] = [];
+const answers = new Map<string, FloorAnswer>();
+
+const units = 60;
+// The panel stands on the floor from this cell on, in front of this row.
+const panel = { x: 1, z: 2 };
+/** What waits in the open chat, with the tile of the front row before it. */
+function waits({ controls }: ReturnType<typeof chatLayout>): FloorWait[] {
+  const { active, holds } = state;
+  if (!active) return [];
+  const row = panel.z;
+  const path = `${active.provider}/${active.id}`;
+  const held = controls.find((c) => c.action === holds);
+  return [
+    ...(held
+      ? [
+          {
+            id: `queue:${active.id}`,
+            column:
+              panel.x +
+              Math.floor((Number(held.x) + Number(held.width) / 2) / units),
+            row,
+          },
+        ]
+      : []),
+    // The Shell shows these. On the floor they stand beside the door.
+    ...asks
+      .filter(({ agent }) => agent === path)
+      .map(({ id }) => ({
+        id,
+        column: Math.floor((area.allocation.width - 1) / 2) + 1,
+        row,
+      })),
+  ];
+}
+/** Tell the floor what is new about the open chat. */
+async function showFloor(ctx: Context, layout: ReturnType<typeof chatLayout>) {
+  const now = { state: state.floor, work: state.work, waits: waits(layout) };
+  const { allocation } = area;
+  const change = Object.entries(now).filter(
+    ([key, value]) =>
+      JSON.stringify(value) !== JSON.stringify(allocation[key as "waits"]),
+  );
+  if (!change.length) return;
+  const left = new Set(now.waits.map(({ id }) => id));
+  const [answer] = allocation.waits.flatMap(({ id }) =>
+    left.has(id) ? [] : (answers.get(id) ?? []),
+  );
+  for (const id of answers.keys()) if (!left.has(id)) answers.delete(id);
+  await area.configure(ctx, {
+    ...Object.fromEntries(change),
+    // After a reload an old failure is no news.
+    ...(now.state !== allocation.state && state.seen && { seen: true }),
+    ...(answer && { answer }),
+  });
+}
 
 function editor(thread?: Chat): InputField | undefined {
   if (state.view === "library")
@@ -181,7 +239,6 @@ export default defineActor<ObjectValue>({
       depth: 3,
       elevation: 1.25,
       title: "Chat",
-      color: ippGrid.palette.accent,
     });
   },
   async receive(request, ctx) {
@@ -229,6 +286,9 @@ export default defineActor<ObjectValue>({
         metadata = state.hover(String(payload.id));
     } else if (type === "app.refresh") {
       state.foreground = payload.active === true;
+      if (payload.asks) asks = payload.asks as typeof asks;
+      for (const answer of (payload.answers ?? []) as FloorAnswer[])
+        answers.set(answer.id, answer);
       for (const update of session.take()) state.result(update);
     } else if (type === "app.input") {
       const field = editor(state.active);
@@ -298,7 +358,13 @@ export default defineActor<ObjectValue>({
     } else if (type === "app.press") {
       const action = String(payload.action);
       if (action.startsWith("other:")) state.companion?.press(action.slice(6));
-      else command = state.press(action);
+      else {
+        // The server lets the messages go, so the mark goes a little later.
+        const id = `queue:${state.active?.id}`;
+        if (/^(continue$|now:|drop:)/.test(action))
+          answers.set(id, { id, no: action.startsWith("drop:") });
+        command = state.press(action);
+      }
     } else if (type === "app.open") {
       const id = String(payload.agent ?? "");
       if (!id) command = state.press(payload.view === "new" ? "new" : "chats");
@@ -324,10 +390,8 @@ export default defineActor<ObjectValue>({
       state.companion
     )
       state.alternate = compact;
-    if (area.allocation.state !== state.floor)
-      await area.configure(ctx, { state: state.floor });
     const width = state.companion && !compact ? 19 : 10;
-    if (area.allocation.width !== width) {
+    if (area.allocation.width < width) {
       try {
         await area.configure(ctx, { width });
       } catch (error) {
@@ -347,10 +411,13 @@ export default defineActor<ObjectValue>({
         otherMetadata,
         true,
       );
+    await showFloor(ctx, layout);
     const { planes, position } = await pane.render(
       state.alternate && other ? other : layout,
       compact ? undefined : other,
     );
+    // The second panel goes before the tiles below it.
+    if (area.allocation.width > width) await area.configure(ctx, { width });
     if (!state.alternate) state.stackPosition = position;
     // Reserve room for exposed headers from the initial jump. Opening more
     // sessions, browsing or picking a header must never move the camera.
@@ -445,9 +512,8 @@ export default defineActor<ObjectValue>({
       submitted,
       surface: {
         address: area.address,
-        x: 1,
+        ...panel,
         y: 0,
-        z: 2,
         width: 8,
         height: extent,
         touch: true,
@@ -459,8 +525,7 @@ export default defineActor<ObjectValue>({
   async stop(ctx) {
     await session.close();
     try {
-      await pane?.close();
-      await area?.close(ctx);
+      await area?.close(ctx, async () => pane?.close());
     } finally {
       await host.close();
     }

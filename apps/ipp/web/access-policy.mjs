@@ -57,7 +57,7 @@ function actionsFor({ actor, description }) {
     add(
       "shell.focus",
       "Highlight on the screen",
-      "Draw brackets and one short note over any application. Escape removes them.",
+      "Draw a frame and one short note over any application. Escape removes them.",
     );
     add(
       "shell.reveal",

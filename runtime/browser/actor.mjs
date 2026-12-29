@@ -68,6 +68,8 @@ export async function startActor({
   options = {},
   dispatch,
   metadata,
+  /** It ended by itself, after it was ready and before it was closed. */
+  crashed,
   createWorker = createIsolatedWorker,
 }) {
   const worker = await createWorker(`
@@ -99,12 +101,16 @@ export async function startActor({
   const stopped = new Promise((resolve) => {
     resolveStopped = resolve;
   });
-  let failure;
+  let failure,
+    closing,
+    running = false;
   const fail = (error) => {
+    const news = running && !closing && !failure;
     failure = error;
     rejectReady(error);
     resolveStopped(error);
     worker.close();
+    if (news) crashed?.(error);
   };
   worker.onMessage(async (message) => {
     if (message.kind === "failed") {
@@ -160,7 +166,7 @@ export async function startActor({
   } finally {
     clearTimeout(startupTimer);
   }
-  let closing;
+  running = true;
   return {
     send(message) {
       if (failure) throw failure;

@@ -10,8 +10,19 @@ use std::time::Duration;
 
 pub(super) struct Viewer {
     pub(super) wake: Sender<()>,
-    pub(super) passed: Arc<traffic::Reports>,
+    pub(super) reports: traffic::Reports,
     _pump: smol::Task<()>,
+}
+
+#[cfg(test)]
+impl Viewer {
+    pub(super) fn for_test(reports: traffic::Reports) -> Self {
+        Self {
+            wake: bounded(1).0,
+            reports,
+            _pump: smol::spawn(async {}),
+        }
+    }
 }
 
 /// What a list shows of a conversation. No prompts, replies or arguments.
@@ -94,19 +105,17 @@ impl Chat {
         let callback = crate::app::browser_callback(&session.host, request, "agents")?;
         let subject = request.from.id.clone();
         let (wake, woken) = bounded(1);
-        let _ = wake.try_send(());
         let (chat, viewer) = (Arc::downgrade(self), subject.clone());
-        let passed = Arc::new(traffic::Reports::default());
-        let reports = passed.clone();
         let pump = smol::spawn(async move {
             let mut sent = BTreeMap::new();
             while woken.recv().await.is_ok() {
                 let Some(chat) = chat.upgrade() else { return };
-                let changes = chat
-                    .directory
-                    .lock()
-                    .unwrap()
-                    .differences(&viewer, &mut sent);
+                let (changes, reports) = {
+                    let mut d = chat.directory.lock().unwrap();
+                    let own = d.viewers.get_mut(&viewer);
+                    let reports = own.map(|own| own.reports.take());
+                    (d.differences(&viewer, &mut sent), reports)
+                };
                 drop(chat);
                 for change in changes {
                     if session
@@ -117,19 +126,14 @@ impl Chat {
                         return;
                     }
                 }
-                let messages = reports.take();
-                if !messages.is_empty()
-                    && session
-                        .send_tracked(
-                            &callback,
-                            "agents.messages",
-                            json!({"messages":messages}),
-                            None,
-                        )
+                for report in reports.unwrap_or_default() {
+                    if session
+                        .send_tracked(&callback, "agents.messages", report, None)
                         .await
                         .is_err()
-                {
-                    return;
+                    {
+                        return;
+                    }
                 }
                 // An agent can take many steps in a second. Show a few.
                 smol::Timer::after(Duration::from_millis(200)).await;
@@ -139,11 +143,14 @@ impl Chat {
         if !d.clients.contains_key(&subject) {
             return Err("Disconnected".into());
         }
+        // Everything that is there now counts as a change.
+        let reports = d.open_traffic(&subject);
+        let _ = wake.try_send(());
         d.viewers.insert(
             subject,
             Viewer {
                 wake,
-                passed,
+                reports,
                 _pump: pump,
             },
         );

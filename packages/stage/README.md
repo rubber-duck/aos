@@ -30,18 +30,39 @@ await ctx.call(String(payload.stage), "stage.update", {
 
 Keep the `base` of the last reply and send it with the next update. A `stage.conflict` lists what others changed and the `base` to go on with.
 
+## Say what became of a press
+
+A pressed button stays down until the user knows the result, so the agent says it in an update of that button:
+
+```ts
+await ctx.call(stage, "stage.update", {
+  set: [{ id: "clean", press: "failed", reason: "The disk is locked" }],
+} satisfies StageUpdate);
+```
+
+| `press` | Say it when |
+| --- | --- |
+| `done` | What the user wanted has happened. Changing or removing the button says the same |
+| `failed` | It has not happened and will not. `reason` says why in a few words |
+| `working` | The turn ends, and the work goes on |
+
+If the turn ends without any of these, every screen shows that nobody knows. The event carries `press`, the name of this press, and `result`, which repeats these rules for a model. [The design](../../docs/architecture/stage.md#what-became-of-a-press) has all transitions.
+
 ## Read and draw one
 
 `StageTree` applies the changes a reader receives, in order. `@aos/stage/draw` turns the tree into elements for [`@aos/semantic-ipp`](../semantic-ipp/README.md):
 
-| Export         | Purpose                                                  |
-| -------------- | -------------------------------------------------------- |
-| `stageContent` | What the panel shows, with live rows and text on its way |
-| `drawScrolled` | Draws the part of long content that is visible           |
-| `graphOf`      | The nodes, groups and links of one graph, for a 3D view  |
-| `pressed`      | What a press on a drawn control means for the Stage      |
-| `nextInput`    | The field that Enter leads to                            |
-| `sends`        | Whether the screen adds its own **Send**                 |
-| `stageNodes`   | What an assistant reads about it                         |
+| Export         | Purpose                                                   |
+| -------------- | --------------------------------------------------------- |
+| `stageContent` | What the panel shows, with live rows, typed text, presses |
+| `drawScrolled` | Draws the part of long content that is visible            |
+| `graphOf`      | The nodes, groups and links of one graph, for a 3D view   |
+| `pressed`      | What a press on a drawn control means for the Stage       |
+| `nextInput`    | The field that Enter leads to                             |
+| `sends`        | Whether the screen adds its own **Send**                  |
+| `settles`      | Whether the user waits for a result of this act           |
+| `repeats`      | Whether the same press is still held                      |
+| `waitingAt`    | The column in front of what the user has to do next       |
+| `stageNodes`   | What an assistant reads about it                          |
 
 The [viewer on the grid](../../apps/ipp/stages/index.ts) and the [cards of the Shell](../../apps/ipp/web/stages.mjs) both use them, so a Stage works the same way in both places.

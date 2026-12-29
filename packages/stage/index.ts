@@ -15,12 +15,25 @@ type Common = {
   emphasis?: "high" | "low" | null;
   size?: "small" | "medium" | "large" | null;
 };
+/**
+ * What an agent says about the last press of a button or a choice. The ID
+ * `stage` stands for the form that the screen sends. Changing or removing what
+ * was pressed counts as `done`. If a turn ends without a word, nobody knows.
+ */
+export type StageResult = {
+  /** `working` holds the control down after this turn as well. */
+  press?: "working" | "done" | "failed" | null;
+  /** With `failed`: why, in a few words. */
+  reason?: string;
+};
 /** A connection from a node of a graph to another one, never to a group. */
 export type Link = {
   id: string;
   label?: string;
   dotted?: boolean;
   arrow?: "forward" | "both" | "none";
+  /** Something runs over it now, or it failed. */
+  state?: "busy" | "error";
 };
 export type StageElement =
   | (Common & {
@@ -40,15 +53,18 @@ export type StageElement =
       /** For an item in a graph: the nodes it points to. */
       to?: (string | Link)[] | null;
       shape?: "box" | "round" | "diamond" | "cylinder" | "circle" | null;
+      /** For an item in a graph: it works, waits for the user, failed or is done. */
+      state?: "busy" | "attention" | "error" | "done" | null;
     })
-  | (Common & { type: "text" | "image" | "button" })
+  | (Common & { type: "text" | "image" })
+  | (Common & { type: "button" } & StageResult)
   | (Common & { type: "link"; target: string })
   | (Common & {
       type: "choice";
       options: string[];
       multiple?: boolean | null;
       selected?: string | string[] | null;
-    })
+    } & StageResult)
   | (Common & {
       type: "input";
       kind?: "text" | "number" | "date" | null;
@@ -59,6 +75,11 @@ export type StageElement =
       type: "progress";
       /** From 0 to 1, or nothing while it is unknown. */
       value?: number | null;
+      /** Finished steps, instead of a value. Leave out an unknown total. */
+      done?: number | null;
+      total?: number | null;
+      running?: boolean | null;
+      failed?: boolean | null;
       status?: string | null;
     })
   | (Common & {
@@ -117,7 +138,26 @@ export type StageEvent = {
   values?: Record<string, unknown>;
   /** The same in words. */
   text: string;
+  /** Names this press, if the user waits for a result. */
+  press?: string;
+  /** How to say what became of it. */
+  result?: string;
 };
+
+/**
+ * The last press of a control, as every screen gets it. It is `held` from the
+ * moment of the press until an agent says how it went, and `unknown` if none
+ * can say so any more.
+ */
+export type StagePress = {
+  id: string;
+  state: "held" | "done" | "failed" | "unknown";
+  reason?: string;
+  /** The option, while only this screen knows about it. */
+  value?: unknown;
+};
+/** By element, with `stage` for the form that the screen sends. */
+export type StagePresses = Readonly<Record<string, StagePress>>;
 
 /**
  * What a screen gets as `refusal` with a Stage, while the last thing the user

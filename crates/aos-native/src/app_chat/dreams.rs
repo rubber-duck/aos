@@ -25,8 +25,12 @@ pub(super) fn enqueue(dir: &Path, summary: &Value, messages: &[Value]) -> Result
     let name = format!("{timestamp:020}-{id}-{ordinal}.json");
     // Deliberate allowlist. No tool results, files, activity, context,
     // settings, diagnostics or browser credentials enter this spool.
-    let record = json!({"chat":summary["id"], "turn":id, "timestamp":timestamp,
+    let mut record = json!({"chat":summary["id"], "turn":id, "timestamp":timestamp,
                         "role":role, "text":text, "truncated":false});
+    if event["spoken"] == true {
+        // Written by the voice agent from what it heard.
+        record["spoken"] = json!(true);
+    }
     fs::create_dir_all(dir).map_err(io)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".writing-")

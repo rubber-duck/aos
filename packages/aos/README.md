@@ -48,7 +48,7 @@ For other signals, keep the result of `await ctx.observe(ref, "traces", { operat
 | Traces | `_observe.traces` | `kinds`, `operations`, `excludeOperations`, positive integer `sample` | Live starts, self-contained ends and delivery transitions |
 | Logs | `_observe.logs` | Minimum numeric `severity` | Structured records, timestamp and trace context |
 
-Trace filters match exact names. `kinds` selects `record.type` and `operations` selects `record.operation`. For router traces these are the routing event and message type, respectively. Omitted or empty lists leave that dimension unrestricted. `excludeOperations` wins over explicit inclusions. All conditions, including sampling, must match. For example, `{ kinds: ["route.accepted", "route.enqueued"], excludeOperations: ["get-state", "state"] }` skips both halves of a routine state read. Filters narrow a single authorized watch and leave other observers independent.
+Trace filters match exact names. `kinds` selects `record.type` and `operations` selects `record.operation`. For router traces these are the routing event and message type, respectively. `route.accepted` says with `asks` whether a requester waits for an answer. `route.settled` then has the `messageId` of that request and its `outcome`: `answered`, `failed` or `unknown`. Omitted or empty lists leave that dimension unrestricted. `excludeOperations` wins over explicit inclusions. All conditions, including sampling, must match. For example, `{ kinds: ["route.accepted", "route.enqueued"], excludeOperations: ["get-state", "state"] }` skips both halves of a routine state read. Filters narrow a single authorized watch and leave other observers independent.
 
 ## Instrument and export
 

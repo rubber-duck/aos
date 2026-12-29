@@ -113,6 +113,9 @@ test("the clip leaves no trace and stays within what IPP accepts", () => {
     for (const [i, key] of keys.slice(1).entries())
       assert.ok(key.time > keys[i].time);
   }
+  // Nothing moves sideways.
+  for (const { property } of clip.tracks)
+    assert.ok(!property.offsets.includes(fields.x.offset));
   // Times are 32-bit floats in IPP.
   assert.equal(Math.fround(clip.duration), clip.duration);
   for (const name of names.slice(1))

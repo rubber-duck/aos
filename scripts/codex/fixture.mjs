@@ -487,6 +487,13 @@ async function review(turnId, prompt, blocks) {
       }
       prompt = "the last import. It is fine, so nothing had to change.";
     }
+    // One entry for each press to come: what to say about it in one turn,
+    // whether it then asks somebody and waits for the answer, and whether that
+    // turn goes on until somebody stops it.
+    if (prompt.startsWith("chat-fixture: presses ")) {
+      inbox.presses = JSON.parse(prompt.slice("chat-fixture: presses ".length));
+      prompt = JSON.stringify({ presses: inbox.presses.length });
+    }
     if (prompt === "chat-fixture: settings") prompt = `${model} / ${effort}`;
     if (prompt === "chat-fixture: long stream") {
       const first =
@@ -1239,7 +1246,26 @@ for await (const line of createInterface({ input: process.stdin })) {
         !payload.event
       )
         throw Error("Missing Stage event metadata");
-      inbox.end("Codex received " + payload.text);
+      // What a test has told the model to make of the next presses.
+      const plan = inbox.presses?.shift();
+      void (async () => {
+        for (const update of plan?.updates ?? [])
+          await call(turnId, "aos_send", {
+            to: sender.address,
+            type: "stage.update",
+            actorId: sender.id,
+            payload: { set: [update] },
+          });
+        // Nobody answers this, so the agent goes on waiting.
+        if (plan?.ask)
+          await call(turnId, "aos_send", {
+            to: "/local/importer",
+            type: "import.run",
+            payload: {},
+          });
+        if (plan?.hold) await stop.start("stop-fixture: talk", blocks);
+        else inbox.end("Codex received " + payload.text);
+      })();
       continue;
     }
     if (

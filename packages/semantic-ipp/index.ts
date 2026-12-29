@@ -9,6 +9,7 @@ import {
 import {
   formatMermaid,
   type Graph,
+  type GraphNode,
   type GraphOptions,
   type GraphVolume,
   graphView,
@@ -26,6 +27,21 @@ export type Weight = {
   disabled?: boolean;
 };
 type Base = { id: string; label: string } & Weight;
+/**
+ * What became of the last press of a control. It is `held` until the result is
+ * there. Without one of these the control is at rest.
+ */
+export type Press = "held" | "done" | "failed" | "unknown";
+type Outcome = { press?: Press; reason?: string };
+/** Steps are whole numbers. Leave out `total` if nobody knows it. */
+type Steps = {
+  done?: number;
+  total?: number;
+  running?: boolean;
+  failed?: boolean;
+  /** It is what somebody says, so it stands at its value and does not run. */
+  claimed?: boolean;
+};
 /** Straight-alpha sRGB pixels, four bytes each, from the top left. */
 export type Pixels = { width: number; height: number; rgba: Uint8Array };
 /** `action` is what your actor receives in `app.press`. */
@@ -42,12 +58,14 @@ export type Element =
       kind?: string;
       detail?: string;
       status?: string;
+      /** What it is doing, as somebody says. Its mark stands before the label. */
+      state?: GraphNode["state"];
       tone?: Tone;
       selected?: boolean;
       action?: string;
     })
   | (Base & { type: "link"; target: string; action: string })
-  | (Base & { type: "button"; action: string })
+  | (Base & { type: "button"; action: string } & Outcome)
   | (Base & {
       type: "choice";
       options: readonly { id: string; label: string }[];
@@ -55,6 +73,8 @@ export type Element =
       selected?: string | readonly string[];
       /** Receives the option as `action:optionId`. */
       action: string;
+      /** The option that was pressed, and what became of it. */
+      pressed?: { option: string } & Outcome;
     })
   | (Base & {
       type: "input";
@@ -70,8 +90,9 @@ export type Element =
       /** Tallest it may become. It keeps its shape and never grows. */
       height?: number;
     })
-  /** Without a value it is under way for an unknown time. */
-  | (Base & { type: "progress"; value?: number; status?: string })
+  /** Steps, or a share as `value`. With neither it is under way for an unknown
+   * time. */
+  | (Base & { type: "progress"; value?: number; status?: string } & Steps)
   | (Base & {
       type: "table";
       columns: readonly string[];
@@ -155,8 +176,15 @@ export function drawElements(
   // The right end of the space for the element being drawn.
   let edge = area.x + area.width;
 
-  function box(at: Region, color: number[], layer: number, finish?: string) {
-    parts.push({ ...at, color, layer, ...(finish && { finish }) });
+  function box(
+    at: Region,
+    color: number[],
+    layer: number,
+    finish?: string,
+    { press }: Outcome = {},
+  ) {
+    const more = { ...(finish && { finish }), ...(press && { press }) };
+    parts.push({ ...at, color, layer, ...more });
   }
   function text(
     x: number,
@@ -181,8 +209,15 @@ export function drawElements(
   }
   const middle = (at: Region, font: number) =>
     at.y + (at.height - font * 1.1) / 2;
-  function press(at: Region, action: string, tip?: string) {
-    controls.push({ ...at, action, ...(tip && { tip }) });
+  function press(
+    at: Region,
+    action: string,
+    tip?: string,
+    { press, reason }: Outcome = {},
+  ) {
+    const why = reason ?? tip;
+    const more = { ...(why && { tip: why }), ...(press && { press }) };
+    controls.push({ ...at, action, ...more });
   }
   // Reserve a full-width strip, or say that the window has run out.
   function strip(height: number, x: number): Region | undefined {
@@ -230,8 +265,8 @@ export function drawElements(
     const bold = emphasis === "high";
     const quiet = disabled || emphasis === "low";
     // What a label looks like, unless its element says otherwise.
-    const plain = attention ? ink.amber : quiet ? ink.neutral : ink.text;
-    const heading = { font: small, color: attention ? ink.amber : ink.neutral };
+    const plain = quiet && !attention ? ink.neutral : ink.text;
+    const heading = { font: small, color: attention ? ink.text : ink.neutral };
     switch (value.type) {
       case "group": {
         const font = bold ? size : small;
@@ -264,18 +299,27 @@ export function drawElements(
         return element("text", id, label, { at, state: { attention } });
       }
       case "item": {
-        const { kind, detail, status, tone, selected } = value;
+        const { kind, detail, status, state: doing, tone, selected } = value;
         const at = strip(detail ? row * 1.4 : row, x);
         if (!at) return;
         box(
           at,
           selected ? ink.focus : ink.surface,
           1,
-          selected ? "current" : attention ? "attention" : "row",
+          selected ? "current" : attention ? "strong" : "row",
         );
-        const mark = attention ? ink.amber : ink[tone ?? "accent"];
-        parts.push({ ...at, width: 5, color: mark, layer: 2 });
-        const room = at.width - 24 * scale;
+        const edge = ink[tone ?? (attention ? "text" : "line")];
+        parts.push({ ...at, width: 5, color: edge, layer: 2 });
+        const mark = doing ? 1.3 * size : 0;
+        const start = x + 14 * scale + (mark && mark + 8 * scale);
+        const room = at.width - 10 * scale - (start - x);
+        if (doing)
+          parts.push({
+            ...{ x: x + 14 * scale, y: at.y + 8 * scale + 0.45 * size },
+            ...{ width: mark, height: 0.4 * mark, layer: 4 },
+            // Nobody has checked it, so it is as calm as an old one.
+            ...{ finish: "mark", state: doing, seen: true },
+          });
         const used = status
           ? text(
               x + at.width - 10 * scale,
@@ -284,27 +328,27 @@ export function drawElements(
               room / 2,
               {
                 font: small,
-                color: selected
-                  ? ink.text
-                  : attention
-                    ? ink.amber
-                    : ink[tone ?? "accent"],
+                color:
+                  selected || attention ? ink.text : ink[tone ?? "neutral"],
                 end: true,
               },
             )
           : 0;
-        text(x + 14 * scale, at.y + 8 * scale, label, room - used - gap, {
+        text(start, at.y + 8 * scale, label, room - used - gap, {
           color: quiet ? ink.neutral : ink.text,
           bold,
         });
         if (detail)
-          text(x + 14 * scale, at.y + 28 * scale, detail, room, {
+          text(start, at.y + 28 * scale, detail, room, {
             font: small,
             color: selected ? ink.text : ink.neutral,
           });
         const action = disabled ? undefined : value.action;
         if (action) press(at, action, label);
-        const state = { selected, attention, status, detail, disabled };
+        const state = {
+          ...{ selected, attention, status, detail, disabled },
+          state: doing,
+        };
         const node = element("item", id, label, { at, kind, state });
         return action ? node : { ...node, actions: [] };
       }
@@ -313,34 +357,35 @@ export function drawElements(
         const at = strip(row, x);
         if (!at) return;
         if (value.type === "button")
-          box(at, ink.surface, 2, bold && !disabled ? "primary" : "key");
+          box(at, ink.surface, 2, bold && !disabled ? "primary" : "key", value);
         const width = text(
           x + 14 * scale,
           middle(at, size),
           label,
           at.width - 28,
           {
-            color:
-              value.type === "link" && !disabled && !attention
-                ? ink.accent
-                : plain,
+            color: plain,
             bold,
           },
         );
         if (value.type === "link")
           box(
             { x: x + 14 * scale, y: at.y + at.height * 0.76, width, height: 1 },
-            ink.accent,
+            ink.neutral,
             2,
           );
-        if (!disabled) press(at, value.action);
+        const outcome = value.type === "button" ? value : {};
+        if (!disabled) press(at, value.action, undefined, outcome);
         const state = { attention, disabled };
         return value.type === "link"
           ? element("link", id, label, {
               at,
               state: { ...state, target: value.target },
             })
-          : element("button", id, label, { at, state });
+          : element("button", id, label, {
+              at,
+              state: { ...state, press: value.press, reason: value.reason },
+            });
       }
       case "choice": {
         const { options } = value;
@@ -372,11 +417,14 @@ export function drawElements(
             height: row,
           };
           const chosen = picked.includes(option.id);
+          const outcome =
+            value.pressed?.option === option.id ? value.pressed : {};
           box(
             cell,
             chosen ? ink.focus : ink.surface,
             2,
             chosen ? "current" : "field",
+            outcome,
           );
           text(
             cell.x + 10 * scale,
@@ -388,7 +436,7 @@ export function drawElements(
             },
           );
           if (!disabled)
-            press(cell, `${value.action}:${option.id}`, option.label);
+            press(cell, `${value.action}:${option.id}`, option.label, outcome);
         }
         return element("choice", id, label, {
           at,
@@ -398,6 +446,8 @@ export function drawElements(
               .map((o) => o.label)
               .join(", "),
             options: options.map((o) => o.label).join(", "),
+            press: value.pressed?.press,
+            reason: value.pressed?.reason,
             attention,
             disabled,
           },
@@ -446,38 +496,52 @@ export function drawElements(
         return element("image", id, label, { at: shown });
       }
       case "progress": {
-        const known = value.value !== undefined;
-        const amount = Math.max(0, Math.min(1, value.value ?? 0));
+        const { done, total, running, failed, claimed } = value;
+        const steps = done !== undefined || total !== undefined;
+        const share = total ? (done ?? 0) / total : value.value;
+        const known = share !== undefined;
+        const amount = Math.max(0, Math.min(1, share ?? 0));
         const above = small * 1.5;
         const at = strip(above + 6 * scale, x);
         if (!at) return;
+        const count = total ? `${done ?? 0} of ${total}` : `${done} done`;
         const status =
-          value.status ?? (known ? `${Math.round(amount * 100)}%` : "Working");
+          value.status ??
+          (steps
+            ? count
+            : known
+              ? `${Math.round(amount * 100)}%`
+              : failed
+                ? "Failed"
+                : "Working");
         text(x, at.y, label, at.width * 0.7, { font: small, color: plain });
         text(x + at.width, at.y, status, at.width * 0.3, {
           font: small,
-          color: ink.accent,
+          color: ink.text,
           end: true,
         });
-        const bar = { ...at, y: at.y + above, height: 6 * scale };
-        box(bar, ink.line, 1, "track");
-        if (amount)
-          box({ ...bar, width: bar.width * amount }, ink.accent, 2, "run");
-        // A light runs along what is done, or along all of it when nobody
-        // knows how much that is.
-        if (amount < 1)
-          box(
-            { ...bar, width: bar.width * (amount || 1) },
-            ink.text,
-            3,
-            "glint",
-          );
+        // The cells of a floor's front row. A share is one step in parts.
+        const cells = steps
+          ? { done: done ?? 0, total: total ?? 0 }
+          : { done: amount, total: known ? 1 : 0 };
+        parts.push({
+          ...at,
+          y: at.y + above,
+          height: 6 * scale,
+          layer: 1,
+          finish: "cells",
+          ...cells,
+          running: running ?? !(steps || known || failed),
+          failed: failed === true,
+          claimed: claimed === true,
+        });
         return element("progress", id, label, {
           at,
           state: {
             value: known ? Math.round(amount * 100) / 100 : undefined,
             attention,
-            status: value.status ?? (known ? undefined : status),
+            failed,
+            status: value.status ?? (steps || !known ? status : undefined),
           },
         });
       }
@@ -503,9 +567,9 @@ export function drawElements(
           box({ ...at, y: at.y + line - 1, height: 1 }, ink.line, 1);
           return at;
         };
-        cells(columns, ink.accent);
+        cells(columns, ink.neutral);
         const children = rows.flatMap(({ id: name, cells: values }) => {
-          const at = cells(values, name === selected ? ink.accent : ink.text);
+          const at = cells(values, ink.text);
           if (!at) return [];
           if (name === selected) box(at, ink.focus, 1, "current");
           if (action && !disabled) press(at, `${action}:${name}`);
@@ -544,12 +608,31 @@ export type GraphElement = { id: string; label: string } & {
   graph: string | Graph;
 } & Omit<GraphOptions, "id">;
 
+/** The links that something runs over, and those that failed, by their ends. */
+export function linkStates({ nodes, edges = [] }: Graph) {
+  const labels = new Map(nodes.map(({ id, label = id }) => [id, label]));
+  const of = (wanted: string) =>
+    edges
+      .filter(({ state }) => state === wanted)
+      .map((e) => `${labels.get(e.source)} -> ${labels.get(e.target)}`)
+      .join(", ");
+  return { running: of("busy"), failed: of("error") };
+}
+
 /**
  * Prepare a graph for `createGraphScene` in 3D. Put `node` in the surface's
  * `elements`. An assistant reads it as Mermaid.
  */
 export function graphElement(
-  { id, label, graph: input, focus, attention = [], ...options }: GraphElement,
+  {
+    id,
+    label,
+    graph: input,
+    focus,
+    selected,
+    attention = [],
+    ...options
+  }: GraphElement,
   before?: { view: object },
 ) {
   const graph = typeof input === "string" ? parseMermaid(input) : input;
@@ -557,23 +640,49 @@ export function graphElement(
   const originals = new Map([...names].map(([from, to]) => [to, from]));
   const name = (value: string) => names.get(value) ?? value;
   const source = formatMermaid(graph);
-  // Give the drawing the names used in the text, so both find the same node.
+  // Give the drawing the names used in the text, so both find the same node. The
+  // text says nothing about states, but it has the same nodes and links.
+  const drawn = parseMermaid(source);
+  const states = new Map(graph.nodes.map((n) => [name(n.id), n.state]));
   const view = graphView(
-    parseMermaid(source),
+    {
+      ...drawn,
+      nodes: drawn.nodes.map((n) => ({ ...n, state: states.get(n.id) })),
+      edges: drawn.edges.map((e, i) => ({
+        ...e,
+        state: graph.edges?.[i]?.state,
+      })),
+    },
     {
       ...options,
       id: graphViewId(id),
       ...(focus !== undefined && { focus: name(focus) }),
+      ...(selected !== undefined && { selected: name(selected) }),
       attention: attention.map(name),
     },
     before?.view,
   );
+  // Mermaid has no words for what a node is doing. So those that say it are
+  // items of their own.
+  const children = graph.nodes.flatMap((n) => {
+    const asks = attention.includes(n.id);
+    if (!n.state && !asks) return [];
+    const own = { state: n.state, attention: asks };
+    return element("item", `${id}/${name(n.id)}`, n.label ?? n.id, {
+      state: own,
+    });
+  });
   return {
     view,
-    node: {
-      ...element("graph", id, label, { source, view: view.id }),
-      ...(focus !== undefined && { state: { focus: name(focus) } }),
-    } satisfies SemanticNode,
+    node: element("graph", id, label, {
+      source,
+      view: view.id,
+      state: {
+        ...(focus !== undefined && { focus: name(focus) }),
+        ...linkStates(graph),
+      },
+      ...(children.length && { children }),
+    }),
     /** Your own node ID for a pressed volume of this graph. */
     pressed: (volume?: Pick<GraphVolume, "viewId" | "nodeId">) =>
       volume?.viewId === view.id ? originals.get(volume.nodeId) : undefined,

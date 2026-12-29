@@ -27,11 +27,16 @@ const ground = {
   accent: linear(colors.cyan),
 };
 
-function paintTiles(context, tiles) {
+const steps = 16;
+const colorsOf = (idle, ...look) =>
+  tileColors((name) => ground[name], idle, ...look).map(css);
+function paintTiles(context, tiles, idle) {
   // Tiles that look the same share a path.
   const paths = new Map();
-  for (const { points, level, pool, ring } of tiles) {
-    const look = [level * 12, pool * 12, ring * 12].map(Math.round);
+  for (const { points, ...light } of tiles) {
+    const look = [light.level, light.lamp, light.glow].map((n) =>
+      Math.round(n * steps),
+    );
     const key = look.join();
     if (!paths.has(key)) paths.set(key, { look, path: new Path2D() });
     const { path } = paths.get(key);
@@ -40,17 +45,13 @@ function paintTiles(context, tiles) {
   }
   context.lineWidth = 1;
   for (const { look, path } of paths.values()) {
-    const [face, rim] = tileColors(
-      (name) => ground[name],
-      ...look.map((n) => n / 12),
-    );
-    context.fillStyle = css(face);
+    const [face, rim] = colorsOf(idle, ...look.map((n) => n / steps));
+    context.fillStyle = face;
     context.fill(path);
-    context.strokeStyle = css(rim);
+    context.strokeStyle = rim;
     context.stroke(path);
   }
 }
-const gaps = css(ground.ground.map((n) => 0.47 * n));
 
 /**
  * The World's ground on a canvas of its own. Its tiles change slowly, so they
@@ -68,12 +69,10 @@ function groundLayer() {
     canvas.width = Math.round(area.width * ratio);
     canvas.height = Math.round(area.height * ratio);
     context.scale(ratio, ratio);
-    context.fillStyle = gaps;
-    context.fillRect(0, 0, area.width, area.height);
     const idle = ((view.time ?? 0) / idleSeconds) % 1;
-    const { tiles, packets } = groundScene(area, idle, logoGlow(view));
-    paintTiles(context, tiles);
-    paint(context, { lines: packets, faces: [], dots: [] });
+    context.fillStyle = colorsOf(idle, 0.5, 0.5, 0)[2];
+    context.fillRect(0, 0, area.width, area.height);
+    paintTiles(context, groundScene(area, idle, logoGlow(view)), idle);
     return canvas;
   };
 }

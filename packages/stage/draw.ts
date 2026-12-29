@@ -4,6 +4,7 @@ import {
   drawElements,
   type Element,
   graphViewId,
+  linkStates,
   type Surface,
   type Weight,
 } from "@aos/semantic-ipp";
@@ -22,7 +23,13 @@ import {
   type GraphNode,
   mermaidNames,
 } from "@ipp/graph";
-import { type Link, type Placed, root, type StageTree } from "./index";
+import {
+  type Link,
+  type Placed,
+  root,
+  type StagePresses,
+  type StageTree,
+} from "./index";
 
 type Json = Record<string, unknown>;
 /** One page of a table that shows live data. */
@@ -45,6 +52,8 @@ export type Showing = {
   flat?: (graph: string) => boolean;
   /** The last thing the user did did not work. */
   error?: string;
+  /** What became of the last press of each control. */
+  presses?: StagePresses;
 };
 
 const text = (value: unknown) =>
@@ -128,6 +137,7 @@ export function graphOf(tree: StageTree, graph: Placed, states = true) {
         ...(e.emphasis
           ? { emphasis: e.emphasis as GraphNode["emphasis"] }
           : {}),
+        ...(e.state ? { state: e.state as GraphNode["state"] } : {}),
       });
       if (e.attention === true) attention.push(id);
       if (e.selected === true) selected ??= id;
@@ -184,7 +194,11 @@ export const hintOf = (e: Placed) =>
  */
 export function stageContent(tree: StageTree, showing: Showing = {}) {
   const graphs: Placed[] = [];
-  const { rows, typed, flat = () => false } = showing;
+  const { rows, typed, flat = () => false, presses = {} } = showing;
+  const outcome = (id: string) => {
+    const { state: press, reason } = presses[id] ?? {};
+    return { ...(press && { press }), ...(reason && { reason }) };
+  };
 
   function table(e: Placed, base: Weight & { id: string; label: string }) {
     const columns = list(e.columns);
@@ -268,6 +282,9 @@ export function stageContent(tree: StageTree, showing: Showing = {}) {
               ...weight(node),
               type: "item",
               ...(node.status ? { status: text(node.status) } : {}),
+              ...(node.state
+                ? { state: node.state as GraphNode["state"] }
+                : {}),
               ...(names.length && { detail: `to ${names.join(", ")}` }),
               ...(node.selected === true && { selected: true }),
               ...(hears(tree, showing, node.id, "open") && {
@@ -299,9 +316,13 @@ export function stageContent(tree: StageTree, showing: Showing = {}) {
           },
         ];
       case "button":
-        return [{ ...base, type: "button", action: `press:${id}` }];
+        return [
+          { ...base, type: "button", action: `press:${id}`, ...outcome(id) },
+        ];
       case "choice": {
         const options = list(e.options);
+        const last = presses[id];
+        const option = options.indexOf(list(last?.value ?? e.selected)[0]);
         return [
           {
             ...base,
@@ -309,6 +330,10 @@ export function stageContent(tree: StageTree, showing: Showing = {}) {
             options: options.map((label, i) => ({ id: String(i), label })),
             selected: list(e.selected).map((v) => String(options.indexOf(v))),
             action: `pick:${id}`,
+            ...(last &&
+              option >= 0 && {
+                pressed: { option: String(option), ...outcome(id) },
+              }),
           },
         ];
       }
@@ -327,7 +352,9 @@ export function stageContent(tree: StageTree, showing: Showing = {}) {
           {
             ...base,
             type: "progress",
-            ...(typeof e.value === "number" && { value: e.value }),
+            ...progressOf(e),
+            // AOS has seen none of this. It is what the agent says.
+            claimed: true,
             ...(e.status ? { status: text(e.status) } : {}),
           },
         ];
@@ -362,8 +389,20 @@ export function stageContent(tree: StageTree, showing: Showing = {}) {
       label: "Send",
       action: `press:${root}`,
       emphasis: "high",
+      ...outcome(root),
     });
   return { content, graphs };
+}
+
+/** The numbers and flags that a progress element has. */
+export function progressOf({ value, done, total, running, failed }: Placed) {
+  return {
+    ...(typeof value === "number" && { value }),
+    ...(typeof done === "number" && { done }),
+    ...(typeof total === "number" && { total }),
+    ...(typeof running === "boolean" && { running }),
+    ...(failed === true && { failed }),
+  };
 }
 
 /** What to tell the Stage about a press. */
@@ -399,6 +438,73 @@ export function pressed(tree: StageTree, action: string): Pressed | undefined {
   if (!picked.delete(option)) picked.add(option);
   const value = options.filter((o) => picked.has(o));
   return { act: { id, event: "choose", value } };
+}
+
+/**
+ * Whether the user now waits for what comes of this. A choice among others only
+ * fills in a form. The host decides this in the same way.
+ */
+export function settles(tree: StageTree, { event, value }: StageAct) {
+  if (event === "press") return true;
+  const form = sends(tree) || tree.all().some((e) => e.type === "button");
+  return event === "choose" && value != null && !form;
+}
+/** Whether the same press is still held, so this one is a mistake. */
+export function repeats(
+  tree: StageTree,
+  presses: StagePresses,
+  { id, event, value }: StageAct,
+) {
+  const last = presses[id];
+  if (last?.state !== "held") return false;
+  const picked = last.value ?? tree.get(id)?.selected;
+  return event === "press" || (event === "choose" && picked === value);
+}
+
+/**
+ * What the user has to do next: the first question that has no answer yet, or
+ * the most important button. All of a Stage is one thing that waits, so there
+ * is one of them.
+ */
+function nextStep(tree: StageTree, presses: StagePresses) {
+  const read = (id: string): Placed[] =>
+    tree.children(id).flatMap((e) => [e, ...read(e.id)]);
+  const all = read(root).filter(
+    (e) => e.disabled !== true && presses[e.id]?.state !== "held",
+  );
+  const open = all.find(
+    (e) =>
+      asks(e) &&
+      !(Array.isArray(e.selected) ? e.selected.length : text(e.selected)) &&
+      !text(e.value),
+  );
+  if (open) return open.id;
+  if (sends(tree)) return root;
+  const buttons = all.filter((e) => e.type === "button");
+  return (buttons.find((e) => e.emphasis === "high") ?? buttons[0])?.id;
+}
+/**
+ * The column in front of what the user has to do next, for a panel that is
+ * drawn with `units` for each cell and is `width` cells wide. What is scrolled
+ * out of view counts for the middle.
+ */
+export function waitingAt(
+  tree: StageTree,
+  drawn: readonly SemanticNode[],
+  {
+    units,
+    width,
+    presses = {},
+  }: {
+    units: number;
+    width: number;
+    presses?: StagePresses;
+  },
+) {
+  const next = nextStep(tree, presses);
+  const at = next && placesOf(drawn).get(next === root ? "stage:send" : next);
+  const across = at ? (at.x + at.width / 2) / units : width / 2;
+  return Math.max(0, Math.min(width - 1, Math.floor(across)));
 }
 
 /** The input to type into after `id`: the next one that is still empty. */
@@ -518,7 +624,7 @@ export function drawScrolled(
       y: area.y + ((area.height - thumb) * at) / max,
       width: 6,
       height: thumb,
-      color: ink.accent,
+      color: ink.neutral,
       layer: 2,
     },
   );
@@ -551,6 +657,18 @@ export function drawScrolled(
 /** The 3D view of a graph, by the name its volumes carry. */
 export const viewOf = graphViewId;
 
+/** Where each element is that has been drawn. */
+function placesOf(drawn: readonly SemanticNode[]) {
+  const places = new Map<string, Region>();
+  (function visit(nodes: readonly SemanticNode[]) {
+    for (const { id, at, children } of nodes) {
+      if (at) places.set(id, at);
+      visit(children ?? []);
+    }
+  })(drawn);
+  return places;
+}
+
 /**
  * Everything on the Stage in words, also what is not in the picture. `drawn`
  * says where the visible part is.
@@ -559,14 +677,9 @@ export function stageNodes(
   tree: StageTree,
   drawn: readonly SemanticNode[] = [],
   focus?: { graph: string; node: string },
+  presses: StagePresses = {},
 ): SemanticNode[] {
-  const places = new Map<string, Region>();
-  (function visit(nodes: readonly SemanticNode[]) {
-    for (const { id, at, children } of nodes) {
-      if (at) places.set(id, at);
-      visit(children ?? []);
-    }
-  })(drawn);
+  const places = placesOf(drawn);
   function describe(e: Placed): SemanticNode {
     const { id, type } = e;
     const label = text(e.label) || id;
@@ -580,6 +693,7 @@ export function stageNodes(
       attention: e.attention === true,
       disabled: e.disabled === true,
     };
+    const { state: press, reason } = presses[id] ?? {};
     const node = (role: keyof typeof vocabulary, state: Json = {}, more = {}) =>
       element(role, id, label, {
         ...shared,
@@ -591,24 +705,35 @@ export function stageNodes(
         const { graph } = graphOf(tree, e, false);
         const names = mermaidNames(graph);
         const chosen = focus?.graph === id ? names.get(focus.node) : undefined;
-        return node(type, chosen ? { focus: chosen } : {}, {
-          source: formatMermaid(graph),
-          view: viewOf(id),
-        });
+        return node(
+          type,
+          { focus: chosen, ...linkStates(graph) },
+          {
+            source: formatMermaid(graph),
+            view: viewOf(id),
+          },
+        );
       }
       case "choice":
         return node(type, {
           selected: list(e.selected).join(", "),
           options: list(e.options).join(", "),
+          press,
+          reason,
         });
       case "input":
         // Whether something was typed, never what.
         return node(type, { empty: !text(e.value), purpose: hintOf(e) });
-      case "progress":
+      case "progress": {
+        const { value, done, total, failed } = progressOf(e);
+        const count = total ? `${done ?? 0} of ${total}` : `${done} done`;
+        const share = total ? Math.round((100 * (done ?? 0)) / total) / 100 : 0;
         return node(type, {
-          value: typeof e.value === "number" ? e.value : undefined,
-          status: text(e.status),
+          value: total ? share : value,
+          status: text(e.status) || (done === undefined ? "" : count),
+          failed,
         });
+      }
       case "table":
         return node(type, {
           columns: list(e.columns).join(", "),
@@ -619,9 +744,10 @@ export function stageNodes(
         return node(type, { count: inside.length });
       case "link":
         return node(type, { target: text(e.target) });
+      case "button":
+        return node(type, { press, reason });
       case "text":
       case "image":
-      case "button":
         return node(type);
       default:
         return node(
@@ -630,6 +756,7 @@ export function stageNodes(
             status: text(e.status),
             detail: text(e.detail) || list(e.cells).join(" · "),
             selected: e.selected === true,
+            state: text(e.state),
           },
           { kind: text(e.kind) || (type === "item" ? undefined : type) },
         );

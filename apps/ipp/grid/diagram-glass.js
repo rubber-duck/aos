@@ -1,157 +1,186 @@
-// The material of a graph: the tiles, the rims and the packets of the floor it
-// stands on, but darker, so that names and links stand out.
+// The material of what a graph is built of: its steps, its blocks and the signs
+// on them. It is the glass of the floor below, but darker, so that names and
+// links stand out. The light on a block has the same causes as on a tile, and
+// the vertex shader works it out from a few numbers that springs move.
+//
+// dimensions  width, height and depth in units of the graph
+// home        the middle of a block or the corner of a step, from the middle of
+//             the graph, and how much later than its tile it comes, in seconds
+// base        how far below its foot a step rises from
+// raise       how far a block stands above its place
+// line        the radius of its corners, and its emphasis from -1 to 1
+// lights      the light of the user: under the pointer, chosen, a neighbor of
+//             one of these, and 1 if there is any, so that the rest steps back
+// states      what an agent reports about it: busy, failed, done and waiting
+// lean        how far it lies askew when it has failed, in radians
+// lost        1 while the connection is lost
 import { ground } from "../web/ground.mjs";
-import { buildClock, buildSeconds, rise } from "./arrival.js";
-import { faces, longest } from "./diagram-mesh.js";
-import { helpers, rgb } from "./glass.js";
+import { arrivalClock, arrivalParameters } from "./arrival.js";
+import { faces } from "./diagram-mesh.js";
+import { basics, glsl, helpers, rgb, shine, shining } from "./shade.js";
 
 /** What a part is. */
-export const forms = { steps: 0, block: 1, link: 2, symbol: 3 };
+export const forms = { step: 0, block: 1, sign: 2 };
 
-// The steps build up like the floor, from the middle to both ends. Each block
-// grows as soon as its tile is in place, and the links follow at the end.
-const blockDelay = 0.75 * rise,
-  linkDelay = 1.6 * rise,
-  drawing = 0.5;
-export const delays = {
-  [forms.steps]: 0,
-  [forms.block]: blockDelay,
-  [forms.symbol]: blockDelay,
-  [forms.link]: linkDelay,
-};
-/** How long a graph takes to build up, and when its names can appear. */
-export function graphSeconds([width, , depth]) {
-  const steps = buildSeconds({ width, depth });
-  return {
-    all: steps + linkDelay + drawing,
-    names: steps - rise + blockDelay + 0.15,
-  };
-}
-
-export const parameters = {
-  // The size of the graph in units, and of a unit in cells.
-  plan: "vec3",
-  scale: "f32",
-  // Width, height and emphasis of a block, or the length of a link.
-  size: "vec3",
-  // Where the part is, from the middle of the graph, and its delay.
-  place: "vec3",
-  form: "f32",
-  seconds: "f32",
-  // Corner radius on a block. Which packets run on a link.
-  line: "f32",
-  // Two lights, from 1 for what is chosen to -1 for what steps back, and
-  // whether the part needs attention. How far it has turned to the second.
-  lights: "vec3",
-  fade: "f32",
-  idle: "f32",
-  appear: "f32",
-};
-
-const lit = `float lit() { return mix(p_lights.x,p_lights.y,p_fade); }`;
-export const vertex = `${buildClock}
-${lit}
+const is = (name) => `face==${glsl(faces[name])}`;
+export const diagramGlass = {
+  parameters: {
+    dimensions: "vec3",
+    home: "vec3",
+    base: "f32",
+    raise: "f32",
+    line: "vec2",
+    lights: "vec4",
+    states: "vec4",
+    lean: "f32",
+    kind: "f32",
+    idle: "f32",
+    lost: "f32",
+    ...arrivalParameters,
+    arrivalLight: "vec3",
+  },
+  vertex: `${basics}
+${shine}
+${arrivalClock}
+flat out vec3 rimLight;
+flat out vec3 faceLight;
+// How much it is a part of what the user looks at, and how much of a plate.
+flat out vec3 look;
+out vec2 plan;
 void materialVertex() {
   vec3 p=a_position;
-  float age=1000.;
-  // The pieces of the steps meet at the edges of the cells.
-  vec2 whole=floor(p.xz+.5);
-  if(p_form<.5 && built()) p.xz=mix(p.xz,whole,step(abs(p.xz-whole),vec2(.005)));
-  if(!built()) {
-    vec2 middle=p_form<.5?floor(p.xz)+.5-.5*p_plan.xy:p_place.xy;
-    age=p_appear*p_seconds-p_place.z-buildLead-buildWave(middle,p_plan.xy);
-    if(p_form<1.5) p.y*=smoothstep(0.,buildRise,age);
+  float face=floor(a_color.z*8.+.5);
+  bool step_=p_kind<.5;
+  if(step_) {
+    // The pieces of a step meet at the edges of the cells.
+    vec2 whole=floor(p.xz+.5);
+    p.xz=mix(p.xz,whole,step(abs(p.xz-whole),vec2(.005)));
   }
-  gl_Position=u_mvp*vec4(p,1.);
-  if(age<=0.) gl_Position=vec4(2.,2.,2.,1.);
-  // Lines lie on a front and links on tiles. Of two links on the same tiles the
-  // one that is lit is in front.
-  if(p_form>1.5) gl_Position.z-=(.00004+.00003*lit())*gl_Position.w;
-  v_position=a_position;
-  v_color=a_color;
-  v_weight=age;
-}`;
-
-export const fragment = `
-${helpers}
-${ground(rgb)}
-${buildClock}
-${lit}
-vec4 materialFragment() {
-  float face=floor(v_color.z*8.+.5);
-  vec2 uv=v_color.xy;
-  vec3 ice=${rgb("accent")},deck=${rgb("deck")},line=${rgb("line")};
-  // What needs attention has the yellow light of a floor that waits.
-  ice=mix(ice,${rgb("amber")},p_lights.z);
-  vec3 white=mix(ice,${rgb("text")},.57);
-  float hot=max(0.,lit()),dim=max(0.,-lit());
-  // A part glows while it moves and cools down in its place.
-  float fresh=built()?0.:1.-smoothstep(buildRise,buildRise+2.*buildSettle,v_weight);
-  vec3 c;
-  if(p_form>2.5) {
-    c=mix(mix(line,ice,.75),white,hot);
-    ippSetEmission(c*.25*hot);
-    return vec4(c,1.);
-  }
-  if(p_form>1.5) {
-    float along=uv.x*${longest.toFixed(1)};
-    if(!built() && along>p_size.x*v_weight/${drawing.toFixed(2)}) discard;
-    float shade=face==${faces.top}.?1.:.72;
-    vec3 rest=mix(line,ice,.62)*.8;
-    c=mix(rest,mix(ice,white,.35),hot)*shade*(1.-.62*dim);
-    // The same packets as on the ground, but always towards the target.
-    vec2 light=awake()*packet(along*p_scale,p_line,0.,.35)*(1.-.7*dim);
-    c+=ice*.5*light.x+${rgb("text")}*.6*light.y;
-    ippSetEmission(ice*(.34*hot+.5*fresh)*shade+ice*.55*light.y);
-    return vec4(c,1.);
-  }
-  if(face==${faces.tread}.) {
-    vec2 g=v_position.xz;
-    vec2 pixel=pixelSpan(g);
-    vec2 near=1.-smoothstep(vec2(.15),vec2(.38),pixel);
-    vec3 shape=tileShape(g,pixel,near);
-    float level=tileLevel(floor(g));
-    c=${rgb("ground")}*.5+deck*(.5+.32*level)*shape.x;
-    c+=mix(line,ice,.25)*((.14+.3*level)*shape.y+.04*level*shape.z);
-    c+=mix(ice,white,.4)*fresh*(.5*shape.y+.06*shape.x);
-    ippSetEmission(ice*fresh*.4*shape.y);
-    return vec4(c,1.);
-  }
-  // How far the nearest edge is, in pixels.
-  float edge;
-  if(face==${faces.cut}.) {
-    vec2 a=abs(uv-.5)*p_size.xy,h=.5*p_size.xy;
-    vec2 q=a-h+p_line;
-    float d=p_line==0.
-      ?min(h.y-a.y,(h.x-a.x-a.y)*.7071)
-      :p_line-length(max(q,vec2(0.)))-min(0.,max(q.x,q.y));
-    edge=max(0.,d)/max(.00001,length(vec2(dFdx(d),dFdy(d))));
+  vec2 middle=step_?floor(a_position.xz)+.5+p_home.xy:p_home.xy;
+  float age=arrivalAge(middle)-p_home.z;
+  float k=clamp(age/arrivalRise,0.,1.), below=pow(1.-k,3.);
+  // It passes its place a little and locks in. One that goes only lets go.
+  float over=arrivalLeaves()?0.:.24*sin(3.14159265*smoothstep(.3,1.,k));
+  Shine s=Shine(vec3(0.),vec3(0.));
+  float up=0.;
+  if(step_) {
+    // It grows out of the ground it stands on, together with those below it.
+    p.y+=(p.y>0.?.3*over:0.)-(p.y+p_base)*below;
   } else {
-    vec2 px=min(uv,1.-uv)/pixelSpan(uv);
-    edge=face==${faces.round}.?px.x:min(px.x,px.y);
+    up=p_raise+over-(p_dimensions.y+.02)*below;
+    // Of a foot only the upper edge goes up. The block stands on it.
+    if(${is("foot")}) p.y+=a_color.y>.5?max(0.,up):0.;
+    else {
+      if(p_kind<1.5) {
+        // It fell over in its own plane, so its front stays where its name is.
+        vec2 q=p.xy-.5*p_dimensions.xy;
+        float lean=p_lean*p_states.y, c=cos(lean), n=sin(lean);
+        p.xy=.5*p_dimensions.xy+vec2(c*q.x-n*q.y,n*q.x+c*q.y);
+      }
+      p.y+=up;
+    }
+    // Chosen it is filled. Under the pointer only its rim is lit.
+    shine(s,youLight,freshLight*p_lights.x,.25);
+    shine(s,youLight,steadyLight*p_lights.y,1.6);
+    shine(s,youLight,traceLight*p_lights.z*(1.-max(p_lights.x,p_lights.y)),0.);
+    shine(s,agentLight,freshLight*p_states.x,0.);
+    shine(s,failedLight,freshLight*p_states.y,0.);
+    shine(s,doneLight,freshLight*p_states.z,.35);
+    shine(s,waitsLight,freshLight*p_states.w,1.);
   }
-  float rim=clamp(1.35-abs(edge-.35),0.,1.);
-  float halo=exp(-.5*edge);
-  if(p_form<.5) {
+  // It glows while it moves and flashes as it locks in.
+  float since=age-arrivalRise, hot=1.-smoothstep(0.,arrivalSettle,since);
+  float flash=hot*hot*smoothstep(-.25*arrivalRise,0.,since);
+  if(!arrivalLeaves()) shine(s,p_arrivalLight,hot*mix(steadyLight,1.2*freshLight,flash),step_?.1:.25);
+  float mine=max(p_lights.x,max(p_lights.y,p_lights.z));
+  look=vec3(p_lights.w*(1.-mine),p_states.z,min(1.,p_states.y+p_states.x));
+  rimLight=s.rim;
+  faceLight=s.face;
+  gl_Position=age<=0.?vec4(2.,2.,2.,1.):u_mvp*vec4(p,1.);
+  // A sign lies on the front of its block.
+  if(p_kind>1.5) gl_Position.z-=.00004*gl_Position.w;
+  plan=a_position.xz;
+  v_position=p;
+  v_color=a_color;
+  v_normal=vec3(0.,1.,0.);
+  v_uv=a_color.xy;
+  // What has sunk into the step below does not show.
+  v_weight=p_kind==1.?p.y:1.;
+}`,
+  fragment: `${helpers}
+${ground(rgb)}
+${shining}
+flat in vec3 rimLight;
+flat in vec3 faceLight;
+flat in vec3 look;
+in vec2 plan;
+vec4 finished(vec3 c, vec3 glow) {
+  float lamp=mix(1.,.55,groundLost());
+  ippSetEmission(glow*lamp);
+  return vec4(c*lamp,1.);
+}
+vec4 materialFragment() {
+  if(v_weight<-.001) discard;
+  float face=floor(v_color.z*8.+.5);
+  // A face that is almost flat while it rises can miss its range by far.
+  vec2 uv=clamp(v_color.xy,0.,1.);
+  vec3 deck=${rgb("deck")},line=${rgb("line")},accent=${rgb("accent")};
+  vec3 tint=mix(line,accent,.4), glow=vec3(0.), c;
+  if(${is("stroke")}) {
+    c=mix(tint,${rgb("text")},.35)*(1.-.45*look.x)+.5*rimLight;
+    return finished(c,.12*rimLight);
+  }
+  if(${is("tread")}) {
+    vec2 pixel=pixelSpan(plan);
+    vec3 shape=tileShape(fract(plan)-.5,pixel,tileNear(pixel));
+    float level=tileLevel(floor(plan+p_home.xy));
+    c=${rgb("ground")}*.5+deck*(.5+.32*level)*shape.x;
+    c+=mix(line,accent,.25)*((.14+.3*level)*shape.y+.04*level*shape.z);
+    c+=shining(rimLight,faceLight*shape.x,shape.y,true,1.,glow);
+    return finished(c,glow);
+  }
+  if(${is("foot")}) {
+    c=deck*(.3+.3*uv.y)+faceLight*.05*uv.y;
+    c+=rimLight*.5*smoothstep(.4,1.,uv.y);
+    return finished(c,rimLight*.1*uv.y);
+  }
+  // How far the nearest edge is, in units and in pixels.
+  float away, pixels;
+  vec2 size=p_dimensions.xy;
+  if(${is("cut")}) {
+    vec2 a=abs(uv-.5)*size, h=.5*size, q=a-h+p_line.x;
+    away=p_line.x==0.
+      ?min(h.y-a.y,(h.x-a.x-a.y)*.7071)
+      :p_line.x-length(max(q,vec2(0.)))-min(0.,max(q.x,q.y));
+    away=max(0.,away);
+    pixels=away/max(.00001,length(vec2(dFdx(away),dFdy(away))));
+  } else {
+    vec2 gap=min(uv,1.-uv), px=gap/pixelSpan(uv);
+    vec2 dim=${is("side")}?vec2(p_dimensions.z,size.y):${is("front")}?size:vec2(size.x,1.);
+    bool round_=${is("round")};
+    pixels=round_?px.x:min(px.x,px.y);
+    away=round_?gap.x:min(gap.x*dim.x,gap.y*dim.y);
+  }
+  float edge=clamp(1.35-abs(pixels-.35),0.,1.);
+  float rim=exp(-pixels*.5)*.12+exp(-away*8.)*.06;
+  if(p_kind<.5) {
     // The front of a step is one plain face with one border.
-    c=deck*(.42+.3*uv.y)*(face==${faces.side}.?.8:1.);
-    c+=ice*(.15*rim+.045*halo)+white*fresh*.4*rim;
-    ippSetEmission(ice*fresh*.3*rim);
-    return vec4(c,1.);
+    c=deck*(.42+.3*uv.y)*(${is("side")}?.8:1.)+tint*(.3*edge+.45*rim);
+    c+=shining(rimLight,faceLight,edge,false,uv.y,glow);
+    return finished(c,glow);
   }
-  float top=face==${faces.top}.?1.:face==${faces.round}.?smoothstep(.55,1.,uv.y):0.;
-  float front=face==${faces.front}.||face==${faces.cut}.?1.:0.;
+  // A block is lighter than the steps, but its rims are as dim as all glass.
+  float top=${is("top")}?1.:${is("round")}?smoothstep(.55,1.,uv.y):0.;
   float sheen=spot(uv.x+.33*uv.y-.18,.23)+.53*spot(uv.x-.44*uv.y-.71,.21);
-  c=deck*(.74+.16*uv.y+.25*top)+line*(.1+.2*top+.05*sheen*(1.-front));
-  c+=ice*(.02+.09*top+.4*rim+.09*halo)+white*.12*rim;
-  // Emphasis changes the resting surface. Focus and attention stay distinct.
-  float strong=max(0.,p_size.z);
-  c*=1.+.38*min(0.,p_size.z);
-  c+=strong*(ice*(.12+.14*top+.26*halo)+white*.24*rim);
-  // Chosen, it fills with the color of a chosen control.
-  c=mix(c,${rgb("focus")}*(.8+.25*uv.y+.9*top)+ice*(.25*top+.12*halo),hot);
-  c+=(ice*.6+white*.3)*hot*rim+ice*p_lights.z*(.05+.5*rim+.12*halo);
-  c+=mix(ice,white,.4)*fresh*(.12+.7*rim);
-  ippSetEmission(ice*rim*(.1+.2*strong+.45*hot+.6*fresh+.4*p_lights.z));
-  return vec4(c,1.);
-}`;
+  float strong=max(0.,p_line.y), weak=max(0.,-p_line.y);
+  c=deck*(.74+.16*uv.y+.25*top)+line*(.1+.24*top+.05*sheen);
+  // Light on a rim takes the place of its own.
+  float lit=min(1.,1.4*max(rimLight.r,max(rimLight.g,rimLight.b)));
+  c+=tint*(.03+.12*top+(.62*edge+rim)*(1.-lit))*(1.+.55*strong);
+  c*=(1.-.38*weak)*(1.-.45*look.x)*(1.-.35*look.z);
+  // Finished, it has a broad frame, which can be told without its color.
+  float frame=look.y*covered(away-.045,.03,away/max(pixels,.001));
+  c+=shining(rimLight,faceLight,clamp(max(edge+rim,frame),0.,1.),top>.5,uv.y,glow);
+  return finished(c,glow);
+}`,
+};

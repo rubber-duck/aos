@@ -1,7 +1,7 @@
 import { placeCaptions, type Written } from "./captions";
 import type { DepthOptions } from "./depth";
 import { type Memory, type Point, type Route, settle } from "./layout";
-import type { Graph, Links } from "./model";
+import type { EdgeState, Graph, Links, NodeState } from "./model";
 import {
   bodyHeight,
   inset,
@@ -25,8 +25,11 @@ export type GraphOptions = {
   origin?: Point;
   size: Point;
   mode?: "flat" | "spatial";
+  /** The node the user looks at. It has the line of the focus around it. */
   focus?: string;
-  /** Nodes that need attention. They and their names turn yellow. */
+  /** The chosen node, if that is not the one in focus. */
+  selected?: string;
+  /** Nodes that wait for the user, like those whose state is "attention". */
   attention?: readonly string[];
   /** Combine links between platforms. Original routes remain available through arrange. */
   links?: Links;
@@ -43,8 +46,11 @@ export type GraphVolume = {
   action: string;
   tip: string;
 };
-/** From 1 for what is chosen, over 0 at rest, to -1 for what steps back. */
-type Lit = { lit: number };
+/**
+ * From 1 for what is chosen, over 0 at rest, to -1 for what steps back. `hand`
+ * is there for what the pointer is on, and for the links of that.
+ */
+type Lit = { lit: number; hand?: "over" | "pressed" };
 type Shape = "box" | "round" | "store" | "hexagon" | "pill";
 export type GraphBlock = Lit & {
   id: string;
@@ -54,7 +60,7 @@ export type GraphBlock = Lit & {
   size: [number, number];
   /** Lines on its front, around `at`. */
   symbol?: { name: string; strokes: number[][]; at: Point; size: number };
-  attention?: boolean;
+  state?: NodeState;
   emphasis?: "high" | "low";
 };
 export type GraphLink = Lit & {
@@ -62,11 +68,16 @@ export type GraphLink = Lit & {
   path: Point[];
   arrow: "forward" | "both" | "none";
   dotted: boolean;
-  /** The nodes at its ends. */
+  /** The nodes at its ends, or those of all links in a bundle, in pairs. */
   nodes: string[];
+  /** Of a bundle: that a link in it failed, or that something runs in it. */
+  state?: EdgeState;
 };
-/** `at` is the left end of its middle line. */
-export type GraphLabel = Written & { tone: "text" | "neutral" | "amber" };
+/** `at` is the left end of its middle line, and `node` the block it is on. */
+export type GraphLabel = Written & {
+  tone: "text" | "neutral" | "amber" | "error";
+  node?: string;
+};
 
 /** The middle of the space for a graph, for a camera. */
 export function graphCenter({
@@ -102,6 +113,7 @@ export function graphView(
   before?: object,
 ) {
   const { id, origin, size, focus, mode = "spatial" } = options;
+  const chosenNode = options.selected ?? focus;
   if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id))
     throw Error("Invalid graph view ID");
   if (mode !== "flat" && mode !== "spatial") throw Error("Invalid graph mode");
@@ -113,7 +125,8 @@ export function graphView(
     before && layouts.get(before),
   );
   const touching = edges.flatMap((e, i) =>
-    focus !== undefined && (e.source === focus || e.target === focus)
+    chosenNode !== undefined &&
+    (e.source === chosenNode || e.target === chosenNode)
       ? [i]
       : [],
   );
@@ -127,7 +140,7 @@ export function graphView(
   for (const i of chosen === undefined ? touching : [chosen])
     neighbors.add(edges[i].source).add(edges[i].target);
   const litNode = (node: string) =>
-    node === focus ? 1 : neighbors.has(node) ? 0.3 : 0;
+    node === chosenNode ? 1 : neighbors.has(node) ? 0.3 : 0;
   const litLink = (some: boolean) => (some ? 1 : touching.length ? -1 : 0);
 
   const links: GraphLink[] = [];
@@ -143,6 +156,7 @@ export function graphView(
         dotted: members.every((i) => edges[i].dotted),
         nodes,
         lit: litLink(members.some((i) => touching.includes(i))),
+        ...reported(members.map((i) => edges[i].state)),
       });
     }
     const routes = layout.routes(touching);
@@ -164,6 +178,7 @@ export function graphView(
         dotted,
         nodes: [source, target],
         lit: litLink(touching.includes(i)),
+        ...reported([edges[i].state]),
       });
       captions.push({ text: shorten(label), path: routes[i] });
     }
@@ -183,7 +198,10 @@ export function graphView(
     const front = z + 1 - inset + 0.02;
     const text = shorten(node.label);
     const size = labelSize(node);
+    // Whatever else is said about it, that it waits for the user comes first.
+    const state = urgent.has(node.id) ? "attention" : node.state;
     labels.push({
+      node: node.id,
       text,
       at: [
         x + (w - textWidth(text, size)) / 2,
@@ -191,11 +209,14 @@ export function graphView(
         front,
       ],
       size,
-      tone: urgent.has(node.id)
-        ? "amber"
-        : node.emphasis === "low"
-          ? "neutral"
-          : "text",
+      tone:
+        state === "attention"
+          ? "amber"
+          : state === "error"
+            ? "error"
+            : node.emphasis === "low"
+              ? "neutral"
+              : "text",
     });
     const shape = node.hub ? "box" : (shapes[node.kind] ?? "box");
     volumes.push({
@@ -213,7 +234,7 @@ export function graphView(
       size: [w, h],
       lit: litNode(node.id),
       ...(node.emphasis && { emphasis: node.emphasis }),
-      ...(urgent.has(node.id) && { attention: true }),
+      ...(state && { state }),
       ...(node.hub && {
         symbol: {
           ...symbolFor(node.label),
@@ -231,6 +252,7 @@ export function graphView(
     step,
     corner: world([0, 0, 0]),
     size: [plan.width, plan.height, plan.depth] as Point,
+    ...(focus !== undefined && { focus }),
     slabs: plan.slabs as readonly Slab[],
     blocks,
     links,
@@ -244,6 +266,12 @@ export function graphView(
   };
   layouts.set(view, memory);
   return view;
+}
+
+// A link that failed matters more than one over which something runs.
+function reported(states: readonly (EdgeState | undefined)[]) {
+  const state = (["error", "busy"] as const).find((s) => states.includes(s));
+  return state && { state };
 }
 
 /** What a block fills in the World, without the gap around it. */

@@ -53,6 +53,8 @@ const trayIcons = new Set([
   "refresh",
   "attach",
 ]);
+/** Only the Shell's own actors can say that somebody listens or reads. */
+const systemIcons = new Set(["mic", "muted", "eye"]);
 
 function widget(
   owner,
@@ -134,16 +136,17 @@ function widget(
   if (layout === "tray") {
     const system = ["/apps/voice", "/apps/reading"].includes(owner.address);
     if (anchor !== "top-right") throw Error("Invalid tray contribution");
-    for (const [i, { icon, badge }] of items.entries()) {
+    for (const [i, { icon, badge, names }] of items.entries()) {
       if (
         !parts[i].action ||
-        !(trayIcons.has(icon) || (system && ["mic", "eye"].includes(icon))) ||
+        !(trayIcons.has(icon) || (system && systemIcons.has(icon))) ||
+        (names && !(system && names.every((n) => typeof n === "string"))) ||
         (badge !== undefined &&
           badge !== "dot" &&
           !(Number.isSafeInteger(badge) && badge >= 0))
       )
         throw Error("Invalid tray icon or badge");
-      Object.assign(parts[i], { icon, badge });
+      Object.assign(parts[i], { icon, badge, names });
     }
     return { anchor, items: parts, owner, layout };
   }
@@ -252,7 +255,9 @@ export async function startShell(host, manager, changed) {
     controlsRevision = 0,
     revision = 0;
   function authorized(owner, action) {
-    if (host.entries.get(owner.address)?.actor.id !== owner.id) return false;
+    const entry = host.entries.get(owner.address);
+    // Nobody hears what is pressed for one that has crashed.
+    if (entry?.actor.id !== owner.id || entry.failure) return false;
     try {
       host.core({
         op: "check",
@@ -523,6 +528,14 @@ export async function startShell(host, manager, changed) {
   return {
     address,
     edges,
+    /** The conversation that an application says it shows on this Area. */
+    agentOn: (instance) => applications.get(instance)?.agent,
+    /** Whose window says that it shows this conversation, in front or not. */
+    showing(agent) {
+      prune();
+      const all = [...applications.values()];
+      return all.find((app) => app.agent === agent)?.owner.address;
+    },
     resource: record.authorization.resource,
     async input(payload, shortcut) {
       // Text names the field that it was written for, and a command names its

@@ -1,5 +1,6 @@
 //! An actor for tests with provider fixtures. It takes a call and never
-//! answers, refuses one, and describes one in a hostile way.
+//! answers, or goes away with it, refuses one, and describes one in a hostile
+//! way.
 use super::*;
 
 pub(super) fn start(host: &Arc<Host>) -> Result<InitialGrant> {
@@ -36,6 +37,7 @@ pub(super) fn start(host: &Arc<Host>) -> Result<InitialGrant> {
         "importer",
         &[&actions[..], &["discover", "describe"]].concat(),
     )?;
+    let host = Arc::downgrade(host);
     smol::spawn(async move {
         let mut waiting = Vec::new();
         while let Ok(request) = inbox.recv().await {
@@ -47,6 +49,12 @@ pub(super) fn start(host: &Arc<Host>) -> Result<InitialGrant> {
                         let _ = actor.reply(&request, "import.result", json!({"late":true}));
                     })
                     .detach();
+                }
+                "import.run" if request.message.payload["leave"] == true => {
+                    if let Some(host) = host.upgrade() {
+                        let _ = host.remove_actor(&actor.actor, false);
+                    }
+                    return;
                 }
                 "import.run" => waiting.push(request),
                 "import.undo" => {

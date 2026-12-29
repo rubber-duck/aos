@@ -38,50 +38,44 @@ const f32 = (value) => ({ kind: "f32", value });
 // The canvas is authored opaque and its clip takes that away first, so that the
 // clip adds nothing at the end and can go without a trace. It must go: while a
 // canvas has a clip, every later change to its content is slower.
-const canvas = ({ CanvasStyle }, wait, seconds, slide) => [
+//
+// With `opening` a part of the canvas also opens from its `top` down, or up from
+// its `bottom`. What is on it stays in its place and comes into view.
+const canvas = ({ CanvasStyle }, wait, seconds, opening) => [
   ease(wait, field(CanvasStyle, "opacity"), (value) => f32(value - 1), seconds),
-  ...(slide
+  ...(opening
     ? [
         ease(
           wait,
-          field(CanvasStyle, "y"),
-          (value) => f32(slide * (1 - value)),
+          field(CanvasStyle, edgeOf(opening)),
+          (value) => f32(closed(opening) * (1 - value)),
           seconds,
         ),
       ]
     : []),
 ];
-// It leaves faster, and only part of the way.
-const exit = ({ CanvasStyle }, wait, seconds, slide) => [
+const edgeOf = ({ down }) => (down ? "clip_max_y" : "clip_min_y");
+const closed = ({ top, bottom, down }) => (down ? top - bottom : bottom - top);
+// It goes back to where it came from, and faster.
+const exit = ({ CanvasStyle }, wait, seconds, opening) => [
   ease(wait, field(CanvasStyle, "opacity"), (value) => f32(-value), seconds),
-  ...(slide
+  ...(opening
     ? [
         ease(
           wait,
-          field(CanvasStyle, "y"),
-          (value) => f32(0.5 * slide * value),
+          field(CanvasStyle, edgeOf(opening)),
+          (value) => f32(closed(opening) * value),
           seconds,
         ),
       ]
     : []),
 ];
+const wide = { clip_min_x: -1e5, clip_max_x: 1e5 };
 const glass = ({ CustomMaterial, f32 }, wait) => [
   ease(wait, { component: CustomMaterial.id, name: "appear" }, (value) => ({
     kind: "dynamic",
     value: f32(value),
   })),
-];
-// These work out their own motion from the time, see `buildClock`.
-const clock = ({ CustomMaterial, f32 }, wait, seconds) => [
-  {
-    property: { component: CustomMaterial.id, name: "appear" },
-    keys: [...(wait > 0 ? [[0, 0]] : []), [wait, 0], [wait + seconds, 1]].map(
-      ([time, n]) => ({
-        time,
-        value: { kind: "dynamic", value: f32(n) },
-      }),
-    ),
-  },
 ];
 // A mesh waits flat and far below, where no camera sees it. These numbers and
 // the way back to 0 and 1 are exact.
@@ -107,15 +101,17 @@ const mesh = ({ Transform }, wait) => [
  * many seconds, which leaves time to remove what it hid.
  */
 function Arrive({ id, contract, world, kind, targets, after = 0, ...rest }) {
-  const { toEnd, report, seconds = fadeSeconds, slide, hold = 0 } = rest;
+  const { toEnd, report, seconds = fadeSeconds, hold = 0 } = rest;
+  // Its content can change while it opens, but not the way it goes.
+  const [opening] = useState(rest.opening);
   const [wait] = useState(() => Math.max(0, untilBuilt(world) + after));
   const late = useRef();
   const source = useMemo(
     () => ({
       duration: clipSeconds(wait + seconds + hold),
-      tracks: kind(contract, wait, seconds, slide),
+      tracks: kind(contract, wait, seconds, opening),
     }),
-    [contract, kind, wait, seconds, slide, hold],
+    [contract, kind, wait, seconds, opening, hold],
   );
   useEffect(() => {
     const limit = 1000 * (wait + seconds) + 2000;
@@ -160,10 +156,11 @@ function useArrival(start, done, props) {
 /**
  * Everything in a canvas fades in. `world` is the application's World that the
  * canvas belongs to, `after` a pause in seconds before it starts. It can also
- * take its own `seconds` and `slide` into place by some units. With `leaves` it
- * fades out again and calls that at the end.
+ * take its own `seconds` and have an `opening`. With `leaves` it fades out again
+ * and calls that at the end.
  */
 export function FadeIn({ id = "arrival", leaves, children, ...props }) {
+  const { opening } = props;
   const [state, report] = useState(props.reduced ? "completed" : undefined);
   const arrived = state === "completed" || state === "failed";
   // Removing a clip takes its change away, which can show before the parts are
@@ -200,7 +197,16 @@ export function FadeIn({ id = "arrival", leaves, children, ...props }) {
     <>
       <Entity id={id}>
         {/* Its alpha hides the canvas until the clip does. */}
-        <Style opacity={1} alpha={state && !left ? 1 : 0} />
+        <Style
+          opacity={1}
+          alpha={state && !left ? 1 : 0}
+          {...(opening && {
+            ...wide,
+            clipped: !!leaves || !arrived,
+            clip_min_y: opening.top,
+            clip_max_y: opening.bottom,
+          })}
+        />
         <Children>{children}</Children>
       </Entity>
       {leaves && (
@@ -234,14 +240,13 @@ export function FadeIn({ id = "arrival", leaves, children, ...props }) {
 
 /**
  * Parts with the glass shader fade in together. `children` gets the `appear`
- * to author. `targets` may lose entities later but never gain any. With
- * `clocked` it runs evenly for `seconds`, for parts that build themselves up.
+ * to author. `targets` may lose entities later but never gain any.
  */
-export function FadeParts({ children, clocked, ...props }) {
+export function FadeParts({ children, ...props }) {
   const [appear, arrival] = useArrival(0, 1, {
     ...props,
     id: props.id + "-arrival",
-    kind: clocked ? clock : glass,
+    kind: glass,
   });
   return (
     <>

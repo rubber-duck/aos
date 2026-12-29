@@ -16,6 +16,8 @@ export function defineElement<const D extends Definition>(definition: D): D {
 
 // Every element can also be disabled, or ask for attention.
 const common = { disabled: "boolean", attention: "boolean" } as const;
+// What became of the last press: held, done, failed or unknown, and why.
+const press = { press: "text", reason: "text" } as const;
 
 export const vocabulary = {
   group: defineElement({
@@ -27,7 +29,14 @@ export const vocabulary = {
   item: defineElement({
     role: "item",
     use: "One thing in your domain, named by its kind, such as a database",
-    state: { ...common, selected: "boolean", status: "text", detail: "text" },
+    state: {
+      ...common,
+      selected: "boolean",
+      status: "text",
+      detail: "text",
+      // busy, attention, error or done, for a node of a graph.
+      state: "text",
+    },
     actions: ["open"],
   }),
   text: defineElement({
@@ -51,13 +60,13 @@ export const vocabulary = {
   button: defineElement({
     role: "button",
     use: "Does one thing when pressed",
-    state: common,
+    state: { ...common, ...press },
     actions: ["press"],
   }),
   choice: defineElement({
     role: "choice",
     use: "Pick one of several options",
-    state: { ...common, selected: "text", options: "text" },
+    state: { ...common, ...press, selected: "text", options: "text" },
     actions: ["choose"],
   }),
   input: defineElement({
@@ -69,7 +78,7 @@ export const vocabulary = {
   progress: defineElement({
     role: "progress",
     use: "How far along something is, from 0 to 1",
-    state: { ...common, value: "number", status: "text" },
+    state: { ...common, value: "number", status: "text", failed: "boolean" },
     actions: [],
   }),
   table: defineElement({
@@ -81,7 +90,8 @@ export const vocabulary = {
   graph: defineElement({
     role: "graph",
     use: "Things and the connections between them, as Mermaid",
-    state: common,
+    // Its chosen node, and the links that something runs over or that failed.
+    state: { ...common, focus: "text", running: "text", failed: "text" },
     actions: ["focus"],
   }),
 } as const;

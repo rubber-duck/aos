@@ -66,6 +66,9 @@ export function accessDesk({ post, changed }) {
 
   // What the user chose. It outlives a refresh, but not a change of the tab.
   let folds, requests, person, role, form, record, filter;
+  // The control that was pressed last, what it was about, and what became of it:
+  // held, failed or unknown.
+  let pressed;
   let chosen, created;
   function fresh() {
     folds = new Set();
@@ -76,12 +79,12 @@ export function accessDesk({ post, changed }) {
   fresh();
   person = undefined;
 
-  function send(op, details = {}) {
+  /** `control` asks for it, and shows what becomes of that. */
+  function send(op, details = {}, control) {
     if (busy) return;
     busy = op;
+    if (control) pressed = { ...control, outcome: "held" };
     if (op === "create") created = details.name;
-    // The next actor starts with an empty choice.
-    if (op === "assign") chosen = undefined;
     post({ scope, op, policyVersion: state?.policyVersion, ...details });
     changed();
   }
@@ -174,17 +177,34 @@ export function accessDesk({ post, changed }) {
       changed();
       return;
     }
-    send(op === "deny" ? op : "approve", {
-      id: item.id,
-      authority: state.approvalGrant,
-      delegable: op === "approve" && !!item.sharing,
-    });
+    send(
+      op === "deny" ? op : "approve",
+      {
+        id: item.id,
+        authority: state.approvalGrant,
+        delegable: op === "approve" && !!item.sharing,
+      },
+      { id: op, about: item.id },
+    );
   }
+  // `press` of a control elsewhere. Here that is what it does.
+  const outcome = (id, about) =>
+    pressed?.id === id && pressed.about === about
+      ? { outcome: pressed.outcome }
+      : {};
+  /** A control that asks the host for one change, `about` one thing. */
+  const asking = (id, about, op, details, more) => ({
+    id,
+    ...more,
+    ...outcome(id, about),
+    press: () => send(op, details, { id, about }),
+  });
   const decision = (op, label, icon, style) => ({
     id: op,
     label,
     icon,
     style,
+    ...outcome(op, current()?.id),
     key: decisions[op],
     press: () => decide(op),
   });
@@ -367,12 +387,14 @@ export function accessDesk({ post, changed }) {
   // Give one actor another role, or take one away.
   const heldBy = (actor) =>
     state.assignments.filter((b) => b.subject === actor.id && !b.retired);
-  const revoke = (binding, label) => ({
-    id: `revoke/${binding.id}`,
-    label,
-    style: "danger",
-    press: () => send("revoke", { binding: binding.id }),
-  });
+  const revoke = ({ id }, label) =>
+    asking(
+      `revoke/${id}`,
+      id,
+      "revoke",
+      { binding: id },
+      { label, style: "danger" },
+    );
   function grant(actor, b) {
     const role = grantedRole(state, b);
     const target = targetOf(state, role);
@@ -496,9 +518,14 @@ export function accessDesk({ post, changed }) {
             label: exists ? "Already assigned" : "Assign role",
             style: "primary",
             disabled: !ready,
+            ...outcome("assign", `${actor.id} ${next?.id}`),
             press: () => {
               if (ready)
-                send("assign", { subject: actor.id, role: next.id, delegable });
+                send(
+                  "assign",
+                  { subject: actor.id, role: next.id, delegable },
+                  { id: "assign", about: `${actor.id} ${next.id}` },
+                );
             },
           },
         ],
@@ -622,18 +649,23 @@ export function accessDesk({ post, changed }) {
             label: "Create role",
             style: "primary",
             disabled: !ready,
+            ...outcome("create", form.name),
             press: () => {
               if (!ready) return;
               // In the order in which the target lists them.
               const actions = target.actions
                 .map((a) => a.action)
                 .filter((a) => form.actions.includes(a));
-              send("create", {
-                name: form.name.trim(),
-                note: form.note.trim(),
-                target: form.target,
-                actions,
-              });
+              send(
+                "create",
+                {
+                  name: form.name.trim(),
+                  note: form.note.trim(),
+                  target: form.target,
+                  actions,
+                },
+                { id: "create", about: form.name },
+              );
             },
           },
         ],
@@ -758,7 +790,8 @@ export function accessDesk({ post, changed }) {
       wrong: !!filter[id] && !date(filter[id]),
       change: set(id),
     });
-    const stop = (authority) => () => send("revoke-approval", { authority });
+    const stop = (id, authority, more) =>
+      asking(id, authority, "revoke-approval", { authority }, more);
     return {
       top: {
         on: !!approvalGrant,
@@ -767,17 +800,14 @@ export function accessDesk({ post, changed }) {
           ? "This connection can approve and deny requests."
           : "Nobody can decide requests on this connection.",
         action: approvalGrant
-          ? {
-              id: "stop",
-              label: "Stop approvals here",
-              press: stop(approvalGrant),
-            }
-          : {
-              id: "enable",
-              label: "Enable approvals",
-              style: "primary",
-              press: () => send("enable-approval"),
-            },
+          ? stop("stop", approvalGrant, { label: "Stop approvals here" })
+          : asking(
+              "enable",
+              undefined,
+              "enable-approval",
+              {},
+              { label: "Enable approvals", style: "primary" },
+            ),
         details: approvalRoot
           ? fold("authority", "Details", [
               facts(
@@ -794,12 +824,10 @@ export function accessDesk({ post, changed }) {
                 text: state.remote
                   ? "Revoking the branch stops decisions across this login and stays disabled on restart."
                   : "Revoking the branch stops decisions in this tab and on future loads of this profile.",
-                action: {
-                  id: "revoke-branch",
+                action: stop("revoke-branch", approvalRoot, {
                   label: "Revoke approval branch",
                   style: "danger",
-                  press: stop(approvalRoot),
-                },
+                }),
               },
             ])
           : undefined,
@@ -881,12 +909,13 @@ export function accessDesk({ post, changed }) {
       bar: {
         text: "Independent grants still apply. Accepted work may continue.",
         actions: [
-          {
-            id: "withdraw",
-            label: "Withdraw grant",
-            style: "danger",
-            press: () => send("revoke-issued", { issued: g.id }),
-          },
+          asking(
+            "withdraw",
+            g.id,
+            "revoke-issued",
+            { issued: g.id },
+            { label: "Withdraw grant", style: "danger" },
+          ),
         ],
       },
     };
@@ -934,6 +963,15 @@ export function accessDesk({ post, changed }) {
       const op = busy;
       busy = undefined;
       const { error } = data;
+      // What was asked for has happened. If not, it did not, or the connection
+      // broke before the host could say so.
+      if (pressed?.outcome === "held" && op !== "read")
+        pressed = error && {
+          ...pressed,
+          outcome: /outcome unknown/.test(error) ? "unknown" : "failed",
+        };
+      // The next actor starts with an empty choice.
+      if (op === "assign" && !error) chosen = undefined;
       const typed = op === "create" && error && !/Policy changed/.test(error);
       if (typed && /role revision conflict/.test(error))
         say("This name is in use. Choose another role name.", true);

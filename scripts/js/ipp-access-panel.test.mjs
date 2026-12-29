@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { build } from "esbuild";
-import { chromium } from "playwright";
+import { launchBrowser } from "./launch-browser.mjs";
+import { picture } from "./picture.mjs";
 import { accessState } from "./fixtures/access-state.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
@@ -35,7 +36,7 @@ before(async () => {
       alias: { "grid-wasm": resolve("work/ipp-grid/lattice.js") },
       define: { "process.env.NODE_ENV": '"production"' },
     }),
-    chromium.launch({ args: ["--enable-unsafe-swiftshader"] }),
+    launchBrowser(),
   ]);
   bundle = outputFiles[0].text;
   browser = chrome;
@@ -381,4 +382,90 @@ test("everything that moves is accepted by IPP", async (t) => {
   await page.waitForTimeout(400);
   await drawn();
   assert.deepEqual(errors, []);
+});
+
+/** The colors of the panel, by its own pixels. */
+async function look({ page, drawn }) {
+  await drawn();
+  const { x, y } = await page.locator("canvas").boundingBox();
+  const at = await picture(page);
+  return (left, top) => at(Math.round(x + left), Math.round(y + top));
+}
+
+test("one line shows the focus and goes along with it", async (t) => {
+  for (const reduced of [true, false]) {
+    const ui = await open(t, { ...desktop, reduced });
+    await ui.page.locator("canvas").focus();
+    // What is chosen has a rim in the same cyan, but only the line is thicker
+    // than one pixel.
+    const line = async () => {
+      const at = await look(ui);
+      const lit = (x, y) => {
+        const [r, g, b] = at(x, y);
+        return g > 200 && b > 200 && r < 0.8 * g;
+      };
+      const found = [];
+      for (let y = 0; y < 735; y++)
+        for (let x = 0; x < 1039; x++)
+          if (lit(x, y) && lit(x + 1, y) && lit(x, y + 1) && lit(x + 1, y + 1))
+            found.push([x, y]);
+      return found;
+    };
+    const places = [];
+    for (let n = 0; n < 4; n++) {
+      await ui.page.keyboard.press("Tab");
+      // It runs over from the control before, so it is never gone in between.
+      if (n) assert.ok((await line()).length > 40, `on its way to ${n}`);
+      await ui.page.waitForTimeout(reduced ? 200 : 700);
+      const found = await line();
+      const [xs, ys] = [0, 1].map((i) => found.map((p) => p[i]));
+      const box = [Math.min(...xs), Math.min(...ys)];
+      const end = [Math.max(...xs), Math.max(...ys)];
+      // Everything of this color lies on the four sides of one rectangle.
+      const off = found.filter(
+        (p) => !p.some((v, i) => v - box[i] < 4 || end[i] - v < 4),
+      );
+      assert.ok(found.length > 100, `${found.length} pixels for ${n}`);
+      assert.ok(off.length < 12, `${off.length} pixels beside line ${n}`);
+      places.push(String([...box, ...end]));
+    }
+    assert.equal(new Set(places).size, 4, places.join(" "));
+    assert.deepEqual(ui.errors, []);
+  }
+});
+
+test("a decision stays down until its result is known", async (t) => {
+  const ui = await open(t, desktop);
+  // The rim of the button at the end of the row, a little above its lower side.
+  const rim = async (outcome) => {
+    await ui.page.evaluate((outcome) => {
+      window.pageOf ??= window.desk.page;
+      window.desk.page = () => {
+        const now = window.pageOf();
+        now.detail.bar.actions.at(-1).outcome = outcome;
+        return { ...now, busy: outcome === "held" };
+      };
+      // Any change draws the page again.
+      window.desk.key("ArrowDown");
+      window.desk.key("ArrowUp");
+    }, outcome);
+    await ui.page.waitForTimeout(200);
+    const at = await look(ui);
+    const colors = { cyan: 0, red: 0 };
+    for (let y = 640; y < 710; y++)
+      for (let x = 780; x < 1030; x++) {
+        const [r, g, b] = at(x, y);
+        if (g > 130 && g > 1.7 * r && b > 1.7 * r) colors.cyan++;
+        if (r > 130 && r > 1.6 * g) colors.red++;
+      }
+    return colors;
+  };
+  const rest = await rim(undefined);
+  assert.deepEqual(rest, { cyan: 0, red: 0 });
+  const held = await rim("held");
+  assert.ok(held.cyan > 300 && held.red === 0, JSON.stringify(held));
+  const failed = await rim("failed");
+  assert.ok(failed.red > 300 && failed.cyan === 0, JSON.stringify(failed));
+  assert.deepEqual(await rim("unknown"), rest);
+  assert.deepEqual(ui.errors, []);
 });

@@ -1,332 +1,488 @@
 // Draws the graphs of an application on its floor. @ipp/graph says what stands
-// where, in units of the floor's own lattice. All of the look is here.
-import { useMemo, useState } from "react";
+// where, in units of the floor's own lattice. All of the look is here: it is
+// made of the matter and the light of the World, see materials.js, and moved by
+// IPP's clock, see drive.jsx.
+import { Fragment, useEffect, useMemo, useReducer, useState } from "react";
 import {
-  Animation,
-  AnimationAsset,
   Asset,
-  assetRef,
   CanvasWorld,
+  Children,
   createRoot,
-  CustomMaterial,
   Entity,
   FlatSurface,
-  MeshInstance,
   Transform,
 } from "@ipp/react";
 import { Style, Text } from "@ipp/react/gui";
-import { blockLip, cornerRadius, tileSize } from "../web/ground.mjs";
-import { CarryAsset, Spring } from "./carry.jsx";
+import { blockLip, idleSeconds } from "../web/ground.mjs";
+import { seconds, springs, strength } from "../web/language.mjs";
+import { untilBuilt } from "./arrival.js";
+import { Glass, light } from "./controls.jsx";
 import { ink } from "./cyber-glass.jsx";
-import {
-  delays,
-  forms,
-  fragment,
-  graphSeconds,
-  parameters,
-  vertex,
-} from "./diagram-glass.js";
-import { blockMesh, linkMeshes, stepMesh, symbolMesh } from "./diagram-mesh.js";
-import { FadeIn, FadeParts } from "./fade.jsx";
-import { idleSeconds } from "./glass.js";
-import { labelScope, ramp } from "./scene.jsx";
+import { forms } from "./diagram-glass.js";
+import { inset, stepMeshes } from "./diagram-mesh.js";
+import { createCast, partsOf, raised, written } from "./diagram-parts.js";
+import { DriveAssets, Run, useDriven } from "./drive.jsx";
+import { FadeIn } from "./fade.jsx";
+import { apart, frameMesh, thin } from "./focus.js";
+import { linkMeshes } from "./link-mesh.js";
+import { createShaders, diagramMaterials } from "./materials.js";
+import { labelScope } from "./scene.jsx";
 
 const identity = (bytes) => bytes;
-const advance = 0.54;
-const none = [0, 0, 0];
+const dark = [0, 0, 0];
 
 function Mesh({ id, data }) {
   return <Asset id={id} data={data} encode={identity} kind={1} />;
 }
 
-// Every part holds two lights, and one spring for all of them fades from one to
-// the other. A change sets the light that does not show and turns to it.
-const turning = { frequency: 2.6, damping: 1 };
-function useLights(parts) {
-  const next = Object.fromEntries(parts.map(({ id, lit = 0 }) => [id, lit]));
-  const key = JSON.stringify(next);
-  const [lights, setLights] = useState({ key, side: 0, sides: [next, next] });
-  if (key !== lights.key) {
-    const side = 1 - lights.side;
-    const sides = lights.sides.with(side, next);
-    setLights({ key, side, sides });
-  }
-  return lights;
+/** How long a spring needs at most until nothing of its motion shows. */
+const restMs = 1500;
+/**
+ * Like `useDriven`, for the many parts that hardly ever move: IPP only has a
+ * spring for a number while that is not where it began.
+ */
+function useMoved(services, { to, ...spring }) {
+  const { value, drive } = useDriven(services, to, spring);
+  const away = to !== value;
+  const [moves, setMoves] = useState(false);
+  if (away && !moves) setMoves(true);
+  useEffect(() => {
+    if (away || !moves) return;
+    const timer = setTimeout(() => setMoves(false), restMs);
+    return () => clearTimeout(timer);
+  }, [away, moves]);
+  return { value, drive: (drives) => (away || moves) && drive(drives) };
 }
 
-// All names on one upright plane share a canvas.
+// Its clip has ended if a part began so long ago that it stands, or if it only
+// begins so late that it is not there.
+const always = -4096;
+const never = 4096;
+
+// One part of a graph. What moves is authored with the value that it began
+// with, and its springs take it from there.
+function Part({ id, meshes, member, group, back, lost, services }) {
+  const { part, late, base = 0, made } = member;
+  const { kind, dimensions, line, lean } = part;
+  const numbers = Object.entries(part.numbers).map(([path, number]) => [
+    path,
+    useMoved(services, number),
+  ]);
+  const values = Object.fromEntries(
+    numbers.map(([p, { value }]) => [p, value]),
+  );
+  const all = (name, axes) => Array.from(axes, (axis) => values[name + axis]);
+  // Its arrival is about the place it had then.
+  const [home] = useState(part.home);
+  const own = {
+    dimensions,
+    home: [...home, group.ended ? (group.leaves ? never : always) : late],
+    arrivalRoom: group.room,
+    arrivalTimes: group.times,
+    arrivalLight: made ? light.agent : dark,
+    lost,
+    // Where the clip begins that brings it or takes it away.
+    appear: group.leaves ? 1 : 0,
+    ...(kind === "step"
+      ? { base }
+      : {
+          lights: [...all("lights.", "xyz"), back],
+          states: all("states.", "xyzw"),
+        }),
+    ...(kind === "block" || kind === "sign"
+      ? { kind: forms[kind], raise: values.raise, line, lean }
+      : {}),
+  };
+  const [x = 0, y = 0, z = 0] = all("Transform.", "xyz");
+  const targets = meshes.map((_, i) => (i ? `${id}/${i}` : id));
+  return (
+    <>
+      {meshes.map((mesh, i) => (
+        <Glass
+          key={i}
+          {...own}
+          id={targets[i]}
+          glass={kind === "link" ? "link" : "diagram"}
+          mesh={mesh}
+          place={{ x, y, z }}
+          services={services}
+        />
+      ))}
+      <Springs id={id}>
+        {numbers.map(([path, { drive }]) =>
+          drive(targets.map((target) => [target, path])),
+        )}
+      </Springs>
+    </>
+  );
+}
+/** The springs of a part that has any, beside it. */
+function Springs({ id, children }) {
+  const all = [children].flat().filter(Boolean);
+  return all.length > 0 && <Entity id={`${id} springs`}>{all}</Entity>;
+}
+
+/** A mesh that several parts share. The name says all about its shape. */
+function Shared({ id, make }) {
+  const data = useMemo(make, [id]);
+  return <Mesh id={id} data={data} />;
+}
+
+const advance = 0.54;
+// All names on one upright plane share a canvas, with this many of its units in
+// one of the graph.
 const density = 64;
-function Names({ id, z, labels, view, font, arrival }) {
-  const { step, corner } = view;
-  const boxes = labels.map(({ text, at: [x, y], size }) => ({
-    left: x,
-    right: x + Array.from(text).length * size * advance,
-    low: y - 0.7 * size,
-    high: y + 0.7 * size,
-  }));
-  const left = Math.min(...boxes.map((b) => b.left)),
-    right = Math.max(...boxes.map((b) => b.right)),
-    low = Math.min(...boxes.map((b) => b.low)),
-    high = Math.max(...boxes.map((b) => b.high));
-  const [width, height] = [right - left, high - low];
-  const presentation = useMemo(() => ({ anchor: id }), [id]);
+// They follow their block up and down, but always stay level.
+function Name({ id, label, at: [x, y], raise, services }) {
+  const { text, size, tone } = label;
+  const [red, green, blue] = ink[tone];
+  const { value, drive } = useMoved(services, {
+    ...raise,
+    to: -density * raise.to,
+  });
   return (
     <>
       <Entity id={id}>
-        <Transform
-          x={corner[0] + (step * (left + right)) / 2}
-          y={corner[1] + (step * (low + high)) / 2}
-          z={corner[2] + step * z}
-        />
-        <FlatSurface width={width * step} height={height * step} />
+        <Style y={value} />
+        <Children>
+          <Entity id={`${id}-text`}>
+            <Style {...{ x, y, red, green, blue }} />
+            <Text
+              source={services.font}
+              text={text}
+              font_size={size * density}
+            />
+          </Entity>
+        </Children>
       </Entity>
-      <CanvasWorld
-        create={labelScope}
-        extent={[Math.ceil(width * density), Math.ceil(height * density)]}
-        unitsPerMetre={density / step}
-        presentation={presentation}
-      >
-        <FadeIn {...arrival}>
-          {labels.map(({ text, at: [x, y], size, tone }, i) => {
-            const [red, green, blue] = ink[tone];
+      <Springs id={id}>{drive([[id, "CanvasStyle.y"]])}</Springs>
+    </>
+  );
+}
+const still = { to: 0, ...springs.turn };
+function Names({ id, plane, raises, after, services }) {
+  const { labels, left, high, width, tall } = plane;
+  const presentation = useMemo(() => ({ anchor: id }), [id]);
+  // Names that came together fade in together. One whose block has moved is
+  // written anew when that is in its place.
+  const [came] = useState(() => ({ groups: [], serial: 0 }));
+  const wanted = new Map(labels.map((label) => [label.key, label]));
+  for (const group of came.groups)
+    group.keys = group.keys.filter((key) => wanted.delete(key));
+  came.groups = came.groups.filter(({ keys }) => keys.length);
+  if (wanted.size)
+    came.groups.push({ id: ++came.serial, keys: [...wanted.keys()], after });
+  const known = new Map(labels.map((label) => [label.key, label]));
+  return (
+    <CanvasWorld
+      create={labelScope}
+      extent={[Math.ceil(width * density), Math.ceil(tall * density)]}
+      unitsPerMetre={density}
+      presentation={presentation}
+    >
+      {!services.reduced && (
+        <DriveAssets contract={services.contract} on="labels" />
+      )}
+      {came.groups.map((group) => (
+        <FadeIn
+          {...services}
+          key={group.id}
+          id={`names-${group.id}`}
+          after={group.after}
+        >
+          {group.keys.map((key) => {
+            const label = known.get(key);
+            const [x, y] = label.at;
             return (
-              <Entity key={i} id={"name-" + i}>
-                <Style
-                  x={(x - left) * density}
-                  y={(high - y - 0.57 * size) * density}
-                  red={red}
-                  green={green}
-                  blue={blue}
-                />
-                <Text source={font} text={text} font_size={size * density} />
-              </Entity>
+              <Name
+                key={key}
+                id={`name-${key}`}
+                label={label}
+                at={[
+                  (x - left) * density,
+                  (high - y - 0.57 * label.size) * density,
+                ]}
+                raise={raises.get(label.node) ?? still}
+                services={services}
+              />
             );
           })}
         </FadeIn>
-      </CanvasWorld>
-    </>
+      ))}
+    </CanvasWorld>
   );
 }
 
-function planes(labels) {
-  const found = new Map();
-  for (const label of labels) {
-    const z = label.at[2];
-    found.set(z, [...(found.get(z) ?? []), label]);
-  }
-  return [...found].sort(([a], [b]) => a - b);
-}
-
-// A graph builds up once. What a later change adds to it is there at once.
-function Diagram({ view, shader, font, arrival, idle }) {
-  const { id, step, corner, size, slabs, blocks, links, labels } = view;
-  const { reduced } = arrival;
-  const prefix = `graph/${id}/`;
-  const { all, names } = graphSeconds(size);
-  const steps = useMemo(
-    () => stepMesh(view),
-    // Only what the steps are made of, so that a chosen node costs nothing.
-    [JSON.stringify([size, slabs, blocks.map((b) => [b.at, b.size])])],
-  );
-  const wires = useMemo(
-    () => linkMeshes(view),
-    [
-      JSON.stringify([
-        view.bundled,
-        blocks.map((b) => [b.id, b.at, b.size, b.shape]),
-        links.map((l) => [l.id, l.nodes, l.path, l.arrow, l.dotted]),
-      ]),
-    ],
-  );
-  const shapes = new Map(blocks.map((b) => [`${b.shape}-${b.size}`, b]));
-  const symbols = new Map(
-    blocks.flatMap(({ symbol }) => (symbol ? [[symbol.name, symbol]] : [])),
-  );
-  const parts = [
-    ...steps.map((_, i) => ({
-      id: `${prefix}steps-${i}`,
-      mesh: `${prefix}steps-${i}-mesh`,
-      form: forms.steps,
-      at: [0, 0, 0],
+/** The names of a view by the plane that they are on, each with a key. */
+function planesOf({ labels, blocks }) {
+  const places = new Map(blocks.map((b) => [b.id, b.at]));
+  const planes = Map.groupBy(
+    labels.map((label) => ({
+      ...label,
+      // One on a block that stays can change in place.
+      key:
+        label.node === undefined
+          ? `${label.text} ${label.at}`
+          : `${label.node} ${places.get(label.node)}`,
     })),
-    ...blocks.flatMap((b) => {
-      const place = [b.at[0] + b.size[0] / 2, b.at[2] + 0.5];
-      const part = {
-        id: `${prefix}node ${b.id}`,
-        mesh: `${prefix}${b.shape}-${b.size}`,
-        form: forms.block,
-        at: b.at,
-        place,
-        lit: b.lit,
-        attention: b.attention ? 1 : 0,
-        size: [
-          b.size[0] - (1 - tileSize),
-          b.size[1] - blockLip,
-          b.emphasis === "high" ? 1 : b.emphasis === "low" ? -1 : 0,
-        ],
-        line: cornerRadius(b.shape, b.size[1] - blockLip),
-      };
-      if (!b.symbol) return [part];
-      const { name, at } = b.symbol;
-      return [
-        part,
-        {
-          ...part,
-          id: `${prefix}symbol ${b.id}`,
-          mesh: `${prefix}symbol-${name}`,
-          form: forms.symbol,
-          at,
-        },
-      ];
-    }),
-    ...links.flatMap((l, i) => {
-      const { data, length } = wires.get(l.id);
-      return data
-        ? [
-            {
-              id: prefix + l.id,
-              mesh: `${prefix}${l.id} mesh`,
-              form: forms.link,
-              at: [0, 0, 0],
-              place: [l.path[0][0], l.path[0][2]],
-              lit: l.lit,
-              size: [length, 0, 0],
-              // Packets on odd lines run forwards.
-              line: 2 * i + 1,
-            },
-          ]
-        : [];
-    }),
-  ];
-  const { side, sides } = useLights(parts);
-  const [turned, setTurned] = useState(false);
-  if (side && !turned) setTurned(true);
-  const [first] = useState(() => new Set(parts.map((p) => p.id)));
-  for (const name of first)
-    if (!parts.some((p) => p.id === name)) first.delete(name);
-  const [planesAtFirst] = useState(
-    () => new Set(planes(labels).map(([z]) => z)),
+    (label) => label.at[2],
   );
+  return [...planes]
+    .sort(([a], [b]) => a - b)
+    .map(([z, labels]) => {
+      const boxes = labels.map(({ text, at: [x, y], size, node }) => {
+        // With space for a block that rises or sinks.
+        const half = (node === undefined ? 0.7 : 1.2) * size;
+        const wide = Array.from(text).length * size * advance;
+        return [x, x + wide, y - half, y + half];
+      });
+      const [left, right, low, high] = [0, 1, 2, 3].map((i) =>
+        Math[i % 2 ? "max" : "min"](...boxes.map((b) => b[i])),
+      );
+      return { z, labels, left, high, width: right - left, tall: high - low };
+    });
+}
+
+/** One graph. Without a `view` it goes, and calls `onGone` in the end. */
+function Graph({ id, view, last, onGone, services }) {
+  const { reduced, contract, world, font } = services;
+  const prefix = `graph/${id}/`;
+  const { step, corner, size } = last;
+  const [cast] = useState(createCast);
+  const [made] = useState(() => ({ steps: new Map(), links: new Map() }));
+  const [, again] = useReducer((n) => n + 1, 0);
+  // The pointer changes lights only. Its views share all else with the first.
+  const steps = useMemo(() => stepMeshes(last, made.steps), [last.labels]);
+  const wires = useMemo(() => linkMeshes(last, made.links), [last.labels]);
+  const parts = view ? partsOf(view, steps, wires) : [];
+  let groups = cast.update(parts, size);
+  if (reduced) {
+    for (const { key } of groups) cast.over(key);
+    groups = cast.update(parts, size);
+  }
+  const gone = !view && !groups.length;
+  useEffect(() => {
+    if (gone) onGone();
+  }, [gone]);
+  const seen = [...(view?.blocks ?? []), ...(view?.links ?? [])];
+  // Under the pointer the rest steps back only half as far.
+  const back = useDriven(
+    services,
+    seen.some((p) => p.lit === 1) ? 1 : seen.some((p) => p.lit > 0) ? 0.5 : 0,
+    springs.turn,
+  );
+  const lost = useMoved(services, { to: last.lost ? 1 : 0, ...springs.turn });
+  const members = groups.flatMap((group) =>
+    [...group.members.values()].map((member) => ({ member, group })),
+  );
+  const shared = new Map(
+    members.flatMap(({ member: { part } }) =>
+      part.shared ? [[part.shared, part.make]] : [],
+    ),
+  );
+  const nameOf = (member) => prefix + member.id;
+  const ids = (list) =>
+    list.flatMap((m) =>
+      (m.part.meshes ?? [0]).map((_, i) => nameOf(m) + (i ? `/${i}` : "")),
+    );
+  const all = members.map(({ member }) => member);
+  const breathing = ids(all.filter((m) => m.part.kind === "step"));
+  const lit = ids(all.filter((m) => m.part.kind !== "step"));
+  const coming = groups.findLast((g) => !g.leaves && !g.ended);
+  const planes = font && view ? planesOf(view) : [];
+  const planeId = (z) => `${prefix}names-${z.toFixed(2)}`;
+  const raises = new Map(view?.blocks.map((b) => [b.id, written(raised(b))]));
   return (
     <>
-      {steps.map((data, i) => (
-        <Mesh key={i} id={`${prefix}steps-${i}-mesh`} data={data} />
+      {[...shared].map(([name, make]) => (
+        <Shared key={name} id={prefix + name} make={make} />
       ))}
-      {[...shapes].map(([name, b]) => (
-        <Block key={name} {...b} id={prefix + name} />
-      ))}
-      {[...symbols].map(([name, s]) => (
-        <Sign key={name} {...s} id={`${prefix}symbol-${name}`} />
-      ))}
-      {links.map(
-        ({ id: name }) =>
-          wires.get(name).data && (
-            <Mesh
-              key={name}
-              id={`${prefix}${name} mesh`}
-              data={wires.get(name).data}
-            />
-          ),
-      )}
-      <FadeParts
-        {...arrival}
-        id={prefix}
-        clocked
-        seconds={all}
-        targets={[...first]}
-      >
-        {(appear) =>
-          parts.map(({ id, mesh, form, at, place, line = 0, ...part }) => (
-            <Entity key={id} id={id}>
-              <Transform
-                x={corner[0] + step * at[0]}
-                y={corner[1] + step * at[1]}
-                z={corner[2] + step * at[2]}
-                sx={step}
-                sy={step}
-                sz={step}
-              />
-              <MeshInstance source={assetRef(mesh)} />
-              <CustomMaterial
-                source={shader}
-                alpha_mode={0}
-                plan={[size[0], size[2], 0]}
-                scale={step}
-                size={part.size ?? none}
-                place={
-                  place
-                    ? [
-                        place[0] - size[0] / 2,
-                        place[1] - size[2] / 2,
-                        delays[form],
-                      ]
-                    : none
-                }
-                form={form}
-                seconds={all}
-                line={line}
-                lights={
-                  reduced
-                    ? [part.lit ?? 0, 0, part.attention ?? 0]
-                    : [
-                        ...sides.map((lit) => lit[id] ?? part.lit ?? 0),
-                        part.attention ?? 0,
-                      ]
-                }
-                fade={0}
-                idle={0}
-                appear={first.has(id) ? appear : 1}
-              />
-            </Entity>
-          ))
-        }
-      </FadeParts>
-      {!reduced && turned && (
-        <Spring
-          from={0}
-          to={side}
-          {...turning}
-          bindings={parts
-            .filter((p) => p.form !== forms.steps)
-            .map((p) => [p.id, "fade"])}
-        />
-      )}
-      {!reduced && (
-        <Animation
-          source={assetRef(idle)}
-          autoPlay
-          looping
-          bindings={parts
-            .filter((p) => p.form === forms.steps || p.form === forms.link)
-            .map((p) => ({ target: p.id, track: 0 }))}
-        />
-      )}
-      {font &&
-        planes(labels).map(([z, own]) => (
-          <Names
-            key={z}
-            id={`${prefix}names-${z.toFixed(2)}`}
-            z={z}
-            labels={own}
-            view={view}
-            font={font}
-            arrival={
-              planesAtFirst.has(z)
-                ? { ...arrival, after: names }
-                : { reduced: true }
-            }
+      {all.flatMap((m) =>
+        (m.part.meshes ?? []).map((data, i) => (
+          <Mesh
+            key={`${m.id} ${i}`}
+            id={`${nameOf(m)} mesh-${i}`}
+            data={data}
           />
-        ))}
+        )),
+      )}
+      <Entity id={`graph/${id}`}>
+        <Transform
+          x={corner[0]}
+          y={corner[1]}
+          z={corner[2]}
+          sx={step}
+          sy={step}
+          sz={step}
+        />
+        <Children>
+          {members.map(({ member, group }) => (
+            <Part
+              key={member.id}
+              id={nameOf(member)}
+              meshes={
+                member.part.meshes?.map(
+                  (_, i) => `${nameOf(member)} mesh-${i}`,
+                ) ?? [prefix + member.part.shared]
+              }
+              member={member}
+              group={group}
+              back={back.value}
+              lost={lost.value}
+              services={services}
+            />
+          ))}
+          {planes.map(({ z, left, high, width, tall }) => (
+            <Entity key={z} id={planeId(z)}>
+              <Transform x={left + width / 2} y={high - tall / 2} z={z} />
+              <FlatSurface width={width} height={tall} />
+            </Entity>
+          ))}
+        </Children>
+      </Entity>
+      {planes.map((plane) => (
+        <Names
+          key={plane.z}
+          id={planeId(plane.z)}
+          plane={plane}
+          raises={raises}
+          after={coming?.named ?? seconds.settle}
+          services={services}
+        />
+      ))}
+      {lit.length > 0 && back.drive(lit.map((part) => [part, "lights.w"]))}
+      {lost.drive(ids(all).map((part) => [part, "lost"]))}
+      {!reduced &&
+        groups.map(
+          (group) =>
+            !group.settled && (
+              <Run
+                key={group.key}
+                id={`${prefix}clip-${group.key}`}
+                contract={contract}
+                targets={ids([...group.members.values()])}
+                delay={group.leaves ? 0 : untilBuilt(world)}
+                keys={{
+                  appear: group.leaves
+                    ? [
+                        [0, 1],
+                        [group.seconds, 0],
+                      ]
+                    : [
+                        [0, 0],
+                        [group.seconds, 1],
+                      ],
+                }}
+                onEnd={() => {
+                  cast.ended(group.key);
+                  again();
+                }}
+                onOver={() => {
+                  cast.over(group.key);
+                  again();
+                }}
+              />
+            ),
+        )}
+      {!reduced && breathing.length > 0 && (
+        <Run
+          id={`${prefix}breath`}
+          contract={contract}
+          targets={breathing}
+          looping
+          keys={{
+            idle: [
+              [0, 0],
+              [idleSeconds, 1],
+            ],
+          }}
+        />
+      )}
     </>
   );
 }
-function Block({ id, shape, size: [w, h] }) {
-  const data = useMemo(() => blockMesh(shape, w, h), [shape, w, h]);
-  return <Mesh id={id} data={data} />;
+
+/** The user's line around the front of the block in focus. It runs to the next. */
+function FocusLine({ to, shown, services }) {
+  const { x, y, z, wide, tall, step } = to;
+  const place = [x, y, z].map((n) => useDriven(services, n, springs.turn));
+  const size = [wide, tall].map((n) => useDriven(services, n, springs.turn));
+  const level = useDriven(services, shown ? strength.steady + 0.1 : 0, {
+    ...springs.turn,
+    from: 0,
+  });
+  const id = "graph-focus";
+  return (
+    <>
+      <Mesh id="graph-frame" data={useMemo(frameMesh, [])} />
+      <Glass
+        id={id}
+        glass="frame"
+        mesh="graph-frame"
+        services={services}
+        place={{ x: place[0].value, y: place[1].value, z: place[2].value }}
+        tint={light.you}
+        low={dark}
+        high={[size[0].value, size[1].value, 0]}
+        edge={[apart * step, thin * step]}
+        shown={level.value}
+      />
+      {place.map((n, i) => (
+        <Fragment key={i}>{n.drive([[id, `Transform.${"xyz"[i]}`]])}</Fragment>
+      ))}
+      {size.map((n, i) => (
+        <Fragment key={i}>{n.drive([[id, `high.${"xy"[i]}`]])}</Fragment>
+      ))}
+      {level.drive([[id, "shown"]])}
+    </>
+  );
 }
-function Sign({ id, name, strokes, size }) {
-  const data = useMemo(() => symbolMesh(strokes, size), [name, size]);
-  return <Mesh id={id} data={data} />;
+/** Where the line stands, in cells of the Area. */
+function focusOf(views) {
+  for (const { focus, blocks, corner, step } of views) {
+    const block = blocks.find((b) => b.id === focus);
+    if (!block) continue;
+    const { at, size } = block;
+    const [x, y, z] = [
+      at[0] + inset,
+      at[1] + raised(block).to,
+      at[2] + 1 - inset,
+    ].map((n, i) => corner[i] + step * n);
+    const wide = step * (size[0] - 2 * inset),
+      tall = step * (size[1] - blockLip);
+    return { x, y, z, wide, tall, step };
+  }
+}
+
+function Graphs({ views, services }) {
+  // One that is not there any more goes the way it came.
+  const [known] = useState(() => new Map());
+  const [, again] = useReducer((n) => n + 1, 0);
+  for (const view of views) known.set(view.id, view);
+  const now = focusOf(views);
+  const [at, setAt] = useState(now);
+  if (now && JSON.stringify(now) !== JSON.stringify(at)) setAt(now);
+  return (
+    <>
+      {!services.reduced && <DriveAssets contract={services.contract} />}
+      {[...known].map(([id, last]) => (
+        <Graph
+          key={id}
+          id={id}
+          view={views.find((v) => v.id === id)}
+          last={last}
+          services={services}
+          onGone={() => {
+            known.delete(id);
+            again();
+          }}
+        />
+      ))}
+      {(now ?? at) && (
+        <FocusLine to={now ?? at} shown={!!now} services={services} />
+      )}
+    </>
+  );
 }
 
 export async function createDiagramScene(
@@ -335,34 +491,16 @@ export async function createDiagramScene(
   host,
   reduced = false,
 ) {
-  const definition = contract.encodeShaderDefinition({
-    parameters,
-    backends: { "glsl-es-300": { vertex, fragment } },
-  });
-  const shader = (await world.createAsset(13, definition.buffer)).source;
+  const shaders = await createShaders(world, contract, diagramMaterials);
   const root = createRoot(world, { contract, host });
-  const arrival = { contract, world, reduced };
-  const clip = ramp(contract, "idle", idleSeconds);
-  const idle = "graph-idle";
   return {
-    render({ views, font }) {
-      return root.render(
-        <>
-          {!reduced && <AnimationAsset id={idle} clip={clip} />}
-          {!reduced && <CarryAsset contract={contract} />}
-          {views.map((view) => (
-            <Diagram
-              key={view.id}
-              view={view}
-              shader={shader}
-              font={font}
-              arrival={arrival}
-              idle={idle}
-            />
-          ))}
-        </>,
-      );
-    },
+    render: ({ views, font }) =>
+      root.render(
+        <Graphs
+          views={views}
+          services={{ contract, world, reduced, shaders, font }}
+        />,
+      ),
     close: () => root.unmount(),
   };
 }

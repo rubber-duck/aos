@@ -1,4 +1,5 @@
 import type { ObjectValue } from "@aos";
+import type { FloorState } from "@ipp/area";
 
 export type WindowAction = {
   action: string;
@@ -87,7 +88,11 @@ export type WindowPanel = {
   id: string;
   title: string;
   action: string;
-  status?: { label: string; tone?: "neutral" | "accent" | "amber" | "error" };
+  /**
+   * A few words, and its mark if it works, waits for the user or has ended.
+   * `seen` tells that the user has looked at it since.
+   */
+  status?: { label: string; state?: FloorState; seen?: boolean };
 };
 
 export type WindowStack = {
@@ -191,7 +196,7 @@ export function windowStack(
     const detail = fit(label, size, width - x - 16 - size * 2);
     const top = headerHeight + (row - size * 1.1) / 2;
     parts.push(
-      { x, y: top, label: detail, size, color: ink.accent, layer: 4 },
+      { x, y: top, label: detail, size, color: ink.text, layer: 4 },
       {
         x: x + Array.from(detail).length * size * 0.54 + 7,
         y: top + 1,

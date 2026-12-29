@@ -1,6 +1,44 @@
 // Audio stays between the browser and the realtime peer. Only signaling and
-// two coarse level indicators cross the AOS bridge.
-export const levels = 4;
+// how loud each side is cross the AOS bridge, a few times per second.
+const levels = 4;
+/** Louder within this time is still the same syllable, in ms. */
+const swelling = 90;
+/** While a voice goes on, a syllable starts this often, in ms. */
+const pace = 200;
+/** A level from which a voice counts as going on, and not as fading. */
+const strong = 0.5;
+
+/**
+ * Turns the loudness of one side into syllables, as `level` in the `Senses` of
+ * world/room.ts. Springs and clips move them on, so nothing is sent while the
+ * voice only fades, and one 0 when it is quiet.
+ */
+export function syllables(who) {
+  let at = Number.NEGATIVE_INFINITY,
+    peak = 0,
+    last = 0,
+    quiet = true;
+  return (level, now) => {
+    if (!level) {
+      const ended = !quiet;
+      quiet = true;
+      last = 0;
+      return ended ? { who, level: 0 } : undefined;
+    }
+    quiet = false;
+    last = Math.min(last, level);
+    const louder = level > last;
+    if (now - at < swelling) {
+      if (level <= peak) return;
+      last = peak = level;
+      return { who, level, lift: true };
+    }
+    if (now - at < pace || !(louder || level >= strong)) return;
+    at = now;
+    last = peak = level;
+    return { who, level };
+  };
+}
 function meter(context, stream, playback) {
   const analyser = context.createAnalyser();
   analyser.fftSize = 1024;
@@ -90,18 +128,15 @@ export function createVoice(call, display) {
         if (current === s) end("failed");
       };
     };
-    let lastMic, lastReply;
+    const you = syllables("you"),
+      agent = syllables("agent");
     async function sample() {
       if (s !== current) return;
-      const mic = input(),
-        reply = output();
+      const now = performance.now();
+      const heard = [you(input(), now), agent(output(), now)].filter(Boolean);
       try {
-        if (mic !== lastMic || reply !== lastReply) {
-          lastMic = mic;
-          lastReply = reply;
-          // At most one outstanding mutation. Never queue stale meter samples.
-          await call("screen.level", { mic, reply });
-        }
+        // The next sample waits for these, so no old ones can queue up.
+        for (const value of heard) await call("screen.level", value);
       } catch {
         if (s === current) end("failed");
       }
@@ -113,6 +148,7 @@ export function createVoice(call, display) {
         if (s !== current) return;
         if (result.phase !== "listening") return end("failed");
         clearTimeout(s.timeout);
+        s.live = true;
         display("live");
         void sample();
       } catch {
@@ -162,6 +198,13 @@ export function createVoice(call, display) {
               : "failed",
         );
       });
+    },
+    /** Stop or start to send what the user says. The conversation goes on. */
+    mute() {
+      if (!current?.live) return;
+      const [track] = current.mic.getAudioTracks();
+      track.enabled = !track.enabled;
+      display(track.enabled ? "live" : "muted");
     },
     ended(id, phase) {
       if (!current || current.id !== id) return;

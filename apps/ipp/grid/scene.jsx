@@ -1,7 +1,5 @@
 import { useMemo, useState } from "react";
 import {
-  Animation,
-  AnimationAsset,
   Asset,
   CustomMaterial,
   MeshInstance,
@@ -14,44 +12,10 @@ import {
 } from "@ipp/react";
 import { Style, Text } from "@ipp/react/gui";
 import { BlockAsset, GlassCube, Pedestal } from "./controls.jsx";
+import { linearColor } from "./shade.js";
 import { FadeIn, FadeParts, GrowMeshes } from "./fade.jsx";
-import { glass, idleSeconds, vertex } from "./glass.js";
-import { linearColor } from "./area.jsx";
+import { createShaders } from "./materials.js";
 import { fadeSeconds } from "./arrival.js";
-
-export function ramp(contract, name, duration) {
-  return {
-    duration,
-    tracks: [
-      {
-        property: { component: contract.CustomMaterial.id, name },
-        keys: [0, 1].map((n) => ({
-          time: duration * n,
-          value: { kind: "dynamic", value: contract.f32(n) },
-        })),
-      },
-    ],
-  };
-}
-
-export async function glassProgram(world, contract) {
-  const definition = contract.encodeShaderDefinition({
-    parameters: {
-      dimensions: "vec3",
-      tint: "vec3",
-      form: "f32",
-      delay: "f32",
-      idle: "f32",
-      pulse: "f32",
-      appear: "f32",
-      carry: "vec3",
-      states: "vec4",
-      waves: "vec4",
-    },
-    backends: { "glsl-es-300": { fragment: glass, vertex } },
-  });
-  return (await world.createAsset(13, definition.buffer)).source;
-}
 
 // All labels share one physical strip. It is angled toward the viewer
 // and sits entirely inside the row of grid cells specified by the actor.
@@ -114,9 +78,8 @@ function Axis({ width, z, ticks, font, arrival }) {
 // Optional glass primitives for a spatial actor. This root and its assets
 // are local to the child. Actors can also author the world directly via IPP.
 export async function createScene(world, contract, reduced, host) {
-  const shader = await glassProgram(world, contract);
+  const services = { shaders: await createShaders(world, contract, ["rest"]) };
   const root = createRoot(world, { contract, host });
-  const idle = ramp(contract, "idle", idleSeconds);
   const arrival = { contract, world, reduced };
   // Parts that were added together arrive together, and once.
   let groups = [],
@@ -139,24 +102,10 @@ export async function createScene(world, contract, reduced, host) {
   }
   return {
     render(parts, axis) {
-      const bindings = parts
-        .filter((p) => p.kind === "glass")
-        .map((p) => ({ target: p.id, track: 0 }));
       return root.render(
         <>
           <BlockAsset id="unit-block" />
           {axis && <Axis {...axis} arrival={arrival} />}
-          {!reduced && bindings.length > 0 && (
-            <>
-              <AnimationAsset id="idle" clip={idle} />
-              <Animation
-                source={assetRef("idle")}
-                autoPlay
-                looping
-                bindings={bindings}
-              />
-            </>
-          )}
           {group(parts).map(({ key, members }) => (
             <FadeParts
               {...arrival}
@@ -178,7 +127,7 @@ export async function createScene(world, contract, reduced, host) {
                       {...(kind === "glass" ? { floor: 0 } : {})}
                       size={size}
                       tint={linearColor(color)}
-                      shader={shader}
+                      services={services}
                       appear={appear}
                     />
                   );

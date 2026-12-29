@@ -1,14 +1,23 @@
 import { message, type ObjectValue } from "@aos";
 import { defineWorldActor, storeWorld } from "@ipp";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
-import { createRoom, type Settings, type Signal } from "./room";
-import { worldActions, type Area } from "./world-manager";
+import {
+  createRoom,
+  type Hand,
+  type Senses,
+  type Settings,
+  type Signal,
+  senses,
+} from "./room";
+import { worldActions, type Area, type Floor } from "./world-manager";
 
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
 let room: Awaited<ReturnType<typeof createRoom>> | undefined;
 let width = 0,
   height = 0;
-const grid: Settings = { view: "world", bloom: true };
+const grid: Settings = { view: "world", bloom: true, lost: false };
+// What an application says about itself leaves the camera alone.
+const said = new Set(["state", "work", "waits", "answer", "seen", "folded"]);
 
 export default defineWorldActor<ObjectValue, IppClient>({
   description: {
@@ -38,9 +47,36 @@ export default defineWorldActor<ObjectValue, IppClient>({
         ["incoming"],
         "Show messages between actors as light on the grid",
       ),
+      "screen.reading": message(["incoming"], "What agents have just read"),
+      "screen.pointing": message(["incoming"], "What an agent points at"),
+      "screen.talking": message(
+        ["incoming"],
+        "Whose turn it is in a voice conversation, and between which places",
+      ),
+      "screen.level": message(["incoming"], "Somebody who talks got louder"),
+      "screen.resting": message(
+        ["incoming"],
+        "The panels that need the server while it is gone",
+      ),
       "screen.signalled": message(
         ["outgoing"],
         "For how long lights run, or 0 if nothing has a place",
+      ),
+      "screen.floors": message(
+        ["incoming"],
+        "Who opened an application and whether it has crashed",
+      ),
+      "screen.called": message(
+        ["incoming"],
+        "The user points at something that waits, outside of its floor",
+      ),
+      "screen.hand": message(
+        ["incoming"],
+        "Where the pointer is on the tiles of a floor, or nothing",
+      ),
+      "screen.lost": message(
+        ["incoming"],
+        "Whether the connection to the server is lost",
       ),
       "screen.drawn": message(["outgoing"], "Applied camera and current Areas"),
     },
@@ -99,6 +135,14 @@ export default defineWorldActor<ObjectValue, IppClient>({
     }
     if (!room) throw Error("The shared IPP room is not open");
     const active = room;
+    /** The user turns to the floor at this address, or to none. */
+    const turn = (address: unknown) => {
+      if (address === null) delete grid.active;
+      else if (active.manager.areas.some((a) => a.address === address))
+        grid.active = address as string;
+      else throw Error("Unknown active Area");
+      active.manager.look(grid.active);
+    };
     const focus = async (area: Area) => {
       grid.pose = [
         area.x + area.width / 2,
@@ -119,7 +163,7 @@ export default defineWorldActor<ObjectValue, IppClient>({
         type === "area.reposition"
           ? "reposition"
           : type === "area.configure" &&
-              Object.keys(p).every((key) => key === "state")
+              Object.keys(p).every((key) => said.has(key))
             ? "state"
             : "edit";
       const result = await active.manager.apply(request, s.ctx, (areas) =>
@@ -137,20 +181,32 @@ export default defineWorldActor<ObjectValue, IppClient>({
       await s.ctx.reply(request, "screen.signalled", { seconds });
       return;
     }
+    const sense = senses.find((name) => type === `screen.${name}`);
+    if (sense) {
+      const seconds = active.sense(sense, p as Senses[typeof sense]);
+      await s.ctx.reply(request, "screen.signalled", { seconds });
+      return;
+    }
     if (type === "screen.active") {
-      if (p.address === null) delete grid.active;
-      else if (
-        typeof p.address === "string" &&
-        active.manager.areas.some((a) => a.address === p.address)
-      )
-        grid.active = p.address;
-      else throw Error("Unknown active Area");
-      active.manager.look(grid.active);
+      turn(p.address);
       await active.refresh(width, height, grid, "edit");
     } else if (type === "screen.effects") {
       if (typeof p.bloom !== "boolean") throw Error("Invalid camera effects");
       grid.bloom = p.bloom;
       await active.refresh(width, height, grid, "effects");
+    } else if (type === "screen.floors") {
+      active.manager.know(p.floors as Floor[]);
+      await active.refresh(width, height, grid, "state");
+    } else if (type === "screen.called") {
+      active.manager.call(p.address as string, p.id as string);
+      await active.refresh(width, height, grid, "state");
+    } else if (type === "screen.hand") {
+      if (p.address) grid.hand = p as Hand;
+      else delete grid.hand;
+      await active.refresh(width, height, grid, "state");
+    } else if (type === "screen.lost") {
+      grid.lost = p.lost === true;
+      await active.refresh(width, height, grid, "state");
     } else if (type === "screen.navigate") {
       const delta = p.delta;
       if (
@@ -162,6 +218,8 @@ export default defineWorldActor<ObjectValue, IppClient>({
       grid.pose = active.navigate(width, height, grid, delta as number[]);
       await active.refresh(width, height, grid, "gesture");
     } else if (type === "screen.view") {
+      // The line of the focus and the camera fly together.
+      if (p.active) turn(p.active);
       const view =
         Array.isArray(p.pose) &&
         p.pose.length === 6 &&
@@ -188,14 +246,16 @@ export default defineWorldActor<ObjectValue, IppClient>({
     await s.ctx.reply(request, "screen.drawn", {
       controls: frame.hits,
       view: frame.view,
-      traces: frame.traces,
-      areas: active.manager.describe(),
+      areas: active.describe(),
+      raised: active.raised(grid.active),
       grid,
       camera: {
         world: storeWorld(output.world),
         entity: String(output.entity),
         incarnation: String(output.incarnation),
       },
+      // The ground goes to sleep or wakes up.
+      ...(type === "screen.lost" && { seconds: active.lostSeconds }),
     });
   },
 });

@@ -10,6 +10,8 @@ const { outputFiles } = await build({
       export { drawElements, gaps, graphElement } from "@aos/semantic-ipp";
       export { screenView } from "./apps/ipp/web/screen-view.mjs";
       export { drawMarks } from "./apps/ipp/web/screen-marks.mjs";
+      export { overlayLayout } from "./apps/ipp/web/overlay-layout.mjs";
+      export { syllables } from "./apps/ipp/web/voice.mjs";
       export { parseMermaid } from "@ipp/graph";`,
     resolveDir: process.cwd(),
   },
@@ -38,9 +40,11 @@ const {
   element,
   gaps,
   graphElement,
+  overlayLayout,
   parseMermaid,
   readNodes,
   screenView,
+  syllables,
   vocabulary,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
@@ -360,6 +364,18 @@ test("the screen reads as numbered text with a graph as Mermaid", () => {
   assert.equal(number(view.read().text, 'item "Parser"'), parser);
 });
 
+test("what the parts of a graph do reads along with its Mermaid", () => {
+  const graph = parseMermaid(source);
+  graph.nodes.find((n) => n.id === "Parser").state = "busy";
+  graph.edges.find((e) => e.label === "writes").state = "error";
+  const view = screenView((address) => address);
+  view.update(room({ graph }));
+  const { text } = view.read();
+  assert.match(text, /item "Parser" · state busy$/m);
+  assert.match(text, /graph "Pipeline" · failed Parser -> events-db/);
+  assert.doesNotMatch(text, /item "Gateway"/);
+});
+
 test("screen search returns numbered matches and scopes each cursor to the reader and view", () => {
   const view = screenView((a) => a);
   view.update(room({ focus: "Parser" }));
@@ -504,15 +520,28 @@ test("a highlight follows its element, survives scrolling and never breaks on a 
     drawMarks(overlay, marks, viewport);
     return overlay;
   };
+  // In the World, the frame is the light of a floor. It is where the panel
+  // shows the element, in cells and never at an angle to it.
+  const [pane] = room().surfaces.get("/apps/ops").planes;
+  const { low, high, side, width } = mark.place;
+  assert.deepEqual([side, width], [pane.x, pane.width]);
+  assert.equal(low[2], pane.z);
+  assert.equal(high[2], pane.z);
+  assert.ok(low[0] >= pane.x && high[0] <= pane.x + pane.width);
+  assert.ok(low[1] >= pane.y && high[1] <= pane.y + pane.height);
+  assert.ok(second.place.high[1] < low[1], "the button is further down");
+  // The Shell adds the note, and nothing that lies over the window.
   const drawn = layer(view.marks());
   assert.ok(drawn.parts.some((p) => p.label === "Nearly full"));
-  assert.equal(drawn.parts, drawn.parts);
-  assert.ok(drawn.marks.length > 8);
-  for (const p of drawn.parts)
-    assert.ok(p.x >= 0 && p.y >= 0 && p.x <= 1200 && p.y <= 800);
+  assert.equal(drawn.parts.length, 2);
+  const named = { parts: [] };
+  drawMarks(named, view.marks(), viewport, { who: "Codex" });
+  assert.deepEqual(
+    named.parts.filter((p) => p.label).map((p) => p.label),
+    ["Codex", "Nearly full"],
+  );
 
-  // The note keeps clear of the elements around it, and each end of a
-  // bracket follows the slant of its window.
+  // The note keeps clear of the elements around it.
   const [paper] = drawn.parts.filter((p) => p.finish === "tip");
   for (const o of mark.others)
     assert.ok(
@@ -522,15 +551,33 @@ test("a highlight follows its element, survives scrolling and never breaks on a 
         paper.y + paper.h <= o.y,
       JSON.stringify({ paper, o }),
     );
-  const bars = drawn.parts.filter((p) => p.h > 2 && p.w === 2).slice(0, 4);
-  const [leftTop, , rightTop] = bars;
-  assert.ok(
-    Math.abs(
-      rightTop.y - leftTop.y - mark.rect.slope * (rightTop.x - leftTop.x),
-    ) < 1,
+  // On a card the Shell itself draws the frame, straight like the card.
+  const card = layer([
+    {
+      rect: { x: 300, y: 200, width: 120, height: 30 },
+      visible: true,
+      card: true,
+    },
+  ]).parts;
+  assert.deepEqual(
+    card.map(({ x, y, w, h }) => [x, y, w, h]),
+    [
+      [294, 196, 132, 2],
+      [294, 232, 132, 2],
+      [294, 196, 2, 38],
+      [424, 196, 2, 38],
+    ],
   );
 
-  // The camera moves on. The bracket follows, then points off screen.
+  // A whole application has the frame on its floor.
+  view.focus([number(text, "application")]);
+  const [whole] = view.marks();
+  assert.equal(whole.area, "/world/1");
+  assert.equal(whole.place.low[1], whole.place.high[1]);
+  assert.ok(whole.place.high[0] > 20 && whole.place.high[2] > 7);
+  view.focus([store, clean], "Nearly full");
+
+  // The camera moves on. The note follows, then points off screen.
   view.update(
     room({
       mutate: (s) => {
@@ -558,6 +605,150 @@ test("a highlight follows its element, survives scrolling and never breaks on a 
   assert.equal(view.marks().length, 2);
   view.clear();
   assert.deepEqual(layer(view.marks()).parts, []);
+});
+
+test("reading says what it gave away, and marks it where that is", () => {
+  const view = screenView((address) => address);
+  view.update(room());
+  const { text, given } = view.read();
+  // Every number in the text, and no other.
+  const numbers = [...text.matchAll(/^\s*(\d+)[ [(]/gm)].map((m) => +m[1]);
+  assert.deepEqual(
+    given.toSorted((a, b) => a - b),
+    [...new Set(numbers)].sort((a, b) => a - b),
+  );
+  const traces = (list, picture) =>
+    view.traces(new Map(list.map((n) => [n, { n: 1, picture }])));
+  const all = traces(given);
+  const trace = (pattern) =>
+    all.find((m) => m.id === String(number(text, pattern)));
+  assert.ok(trace('database "events-db"').low);
+  // Its rows are marked, so the group and the application are not as well.
+  assert.equal(trace('group "Stores"'), undefined);
+  assert.equal(trace("application"), undefined);
+  // A block of the graph has its own place and no panel.
+  const block = all.find((m) => m.low && m.side === undefined);
+  assert.ok(block.high[1] > block.low[1]);
+  // One element gives away only its own part, and a search only its matches.
+  const store = number(text, 'database "events-db"');
+  assert.deepEqual(view.read({ element: store }).given.includes(store), true);
+  const button = number(text, "button");
+  assert.ok(!view.read({ element: store }).given.includes(button));
+  assert.deepEqual(view.read({ search: { text: "free up" } }).given, [button]);
+  // Nothing new is given away while nothing changes.
+  const { revision } = view.read();
+  assert.deepEqual(view.read({ since: revision }).given, []);
+  assert.deepEqual(view.since(revision, given), []);
+  assert.deepEqual(view.traces(new Map()), []);
+
+  // They know that something was typed, not what. A picture shows it.
+  const field = { type: "input", id: "name", label: "Name", action: "n" };
+  view.update(room({ items: [{ ...field, value: "Ada" }] }));
+  const form = view.read();
+  const name = number(form.text, 'input "Name"');
+  const typed = (picture) =>
+    traces(form.given, picture).find((m) => m.id === String(name));
+  assert.equal(typed().held, true);
+  assert.equal(typed(true).held, undefined);
+  view.update(room({ items: [field] }));
+  assert.equal(typed().held, undefined);
+
+  // An application that says nothing of itself has only its floor.
+  view.update(
+    room({
+      mutate({ surfaces }) {
+        const ops = surfaces.get("/apps/ops");
+        ops.elements = undefined;
+        for (const plane of ops.planes) plane.elements = undefined;
+      },
+    }),
+  );
+  const [only, ...more] = traces(view.read().given);
+  assert.deepEqual(more, []);
+  assert.equal(only.area, "/world/1");
+  assert.equal(only.low, undefined);
+});
+
+test("a voice becomes a few syllables, and silence is said once", () => {
+  const hear = syllables("you");
+  const sent = [];
+  // One sample every 40 ms: a word that swells, a pause, then a long sound.
+  const samples = [0, 0, 0.25, 0.75, 1, 0.75, 0.5, 0.25, 0, 0, 0];
+  samples.push(...Array.from({ length: 25 }, () => 1), 0, 0);
+  samples.forEach((level, i) => {
+    const value = hear(level, 40 * i);
+    if (value) sent.push([40 * i, value.level, value.lift === true]);
+  });
+  assert.deepEqual(sent.slice(0, 4), [
+    [80, 0.25, false],
+    [120, 0.75, true],
+    [160, 1, true],
+    [320, 0, false],
+  ]);
+  const long = sent.slice(4, -1);
+  assert.ok(long.every(([, level, lift]) => level === 1 && !lift));
+  assert.equal(long.length, 5, "five in a second");
+  assert.equal(sent.at(-1)[1], 0);
+});
+
+test("the Shell names everyone who reads, as many as fit", () => {
+  const owner = { address: "/apps/reading", id: "reading" };
+  const draw = (names, width = 1200, more = {}) =>
+    overlayLayout(
+      {
+        widgets: [
+          {
+            anchor: "top-right",
+            layout: "tray",
+            owner,
+            items: [
+              { icon: "eye", text: "Nobody", action: "reading:access", names },
+            ],
+          },
+        ],
+        owner: { address: "/world/shell", id: "shell" },
+        agents: { available: true, agents: [], windows: [], count: () => 0 },
+        waiting: { count: 0 },
+        views: [],
+        page: 0,
+        ...more,
+      },
+      { width, height: 700 },
+    );
+  const line = (overlay) =>
+    overlay.parts.find((p) => / reading/.test(p.label ?? ""))?.label;
+  const eye = (overlay) => overlay.parts.find((p) => p.finish === "eyeIcon");
+  const nobody = draw([]);
+  assert.equal(line(nobody), undefined);
+  assert.ok(eye(nobody));
+  const one = draw(["Codex"]);
+  assert.equal(line(one), "Codex is reading your screen");
+  // It lights up where it was.
+  assert.deepEqual([eye(one).x, eye(one).y], [eye(nobody).x, eye(nobody).y]);
+  const names = ["Codex", "Claude", "Voice"];
+  assert.equal(
+    line(draw(names)),
+    "Codex, Claude and Voice are reading your screen",
+  );
+  // Nothing that the Shell puts there may cover the names, and nothing jumps
+  // when they come.
+  for (const count of [0, 2]) {
+    const more = { waiting: { count } };
+    const busy = draw(names, 1200, more);
+    const label = busy.parts.find((p) => / reading/.test(p.label ?? ""));
+    const bottom = label.y + label.size;
+    for (const p of busy.parts)
+      if (p !== label && p.x + p.w > label.x && p.y + p.h > label.y + 3)
+        assert.ok(p.y >= bottom, JSON.stringify({ label, p }));
+    assert.ok(busy.signs >= bottom);
+    assert.equal(draw([], 1200, more).signs, busy.signs);
+  }
+  const narrow = draw(names, 360);
+  assert.equal(line(narrow), "Codex and 2 more are reading your screen");
+  assert.equal(
+    narrow.controls.find((c) => c.action === "reading:access").tip,
+    "Codex, Claude and Voice are reading your screen",
+  );
 });
 
 test("an application cannot describe another one or repeat an ID across its surfaces", () => {

@@ -1,18 +1,31 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { build } from "esbuild";
 import {
   blockMesh,
-  faces,
-  linkMeshes,
-  longest,
-  stepMesh,
+  stepMeshes,
   symbolMesh,
 } from "../../apps/ipp/grid/diagram-mesh.js";
+import {
+  createCast,
+  partsOf,
+  raised,
+} from "../../apps/ipp/grid/diagram-parts.js";
+import {
+  headLength,
+  linkFaces,
+  linkMeshes,
+  longest,
+  reach,
+} from "../../apps/ipp/grid/link-mesh.js";
+import { claimed } from "../../apps/ipp/grid/work.js";
 import { pickControl } from "../../apps/ipp/web/navigation.mjs";
 import { homeView, tileSize } from "../../apps/ipp/web/ground.mjs";
+import { height } from "../../apps/ipp/web/language.mjs";
 import { boxProjection } from "../../apps/ipp/web/projection.mjs";
+import { openDiagrams } from "./diagram-bench.mjs";
+import { launchBrowser } from "./launch-browser.mjs";
 
 const { outputFiles } = await build({
   stdin: {
@@ -132,14 +145,22 @@ test("graph scenes publish picks only after a successful render and retire remov
   const count = drawn.length;
   await scene.touch({ action: second.action, pressed: false });
   assert.deepEqual(lit(), [0, 0.5]);
-  await scene.touch({ action: second.action, pressed: true });
+  await scene.touch({ action: second.action, pressed: false });
   assert.equal(drawn.length, count + 1);
   await scene.render("font", [a, b]);
   assert.deepEqual(lit(), [0, 0.5]);
+  // It sinks under a press, and rises again after it.
+  const hand = () => drawn.at(-1).views[1].blocks[0].hand;
+  assert.equal(hand(), "over");
+  await scene.touch({ action: second.action, pressed: true });
+  assert.equal(hand(), "pressed");
+  await scene.touch({ action: second.action, pressed: false });
+  assert.equal(hand(), "over");
   await scene.touch({ action: "compare" });
   assert.deepEqual(lit(), [0, 0]);
+  assert.equal(hand(), undefined);
   await scene.touch({});
-  assert.equal(drawn.length, count + 3);
+  assert.equal(drawn.length, count + 5);
   await scene.close();
   assert.equal(scene.volumes.length, 0);
 });
@@ -298,7 +319,7 @@ test("Flowchart axes reverse, flat mode unfolds groups and cycles terminate", ()
 // Every mesh that the World builds from a view.
 function meshes(view) {
   return [
-    ...stepMesh(view),
+    ...[...stepMeshes(view).values()].flat(),
     ...view.blocks.map((b) => blockMesh(b.shape, ...b.size)),
     ...view.blocks.flatMap(({ symbol }) =>
       symbol ? [symbolMesh(symbol.strokes, symbol.size)] : [],
@@ -369,26 +390,35 @@ function touches(point, [a, b, c]) {
   );
 }
 
+// What the third color lane of a link says, see link-mesh.js.
+const faceOf = (v) => Math.floor(Math.round(v[5] * 32) / 4);
+const sideOf = (v) => Math.round(v[5] * 32) % 4;
+
 function checkTips(view) {
   const meshes = linkMeshes(view);
   for (const link of view.links) {
     const { data, length } = meshes.get(link.id);
     const wire = triangles(data);
     const check = (id, distance) => {
-      // The point of the head comes first on its top face. The shaft ends
-      // earlier, so only the head has this value of the distance lane.
-      const [tip] = wire.find(
-        ([v]) =>
-          v[5] === faces.top / 8 && v[3] === Math.fround(distance / longest),
-      );
-      // The shaft reaches the 0.36-unit head even on dotted links.
+      // The point of a head is the only corner in the middle of the row.
+      const tip = wire
+        .flat()
+        .find(
+          (v) =>
+            faceOf(v) === linkFaces.head &&
+            sideOf(v) === 1 &&
+            v[3] === Math.fround(distance / longest),
+        );
+      // The tiles reach the head, even on dotted links. The gap before it is not
+      // wider than between two of them.
+      const near = Math.hypot(headLength + 0.06, reach) + 0.001;
       assert.ok(
         wire
           .flat()
           .some(
             (v) =>
-              v[3] !== tip[3] &&
-              Math.hypot(v[0] - tip[0], v[1] - tip[1], v[2] - tip[2]) < 0.36,
+              faceOf(v) !== linkFaces.head &&
+              Math.hypot(v[0] - tip[0], v[1] - tip[1], v[2] - tip[2]) < near,
           ),
         `${link.id}: detached head at ${id}`,
       );
@@ -446,7 +476,7 @@ test("Focus only changes the light of blocks and links", async () => {
   const graph = parseMermaid(
     await readFile("scripts/js/fixtures/graphs/aos.mmd", "utf8"),
   );
-  const dark = ({ blocks, links, connections, ...view }) => ({
+  const dark = ({ blocks, links, connections, focus, ...view }) => ({
     ...view,
     blocks: blocks.map(({ lit, ...block }) => block),
     links: links.map(({ lit, ...link }) => link),
@@ -466,6 +496,180 @@ test("Focus only changes the light of blocks and links", async () => {
     for (const { nodes, lit } of view.links)
       assert.equal(lit, nodes.includes(focus) ? 1 : -1);
   }
+});
+
+test("A graph says what its nodes and links do, which changes nothing else in it", () => {
+  const ends = [
+    ["a", "b"],
+    ["b", "c"],
+    ["c", "d"],
+  ];
+  const graph = (nodes = {}, edges = []) => ({
+    nodes: ["a", "b", "c", "d"].map((id) => ({ id, state: nodes[id] })),
+    edges: ends.map(([source, target], i) => ({
+      source,
+      target,
+      state: edges[i],
+    })),
+  });
+  const said = graph({ a: "busy", b: "error", c: "done" }, ["error", "busy"]);
+  const view = graphView(said, { ...frame, attention: ["a"] });
+  // That it waits for the user comes before anything else.
+  assert.deepEqual(
+    view.blocks.map((b) => b.state),
+    ["attention", "error", "done", undefined],
+  );
+  assert.deepEqual(
+    view.links.map((l) => l.state),
+    ["error", "busy", undefined],
+  );
+  assert.deepEqual(
+    view.labels.map((l) => l.tone),
+    ["amber", "error", "text", "text"],
+  );
+  const plain = ({ blocks, links, labels, ...rest }) => ({
+    ...rest,
+    blocks: blocks.map(({ state, ...block }) => block),
+    links: links.map(({ state, ...link }) => link),
+    labels: labels.map(({ tone, ...label }) => label),
+  });
+  assert.deepEqual(plain(view), plain(graphView(graph(), frame)));
+  assert.throws(() => graphView(graph({ a: "broken" }), frame), /attention/);
+  assert.throws(() => graphView(graph({}, ["done"]), frame), /state of a link/);
+
+  // Many links in one say the worst of them.
+  const all = parseMermaid(systems);
+  const bundle = () =>
+    graphView(all, frame).links.find((l) => l.nodes.length > 2);
+  const [a, b, c, d] = bundle().nodes;
+  const edge = (source, target) =>
+    all.edges.find((e) => e.source === source && e.target === target);
+  edge(a, b).state = "busy";
+  assert.equal(bundle().state, "busy");
+  edge(c, d).state = "error";
+  assert.equal(bundle().state, "error");
+
+  // AOS has not seen any of it, so a block moves less than a tile that it has.
+  const block = { state: "error" };
+  assert.equal(raised(block).to, claimed * height.broken);
+  assert.ok(raised({ state: "attention" }).to < height.flagSeen);
+  assert.equal(raised({ state: "done" }).to, 0);
+  assert.equal(raised({ hand: "over" }).to, height.hand);
+  assert.equal(raised({ hand: "pressed" }).to, height.pressed);
+});
+
+test("A link says its kind and where it leads without light or motion", () => {
+  const kinds = [
+    ["forward", false],
+    ["both", false],
+    ["forward", true],
+    ["none", false],
+    ["none", true],
+    ["both", true],
+  ];
+  const path = [
+    [0, 0, 0],
+    [4, 0, 0],
+    [4, 0, 5],
+  ];
+  const links = kinds.map(([arrow, dotted], id) => ({
+    ...{ id, arrow, dotted, path, nodes: [] },
+  }));
+  const meshes = linkMeshes({ links, blocks: [], bundled: true });
+  const looks = links.map(({ id }) => {
+    const { data, length } = meshes.get(id);
+    const all = triangles(data);
+    const tiles = all.filter((t) => faceOf(t[0]) < linkFaces.corner);
+    // Whether the tiles between two places along the link point to its target.
+    const points = (from, to) => {
+      const ways = tiles.flatMap((t) => {
+        const [a, , b] = [...t].sort((a, b) => a[3] - b[3]);
+        return a[3] * longest < to && b[3] * longest > from
+          ? [Math.sign(b[4] - a[4])]
+          : [];
+      });
+      return [...new Set(ways)];
+    };
+    const heads = all.flat().filter((v) => faceOf(v) === linkFaces.head);
+    return {
+      face: [...new Set(tiles.flat().map(faceOf))],
+      ways: [points(0, length / 2 - 0.2), points(length / 2 + 0.2, length)],
+      heads: [...new Set(heads.map((v) => (v[3] > 0 ? "end" : "start")))],
+    };
+  });
+  const { arrows, squares, arrowDashes, squareDashes } = linkFaces;
+  const both = { ways: [[-1], [1]], heads: ["end", "start"] };
+  const one = { ways: [[1], [1]], heads: ["end"] };
+  const none = { ways: [[1], [1]], heads: [] };
+  assert.deepEqual(looks, [
+    { face: [arrows], ...one },
+    { face: [arrows], ...both },
+    { face: [arrowDashes], ...one },
+    { face: [squares], ...none },
+    { face: [squareDashes], ...none },
+    { face: [arrowDashes], ...both },
+  ]);
+});
+
+test("A graph that changes in part keeps the rest and only lays what is new", () => {
+  const made = { steps: new Map(), links: new Map() };
+  const cast = createCast();
+  const show = (source) => {
+    const view = graphView(parseMermaid(source), frame);
+    const parts = partsOf(
+      view,
+      stepMeshes(view, made.steps),
+      linkMeshes(view, made.links),
+    );
+    const groups = cast.update(parts, view.size);
+    // Asked again, it says the same.
+    assert.deepEqual(cast.update(parts, view.size), groups);
+    return groups.map(({ key, leaves = false, members }) => ({
+      key,
+      leaves,
+      members: new Map([...members].map(([name, m]) => [name, { ...m }])),
+    }));
+  };
+  const names = ({ members }) => [...members.values()].map((m) => m.id);
+  const finish = (groups) => {
+    for (const { key } of groups) {
+      cast.ended(key);
+      cast.over(key);
+    }
+  };
+  const before = show("graph LR; a-->b; b-->c");
+  assert.equal(before.length, 1);
+  assert.ok([...before[0].members.values()].every((m) => m.made));
+  finish(before);
+
+  const grown = show("graph LR; a-->b; b-->c; a-->d");
+  const [old, fresh] = grown.filter((g) => !g.leaves);
+  // At most the old way of a link goes.
+  for (const { leaves, members } of grown)
+    if (leaves) assert.ok([...members.values()].every((m) => m.part.of));
+  const kept = names(old);
+  assert.ok(kept.every((id) => names(before[0]).includes(id)));
+  for (const name of ["node a", "node b", "node c"])
+    assert.ok(old.members.has(name), name);
+  assert.ok(fresh.members.has("node d"));
+  // A new block and its links are lit as new. One that only takes another way
+  // now is not.
+  for (const { made, late, part } of fresh.members.values()) {
+    if (part.kind !== "link") continue;
+    assert.equal(made, part.of === "link a d 0", part.of);
+    assert.ok(late > fresh.members.get("node d").late);
+  }
+  assert.ok(fresh.members.get("node d").made);
+  finish(grown);
+
+  const shrunk = show("graph LR; a-->b; b-->c");
+  const gone = shrunk.find((g) => g.leaves);
+  assert.ok(gone.members.has("node d"));
+  assert.ok(!gone.members.has("node a"));
+  finish(shrunk);
+  assert.ok(!show("graph LR; a-->b; b-->c").some((g) => g.leaves));
+  // Nothing of what is gone stays in the caches.
+  assert.equal(made.links.size, 2);
 });
 
 test("A compound graph keeps stages on trays with distinct sockets", () => {
@@ -1486,4 +1690,128 @@ test("a changed text does not route the links of a large graph again", () => {
   assert.deepEqual(moved(first.result, next.result), []);
   assert.deepEqual(rerouted(first.result, next.result), []);
   assert.ok(next.cost < first.cost / 4, `${next.cost} of ${first.cost}`);
+});
+
+// The same with the real IPP: what is on the floor, as it is drawn.
+const seen = {
+  areas: [{ id: "map", x: -11, z: -7, width: 22, depth: 13 }],
+  settings: { active: "/world/map", pose: [0.75, 2, 0, 17, 24, 17] },
+  floor: "map",
+};
+let browser;
+before(async () => {
+  browser = await launchBrowser();
+});
+after(() => browser?.close());
+
+const storage = (more = {}, extra = []) => ({
+  id: "stores",
+  origin: [1, 0, 1],
+  size: [20, 9, 11],
+  graph: {
+    nodes: [
+      { id: "parser", state: more.parser },
+      { id: "db", kind: "cylinder", state: more.db },
+      ...extra.map((id) => ({ id })),
+    ],
+    edges: [
+      { source: "parser", target: "db", state: more.link },
+      ...extra.map((target) => ({ source: "parser", target })),
+    ],
+  },
+  focus: more.focus,
+});
+// Whether a part is drawn, see the time in its `home` in diagram.jsx.
+const there = ({ appear, home }) =>
+  home[2] < -1000 || (appear > 0.999 && home[2] < 1000);
+/** The parts that are drawn with the glass of a diagram, when they fulfil `is`. */
+async function partsWhen(world, is) {
+  for (let i = 0; ; i++) {
+    const all = await world.parts();
+    const parts = new Map(
+      all.filter((p) => p.home).map((p) => [p.id.split("/")[2], p]),
+    );
+    if (is(parts)) return parts;
+    assert.ok(i < 100, `Still ${JSON.stringify([...parts])}`);
+    await world.wait(0.1);
+  }
+}
+
+test("A graph on a floor rises, changes in place and goes, without a gap", async (t) => {
+  const world = await openDiagrams({ ...seen, browser });
+  t.after(() => world.close());
+  const stands = (parts) => parts.size && [...parts.values()].every(there);
+  await world.draw(storage());
+  const before = await partsWhen(world, stands);
+  // Once it stands, no moment comes in which something of it is missing.
+  for (let i = 0; i < 12; i++)
+    assert.ok(stands(await partsWhen(world, Boolean)));
+
+  await world.draw(
+    storage({ parser: "busy", db: "error", link: "busy" }, ["log"]),
+  );
+  const sinks = claimed * height.broken;
+  const after = await partsWhen(
+    world,
+    (parts) =>
+      stands(parts) && Math.abs(parts.get("node db 1").raise - sinks) < 0.01,
+  );
+  for (const name of ["node parser 1", "node db 1"])
+    assert.equal(after.get(name).entity, before.get(name).entity, name);
+  assert.ok([...after.keys()].some((name) => name.startsWith("node log ")));
+  // What an agent says is weaker than what AOS has seen.
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 0.01, `${a} is not ${b}`);
+  near(after.get("node parser 1").states[0], claimed);
+  near(after.get("node db 1").states[1], claimed);
+  const wire = [...after].find(([name]) => name.startsWith("link parser db"));
+  near(wire[1].states[0], claimed);
+
+  // Without a connection it goes dark where it stands, and wakes up again.
+  const told = storage({ parser: "busy", db: "error", link: "busy" }, ["log"]);
+  for (const lost of [true, false]) {
+    await world.draw({ ...told, lost });
+    const dark = (part) => Math.abs(part.lost - (lost ? 1 : 0)) < 0.01;
+    const same = await partsWhen(
+      world,
+      (parts) => stands(parts) && [...parts.values()].every(dark),
+    );
+    assert.deepEqual([...same.keys()].sort(), [...after.keys()].sort());
+  }
+
+  await world.draw();
+  await partsWhen(world, (parts) => !parts.size);
+  assert.deepEqual(world.errors, []);
+});
+
+test("The user's line runs from block to block, and without motion all is there at once", async (t) => {
+  for (const reduced of [false, true]) {
+    const world = await openDiagrams({ ...seen, browser, reduced });
+    t.after(() => world.close());
+    await world.draw(storage({ db: "error" }));
+    if (reduced) {
+      const parts = await partsWhen(world, Boolean);
+      assert.ok([...parts.values()].every(there));
+      assert.equal(
+        parts.get("node db 1").raise,
+        Math.fround(claimed * height.broken),
+      );
+      assert.equal(parts.get("node db 1").states[1], Math.fround(claimed));
+    }
+    const line = async () =>
+      (await world.parts()).find((p) => p.id === "graph-focus");
+    assert.ok(!((await line())?.shown > 0));
+    const places = [];
+    for (const focus of ["parser", "db"]) {
+      await world.draw(storage({ db: "error", focus }));
+      await world.wait(reduced ? 0.1 : 1.2);
+      const { shown, place, high } = await line();
+      assert.ok(shown > 0.5, `${shown}`);
+      places.push([place.x, high[0]]);
+    }
+    assert.ok(places[1][0] > places[0][0] + places[0][1], `${places}`);
+    await world.draw(storage({ db: "error" }));
+    await world.wait(reduced ? 0.1 : 1.2);
+    assert.ok((await line()).shown < 0.01);
+    assert.deepEqual(world.errors, []);
+  }
 });
