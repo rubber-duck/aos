@@ -198,14 +198,13 @@ export class Streets {
     const left = 2 * (x + this.room.left),
       back = 2 * (z + this.room.back);
     const ports: Port[] = [];
-    // The middle of each side is best.
-    for (let n = 1; n < 2 * d; n++) {
-      const cost = 0.2 * Math.abs(n - d);
+    // The middle of a side is best. On the left it is the end at the front: the
+    // opening view does not show that side, and the block hides what is near it.
+    for (let n = 1; n < 2 * d; n++)
       ports.push(
-        { i: left + 2 * w, j: back + n, way: 0, cost },
-        { i: left, j: back + n, way: 1, cost },
+        { i: left + 2 * w, j: back + n, way: 0, cost: 0.2 * Math.abs(n - d) },
+        { i: left, j: back + n, way: 1, cost: 0.3 * (2 * d - 1 - n) },
       );
-    }
     for (let n = 1; n < 2 * w; n++) {
       const cost = 0.2 * Math.abs(n - w);
       ports.push({ i: left + n, j: back + 2 * d, way: 2, cost });

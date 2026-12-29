@@ -1,33 +1,29 @@
-// The meshes of the links of a graph. A link is a row of small flat tiles that
-// lies on the steps and climbs their walls. Its shape says all there is to say:
-// the tiles point to where it leads and an arrowhead touches the block there.
-// Every second tile is missing on a dashed one, and those of a link without an
-// arrow are square.
+// The meshes of the links of a graph. A link is one thin line that lies on the
+// steps and climbs their walls, with an arrowhead that touches the block it
+// leads to. Its corners are round. A dashed link is a line with gaps.
 //
-// A straight run is one strip, and the shader cuts its tiles out, see
-// link-glass.js. The color lanes hold how far along the link a point is, the
-// number of the tile there, and what a face is with the side of the row.
+// All of it is one ribbon, which is wider than the line. The color lanes hold
+// how far along the link a point is, the number of the dash there, and what a
+// face is with the side of the ribbon. See link-glass.js.
 import { blockLip as lip } from "../web/ground.mjs";
 import { inset, keep, Mesh } from "./diagram-mesh.js";
 
 /** What the third color lane says about a face, with 0, 1 or 2 for its side. */
-export const linkFaces = {
-  arrows: 0,
-  squares: 1,
-  arrowDashes: 2,
-  squareDashes: 3,
-  corner: 4,
-  head: 5,
-};
-/** Links are at most this long, in units, and have at most this many tiles. */
+export const linkFaces = { line: 0, dashes: 1, head: 2 };
+/** Links are at most this long, in units, and have at most this many dashes. */
 export const longest = 1024,
   most = 4096;
-/** From one tile to the next. A corner is in the middle of a cell. */
-export const pitch = 0.25;
-/** Half as wide as the space for a tile, and for a head. */
-export const reach = 0.15,
-  headReach = 0.23;
-export const headLength = 0.34;
+/** Half as wide as the line, as its ribbon, and as a head. */
+export const lineReach = 0.065,
+  reach = 0.15,
+  headReach = 0.28;
+export const headLength = 0.52;
+/** From one dash to the next, and the gap between them. */
+export const pitch = 0.6,
+  gap = 0.24;
+// A corner is as round as those of the figures.
+const bend = 0.3,
+  bendSteps = 6;
 
 /** Keep a sliver of air between a link and its tile. */
 const above = 0.02;
@@ -129,7 +125,7 @@ function runs(points) {
       leg.way[1] < 0
         ? (before?.way[0] ?? after?.way[0] ?? 0)
         : -(after?.way[0] ?? before?.way[0] ?? 0);
-    leg.aside = x * (reach - inset);
+    leg.aside = x * (lineReach - inset);
   }
   return { legs, total: start };
 }
@@ -139,13 +135,19 @@ function linkMesh(points, arrow, dotted) {
   const mesh = new Mesh();
   const { legs, total } = runs(points);
   if (!legs.length) return { data: undefined, length: 0 };
+  const ends = { start: arrow === "both", end: arrow !== "none" };
+  const first = ends.start ? headLength : 0,
+    last = total - (ends.end ? headLength : 0);
+  // The dashes are spread so that the link begins and ends with a whole one.
+  const drawn = Math.max(0, last - first) + gap;
+  const dashes = Math.max(1, Math.round(drawn / pitch)) / drawn;
   const lane = (face, side) => (4 * face + side) / 32;
   const across = (way) => (way[1] ? [1, 0, 0] : [way[2], 0, -way[0]]);
-  const vertex = (at, along, tile, face, side) =>
+  const vertex = (at, along, dash, face, side) =>
     mesh.vertices.push(
       ...at,
       Math.min(1, Math.max(0, along / longest)),
-      tile / most,
+      Math.max(0, dash) / most,
       lane(face, side),
     );
   // One that climbs can be seen from both sides.
@@ -153,20 +155,19 @@ function linkMesh(points, arrow, dotted) {
     mesh.indices.push(...corners);
     if (way[1]) mesh.indices.push(...corners.reverse());
   };
-  // A part of a run, whose tiles have the numbers from `first` to `last`.
-  const strip = ({ from, way, start, aside }, [a, b], [first, last], face) => {
+  const face = dotted ? linkFaces.dashes : linkFaces.line;
+  // Two corners of the ribbon, and what is between them and the two before.
+  const cut = (at, side, along, way, joined) => {
     const n = mesh.count;
-    const side = across(way);
-    for (const [t, tile] of [
-      [a, first],
-      [b, last],
-    ])
-      for (const v of [0, 2]) {
-        const at = add(add(from, way, t), side, (v - 1) * reach);
-        at[0] += aside ?? 0;
-        vertex(at, start + t, tile, face, v);
-      }
-    fill(way, n, n + 2, n + 3, n, n + 3, n + 1);
+    for (const v of [0, 2])
+      vertex(
+        add(at, side, (v - 1) * reach),
+        along,
+        (along - first) * dashes,
+        face,
+        v,
+      );
+    if (joined) fill(way, n - 2, n, n + 1, n - 2, n + 1, n - 1);
   };
   const head = ({ from, way, aside }, t, along) => {
     const n = mesh.count;
@@ -186,77 +187,80 @@ function linkMesh(points, arrow, dotted) {
     fill(way, n, n + 2, n + 1, n, n + 3, n + 2, n, n + 1, n + 4);
   };
 
-  const pointed = arrow !== "none";
-  const face =
-    linkFaces[
-      dotted
-        ? pointed
-          ? "arrowDashes"
-          : "squareDashes"
-        : pointed
-          ? "arrows"
-          : "squares"
-    ];
-  // The numbers of `count` tiles from `n` on that point the other way. The same
-  // ones are even.
-  const back = (n, count) =>
-    count % 2 ? [n + count, n] : [n + count + 1, n + 1];
-  // Which way the tiles point: from the middle if it has two heads.
-  const middle = arrow === "both" ? total / 2 : 0;
-  // The tiles are counted along the whole link, which tells the dashes. What
-  // ends a run of them, a corner or a head, takes the place of an even one.
-  let number = arrow === "both" ? 1 : 0;
+  // How much of a leg its corner with the next one takes. A head stays straight.
+  const flat = legs.map((leg) => !leg.way[1]);
+  const room = legs.map(
+    ({ length }, i) =>
+      length -
+      (i === 0 && ends.start ? headLength : 0) -
+      (i === legs.length - 1 && ends.end ? headLength : 0),
+  );
+  const round = legs.map((_, i) => {
+    if (!flat[i] || !flat[i + 1]) return 0;
+    const before = i === 0 ? room[i] : room[i] / 2,
+      after = i + 2 === legs.length ? room[i + 1] : room[i + 1] / 2;
+    const r = Math.min(bend, before, after);
+    // A tighter one would fold the ribbon, so it is a sharp corner.
+    return r > reach ? r : 0;
+  });
+  let joined = false;
   for (const [i, leg] of legs.entries()) {
-    const next = legs[i + 1];
-    const cornerBefore = i > 0 && !leg.way[1] && !legs[i - 1].way[1];
-    const cornerAfter = next && !leg.way[1] && !next.way[1];
-    const from =
-      i === 0 && arrow === "both" ? headLength : cornerBefore ? pitch / 2 : 0;
-    const to =
-      leg.length -
-      (!next && pointed ? headLength : cornerAfter ? pitch / 2 : 0);
-    if (cornerBefore) {
-      const n = mesh.count;
-      const half = pitch / 2;
-      for (const [x, z] of [
-        [-half, half],
-        [half, half],
-        [half, -half],
-        [-half, -half],
-      ])
-        mesh.vertices.push(
-          ...add(leg.from, [x, 0, z]),
-          leg.start / longest,
-          x > 0 ? 1 / most : 0,
-          lane(linkFaces.corner, z > 0 ? 0 : 2),
-        );
-      mesh.indices.push(n, n + 1, n + 2, n, n + 2, n + 3);
-      number++;
+    const { from, way, start, length, aside = 0 } = leg;
+    const side = across(way);
+    const place = (t) => {
+      const at = add(from, way, t);
+      at[0] += aside;
+      return at;
+    };
+    const before = legs[i - 1],
+      next = legs[i + 1];
+    // Beside a wall that faces sideways the line ends where it climbs.
+    const beside = (other) => (other?.aside ? lineReach - inset : 0);
+    const a = i ? round[i - 1] - beside(before) : first;
+    const b = next
+      ? length - round[i] + beside(next)
+      : length - (ends.end ? headLength : 0);
+    const sharp = [i - 1, i].map((n) => flat[n] && flat[n + 1] && !round[n]);
+    if (!(flat[i] && flat[i - 1])) joined = false;
+    if (b - a > 0.001) {
+      if (!sharp[0] || !joined) cut(place(a), side, start + a, way, joined);
+      if (!sharp[1]) cut(place(b), side, start + b, way, true);
+      joined = true;
     }
-    const ends = cornerAfter || (!next && pointed);
-    const wanted = (to - from) / pitch;
-    let count = Math.round(wanted);
-    if (dotted && ends && (number + count) % 2)
-      count += wanted > count || count === 0 ? 1 : -1;
-    if (count > 0 && to - from > 0.06) {
-      const turn = middle - leg.start;
-      const down = (t) => (t - from) * (count / (to - from));
-      // Before the middle the tiles are counted backwards, so they turn around.
-      if (turn >= to) strip(leg, [from, to], back(number, count), face);
-      else if (turn <= from)
-        strip(leg, [from, to], [number, number + count], face);
-      else {
-        const half = Math.max(1, Math.round(down(turn)));
-        const cut = from + ((to - from) * half) / count;
-        strip(leg, [from, cut], back(number, half), face);
-        if (count > half)
-          strip(leg, [cut, to], [number + half, number + count], face);
-      }
-      number += count;
+    if (!flat[i] || !next || !flat[i + 1]) continue;
+    const r = round[i];
+    if (!r) {
+      const both = add(side, across(next.way));
+      cut(place(length), both, start + length, way, joined);
+      joined = true;
+      continue;
+    }
+    // Around the middle of the bend, from this side to the next one.
+    const middle = add(place(length - r), next.way, r);
+    for (let k = 1; k < bendSteps; k++) {
+      const turn = (k / bendSteps) * (Math.PI / 2);
+      const out = add(
+        next.way.map((n) => -n * Math.cos(turn)),
+        way,
+        Math.sin(turn),
+      );
+      const along = add(
+        way.map((n) => n * Math.cos(turn)),
+        next.way,
+        Math.sin(turn),
+      );
+      cut(
+        add(middle, out, r),
+        across(along),
+        start + length - r + (2 * r * k) / bendSteps,
+        way,
+        joined,
+      );
+      joined = true;
     }
   }
-  if (pointed) head(legs.at(-1), legs.at(-1).length, total);
-  if (arrow === "both") {
+  if (ends.end) head(legs.at(-1), legs.at(-1).length, total);
+  if (ends.start) {
     const [first] = legs;
     head({ ...first, way: first.way.map((n) => -n) }, 0, 0);
   }

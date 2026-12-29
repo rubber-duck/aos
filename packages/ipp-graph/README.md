@@ -39,7 +39,7 @@ A node can have a `state` and so can a link. Leave it out when nothing is going 
 | --- | --- | --- |
 | `busy` | It works. It lies a little lower with a white rim, and its figure moves: a gear turns, the bars of a voice play, an eye blinks, and a light climbs it | Something runs over it now |
 | `attention` | It waits for the user. It stands up in amber, and its figure floats above the block |  |
-| `error` | It failed. It lies lower with a red rim, and its figure is still | It failed. Its end is torn and red |
+| `error` | It failed. It lies lower with a red rim, and its figure is still | It failed. It is red and ends before the target, at a bar |
 | `done` | It finished well. It has a green face, and its figure hops once |  |
 
 ```ts

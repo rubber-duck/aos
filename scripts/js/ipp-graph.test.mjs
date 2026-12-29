@@ -15,10 +15,13 @@ import {
   raised,
 } from "../../apps/ipp/grid/diagram-parts.js";
 import {
+  gap,
   headLength,
   linkFaces,
   linkMeshes,
   longest,
+  most,
+  pitch,
   reach,
 } from "../../apps/ipp/grid/link-mesh.js";
 import { figuredMesh, models } from "../../apps/ipp/grid/models.js";
@@ -428,9 +431,8 @@ function checkTips(view) {
             sideOf(v) === 1 &&
             v[3] === Math.fround(distance / longest),
         );
-      // The tiles reach the head, even on dotted links. The gap before it is not
-      // wider than between two of them.
-      const near = Math.hypot(headLength + 0.06, reach) + 0.001;
+      // The line reaches the head, also on dashed links.
+      const near = Math.hypot(headLength, reach) + 0.001;
       assert.ok(
         wire
           .flat()
@@ -598,37 +600,113 @@ test("A link says its kind and where it leads without light or motion", () => {
   const meshes = linkMeshes({ links, blocks: [], bundled: true });
   const looks = links.map(({ id }) => {
     const { data, length } = meshes.get(id);
-    const all = triangles(data);
-    const tiles = all.filter((t) => faceOf(t[0]) < linkFaces.corner);
-    // Whether the tiles between two places along the link point to its target.
-    const points = (from, to) => {
-      const ways = tiles.flatMap((t) => {
-        const [a, , b] = [...t].sort((a, b) => a[3] - b[3]);
-        return a[3] * longest < to && b[3] * longest > from
-          ? [Math.sign(b[4] - a[4])]
-          : [];
-      });
-      return [...new Set(ways)];
-    };
-    const heads = all.flat().filter((v) => faceOf(v) === linkFaces.head);
+    const all = triangles(data).flat();
+    const line = all.filter((v) => faceOf(v) !== linkFaces.head);
+    const heads = all.filter((v) => faceOf(v) === linkFaces.head);
+    // The dashes are counted along the link. It ends with a whole one, which
+    // has a gap behind it that is not drawn.
+    const dashes = Math.max(...line.map((v) => v[4] * most)) + gap / pitch;
+    assert.ok(Math.abs(dashes - Math.round(dashes)) < 0.1, `${dashes}`);
+    const from = Math.min(...line.map((v) => v[3])) * longest,
+      to = Math.max(...line.map((v) => v[3])) * longest;
     return {
-      face: [...new Set(tiles.flat().map(faceOf))],
-      ways: [points(0, length / 2 - 0.2), points(length / 2 + 0.2, length)],
+      face: [...new Set(line.map(faceOf))],
       heads: [...new Set(heads.map((v) => (v[3] > 0 ? "end" : "start")))],
+      // The line ends where a head begins.
+      free: [from, length - to].map((n) => +n.toFixed(3)),
     };
   });
-  const { arrows, squares, arrowDashes, squareDashes } = linkFaces;
-  const both = { ways: [[-1], [1]], heads: ["end", "start"] };
-  const one = { ways: [[1], [1]], heads: ["end"] };
-  const none = { ways: [[1], [1]], heads: [] };
+  const { line, dashes } = linkFaces;
+  const one = { heads: ["end"], free: [0, headLength] };
+  const both = { heads: ["end", "start"], free: [headLength, headLength] };
+  const none = { heads: [], free: [0, 0] };
   assert.deepEqual(looks, [
-    { face: [arrows], ...one },
-    { face: [arrows], ...both },
-    { face: [arrowDashes], ...one },
-    { face: [squares], ...none },
-    { face: [squareDashes], ...none },
-    { face: [arrowDashes], ...both },
+    { face: [line], ...one },
+    { face: [line], ...both },
+    { face: [dashes], ...one },
+    { face: [line], ...none },
+    { face: [dashes], ...none },
+    { face: [dashes], ...both },
   ]);
+});
+
+test("A link is one ribbon without holes, with round corners", () => {
+  const routes = [
+    // Around a corner, up a wall, beside one that faces sideways, and down.
+    [
+      [0, 0, 0],
+      [4, 0, 0],
+      [4, 0, 5],
+    ],
+    [
+      [0, 0, 5],
+      [0, 0, 3],
+      [0, 2, 3],
+      [0, 2, 1],
+      [3, 2, 1],
+    ],
+    [
+      [0, 0, 0],
+      [3, 0, 0],
+      [3, 2, 0],
+      [5, 2, 0],
+      [5, 2, 2],
+    ],
+    [
+      [6, 2, 0],
+      [3, 2, 0],
+      [3, 0, 0],
+      [1, 0, 0],
+    ],
+    // A corner with less room than it wants.
+    [
+      [0, 0, 0],
+      [0.5, 0, 0],
+      [0.5, 0, 0.5],
+      [2, 0, 0.5],
+    ],
+  ];
+  for (const path of routes)
+    for (const arrow of ["none", "forward", "both"]) {
+      const link = { id: "a", arrow, dotted: false, path, nodes: [] };
+      const { data, length } = linkMeshes({
+        ...{ links: [link], blocks: [], bundled: true },
+      }).get("a");
+      const about = `${arrow} ${JSON.stringify(path)}`;
+      const line = triangles(data).filter(
+        (t) => faceOf(t[0]) !== linkFaces.head,
+      );
+      // Whatever is laid at a time is as wide as the ribbon, up to the ends.
+      const first = arrow === "both" ? headLength : 0,
+        last = length - (arrow === "none" ? 0 : headLength);
+      for (let s = first + 0.01; s < last - 0.005; s += 0.05)
+        assert.ok(
+          line.some((t) => {
+            const along = t.map((v) => v[3] * longest);
+            return Math.min(...along) <= s && Math.max(...along) >= s;
+          }),
+          `${about}: a hole at ${s}`,
+        );
+      // Nothing is wider than the ribbon, or folded over itself.
+      const flat = line.filter((t) => t.every((v) => v[1] === t[0][1]));
+      for (const [a, b, c] of flat) {
+        const up =
+          (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
+        assert.ok(up > -1e-6, `${about}: folded at ${a}`);
+      }
+    }
+  // The corner itself stays free.
+  const [round] = routes;
+  const { data } = linkMeshes({
+    links: [{ id: "a", arrow: "none", path: round, nodes: [] }],
+    blocks: [],
+    bundled: true,
+  }).get("a");
+  assert.ok(
+    triangles(data)
+      .flat()
+      .every(([x, , z]) => Math.hypot(x - 4 - reach, z + reach) > 0.1),
+  );
 });
 
 test("A graph that changes in part keeps the rest and only lays what is new", () => {
@@ -1481,8 +1559,7 @@ test("Links go around the figures and end at the block below them", () => {
     ]) {
       const view = graphView(parseMermaid(text), { id: name, size });
       if (view.bundled) continue;
-      // A dashed one can have a gap before its head.
-      checkTips({ ...view, links: view.links.filter((l) => !l.dotted) });
+      checkTips(view);
       const stands = new Set(
         view.blocks.filter((b) => b.figure).map((b) => b.id),
       );
