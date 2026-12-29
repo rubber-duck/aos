@@ -126,6 +126,14 @@ export const worldActions = {
         type: "boolean",
         description: "The user still holds the Area",
       },
+      at: {
+        type: "object",
+        additionalProperties: false,
+        required: ["x", "z"],
+        properties: { x: { type: "number" }, z: { type: "number" } },
+        description:
+          "Where the user's hand has it, between whole cells. It is only drawn there",
+      },
     },
     ["x", "z"],
   ),
@@ -133,6 +141,7 @@ export const worldActions = {
 };
 
 export type Rect = Pick<Placement, "x" | "z" | "width" | "depth">;
+type Spot = Pick<Rect, "x" | "z">;
 type Attachment = {
   world: WorldReference;
   attachment: { id: bigint };
@@ -166,6 +175,8 @@ export type Area = Omit<Placement, "work"> & {
   owner: string;
   /** The user is dragging it. This only shows and is not part of its state. */
   held: boolean;
+  /** Where it is drawn while it is held, if not on its cells. */
+  at?: Spot;
   /** How often its state was set. Setting the same one again shows it again. */
   said: number;
   /** The user has turned to it since. Only shows, like `held`. */
@@ -196,6 +207,24 @@ function fits({ x, z, width, depth }: Rect, occupied: Rect[]) {
         r.z + r.depth <= z,
     )
   );
+}
+
+/**
+ * Where to draw an Area that a hand has at `hand`: no further from its cells
+ * than half of one, and never into another Area. Then it slides along that.
+ */
+function drawnAt(area: Rect, hand: Spot | undefined, others: Rect[]) {
+  if (!hand) return;
+  const near = (cell: number, at: number) =>
+    Math.min(cell + 0.5, Math.max(cell - 0.5, at));
+  const x = near(area.x, hand.x),
+    z = near(area.z, hand.z);
+  const { width, depth } = area;
+  return [
+    { x, z },
+    { x, z: area.z },
+    { x: area.x, z },
+  ].find((spot) => fits({ ...spot, width, depth }, others));
 }
 
 function place(
@@ -285,6 +314,7 @@ function place(
 function placed({
   ref,
   held: _held,
+  at: _at,
   said: _said,
   seen: _seen,
   answer: _answer,
@@ -485,7 +515,14 @@ export class WorldManager {
       area = { ...current, x, z, held };
       // Crossing another Area or the room edge is normal during a drag.
       if (!fits(area, others)) area = { ...current, held };
-      if (area.x === current.x && area.z === current.z && held === current.held)
+      area.at = held ? drawnAt(area, payload.at as Spot, others) : undefined;
+      if (
+        area.x === current.x &&
+        area.z === current.z &&
+        held === current.held &&
+        area.at?.x === current.at?.x &&
+        area.at?.z === current.at?.z
+      )
         return this.allocation(current);
     } else {
       const placement = place(payload, others, current.owner, current);

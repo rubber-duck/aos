@@ -53,7 +53,7 @@ There are three strengths. Something is **fresh** when it has just happened and 
 | Thing | How it looks everywhere |
 | --- | --- |
 | Pointer | It rises a little and gets a cyan rim |
-| Focus | One cyan line around it, a little apart. It runs to the next thing that gets the focus. In the World there is one around the floor you are on and at most one on it, around a block. On the panel in use there is one too |
+| Focus | One cyan line around it, a little apart. It runs to the next thing that gets the focus. In the World there is one around the floor you are on, also while you carry it, and at most one on it, around a block. On the panel in use there is one too |
 | Choice | A cyan face |
 | Press | It sinks. The hole has a cyan rim until the result is there |
 | Result of a press | Good: level again, with a green edge that cools. Failed: it stays down with a red rim. Unknown: it stays down with a broken outline |

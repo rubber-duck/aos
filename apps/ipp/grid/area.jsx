@@ -185,6 +185,9 @@ function OpeningLight({ id, life, services }) {
   );
 }
 
+/** What only moves over the ground with a floor, like the line around it. */
+export const baseOf = (id) => `${id}-base`;
+
 const zero = [0, 0, 0, 0];
 // Whatever stands on a floor goes flat on it, ever faster, and stays upright.
 const folds = Array.from({ length: 9 }, (_, i) => [
@@ -212,7 +215,7 @@ export function Area({
   services,
 }) {
   const { contract, reduced, lost } = services;
-  const { id, x, z, elevation, ref, held, broken, folded } = area;
+  const { id, x, z, at, elevation, ref, held, broken, folded } = area;
   const anchor = `${id}-anchor`;
   // The floor stays authored where it was at first. Springs move it.
   const [first] = useState({ x, z });
@@ -344,7 +347,17 @@ export function Area({
               keys={{ "Transform.sy": folds }}
             />
           )}
-          {!reduced && <Carry {...{ id, anchor, parts, x, z }} />}
+          <Entity id={baseOf(id)}>
+            <Transform x={home.x} z={home.z} />
+          </Entity>
+          {!reduced && (
+            <Carry
+              id={id}
+              parts={[anchor, baseOf(id), ...parts]}
+              held={carried}
+              {...(at ?? { x, z })}
+            />
+          )}
           {!leaving && (
             <AttachedWorld
               ref={ref}

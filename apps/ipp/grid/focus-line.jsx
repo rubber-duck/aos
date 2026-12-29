@@ -1,25 +1,29 @@
 // The one line of light around the floor that has the user's focus. When the
 // focus goes to another floor the line leaves the first one, runs over the
-// ground and closes around the next, just as long as the camera needs.
-import { useEffect, useMemo, useState } from "react";
+// ground and closes around the next, just as long as the camera needs. A floor
+// that is carried takes its line along.
+import { useEffect, useState } from "react";
 import { Asset } from "@ipp/react";
 import { height, springs, strength } from "../web/language.mjs";
+import { baseOf } from "./area.jsx";
 import { glideSeconds } from "./carry.jsx";
 import { Glass, light } from "./controls.jsx";
 import { Run, useDriven } from "./drive.jsx";
 import { flightKeys, flightSeconds, lineMesh } from "./focus.js";
 import { bounds } from "./links.js";
+import { lift } from "./tiles.js";
 import { depthOf, lifted } from "./underfoot.js";
 import { wayOf } from "./ways.js";
 
 const identity = (bytes) => bytes;
-const place = ({ x, z, width, depth, elevation }) =>
-  JSON.stringify([x, z, width, depth, elevation]);
+const size = ({ width, depth, elevation }) =>
+  JSON.stringify([width, depth, elevation]);
 
-function Line({ id, from, to, areas, on, services }) {
+function Line({ id, from, to, areas, on, held, services }) {
   const { reduced, contract } = services;
-  // Its ends stay where they were when it was drawn.
-  const [{ data, keys, all, one, two }] = useState(() => {
+  // It is drawn once, for where the floors stand then. After that it goes where
+  // the floor `to` goes.
+  const [{ data, keys, all, one, two, place }] = useState(() => {
     const flies = from && !reduced;
     const mesh = flies
       ? lineMesh(bounds(from), bounds(to), wayOf({ from, to }, areas))
@@ -30,6 +34,7 @@ function Line({ id, from, to, areas, on, services }) {
       all: mesh.first,
       one: mesh.one,
       two: mesh.two,
+      place: { x: -to.x, y: -depthOf("focus"), z: -to.z },
     };
   });
   const [landed, setLanded] = useState(!keys);
@@ -46,6 +51,7 @@ function Line({ id, from, to, areas, on, services }) {
     ...springs.rise,
     from: 0,
   });
+  const up = useDriven(services, held ? lift : 0, { ...springs.rise, from: 0 });
   const level = useDriven(
     services,
     on ? (landed ? strength.steady + 0.1 : 1) : 0,
@@ -62,11 +68,12 @@ function Line({ id, from, to, areas, on, services }) {
         id={`${id}-line`}
         glass="focus"
         mesh={id}
-        place={{ y: -depthOf("focus") }}
+        parent={baseOf(to.id)}
+        place={place}
         services={services}
         tint={light.you}
         part={keys ? [keys.tail[0][1], keys.head[0][1]] : [-all - 1, 1]}
-        raises={[first.value, second.value]}
+        raises={[first.value + (keys ? 0 : up.value), second.value + up.value]}
         level={[level.value, moving.value]}
         one={one}
         two={two}
@@ -81,6 +88,8 @@ function Line({ id, from, to, areas, on, services }) {
       )}
       {first.drive([[`${id}-line`, "raises.x"]])}
       {second.drive([[`${id}-line`, "raises.y"]])}
+      {/* Of its own, because it moves the same number. */}
+      <>{up.drive([[`${id}-line`, keys ? "raises.y" : "raises.x"]])}</>
       {level.drive([[`${id}-line`, "level.x"]])}
       {moving.drive([[`${id}-line`, "level.y"]])}
     </>
@@ -91,31 +100,30 @@ function Line({ id, from, to, areas, on, services }) {
 export function FocusLine({ areas, focus, services }) {
   const to = areas.find((a) => a.id === focus);
   const [line, setLine] = useState({ n: 0 });
-  // While a floor is carried and until it is at rest, the line waits.
-  const [moved, setMoved] = useState();
+  // Until a floor of another size is at rest, its new line waits.
+  const [ready, setReady] = useState();
   let now = line;
   if (to && line.to?.id !== to.id) {
     const from = areas.find((a) => a.id === line.to?.id);
     now = {
       n: line.n + 1,
-      from: line.at === (from && place(from)) ? from : undefined,
+      from: line.of === (from && size(from)) ? from : undefined,
       to,
-      at: place(to),
+      of: size(to),
     };
-  } else if (to && line.at !== place(to)) {
-    now = { n: line.n + 1, to, at: place(to), waits: true };
+  } else if (to && line.of !== size(to)) {
+    now = { n: line.n + 1, to, of: size(to), waits: true };
   } else if (!to && line.to) now = { n: line.n };
   if (now !== line) setLine(now);
-  const { n, at, waits } = now;
+  const { n, waits } = now;
   useEffect(() => {
     if (!waits) return;
     const timer = setTimeout(
-      () => setMoved(n),
+      () => setReady(n),
       services.reduced ? 0 : 1000 * glideSeconds,
     );
     return () => clearTimeout(timer);
   }, [n, waits, services.reduced]);
-  const others = useMemo(() => areas, [at]);
   if (!now.to) return null;
   return (
     <Line
@@ -123,8 +131,9 @@ export function FocusLine({ areas, focus, services }) {
       id={`focus-${n}`}
       from={now.from}
       to={now.to}
-      areas={others}
-      on={!to?.held && (!waits || moved === n)}
+      areas={areas}
+      on={!waits || ready === n}
+      held={to?.held}
       services={services}
     />
   );

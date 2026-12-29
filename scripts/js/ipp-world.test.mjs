@@ -2,10 +2,11 @@
 // and what they leave behind. ipp-app.test.mjs has the same with AOS around it.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { build } from "esbuild";
 import { apart, lineMesh } from "../../apps/ipp/grid/focus.js";
 import { bounds } from "../../apps/ipp/grid/links.js";
 import { basics } from "../../apps/ipp/grid/shade.js";
-import { tileMotion, tileParameters } from "../../apps/ipp/grid/tiles.js";
+import { lift, tileMotion, tileParameters } from "../../apps/ipp/grid/tiles.js";
 import { wayOf } from "../../apps/ipp/grid/ways.js";
 import { groundBreath } from "../../apps/ipp/web/ground.mjs";
 import { height } from "../../apps/ipp/web/language.mjs";
@@ -484,6 +485,63 @@ test("a floor answers the pointer, and a crash leaves its panel upright", {
   assert.deepEqual(world.errors, []);
 });
 
+test("tiles go back at once in every state, also while messages are on their way", {
+  timeout: 90000,
+}, async (t) => {
+  const other = { ...floor, id: "other", address: "/world/other", x: 14 };
+  const world = await openWorld({
+    ...size,
+    browser,
+    areas: [floor, other],
+    settings: above,
+  });
+  t.after(() => world.close());
+  // The way back starts once the World has the change. Everything else that
+  // moves shares its queue, and must not hold it up.
+  const back = (areas, round) =>
+    world.page.evaluate(
+      async ([areas, address, other, round]) => {
+        const { bench } = window;
+        const frames = async (count) => {
+          for (let i = 0; i < count; i++)
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+        };
+        const hand = { address, x: 1.5, z: -1, pressed: false };
+        await bench.render(areas, { hand }, "state");
+        await frames(20);
+        for (let i = 0; i < 4; i++)
+          bench.signal([
+            { id: `${round}-${i}`, kind: "ask", from: address, to: other },
+          ]);
+        await frames(3);
+        const start = performance.now();
+        await bench.render(areas, { hand: undefined }, "state");
+        return performance.now() - start;
+      },
+      [areas, floor.address, other.address, round],
+    );
+  const states = [
+    { state: null },
+    { state: "thinking" },
+    { state: "busy", said: 1 },
+    { state: "attention", said: 1, waits: [{ id: "a", column: 7, row: 2 }] },
+    { state: "error" },
+    { state: "done", said: 1 },
+  ];
+  const waited = [];
+  for (const [round, state] of states.entries()) {
+    const areas = [{ ...floor, ...state }, other];
+    waited.push(Math.round(await back(areas, round)));
+    await world.wait(1);
+    const { hand } = await world.values(floor.id);
+    assert.ok(Math.abs(hand[2]) < 0.01, `${state.state}: ${hand}`);
+  }
+  // One message alone used to take more than twenty frames.
+  waited.sort((a, b) => a - b);
+  assert.ok(waited[waited.length >> 1] < 150, `waited ${waited} ms`);
+  assert.deepEqual(world.errors, []);
+});
+
 test("a floor builds up and goes on tiles, one from before stands at once, and none leaves anything behind", {
   timeout: 90000,
 }, async (t) => {
@@ -637,6 +695,25 @@ test("the line around a floor never crosses itself, wherever its door is", () =>
     }
 });
 
+/** How much light is in the picture at these `pixels`. */
+async function lightAt(world, pixels) {
+  await world.page.evaluate(() => window.bench.drawn());
+  const picture = await world.page.screenshot();
+  return world.page.evaluate(
+    async ([picture, pixels]) => {
+      const bitmap = await createImageBitmap(
+        await (await fetch(picture)).blob(),
+      );
+      const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext(
+        "2d",
+      );
+      ctx.drawImage(bitmap, 0, 0);
+      return pixels.map(([x, y]) => ctx.getImageData(x, y, 1, 1).data[1]);
+    },
+    [`data:image/png;base64,${picture.toString("base64")}`, pixels],
+  );
+}
+
 test("the line around a floor is one frame, also seen from low above the ground", {
   timeout: 60000,
 }, async (t) => {
@@ -658,26 +735,6 @@ test("the line around a floor is one frame, also seen from low above the ground"
     const box = project(at, [0, 0, 0]);
     return [box.x, box.y].map(Math.round);
   };
-  const lightAt = async (places) => {
-    await world.page.evaluate(() => window.bench.drawn());
-    const picture = await world.page.screenshot();
-    return world.page.evaluate(
-      async ([picture, pixels]) => {
-        const bitmap = await createImageBitmap(
-          await (await fetch(picture)).blob(),
-        );
-        const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext(
-          "2d",
-        );
-        ctx.drawImage(bitmap, 0, 0);
-        return pixels.map(([x, y]) => ctx.getImageData(x, y, 1, 1).data[1]);
-      },
-      [
-        `data:image/png;base64,${picture.toString("base64")}`,
-        places.map(pixel),
-      ],
-    );
-  };
   const steps = [0.26, 0.3, 0.34, 0.38, 0.42];
   const places = [
     [0, -1],
@@ -685,9 +742,9 @@ test("the line around a floor is one frame, also seen from low above the ground"
     [0.045, 0.045],
     ...steps.map((z) => [-3, z]),
   ];
-  const dark = await lightAt(places);
+  const dark = await lightAt(world, places.map(pixel));
   await world.render([area], { active: area.address });
-  const lit = await lightAt(places);
+  const lit = await lightAt(world, places.map(pixel));
   const seen = JSON.stringify({ dark, lit });
   // Both edges are there, and neither runs on past the other.
   assert.ok(lit[0] > 200 && lit[1] > 200, seen);
@@ -696,6 +753,128 @@ test("the line around a floor is one frame, also seen from low above the ground"
   const added = steps.map((_, i) => lit[3 + i] - dark[3 + i]);
   for (const more of added) assert.ok(Math.abs(more) < 6, seen);
   assert.deepEqual(world.errors, []);
+});
+
+test("a floor that is carried takes the line around it along", {
+  timeout: 90000,
+}, async (t) => {
+  const pose = [0, 0, 0, 10, 40, 12];
+  const area = {
+    ...floor,
+    address: "/world/floor",
+    x: -3,
+    z: -2,
+    width: 4,
+    depth: 3,
+    elevation: 0.75,
+  };
+  const world = await openWorld({
+    ...size,
+    browser,
+    areas: [area],
+    settings: { pose, bloom: false, active: area.address },
+  });
+  t.after(() => world.close());
+  const project = boxProjection(size.width, size.height, pose);
+  // On the line in the middle of each side, and a little further out. At the
+  // front, that is where the tiles are seen from the side.
+  const around = ({ x, z, width, depth, held }) =>
+    [apart, 0.33].flatMap((out) =>
+      [
+        [x - out, z + depth / 2],
+        [x + width + out, z + depth / 2],
+        [x + width / 2, z - out],
+        [x + width / 2, z + depth + out],
+      ].map(([x, z]) => {
+        const y = area.elevation + height.focus + (held ? lift : 0);
+        const box = project([x, y, z], [0, 0, 0]);
+        return [box.x, box.y].map(Math.round);
+      }),
+    );
+  await world.wait(1.5);
+  for (const change of [
+    {},
+    { held: true },
+    { held: true, x: 1, z: -1 },
+    // The hand is between two cells.
+    { held: true, x: 2, z: -3, at: { x: 1.6, z: -2.7 } },
+    { x: 2, z: -3 },
+  ]) {
+    const now = { ...area, ...change, ...change.at };
+    await world.render([{ ...area, ...change }]);
+    await world.wait(2);
+    const light = await lightAt(world, around(now));
+    const seen = `${JSON.stringify(change)}: ${light}`;
+    for (const line of light.slice(0, 4)) assert.ok(line > 150, seen);
+    for (const beside of light.slice(4, 7)) assert.ok(beside < 110, seen);
+    if (change.x) assert.ok((await lightAt(world, around(area)))[0] < 110);
+  }
+  assert.deepEqual(world.errors, []);
+});
+
+test("a floor in the hand is drawn where the hand is, but never in another floor", async () => {
+  const { outputFiles } = await build({
+    stdin: {
+      contents: 'export * from "./apps/ipp/world/world-manager.ts";',
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    alias: { "@aos": "./packages/aos/index.ts" },
+    plugins: [
+      {
+        name: "ipp",
+        setup(build) {
+          build.onResolve({ filter: /^@ipp$/ }, () => ({
+            path: "ipp",
+            namespace: "ipp",
+          }));
+          build.onLoad({ filter: /.*/, namespace: "ipp" }, () => ({
+            contents: "export const storeWorld = (world) => world;",
+          }));
+        },
+      },
+    ],
+  });
+  const { WorldManager } = await import(
+    `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
+  );
+  const manager = new WorldManager({ build: () => 0, grow: () => 0, fold: 0 });
+  let drawn;
+  const render = async (areas) => {
+    drawn = areas;
+    for (const { ref } of areas) ref.current ??= { attachment: { id: 1n } };
+  };
+  const apply = (id, type, payload) =>
+    manager.apply(
+      { from: { id, address: `/apps/${id}` }, message: { type, payload } },
+      { address: "/world", options: {}, call: async () => ({ id }) },
+      render,
+    );
+  const own = { width: 4, depth: 2, elevation: 0.75, color: "#75dfff" };
+  await apply("still", "world.allocate", { ...own, x: 6, z: 0 });
+  await apply("moved", "world.allocate", { ...own, x: 0, z: 0 });
+  const drag = async (at, held = true) => {
+    const cells = { x: Math.round(at.x), z: Math.round(at.z) };
+    const state = await apply("moved", "area.reposition", {
+      ...cells,
+      held,
+      at,
+    });
+    assert.ok(!("at" in state) && !("held" in state));
+    const { x, z, at: seen } = drawn.at(-1);
+    assert.deepEqual([state.x, state.z], [x, z]);
+    return [x, z, seen && [seen.x, seen.z]];
+  };
+  assert.deepEqual(await drag({ x: 0.3, z: 0.1 }), [0, 0, [0.3, 0.1]]);
+  assert.deepEqual(await drag({ x: 1.6, z: 0.2 }), [2, 0, [1.6, 0.2]]);
+  // The other floor begins at 6: this one stops there and slides along it.
+  assert.deepEqual(await drag({ x: 2.3, z: 0.4 }), [2, 0, [2, 0.4]]);
+  assert.deepEqual(await drag({ x: 3.8, z: 0.4 }), [2, 0, [2, 0.4]]);
+  // Beyond the edge of the World it stays at the last place.
+  assert.deepEqual(await drag({ x: 2, z: 40 }), [2, 0, [2, 0.5]]);
+  assert.deepEqual(await drag({ x: 1.6, z: 0.4 }, false), [2, 0, undefined]);
 });
 
 test("the pointer is on the tile that is drawn below it, from every side", () => {

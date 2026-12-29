@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@app/world",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Spatial IPP grid and world manager",
   "exports": {
     ".": "./index.ts"

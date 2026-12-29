@@ -4462,7 +4462,11 @@ async function floorNews(desk) {
     const { rpc } = host;
     globalThis.floorNews = [];
     host.rpc = function (from, to, type, payload, ...rest) {
-      if (/^(world\.configure|screen\.(called|floors|hand|view))$/.test(type))
+      if (
+        /^(world\.configure|area\.reposition|screen\.(called|floors|hand|view))$/.test(
+          type,
+        )
+      )
         globalThis.floorNews.push({
           from: type === "world.configure" ? from.actor.address : type,
           payload,
@@ -4796,7 +4800,16 @@ test("a floor answers the pointer, a finger and the focus, and lets go when it i
   const [x, y] = at(-3.5, 1);
   await page.mouse.move(x + 30, y + 30, { steps: 4 });
   await until("screen.hand", (h) => !h.address);
+  // The floor goes with the hand and not from cell to cell.
+  const between = await until("area.reposition", ({ at }) => at);
+  assert.equal(between.held, true);
+  for (const way of ["x", "z"]) {
+    const off = between.at[way] - between[way];
+    assert.ok(off && Math.abs(off) <= 0.5, JSON.stringify(between));
+  }
   await page.mouse.up();
+  const down = await until("area.reposition", ({ held }) => !held);
+  assert.ok(!("at" in down) && Number.isInteger(down.x));
   await page.waitForTimeout(900);
   await desk.refresh();
   await page.mouse.move(...at(-4.5, 1));

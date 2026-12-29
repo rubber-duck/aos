@@ -1018,7 +1018,7 @@ export function applications(
       }
     }
     if (name === "screen.reposition") {
-      const { address, x, z, held } = payload;
+      const { address, x, z, held, at } = payload;
       const target = scene.controls.find(
         (c) => c.area && c.address === address,
       );
@@ -1028,7 +1028,12 @@ export function applications(
         host.entries.get(address)?.ownerId
       ) {
         try {
-          const moved = await host.call(address, name, { x, z, held });
+          const moved = await host.call(address, name, {
+            x,
+            z,
+            held,
+            ...(held && { at }),
+          });
           if (moved.x !== target.area.x || moved.z !== target.area.z)
             focused = undefined;
           if (!held) stages.moved(address, moved);

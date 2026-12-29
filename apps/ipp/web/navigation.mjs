@@ -156,13 +156,15 @@ export function navigation(
           dy = event.clientY - start.clientY;
         if (!dragged && Math.hypot(dx, dy) < 5) return;
         dragged = true;
-        const nextX = area.x + Math.round(cells(area.axisX, dx, dy));
-        const nextZ = area.z + Math.round(cells(area.axisZ, dx, dy));
-        if (held && x === nextX && z === nextZ) return;
+        // It goes on whole cells, and until then it is where the hand is.
+        const at = {
+          x: area.x + cells(area.axisX, dx, dy),
+          z: area.z + cells(area.axisZ, dx, dy),
+        };
         held = true;
-        x = nextX;
-        z = nextZ;
-        reposition({ address, x, z, held });
+        x = Math.round(at.x);
+        z = Math.round(at.z);
+        reposition({ address, x, z, held, at });
       },
       // However the drag ends, the Area must not stay in the air.
       drop() {
