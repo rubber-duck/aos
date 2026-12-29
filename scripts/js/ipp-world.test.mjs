@@ -6,6 +6,7 @@ import { build } from "esbuild";
 import { apart, lineMesh } from "../../apps/ipp/grid/focus.js";
 import { bounds } from "../../apps/ipp/grid/links.js";
 import { basics } from "../../apps/ipp/grid/shade.js";
+import { tileHeight } from "../../apps/ipp/grid/tile-glass.js";
 import { lift, tileMotion, tileParameters } from "../../apps/ipp/grid/tiles.js";
 import { wayOf } from "../../apps/ipp/grid/ways.js";
 import { groundBreath } from "../../apps/ipp/web/ground.mjs";
@@ -646,6 +647,9 @@ test("without motion a floor shows at once what it has to show", {
   const asked = await show({ state: "attention", waits });
   assert.deepEqual(asked.waitWay.slice(0, 3), [6, 2, floor.depth + 3]);
   assert.ok(Math.abs(asked.waitFlag[0] - height.flag) < 1e-4);
+  // A flag stands on whole tiles, so none of them looks cut off.
+  for (const up of [height.flag, height.flagSeen])
+    assert.equal(up % tileHeight, 0);
   const answered = await show({ state: null, waits: [], answer: { id: "a" } });
   assert.equal(answered.waitFlag[0], 0);
   assert.equal(answered.waitHand[0], 0);

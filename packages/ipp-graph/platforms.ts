@@ -10,7 +10,6 @@ import {
   type Relations,
   bandsOf,
 } from "./bands";
-import { shapeOf } from "./kinds";
 import type { Placed } from "./layout";
 import type { Edge, Topology } from "./model";
 
@@ -31,10 +30,10 @@ const snap = (n: number, step: number) => Math.ceil((n - 1e-6) / step) * step;
 /** Up to the next whole tile. */
 const tiles = (n: number) => snap(n, tile);
 /**
- * Whatever is higher than the floor is a stack of flat tiles, and each of them
- * is this high.
+ * Whatever is higher than the floor is a stack of tiles, and each of them is
+ * half as high as it is wide.
  */
-export const layer = 0.5;
+export const layer = tile / 2;
 /** Up to the next whole layer. */
 const layers = (n: number) => snap(n, layer);
 // The bottom of a name on the front of a tray, from one unit below its top.
@@ -173,41 +172,15 @@ export const sideOf = (node: Placed) => sides[sizeOf(node)];
 export const labelSize = (node: Placed) => labels[sizeOf(node)];
 export const bodyHeight = (node: Placed) =>
   heights[sizeOf(node)][(node.lines ?? 1) - 1];
-/** How high the plinth is that a figure stands on. */
-export const plinth = 0.25;
-/** How far it reaches from the middle. Links can end beside it. */
-export const plateOf = (node: Placed) => sideOf(node) / 2 - 0.6;
 /**
- * All blocks are squares, so that they fill their tiles. The plinth on them says
- * how a node acts: a disc for whoever acts on its own, a second one on it where
- * something begins or ends, and eight sides where ways part. All else stands on
- * a square.
- */
-export type Plinth = "square" | "disc" | "discs" | "octagon";
-export function plinthOf({ shape, figure }: Placed): Plinth {
-  const plain = shape === "box" || shape === "cylinder";
-  return plinths[figure && plain ? shapeOf(figure) : shape] ?? "square";
-}
-const plinths: Record<string, Plinth> = {
-  round: "disc",
-  circle: "discs",
-  diamond: "octagon",
-};
-/**
- * The figure on a block: how large it is drawn, how much space it has above the
- * block with its plinth, and how far it reaches from the middle to each side
- * and to the front and the back.
+ * The space that a figure has on its block, in units: how high it can be, and
+ * how far it reaches from the middle to each side and to the front and the back.
+ * A block has twelve cells of a lattice along each side, see solid.js.
  */
 export function figureSize(node: Placed) {
-  const half = plateOf(node);
-  if (!node.figure) return { scale: 0, high: plinth, half, deep: half };
-  const scale = 0.46 * sideOf(node);
-  return {
-    scale,
-    high: plinth + snap(1.25 * scale, 0.25),
-    half: 0.88 * scale,
-    deep: 0.6 * scale,
-  };
+  if (!node.figure) return { high: 0, half: 0, deep: 0 };
+  const cell = sideOf(node) / 12;
+  return { high: snap(7 * cell, 0.25), half: 5 * cell, deep: 4 * cell };
 }
 function heightOf(node: Placed) {
   return bodyHeight(node) + figureSize(node).high;
@@ -267,6 +240,7 @@ export function solids(node: Placed) {
     body = bodyHeight(node);
   const { high, half, deep } = figureSize(node);
   const all = [{ x: 0, w, near: 0, far: w, top: body - lip }];
+  if (!high) return all;
   const [x, near] = [w / 2 - half, w / 2 - deep];
   all.push({
     ...{ x, w: 2 * half, near, far: near + 2 * deep },

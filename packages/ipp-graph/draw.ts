@@ -9,10 +9,6 @@ import {
   labelSize,
   layer,
   lip,
-  type Plinth,
-  plateOf,
-  plinth,
-  plinthOf,
   type Block,
   figureSize,
   lineHeight,
@@ -65,10 +61,8 @@ export type GraphBlock = Lit & {
   /** Its lower left corner at the back, and its width, height and depth. */
   at: Point;
   size: Point;
-  /** What stands on it, how large that is drawn and how much space it has. */
-  figure?: { kind: Kind; scale: number; high: number };
-  /** What that stands on, and how far it reaches from the middle. */
-  plinth?: { shape: Plinth; high: number; wide: number };
+  /** What stands on it, and how much space that has above it. */
+  figure?: { kind: Kind; high: number };
   state?: NodeState;
   emphasis?: "high" | "low";
 };
@@ -220,7 +214,7 @@ export function graphView(
       ];
       labels.push({ node: node.id, text, at, size, tone });
     }
-    const { scale, high, half, deep } = figureSize(node);
+    const { high, half, deep } = figureSize(node);
     const named = {
       viewId: id,
       nodeId: node.id,
@@ -242,8 +236,7 @@ export function graphView(
       lit: litNode(node.id),
       ...(node.emphasis && { emphasis: node.emphasis }),
       ...(state && { state }),
-      ...(node.figure && { figure: { kind: node.figure, scale, high } }),
-      plinth: { shape: plinthOf(node), high: plinth, wide: plateOf(node) },
+      ...(node.figure && { figure: { kind: node.figure, high } }),
     };
   });
   for (const caption of placeCaptions(captions, labels, plan))

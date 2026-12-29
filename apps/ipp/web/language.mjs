@@ -42,9 +42,12 @@ export const height = Object.freeze({
   hand: 0.13,
   /** The first and the last tile of a path to something that waits. */
   path: [0.03, 0.15],
-  /** The raised tile at its end, and one that is not the newest. */
-  flag: 0.62,
-  flagSeen: 0.34,
+  /**
+   * The raised tile at its end stands on two others, and one that is not the
+   * newest on one. A tile is half as high as it is wide, see tile-glass.js.
+   */
+  flag: 1,
+  flagSeen: 0.5,
   /** A floor whose agent is at work. */
   working: -0.17,
   /** What was pressed until the result is there, also a door by a message. */

@@ -5,7 +5,7 @@
 import { ground, groundBreath, idleSeconds } from "../web/ground.mjs";
 import { arrivalClock } from "./arrival.js";
 import { basics, glsl, helpers, lightOf, rgb, shining } from "./shade.js";
-import { tileGlass, tileHeight } from "./tile-glass.js";
+import { tileGap, tileGlass, tileHeight } from "./tile-glass.js";
 import { tileMotion, tileParameters } from "./tiles.js";
 
 const varyings = (way) => `
@@ -92,15 +92,26 @@ vec4 materialFragment() {
   vec2 dim=top?p_dimensions.xz:(across?p_dimensions.zy:p_dimensions.xy);
   growingFace(uv,dim);
   vec2 fp=pixelSpan(uv);
-  float own=1.;
+  float dark=0.;
   if(!top) {
-    uv.y=1.-fract(down);
+    float nth=clamp(floor(down),0.,max(0.,ceil(stack.x-.02)-1.));
+    uv.y=1.-(down-nth);
     fp.y=pixelSpan(vec2(down)).y;
     dim.y=${glsl(tileHeight)};
-    if(down>.5 && down<stack.x-.5) own=.45;
+    if(stack.x>1.02) {
+      // The lowest one has no light until all of it is out of the ground.
+      dark=1.-smoothstep(.5,1.,stack.x-nth);
+      // Between it and the next one it is dark, like between the steps of a graph.
+      if(nth<stack.x-1.02) {
+        const float gap=${glsl(tileGap / tileHeight)};
+        dark=max(dark,clamp((gap-uv.y)/fp.y+.5,0.,1.));
+        uv.y=clamp((uv.y-gap)/(1.-gap),0.,1.);
+        fp.y/=1.-gap;
+      }
+    }
   }
   // A plate has no seams.
-  TileGlass t=tileGlass(top,across,uv,fp,own,dim,plan+.5*p_dimensions.xz,v_normal,
+  TileGlass t=tileGlass(top,across,uv,fp,dim,plan+.5*p_dimensions.xz,v_normal,
     mix(${rgb("line")},p_tint,.4),tileLook.x,tileLook.y,tileLook.z);
   vec3 c=t.color;
   // The light that this tile holds.
@@ -112,7 +123,8 @@ vec4 materialFragment() {
   // Work that is finished has become one plate. It keeps a thin edge.
   vec3 plate=${lightOf("done")}*tileLook.y*steadyLight*(.75*t.edge+.1*t.rim);
   c+=plate;
-  ippSetEmission(glow+plate*.4);
+  c=mix(c,${rgb("deck")}*.2,dark);
+  ippSetEmission((glow+plate*.4)*(1.-dark));
   return vec4(c*tileLamp(v_position.xz),1.);
 }`,
 };

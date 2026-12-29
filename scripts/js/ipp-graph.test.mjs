@@ -326,7 +326,7 @@ test("Flowchart axes reverse, flat mode unfolds groups and cycles terminate", ()
   );
 });
 
-const blockOf = (block) => figuredMesh(block.size, block);
+const blockOf = (block) => figuredMesh(block.size, block.figure);
 // Every mesh that the World builds from a view.
 function meshes(view) {
   return [
@@ -969,20 +969,18 @@ test("Nothing hides or crosses a name in the opening view of a desktop and a pho
           ),
           // The figures, as they are drawn.
           ...blocks.flatMap((b) => {
-            const points = triangles(blockOf(b)).flat();
             const foot = b.size[1] - 1 / 16 + 1e-6;
-            // A figure is narrower than what it stands on.
-            return [foot, foot + b.plinth.high].flatMap((from) => {
-              const above = points.filter(([, y]) => y > from);
-              if (!above.length) return [];
-              const [low, high] = ["min", "max"].map((f) =>
-                [0, 1, 2].map(
-                  (k) => Math[f](...above.map((p) => p[k])) + b.at[k],
-                ),
-              );
-              if (from === foot) high[1] = b.at[1] + foot + b.plinth.high;
-              return [{ low, high }];
-            });
+            const above = triangles(blockOf(b))
+              .flat()
+              .filter(([, y]) => y > foot);
+            assert.equal(above.length > 0, Boolean(b.figure));
+            if (!above.length) return [];
+            const [low, high] = ["min", "max"].map((f) =>
+              [0, 1, 2].map(
+                (k) => Math[f](...above.map((p) => p[k])) + b.at[k],
+              ),
+            );
+            return [{ low, high }];
           }),
           ...slabs.map((s) =>
             box(
@@ -1148,9 +1146,8 @@ test("Every kind has a figure of its own that stays in its place and has no colo
   assert.deepEqual(kinds.map((k) => k.kind).sort(), Object.keys(models).sort());
   const drawn = new Set(),
     moving = new Set();
-  const [w, h, d] = [6, 1.25, 6];
-  const plinth = { shape: "square", high: 0.25, wide: 2.4 };
-  const foot = h - 1 / 16 + plinth.high;
+  const h = 1.25,
+    foot = h - 1 / 16;
   const cornersOf = (mesh) => {
     const view = new DataView(mesh.buffer);
     return Array.from({ length: view.getUint32(8, true) }, (_, i) =>
@@ -1159,10 +1156,12 @@ test("Every kind has a figure of its own that stays in its place and has no colo
       ),
     );
   };
-  const plain = cornersOf(figuredMesh([w, h, d], { plinth })).length;
+  const plain = cornersOf(figuredMesh([6, h, 6])).length;
+  // The sides of a small, a medium and a large block.
   for (const { kind } of kinds)
-    for (const scale of [1.84, 2.76, 3.68]) {
-      const mesh = figuredMesh([w, h, d], { figure: { kind, scale }, plinth });
+    for (const side of [4, 6, 8]) {
+      const cell = side / 12;
+      const mesh = figuredMesh([side, h, side], { kind });
       const corners = cornersOf(mesh);
       assert.ok(corners.length > plain + 60, kind);
       for (const [x, y, z, ...lanes] of corners) {
@@ -1177,20 +1176,20 @@ test("Every kind has a figure of its own that stays in its place and has no colo
         assert.ok(Object.values(moves).includes(way), `${kind} ${way}`);
         if (way) moving.add(kind);
         // What is next in a queue is not there until the queue moves on.
-        const middle = Math.floor((code % 4096) / 64) / 32 - 1;
-        if (way === moves.advance && Math.abs(middle) > 0.9) continue;
+        const middle = Math.floor((code % 4096) / 64) / 4 - 8;
+        if (way === moves.advance && Math.abs(middle) > 5) continue;
         // The space that the layout keeps free for it.
-        assert.ok(y <= foot + 1.25 * scale + 1e-4, `${kind} is too high: ${y}`);
+        assert.ok(y <= foot + 7 * cell + 1e-4, `${kind} is too high: ${y}`);
         assert.ok(
-          Math.abs(z - d / 2) <= 0.6 * scale + 1e-4,
+          Math.abs(z - side / 2) <= 4 * cell + 1e-4,
           `${kind} is too deep: ${z}`,
         );
         assert.ok(
-          Math.abs(x - w / 2) <= 0.88 * scale + 1e-4,
+          Math.abs(x - side / 2) <= 5 * cell + 1e-4,
           `${kind} is too wide: ${x}`,
         );
       }
-      if (scale === 1.84) drawn.add(Buffer.from(mesh).toString("base64"));
+      if (side === 6) drawn.add(Buffer.from(mesh).toString("base64"));
     }
   assert.equal(drawn.size, kinds.length);
   // The others only have the light that climbs every figure.
@@ -1199,7 +1198,7 @@ test("Every kind has a figure of its own that stays in its place and has no colo
 
 test("A graph of an older package still has its stores and symbols", () => {
   const view = graphView({ nodes: [{ id: "a", kind: "plain" }] }, frame);
-  const [{ plinth, ...block }] = view.blocks;
+  const [block] = view.blocks;
   const symbol = { name: "web", strokes: [[0, 0, 1, 1]], at: [1, 1, 1] };
   const old = {
     ...block,
@@ -1261,17 +1260,15 @@ test("What a node is comes from its kind, then from the last word of its name", 
   const nodes = [
     { id: "a", kind: "circle" },
     { id: "b", kind: "user", shape: "diamond" },
-    { id: "c", kind: "user" },
+    { id: "c", shape: "diamond" },
+    { id: "d", shape: "diamond", label: "Cache" },
   ];
   assert.deepEqual(
     graphView({ nodes }, frame)
       .blocks.sort((a, b) => (a.id < b.id ? -1 : 1))
-      .map((b) => [b.plinth.shape, b.figure?.kind]),
-    [
-      ["discs", undefined],
-      ["octagon", "user"],
-      ["disc", "user"],
-    ],
+      .map((b) => b.figure?.kind),
+    // Where ways part a shape says enough, unless there is more to go by.
+    [undefined, "user", "decision", "cache"],
   );
 
   // It stays what it was while its name says nothing else.
@@ -1356,20 +1353,20 @@ test("All blocks of a graph are squares of one size, and all of it consists of w
   // The tiles of a step are those of a floor: with a gap, and never askew.
   const [step] = stepMeshes({
     size: [4, 1, 2],
-    slabs: [{ id: "s", x: 0, z: 0, w: 4, d: 2, low: 0, high: 1 }],
+    slabs: [{ id: "s", x: 0, z: 0, w: 4, d: 2, low: 0, high: 2 }],
     tile: 2,
-    layer: 0.5,
+    layer: 1,
   }).get("s");
   const all = triangles(step);
-  const top = all.filter((t) => t.every(([, y]) => y === 1));
+  const top = all.filter((t) => t.every(([, y]) => y === 2));
   const edges = new Set(top.flat().map(([x]) => x.toFixed(2)));
   assert.deepEqual([...edges].sort(), ["0.08", "1.92", "2.08", "3.92"]);
-  // Between two layers there is one too.
+  // Between two layers there is one too, and it is as wide.
   const front = all.filter((t) =>
     t.every(([, , z]) => z.toFixed(2) === "1.92"),
   );
   const levels = new Set(front.flat().map(([, y]) => y.toFixed(3)));
-  assert.deepEqual([...levels].sort(), ["0.000", "0.500", "0.535", "1.000"]);
+  assert.deepEqual([...levels].sort(), ["0.000", "1.000", "1.160", "2.000"]);
 });
 
 test("Links go around the figures and end at the block below them", () => {
@@ -1653,10 +1650,6 @@ test("Unmodified AoS Mermaid infers platforms and aggregates only actual connect
   assert.ok(view.bundled);
   // Node IDs in a bundle describe membership, not individual terminals.
   assert.deepEqual(linkMeshes(view), linkMeshes({ ...view, blocks: [] }));
-  assert.deepEqual(
-    new Set(view.blocks.map((b) => b.plinth.shape)),
-    new Set(["square", "disc"]),
-  );
   assert.ok(view.blocks.filter((b) => b.figure).length > 20);
   const incident = graph.edges.filter(
     (e) => e.source === "agent" || e.target === "agent",

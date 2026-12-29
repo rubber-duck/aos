@@ -277,14 +277,14 @@ test("a Stage node keeps its style and binding through the semantic drawing", ()
       size,
     });
     assert.equal(view.links.length, 6);
-    const plinths = new Set(view.blocks.map((b) => b.plinth.shape));
-    assert.equal(plinths.size, 4);
     const block = (id) => view.blocks.find((b) => b.id === id);
     const label = (text) => view.labels.find((l) => l.text === text);
-    // Their names say what these are, and nobody knows what a priority is.
+    // Their names say what these are. Nobody knows what a priority is, but its
+    // diamond does.
     assert.equal(block("Inbox").figure.kind, "queue");
     assert.equal(block("Model").figure.kind, "model");
-    assert.equal(block("Policy").figure, undefined);
+    assert.equal(block("Policy").figure.kind, "decision");
+    assert.equal(block("Context").figure, undefined);
     assert.equal(block("Policy").emphasis, "high");
     assert.equal(block("Context").emphasis, "low");
     assert.equal(label("Context").tone, "neutral");

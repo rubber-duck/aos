@@ -26,6 +26,8 @@ export const faces = {
   foot: 7,
   // A face of a figure. Its lanes are about edges and light, see solid.js.
   glass: 8,
+  // A part of a figure that is light, such as a lamp or a window.
+  core: 9,
 };
 /** How many faces the lane has space for. What is left of it is for motion. */
 export const faceLanes = 16;
@@ -166,13 +168,14 @@ export function keep(made, used) {
 }
 /** How far one sees into the gaps between tiles, as a part of a tile. */
 const groove = 0.25;
-/** The gap between two layers, as a part of one. */
-const seam = 0.07;
 const slack = 1 / 1024;
 function stepMesh([wide, deep], [count, layer], tile, [plate, down], open) {
   let mesh = new Mesh();
   const all = [mesh];
   const gap = inset * tile;
+  // The gap between two layers is as wide as the one between two tiles. This is
+  // the part of a layer that it takes.
+  const seam = (2 * gap) / layer;
   const high = count * layer;
   // What is seen below the tiles of the last layer.
   const bed = Math.max(0, high - (1 + seam) * layer);

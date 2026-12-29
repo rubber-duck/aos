@@ -1,7 +1,6 @@
 // What a node can be. Each of these kinds has a figure that stands on its block,
 // see apps/ipp/grid/models.js. An application says it with a word, and otherwise
 // the name of the node does: an "Order service" is a service.
-import type { Shape } from "./model";
 
 type About = {
   /** What the figure looks like. */
@@ -10,35 +9,46 @@ type About = {
   words?: string;
   /** Words that can also mean something else, so they never count in a name. */
   loose?: string;
-  /** The block under it: round for who acts on its own, pointed where ways part. */
-  shape?: Shape;
 };
 const table = {
   // What runs.
   service: {
-    figure: "a hexagonal nut",
+    figure: "eight cubes around a core of light",
     words: "microservice backend",
     loose: "component module system app application",
   },
-  server: { figure: "a rack of three units", words: "host machine vm" },
+  server: {
+    figure: "a rack of four units with lamps",
+    words: "host machine vm",
+  },
   worker: {
-    figure: "a gear",
+    figure: "a wheel of tiles around a lit hub",
     words: "job engine processor runner daemon cron",
     loose: "process task step build",
   },
-  function: { figure: "a lambda", words: "lambda", loose: "handler method" },
+  function: {
+    figure: "a lambda in steps",
+    words: "lambda",
+    loose: "handler method",
+  },
   api: {
-    figure: "dots in braces",
+    figure: "blocks of light between two brackets",
     words: "endpoint graphql grpc",
     loose: "rest",
   },
   gateway: {
-    figure: "a gate",
+    figure: "a gate with bars of light",
     words: "ingress proxy loadbalancer balancer",
-    shape: "diamond",
   },
-  router: { figure: "a box with two aerials", words: "switch dispatcher wifi" },
-  network: { figure: "three linked nodes", words: "vpc lan", loose: "mesh" },
+  router: {
+    figure: "a tower with four lit arms",
+    words: "switch dispatcher wifi",
+  },
+  network: {
+    figure: "a cube that is linked to three others",
+    words: "vpc lan",
+    loose: "mesh",
+  },
   cluster: {
     figure: "a pyramid of cubes",
     words: "kubernetes k8s fleet swarm",
@@ -49,82 +59,86 @@ const table = {
     words: "docker pod containerimage dockerimage",
   },
   package: {
-    figure: "a parcel",
+    figure: "a parcel with a band of light",
     words: "parcel bundle artifact delivery shipment",
     loose: "library dependency release",
   },
-  cloud: { figure: "a cloud", words: "aws gcp azure" },
+  cloud: { figure: "stacked slabs with rain of light", words: "aws gcp azure" },
   chip: {
-    figure: "a chip with its pins",
+    figure: "a chip with its pins and a cooler",
     words: "cpu gpu tpu hardware",
     loose: "compute device",
   },
 
   // Where things are kept.
   database: {
-    figure: "a stack of three discs",
+    figure: "a stack of three discs with light between them",
     words: "db sql postgres postgresql mysql sqlite mongodb warehouse",
     loose: "table data",
   },
   store: {
-    figure: "a shelf with boxes",
+    figure: "a wall of drawers",
     words: "storage inventory registry archive",
     loose: "repository",
   },
-  bucket: { figure: "a bucket", words: "s3 blobstore datalake" },
+  bucket: { figure: "a crate full of light", words: "s3 blobstore datalake" },
   cache: {
-    figure: "plates that get smaller",
+    figure: "slabs that get smaller up to a light",
     words: "redis memcached",
     loose: "memory layer stack",
   },
   queue: {
-    figure: "blocks in a line",
+    figure: "blocks in a line in front of a gate",
     words: "inbox mailbox outbox backlog kafka rabbitmq",
     loose: "topic bus stream buffer",
   },
   file: {
-    figure: "a sheet with a folded corner",
+    figure: "a sheet with lines and one behind it",
     words: "document pdf",
     loose: "report text page contract invoice",
   },
-  folder: { figure: "a folder", words: "directory", loose: "project" },
+  folder: {
+    figure: "a folder with a lit sheet",
+    words: "directory",
+    loose: "project",
+  },
   book: {
     figure: "a row of books",
     words: "docs documentation manual wiki handbook",
     loose: "knowledge library",
   },
-  filter: { figure: "a funnel", words: "funnel" },
+  filter: { figure: "a funnel in steps with a drop of light", words: "funnel" },
   search: { figure: "a magnifying glass", words: "searchindex lookup" },
 
   // Who does it.
-  actor: { figure: "a pawn", shape: "round" },
+  actor: { figure: "a pawn" },
   agent: {
-    figure: "a robot",
+    figure: "a robot with lit eyes",
     words: "aiagent assistant bot chatbot robot copilot",
     loose: "ai",
-    shape: "round",
   },
   model: {
-    figure: "a small neural network",
+    figure: "a lattice of cells, some of them lit",
     words: "llm aimodel languagemodel neuralnetwork gpt claude gemini",
     loose: "ai inference",
-    shape: "round",
   },
   user: {
     figure: "a person",
     words: "person customer admin developer visitor you",
     loose: "operator client owner human",
-    shape: "round",
   },
   team: {
     figure: "three people",
     words: "people audience crew users customers",
     loose: "group organization",
-    shape: "round",
   },
-  tool: { figure: "a spanner", words: "toolkit", loose: "utility skill" },
+  tool: {
+    figure: "a spanner with a nut",
+    words: "toolkit",
+    loose: "utility skill",
+  },
   plug: {
-    figure: "a plug",
+    figure: "a plug with lit pins",
     words: "plugin connector adapter integration extension",
   },
   stage: { figure: "tiles with a screen", loose: "floor scene canvas" },
@@ -135,10 +149,10 @@ const table = {
     words: "audio music speech tts speaker",
     loose: "voice",
   },
-  microphone: { figure: "a microphone", words: "mic voice stt" },
+  microphone: { figure: "a microphone in its holder", words: "mic voice stt" },
   video: { figure: "a screen with a play sign", words: "movie clip film" },
   camera: { figure: "a camera", words: "webcam" },
-  image: { figure: "a picture of hills", words: "photo picture" },
+  image: { figure: "a picture of hills with a sun", words: "photo picture" },
 
   // What happens.
   message: {
@@ -146,19 +160,30 @@ const table = {
     words: "email mail notification sms letter",
     loose: "chat request",
   },
-  event: { figure: "a bolt", words: "trigger webhook", loose: "signal" },
+  event: {
+    figure: "a bolt of light",
+    words: "trigger webhook",
+    loose: "signal",
+  },
   clock: { figure: "a clock", words: "timer", loose: "time delay wait" },
-  calendar: { figure: "a calendar", words: "schedule", loose: "date meeting" },
+  calendar: {
+    figure: "a calendar with one lit day",
+    words: "schedule",
+    loose: "date meeting",
+  },
   alert: { figure: "a bell", words: "alarm bell", loose: "warning" },
-  flag: { figure: "a flag", words: "milestone goal", loose: "end start" },
+  flag: {
+    figure: "a flag of tiles",
+    words: "milestone goal",
+    loose: "end start",
+  },
   decision: {
-    figure: "a crystal",
+    figure: "a diamond in steps",
     words: "approval",
     loose: "choice condition rule",
-    shape: "diamond",
   },
   test: {
-    figure: "a flask",
+    figure: "a flask with something lit in it",
     words: "tests experiment lab",
     loose: "check validation",
   },
@@ -170,11 +195,15 @@ const table = {
     words: "apikey secret credential password",
     loose: "token",
   },
-  shield: { figure: "a shield", words: "security", loose: "policy guard" },
-  wall: { figure: "a wall of bricks", words: "firewall" },
+  shield: {
+    figure: "a shield with a tick",
+    words: "security",
+    loose: "policy guard",
+  },
+  wall: { figure: "a wall of bricks with light behind it", words: "firewall" },
 
   // Where people work with it.
-  web: { figure: "a globe", words: "internet www website cdn" },
+  web: { figure: "a globe of discs", words: "internet www website cdn" },
   browser: { figure: "a window with a bar", words: "webapp frontend ui" },
   terminal: {
     figure: "a screen with a prompt",
@@ -183,24 +212,30 @@ const table = {
   },
   desktop: { figure: "a monitor", words: "laptop pc workstation" },
   phone: { figure: "a phone", words: "smartphone mobile iphone android" },
-  code: { figure: "angle brackets", words: "sourcecode script compiler" },
+  code: {
+    figure: "angle brackets and a slash",
+    words: "sourcecode script compiler",
+  },
   repository: { figure: "a branch", words: "repo git github gitlab" },
   settings: { figure: "sliders", words: "config configuration preferences" },
 
   // What it amounts to.
   gauge: {
-    figure: "a dial",
+    figure: "the lit cells of a dial",
     words: "monitoring telemetry metrics dashboard",
     loose: "monitor health limit",
   },
   chart: {
-    figure: "bars on a base",
+    figure: "four bars",
     words: "analytics statistics",
     loose: "report",
   },
   payment: { figure: "a card", words: "billing checkout stripe" },
   shop: { figure: "a stall with an awning", words: "storefront webshop" },
-  company: { figure: "two buildings", words: "office bank factory" },
+  company: {
+    figure: "three buildings with lit windows",
+    words: "office bank factory",
+  },
   home: { figure: "a house", words: "house" },
   place: { figure: "a pin", words: "location", loose: "map address" },
 } satisfies Record<string, About>;
@@ -258,5 +293,3 @@ export function kindIn(label: string): Kind | undefined {
     if (kind) return kind;
   }
 }
-/** The shape of the block for a kind, unless the graph says another one. */
-export const shapeOf = (kind: Kind): Shape => about[kind].shape ?? "box";

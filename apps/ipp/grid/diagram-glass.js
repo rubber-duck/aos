@@ -11,7 +11,8 @@
 //             the figure on it is
 // tile        how many units a tile of a step has along X and Z, and along Y
 // top         how high a step is now, while it gets another height
-// figure      how large the figure on a block is, and how high above its foot
+// figure      how large a cell of the figure on a block is, and how high that
+//             stands above the foot of the block
 // raise       how far a block stands above its place
 // line        the radius of its corners, and its emphasis from -1 to 1
 // lights      the light of the user: under the pointer, chosen, a neighbor of
@@ -98,13 +99,12 @@ void materialVertex() {
     // Of a foot only the upper edge goes up. The block stands on it.
     if(${is("foot")}) p.y+=a_color.y>.5?max(0.,up):0.;
     else p.y+=up;
-    if(p_kind==1. && (${is("glass")} || ${is("stroke")})) {
+    if(${is("glass")} || ${is("core")}) {
       vec3 at=vec3(.5*p_dimensions.x,p_figure.y,.5*p_dimensions.z);
       vec3 q=(a_position-at)/p_figure.x;
       tone=toneIn(a_color.y);
-      // Its plinth is a part of the block and stays there.
-      if(q.y>=-.0001) working=figureMove(q,tone,moveIn(a_color));
-      p+=(at+q*p_figure.x-a_position);
+      working=figureMove(q,moveIn(a_color));
+      p+=at+q*p_figure.x-a_position;
     }
     // Chosen it is filled. Under the pointer only its rim is lit.
     shine(s,youLight,freshLight*p_lights.x,.25);
@@ -164,9 +164,8 @@ vec4 materialFragment() {
   vec3 deck=${rgb("deck")},line=${rgb("line")},accent=${rgb("accent")};
   vec3 tint=mix(line,accent,.4), glow=vec3(0.), c;
   if(${is("stroke")}) {
-    vec3 own=working*${lightOf("agent")};
-    c=mix(tint,${rgb("text")},.35)*(1.-.45*look.x)+.5*rimLight+.6*own;
-    return finished(c,.12*rimLight+.35*own);
+    c=mix(tint,${rgb("text")},.35)*(1.-.45*look.x)+.5*rimLight;
+    return finished(c,.12*rimLight);
   }
   if(p_kind<.5) {
     groundEye=eye;
@@ -175,7 +174,7 @@ vec4 materialFragment() {
     if(${is("foot")}) return vec4(deck*.2*lamp,1.);
     bool top=${is("tread")}, across=${is("side")};
     vec2 dim=(top?p_dimensions.xz:vec2(across?p_dimensions.z:p_dimensions.x,p_tile.y))/p_tile.x;
-    TileGlass t=tileGlass(top,across,uv,pixelSpan(uv),1.,dim,plan,v_normal,line,level,${is("cut")}?1.:0.,0.);
+    TileGlass t=tileGlass(top,across,uv,pixelSpan(uv),dim,plan,v_normal,line,level,${is("cut")}?1.:0.,0.);
     c=t.color+shining(rimLight,faceLight,t.outline,top,uv.y,glow);
     ippSetEmission(glow);
     return vec4(c*lamp,1.);
@@ -186,18 +185,12 @@ vec4 materialFragment() {
     return finished(c,rimLight*.1*uv.y);
   }
   // How far the nearest edge is, in units and in pixels.
-  float away, pixels, turned=0.;
+  float away, pixels;
   vec2 size=p_dimensions.xy;
-  bool figure=${is("glass")};
+  bool core=${is("core")}, figure=core || ${is("glass")};
   if(figure) {
-    bool curved=uv.x>.499;
-    away=curved?uv.x-.5:uv.x;
+    away=uv.x;
     pixels=away/max(.00001,length(vec2(dFdx(away),dFdy(away))));
-    // Where something round turns away from the viewer it has a line as well.
-    if(curved) {
-      vec3 out_=normalize(cross(dFdx(v_position),dFdy(v_position)));
-      turned=smoothstep(.5,.86,1.-abs(dot(out_,eye)));
-    }
   } else if(${is("cut")}) {
     vec2 a=abs(uv-.5)*size, h=.5*size, q=a-h+p_line.x;
     away=p_line.x==0.
@@ -212,21 +205,32 @@ vec4 materialFragment() {
     pixels=round_?px.x:min(px.x,px.y);
     away=round_?gap.x:min(gap.x*dim.x,gap.y*dim.y);
   }
-  float edge=max(turned,clamp(1.35-abs(pixels-.35),0.,1.));
+  float edge=clamp(1.35-abs(pixels-.35),0.,1.);
   float rim=exp(-pixels*.5)*.12+exp(-away*8.)*.06;
   // A block is lighter than the steps, but its rims are as dim as all glass.
   float top=${is("top")}?1.:${is("round")}?smoothstep(.55,1.,uv.y):0.;
   float sheen=spot(uv.x+.33*uv.y-.18,.23)+.53*spot(uv.x-.44*uv.y-.71,.21);
   float strong=max(0.,p_line.y), weak=max(0.,-p_line.y);
-  c=deck*(.74+.16*uv.y+.25*top)+line*(.1+.24*top+.05*sheen);
+  c=deck*(.55+.35*uv.y+.2*top)+line*(.02+.04*uv.y+.02*top+.13*sheen);
+  // Its top consists of the tiles that it covers.
+  if(${is("top")} && !figure) {
+    vec2 seams=tileLines(uv*p_dimensions.xz/${glsl(2)});
+    c+=tint*.16*max(seams.x,seams.y)*(1.-edge);
+  }
   // A figure knows itself how much light each of its faces takes.
   if(figure) {
     top=uv.y;
-    c=deck*(.3+.7*top)+line*(.02+.34*top);
+    c=deck*(.3+.7*top)+line*(.09*top+.1*sheen);
   }
   // Light on a rim takes the place of its own.
   float lit=min(1.,1.4*max(rimLight.r,max(rimLight.g,rimLight.b)));
-  c+=tint*(.03+.12*top+(.62*edge+rim)*(1.-lit))*(1.+.55*strong);
+  c+=tint*(.015+.05*top+((figure?.85:.7)*edge+rim)*(1.-lit))*(1.+.55*strong);
+  // A lamp has the color of the lines, and shines once its block has light.
+  if(core) {
+    vec3 lamp=mix(tint,${rgb("text")},.18*top*top)*(1.05+.4*edge);
+    c=mix(lamp,lamp*.3+1.2*rimLight,lit)*(.08+.92*top*top);
+    glow+=.55*rimLight*top;
+  }
   c*=(1.-.38*weak)*(1.-.45*look.x)*(1.-.35*look.z);
   // Finished, it has a broad frame, which can be told without its color.
   float frame=figure?0.:look.y*covered(away-.045,.03,away/max(pixels,.001));

@@ -78,10 +78,15 @@ export function nodeKind(value: string) {
   if (!kind) throw Error(`Unknown kind ${value}`);
   return kind;
 }
-/** What the figure on a node shows. A cylinder has always been a database. */
+/** The figure that a shape stands for when a node says nothing else. */
+const drawnAs: Partial<Record<Shape, Kind>> = {
+  cylinder: "database",
+  diamond: "decision",
+};
+/** What the figure on a node shows. */
 export function figureOf({ kind, shape, label }: Node): Kind | undefined {
   if (kind) return kind === plainKind ? undefined : kind;
-  return kindIn(label) ?? (shape === "cylinder" ? "database" : undefined);
+  return kindIn(label) ?? drawnAs[shape];
 }
 
 export function nodeSize(value: string) {
