@@ -41,12 +41,12 @@ There are three strengths. Something is **fresh** when it has just happened and 
 
 ## Rules
 
-1. **Every motion has a cause that can be named.** The only thing that moves without one is the slow breath of the ground. It means that AOS is connected, and it stops when the connection is lost.
+1. **Every motion has a cause that can be named.** Only the slow breath of the ground has none, and it is light: its tiles brighten and dim, but they lie still. It means that AOS is connected, and it stops when the connection is lost.
 2. **Light starts where something happens and ends where it matters.** It never covers a whole floor to talk about one button.
 3. **A still picture says the same.** Every motion rests as a shape that can be read without motion and without color. Reduced motion shows that shape at once.
 4. **Accepted is not completed.** Pressing takes a control down, and only the result lets it up again. An unknown outcome looks unknown.
 5. **Only what is known is shown.** What the host has seen may move and be bright. What an agent or an application only claims, like the progress on a [Stage](stage.md), has the same shapes, but it is weaker and appears without a run or a roll.
-6. **Everything stays on the grid.** Nothing tilts, whatever happens to it: no tile, no block and no panel. Tiles and blocks only go up and down, also when they are broken or carried. Panels, buttons, fields and progress cells never leave their place or their row. A step that failed has a red rim there and is crossed out, and a button that failed stays pressed.
+6. **Everything stays on the grid.** At rest every line meets the one below it: the gaps of the ground run into those of a floor, the gaps of a floor into those of what stands on it, and the edges of a raised floor's tiles run on down to the tiles of the ground. Nothing tilts, whatever happens to it: no tile, no block and no panel. Tiles and blocks only go up and down, also when they are broken or carried. Panels, buttons, fields and progress cells never leave their place or their row. A step that failed has a red rim there and is crossed out, and a button that failed stays pressed.
 
 ## One look for each thing
 

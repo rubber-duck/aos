@@ -12,8 +12,8 @@ import { workTile } from "./work.js";
 
 /** How far a floor rises while it is held, in cells. */
 export const lift = 0.24;
-/** How far the breath of the ground takes the tiles of a floor along. */
-const breath = 0.1;
+/** How much of its cell a tile covers while its floor is held. */
+export const looseSize = 0.86;
 
 export const tileParameters = {
   // How far the last tile is behind the first along X and Z, and how much the
@@ -62,7 +62,7 @@ struct Tile {
   float climb;  // how much its light climbs that stack
   float size;   // of its cell
   vec2 behind;  // from its place along X and Z
-  float level;  // how high it stands in the breath of the ground, 0 to 1
+  float level;  // where it is in the breath of the ground, 0 to 1
   float calm;   // how much something else holds it still
   float join;   // how much it is a part of one plate
   float empty;  // a place in the row that no step has filled
@@ -84,7 +84,7 @@ void carryTile(inout Tile t, vec2 middle, vec2 size) {
   float loose=held>0.?max(0.,min(held,1.6*held-.6*away)):0.;
   float seed=tileSeed(middle+40.);
   t.lift+=(held>0.?loose:held)*${glsl(lift)}-.08*loose*(1.-t.level);
-  t.size=mix(t.size,.86,loose);
+  t.size=mix(t.size,${glsl(looseSize)},loose);
   t.join*=1.-loose;
   float light=.42*loose;
   float gap=length(p_carry.xy);
@@ -123,11 +123,11 @@ Tile tileState(vec2 middle, vec2 size, vec2 place, float under) {
   handTile(t,middle);
   waitTile(t,cell,size);
   voiceTile(t,middle,size);
-  // At rest it breathes with the ground. Whatever says something holds still,
-  // so that only its own motion shows.
+  // At rest it breathes with the ground, only in its light: what stands on it
+  // meets its gaps. Whatever says something holds still, so that only its own
+  // motion shows.
   float rest=.5+.4*groundSwell(place);
   t.level=mix(1.,rest,awake()*(1.-groundLost())*(1.-min(1.,t.calm)));
-  t.lift-=${glsl(breath)}*(1.-t.level);
   carryTile(t,middle,size);
   // The ground stops it.
   t.lift=max(t.lift,-under);

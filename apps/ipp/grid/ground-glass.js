@@ -7,11 +7,15 @@
 import { ground, tileSize } from "../web/ground.mjs";
 import { arrivalClock, arrivalGround, arrivalParameters } from "./arrival.js";
 import { basics, glsl, helpers, rgb, shine } from "./shade.js";
-import { lift } from "./tiles.js";
+import { lift, looseSize } from "./tiles.js";
 
 export const groundKinds = { ground: 0, around: 1, legs: 2 };
 /** How far a floor lights the ground around it, in cells. */
 export const floorReach = 6;
+
+// How far the face of a tile of the floor is from the border of its cell.
+const legGap = `
+float legGap() { return .5-.5*mix(${glsl(tileSize)},${glsl(looseSize)},clamp(p_carry.z,0.,1.)); }`;
 export const groundGlass = {
   parameters: {
     dimensions: "vec3",
@@ -27,14 +31,18 @@ export const groundGlass = {
   },
   vertex: `${basics}
 ${shine}
+${legGap}
 flat out vec3 eye;
 out vec2 plan;
 void materialVertex() {
   vec3 vertex=a_position;
-  // What a floor stands on reaches up to it.
-  if(p_kind>1.5 && a_color.y>.5) vertex.y+=p_raise+${glsl(lift)}*p_carry.z;
+  // What a floor stands on reaches up to it, right below the faces of its tiles.
+  if(p_kind>1.5) {
+    if(a_color.y>.5) vertex.y+=p_raise+${glsl(lift)}*p_carry.z;
+    vertex.xz+=legGap()*sign(.5*p_dimensions.xz-a_position.xz);
+  }
   eye=eyeOnGround();
-  plan=a_position.xz;
+  plan=vertex.xz;
   gl_Position=u_mvp*vec4(vertex,1.);
   // Light on the ground needs a little more separation at grazing angles.
   if(p_kind>.5) gl_Position.z-=.00004*gl_Position.w;
@@ -48,6 +56,7 @@ void materialVertex() {
 ${ground(rgb)}
 ${arrivalClock}
 ${arrivalGround}
+${legGap}
 flat in vec3 eye;
 in vec2 plan;
 vec4 over(vec3 c) {
@@ -76,14 +85,16 @@ vec4 around(vec2 g, vec2 p, vec2 size) {
   float alpha=lit.a+shade*(1.-lit.a);
   return vec4((lit.rgb*lit.a+${rgb("veil")}*.2*shade*(1.-lit.a))/max(alpha,.0001),alpha);
 }
-// A raised floor stands on a line below every gap of its edge. Each grows down
-// from its tile once that is in its place.
+// The edges of a raised floor's tiles run on down to the corners of the tiles of
+// the ground below them. Each grows down from its tile once that is in its place.
 vec4 legs(float up) {
   // The mesh starts at a corner of the floor and not in its middle.
   vec2 pixel=max(vec2(.0001),fwidth(plan));
   bool front=pixel.x>pixel.y;
   float along=front?plan.x:plan.y, px=front?pixel.x:pixel.y;
-  float light=covered(along-floor(along+.5),.028,px)*(.3+.7*up*up);
+  // The same stroke as that of the tile, see tile-glass.js.
+  float inside=(abs(along-floor(along+.5))-legGap())/px;
+  float light=clamp(1.09-abs(inside-.5),0.,1.)*(.45+.55*up*up);
   if(!arrived()) {
     vec2 size=p_dimensions.xz;
     vec2 cell=clamp(floor(plan),vec2(0.),size-1.)+.5-.5*size;

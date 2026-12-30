@@ -1,7 +1,6 @@
 // The AOS mark: four separate parts that form one A. The browser and the
 // native client draw the same lines from here.
 import {
-  groundDepth,
   homeView,
   idleSeconds,
   lampAt,
@@ -327,16 +326,14 @@ export function groundScene(area, idle, glow) {
     for (let j = back; j <= front; j++) {
       const [x, z] = [i + 0.5, j + 0.5];
       if (!visible(project(x, 0, z))) continue;
-      const level = tileLevel(i, j, idle);
-      const y = groundDepth * (level - 1);
       tiles.push({
         points: [
-          project(x - half, y, z - half),
-          project(x + half, y, z - half),
-          project(x + half, y, z + half),
-          project(x - half, y, z + half),
+          project(x - half, 0, z - half),
+          project(x + half, 0, z - half),
+          project(x + half, 0, z + half),
+          project(x - half, 0, z + half),
         ],
-        level,
+        level: tileLevel(i, j, idle),
         lamp: lampAt(x, z, view),
         glow: glow(x - bx, z - bz),
       });

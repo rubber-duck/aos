@@ -9,7 +9,7 @@ import { basics } from "../../apps/ipp/grid/shade.js";
 import { tileHeight } from "../../apps/ipp/grid/tile-glass.js";
 import { lift, tileMotion, tileParameters } from "../../apps/ipp/grid/tiles.js";
 import { wayOf } from "../../apps/ipp/grid/ways.js";
-import { groundBreath } from "../../apps/ipp/web/ground.mjs";
+import { groundBreath, tileSize } from "../../apps/ipp/web/ground.mjs";
 import { height } from "../../apps/ipp/web/language.mjs";
 import { onFloor } from "../../apps/ipp/web/navigation.mjs";
 import { boxProjection } from "../../apps/ipp/web/projection.mjs";
@@ -105,7 +105,14 @@ test("the tiles of a floor never enter each other or the ground", async (t) => {
       gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, placed);
       gl.deleteBuffer(from);
       gl.deleteBuffer(to);
-      found[kind] ??= { overlap: 0, sunk: 0, high: 0, moved: 0, hidden: 0 };
+      found[kind] ??= {
+        overlap: 0,
+        sunk: 0,
+        high: 0,
+        moved: 0,
+        lifted: 0,
+        hidden: 0,
+      };
       const worst = found[kind];
       const note = (name, n) => {
         if (!(n <= worst[name])) {
@@ -122,6 +129,7 @@ test("the tiles of a floor never enter each other or the ground", async (t) => {
         if (Math.floor(i / width) < 2 && depth > 2)
           note("high", lift + post - 0.24 * Math.max(0, held));
         note("moved", Math.abs(x - cells[2 * i]));
+        note("lifted", Math.abs(lift));
         note("hidden", hidden);
         for (let j = i + 1; j < count; j++) {
           const [x2, z2, , size2] = placed.subarray(8 * j);
@@ -239,6 +247,8 @@ test("the tiles of a floor never enter each other or the ground", async (t) => {
   });
   assert.deepEqual(Object.keys(found), Object.keys(kinds));
   assert.ok(found.dragged.moved > 1, `tiles moved by ${found.dragged.moved}`);
+  // The breath is only light. What stands on a floor meets its gaps.
+  assert.equal(found.rest.moved + found.rest.lifted, 0);
   for (const [kind, worst] of Object.entries(found)) {
     const seen = JSON.stringify({ kind, ...worst }, null, 1);
     // A finished floor is one plate, whose tiles touch.
@@ -753,6 +763,75 @@ test("the line around a floor is one frame, also seen from low above the ground"
   // Its light is gone before the mesh ends, which is 0.36 out.
   const added = steps.map((_, i) => lit[3 + i] - dark[3 + i]);
   for (const more of added) assert.ok(Math.abs(more) < 6, seen);
+  assert.deepEqual(world.errors, []);
+});
+
+test("the lines of the ground and of a raised floor run into the edges of its tiles", {
+  timeout: 60000,
+}, async (t) => {
+  const pose = [0, 0, 0, 17, 24, 6];
+  const area = { ...floor, x: -3, z: -3, width: 6, depth: 2, elevation: 2.5 };
+  const world = await openWorld({
+    ...size,
+    browser,
+    areas: [area],
+    settings: { pose, bloom: false },
+  });
+  t.after(() => world.close());
+  // The breath has to be there, because it must not move a line.
+  await world.wait(1.5);
+  const project = boxProjection(size.width, size.height, pose);
+  const at = (...place) => {
+    const box = project(place, [0, 0, 0]);
+    return [box.x, box.y];
+  };
+  const mean = (list) => list.reduce((sum, n) => sum + n, 0) / list.length;
+  // What lies `apart` pixels beside each of the `points`, along X.
+  const beside = (points, apart) =>
+    points.map(([x, y]) => [Math.round(x + apart), Math.round(y)]);
+  const half = tileSize / 2;
+  const lines = [];
+  // Below the edges of the tiles in front, at many heights. The ground behind
+  // has lines of its own, but nowhere the same.
+  const front = area.z + area.depth - 0.5 + half;
+  for (let i = 0; i < area.width; i++)
+    for (const side of [-1, 1])
+      lines.push({
+        name: `edge ${side} of tile ${i}`,
+        side,
+        points: Array.from({ length: 24 }, (_, n) =>
+          at(area.x + i + 0.5 + side * half, 0.4 + 0.06 * n, front),
+        ),
+      });
+  // Beside the tiles of the ground in front of it, which are at different
+  // places in the breath.
+  for (let x = -2; x < 2; x++)
+    for (const side of [-1, 1])
+      lines.push({
+        name: `edge ${side} of the ground at ${x}`,
+        side,
+        points: Array.from({ length: 24 }, (_, n) =>
+          at(x + 0.5 + side * half, 0, 0.1 + 0.035 * n),
+        ),
+      });
+  // On the edge, and then in the middle of the gap and on the face beside it.
+  const near = [-2, -1, 0, 1, 2],
+    far = [4, -10, -11];
+  const light = await lightAt(
+    world,
+    lines.flatMap(({ points, side }) =>
+      [...near, ...far].flatMap((apart) => beside(points, side * apart)),
+    ),
+  );
+  for (const { name, points } of lines) {
+    const next = () => mean(light.splice(0, points.length));
+    const on = Math.max(...near.map(next));
+    const around = far.map(next);
+    assert.ok(
+      on > 1.25 * Math.max(...around),
+      JSON.stringify({ name, on, around }),
+    );
+  }
   assert.deepEqual(world.errors, []);
 });
 

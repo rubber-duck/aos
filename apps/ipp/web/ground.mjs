@@ -1,9 +1,10 @@
 // The ground of the World: flat tiles without end under every application,
 // each exactly as large as a tile of a floor and right below it. They are as
-// solid as those. All that moves is one slow breath, in which places next to
-// each other are a little apart. It means that AOS is alive, so it stops when
-// the connection is lost. Whatever else happens here has a cause, and other
-// materials draw it.
+// solid as those and lie still, so every gap between them runs straight into
+// the gap of what stands there. All that changes is one slow breath of light,
+// in which places next to each other are a little apart. It means that AOS is
+// alive, so it stops when the connection is lost. Whatever else happens here
+// has a cause, and other materials draw it.
 //
 // `ground` returns GLSL. The World's materials use it, and so does the native
 // client's loading screen. The browser's loading screen has only a 2D canvas,
@@ -34,8 +35,8 @@ export function storeLayers(tall, step = 1) {
 /** How long one turn of p_idle takes in the World, in seconds. */
 export const idleSeconds = 128;
 const breaths = idleSeconds / seconds.swell;
-/** How far a tile of the ground can sink, in cells. */
-export const groundDepth = 0.15;
+/** How far a tile of the ground dips while life leaves it or comes back. */
+const groundDepth = 0.15;
 
 /**
  * How the World is first seen: the point in the middle of the screen, the
@@ -65,7 +66,7 @@ const awake = (idle) => {
   const near = clamp(Math.min(idle, 1 - idle) / 0.006);
   return near * near * (3 - 2 * near);
 };
-/** How high the tile at a cell stands, from 0 to 1. `idle` is p_idle. */
+/** Where the tile at a cell is in the breath, from 0 to 1. `idle` is p_idle. */
 export function tileLevel(x, z, idle) {
   const bend = 2.3 * Math.sin(turn * dot(x, z, 0.017, 0.011));
   const phase =
@@ -143,9 +144,10 @@ export const ground = (rgb) => `${groundBreath}
 const float groundDepth=${groundDepth.toFixed(3)};
 struct GroundTile {
   vec2 cell;
-  float level;  // how high it stands, from 0 to 1
+  float level;  // where it is in the breath, from 0 to 1
   float alive;  // 0 without a connection
   float fresh;  // life has just come back to it
+  float dip;    // how deep it is while life passes, from 0 to 1
   vec3 shape;   // its face, its rim and the light inside of the rim
 };
 struct GroundHit {
@@ -175,7 +177,7 @@ float tileLevel(vec2 cell) {
 }
 GroundTile groundTile(vec2 cell) {
   vec2 life=groundAlive(cell);
-  return GroundTile(cell,tileLevel(cell)*life.x,life.x,life.y,vec3(0.));
+  return GroundTile(cell,tileLevel(cell)*life.x,life.x,life.y,4.*life.x*(1.-life.x),vec3(0.));
 }
 // How much a point belongs to the face of its tile, to its rim and to the
 // light inside of the rim. "q" is from the middle of the tile. Lines that are
@@ -202,7 +204,7 @@ GroundHit groundHit(vec2 g, vec3 ray) {
   float deepest=min(groundDepth,.4/max(.001,max(abs(run.x),abs(run.y))))*min(near.x,near.y);
   GroundHit hit;
   hit.near=groundTile(floor(g));
-  float sink=deepest*(1.-hit.near.level);
+  float sink=deepest*hit.near.dip;
   vec2 q=g+run*sink-hit.near.cell-.5;
   hit.near.shape=tileShape(q,pixel,near);
   hit.far=hit.near;
@@ -211,7 +213,7 @@ GroundHit groundHit(vec2 g, vec3 ray) {
     vec2 side=sign(q)*step(halfTile-.5*pixel,abs(q));
     side*=step(0.,side*run);
     if(side!=vec2(0.)) hit.far=groundTile(hit.near.cell+side);
-    sink=deepest*(1.-hit.far.level);
+    sink=deepest*hit.far.dip;
     vec2 from=g-hit.far.cell-.5;
     hit.far.shape=tileShape(from+run*sink,pixel,near)*step(.5,abs(side.x)+abs(side.y));
     vec2 enter=(-sign(run)*halfTile-from)/(abs(run)+.0001)*sign(run);
@@ -226,7 +228,7 @@ vec3 groundLit(GroundHit hit, float a, float b, vec3 light, float face, float in
   float seen=beside.y+inner*beside.z+face*beside.x+wall*hit.wall*b*(1.-hit.far.shape.x);
   return light*(seen*(1.-hit.near.shape.x)+here.y+inner*here.z+face*here.x);
 }
-// How a tile shines by itself: brighter the higher it stands.
+// How a tile shines by itself: the breath is only this light.
 float groundOwn(GroundTile t) {
   float level=mix(.6,t.level,awake());
   return (.16+1.05*level*level)*mix(.3,1.,t.alive);
