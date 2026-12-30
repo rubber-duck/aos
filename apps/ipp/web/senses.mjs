@@ -12,6 +12,41 @@ const rest = 250;
 const round = (n) => Math.round(n * 1000) / 1000;
 const rounded = (at) => at.map(round);
 
+/**
+ * Rows of a panel that follow each other get one frame, like a passage of a
+ * text. A frame for each would cross out what they say.
+ */
+export function joined(things) {
+  const same = (a, b) => Math.abs(a - b) < 0.02;
+  const found = [];
+  for (const thing of things) {
+    let one = thing;
+    // It can close the gap between two that are there already.
+    for (;;) {
+      const at = found.findIndex(
+        (other) =>
+          one.side !== undefined &&
+          other.area === one.area &&
+          other.side === one.side &&
+          same(other.low[0], one.low[0]) &&
+          same(other.high[0], one.high[0]) &&
+          same(other.high[2], one.high[2]) &&
+          (same(other.low[1], one.high[1]) || same(other.high[1], one.low[1])),
+      );
+      if (at < 0) break;
+      const [other] = found.splice(at, 1);
+      const [low, high] = [Math.min, Math.max].map((pick, end) =>
+        other[end ? "high" : "low"].map((n, i) =>
+          pick(n, one[end ? "high" : "low"][i]),
+        ),
+      );
+      one = { ...other, id: `${other.id} ${one.id}`, low, high };
+    }
+    found.push(one);
+  }
+  return found;
+}
+
 /** `tell` sends one kind to the World. `voice` and `reading` can be missing. */
 export function worldSenses(tell, { view, voice, reading, repaint }) {
   const told = {
@@ -51,10 +86,12 @@ export function worldSenses(tell, { view, voice, reading, repaint }) {
     return talks || path === seen.front ? seen.chat?.address : undefined;
   }
   function point() {
-    const things = view
-      .marks()
-      .filter((m) => !m.card)
-      .map(({ id, area, place }) => placed({ id, area, ...place }));
+    const things = joined(
+      view
+        .marks()
+        .filter((m) => !m.card)
+        .map(({ id, area, place }) => placed({ id, area, ...place })),
+    );
     const from = things.length ? floorOf(view.by) : undefined;
     say("pointing", { ...(from && { from }), things });
   }

@@ -1,0 +1,16 @@
+{
+  "manifestVersion": 1,
+  "name": "@app/editor",
+  "version": "1.0.0",
+  "description": "The code editor that a user shares with agents, on a spatial IPP canvas",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@aos": "2.0.1",
+    "@aos/code-editor": "^1.0.0",
+    "@aos/semantic-vocabulary": "^1.2.0",
+    "@ipp": "2.3.0",
+    "@ipp/sdk": "1.1.0"
+  }
+}

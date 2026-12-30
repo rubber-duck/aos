@@ -97,7 +97,15 @@ impl Setup {
         let (state, bundle) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let host = crate::runtime::Host::with_registration_limit("/local", usize::MAX);
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let runtime = app::start_runtime(host.clone(), &root, &["codex"], true, None, state.path());
+        let runtime = app::start_runtime(
+            host.clone(),
+            &root,
+            &["codex"],
+            Default::default(),
+            true,
+            None,
+            state.path(),
+        );
         let runtime = Arc::new(runtime.await?);
         let launches = Arc::new(Launches::default());
         let service = runtime.service.clone();

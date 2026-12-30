@@ -181,6 +181,8 @@ function Frame({ id, thing, area, services }) {
   const x = side === undefined ? (low[0] + high[0]) / 2 : side + width / 2;
   const y = (low[1] + high[1]) / 2;
   const corner = (at) => [at[0] - x, at[1] - y, -inFront];
+  // Around a line of text the line is finer, so its light leaves that readable.
+  const fine = Math.min(1, (high[1] - low[1]) / 0.7);
   return (
     <>
       <Glass
@@ -193,7 +195,7 @@ function Frame({ id, thing, area, services }) {
         tint={light.agent}
         low={corner(low)}
         high={corner(high)}
-        edge={[0.06, 0.028]}
+        edge={[0.06 * fine, 0.028 * fine]}
         shown={shown.value}
       />
       {shown.drive([[id, "shown"]])}

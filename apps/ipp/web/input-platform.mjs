@@ -13,6 +13,55 @@ export function inputPlatform(canvas, editor, notice) {
     event.stopImmediatePropagation();
   }
   window.addEventListener("keydown", hold, true);
+  // Keys of a text that an application draws, after the shortcuts of the Shell
+  // and before IPP. What an input method or a dead key writes is for IPP.
+  const page = canvas.parentElement ?? document.body;
+  const passing = new Set(["Dead", "Process", "Unidentified"]);
+  const relays = {
+    keydown(event) {
+      if (!editor.drawn() || event.isComposing || event.keyCode === 229) return;
+      const { key, code, shiftKey, ctrlKey, altKey, metaKey, repeat } = event;
+      if (passing.has(key)) return;
+      const mod = ctrlKey || metaKey;
+      // The paste itself follows as an event of its own.
+      if (mod && !altKey && key.toLowerCase() === "v") return;
+      // The browser keeps what belongs to its window.
+      if (/^F(5|11)$/.test(key) || (mod && /^[rtwnl]$/i.test(key)))
+        return event.stopPropagation();
+      const writes =
+        [...key].length === 1 &&
+        (!(mod || altKey) || event.getModifierState("AltGraph"));
+      const modifiers =
+        (shiftKey ? 1 : 0) |
+        (ctrlKey ? 2 : 0) |
+        (altKey ? 4 : 0) |
+        (metaKey ? 8 : 0);
+      taken(
+        event,
+        writes
+          ? { kind: "text", text: key }
+          : { kind: "key", key, code, modifiers, repeat, pressed: true },
+      );
+    },
+    // Nobody uses it, and it would hold up the keys that follow.
+    keyup(event) {
+      if (editor.drawn()) event.stopPropagation();
+    },
+    paste(event) {
+      const text = event.clipboardData?.getData("text/plain");
+      if (text) taken(event, { kind: "text", text, paste: true });
+    },
+    compositionend(event) {
+      if (editor.drawn() && event.data) editor.composed();
+    },
+  };
+  function taken(event, input) {
+    if (!editor.take(input)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  for (const [type, listener] of Object.entries(relays))
+    page.addEventListener(type, listener, true);
   const picker = document.createElement("input");
   picker.type = "file";
   picker.hidden = true;
@@ -56,6 +105,8 @@ export function inputPlatform(canvas, editor, notice) {
     close() {
       window.visualViewport?.removeEventListener("resize", viewport);
       window.removeEventListener("keydown", hold, true);
+      for (const [type, listener] of Object.entries(relays))
+        page.removeEventListener(type, listener, true);
       picker.remove();
       editor.close();
     },

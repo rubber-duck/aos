@@ -88,6 +88,7 @@ test("linked packages are published into a git repository and survive a killed h
           "@aos/claude",
           "@aos/agent-runtime",
           "@aos/agent-tools",
+          "@aos/code-editor",
           "@aos/filesystem",
           "@aos/process",
           "@aos/counter",

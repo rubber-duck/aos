@@ -381,6 +381,10 @@ export class TypeScriptEditing {
     const plan = this.plans.get(edit);
     if (!plan)
       throw new Error("stale: unknown, expired or already applied edit");
+    if (this.docs.drafts.has(plan.file))
+      throw new Error(
+        "unsupported: an editor has an unsaved draft of this file; edit it there",
+      );
     const doc = plan.create
       ? await this.docs.virtual(plan.file)
       : await this.docs.sync(plan.file);

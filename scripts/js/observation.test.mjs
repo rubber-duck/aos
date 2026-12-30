@@ -137,6 +137,7 @@ test("real worker observations cross a transport and export complete OTLP JSON t
       "@aos/claude",
       "@aos/agent-runtime",
       "@aos/agent-tools",
+      "@aos/code-editor",
       "@aos/filesystem",
       "@aos/process",
     ].flatMap((n) => ["--exclude-package", n]),

@@ -2,7 +2,7 @@
 //! the control handshake. Only the authenticated controller can read the app
 //! descriptor, and only for the lifetime of that link.
 use crate::{
-    app, app_chat, app_development,
+    app, app_chat, app_code, app_development,
     app_launch::Launches,
     app_stages, app_voice,
     authorization::access,
@@ -120,6 +120,7 @@ struct Server {
     host: Arc<Host>,
     voice: Option<Arc<app_voice::Voice>>,
     chat: Option<Arc<app_chat::Chat>>,
+    editor: Option<Arc<app_code::Code>>,
     directory: PathBuf,
     code: String,
     history_code: Option<String>,
@@ -150,6 +151,7 @@ pub(crate) fn secret() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     path: Option<String>,
     directory: PathBuf,
@@ -157,8 +159,12 @@ pub async fn serve(
     chat_bundle: Option<PathBuf>,
     chat_fixture: bool,
     development: Option<app_development::Roots>,
+    project: Option<app_code::Project>,
     port: u16,
 ) -> Result<()> {
+    if project.is_some() && chat_bundle.is_none() {
+        return Err("--project requires --chat-bundle".into());
+    }
     // Up to 48 conversations each have an actor, two feeds, two internal
     // receivers and a provider process with its own feeds. Leave service headroom.
     let mut bundles = vec![directory.as_path()];
@@ -213,10 +219,16 @@ pub async fn serve(
             .as_ref()
             .map(|dir| dir.join("authoring.json"))
             .filter(|path| path.is_file());
+        let programs = project
+            .as_ref()
+            .map(|project| project.profiles(&root))
+            .transpose()?
+            .unwrap_or_default();
         let runtime = app::start_runtime(
             host.clone(),
             &root,
             &profiles,
+            programs,
             chat_fixture,
             seed.as_deref(),
             &durable.dir,
@@ -276,6 +288,12 @@ pub async fn serve(
         crate::app_screen::ROLES[3],
         app_stages::ROLE,
     ];
+    let code = match (project, &services) {
+        (Some(project), Some(runtime)) => {
+            Some(app_code::Code::start(project, &runtime.service, &host, &durable.dir).await?)
+        }
+        _ => None,
+    };
     let development = development
         .map(|roots| roots.register(&host, chat_bundle.as_deref(), &directory))
         .transpose()?;
@@ -328,6 +346,10 @@ pub async fn serve(
             targets.push(development.target()?);
             roles.extend(app_development::ROLES);
         }
+        if let Some(code) = &code {
+            targets.push(code.target(&host)?);
+            roles.extend(app_code::ROLES);
+        }
         access::Manager::install(&host, policy, targets, &roles)?;
     } else if agents {
         access::Manager::install(
@@ -374,6 +396,9 @@ pub async fn serve(
     if stages.is_some() {
         app_stages::describe(&mut description);
     }
+    if code.is_some() {
+        app_code::describe(&mut description);
+    }
     // The authenticated host chooses each build's launch options and the
     // exact remote operations its browser instance may delegate.
     let mut routes = Vec::new();
@@ -389,13 +414,20 @@ pub async fn serve(
             }));
         }
     }
-    let applications = json!({
+    let mut applications = json!({
         "chat": {
             "shortcut":"c","checkpoint": chat.is_some(), "frame":true, "shell":true,
             "options":{"agents":chat.as_ref().map(|c|&c.catalog).cloned().unwrap_or_default()},
             "routes":routes
         }
     });
+    if code.is_some() {
+        applications["editor"] = json!({
+            "shortcut":"e","frame":"editor","shell":true,"options":{},
+            "routes":[{"path":"session","actions":["editor.read","editor.act"],
+                "subscriptions":["editor.subscribe","editor.unsubscribe"]}]
+        });
+    }
     let package_registry = chat
         .as_ref()
         .map(|_| host.record(&host.address("_packages")).map(|r| r.actor.id))
@@ -437,6 +469,9 @@ pub async fn serve(
         chat.events
             .set(session.clone())
             .map_err(|_| "Duplicate event source")?;
+        if let Some(code) = &code {
+            code.link(chat.clone(), session.clone())?;
+        }
         if let Some(access) = host.authorization.access.get() {
             let chat = Arc::downgrade(chat);
             let asks = move |agent: &aos_core::ActorRef| {
@@ -466,6 +501,7 @@ pub async fn serve(
                 .chain(app_voice::ACTIONS.into_iter().filter(|_| voice.is_some()))
                 .chain(app_chat::ACTIONS.into_iter().filter(|_| chat.is_some()))
                 .chain(app_stages::ACTIONS.into_iter().filter(|_| stages.is_some()))
+                .chain(app_code::ACTIONS.into_iter().filter(|_| code.is_some()))
                 .map(|name| Permission {
                     action: name.into(),
                     resource_type: resource.resource_type.clone(),
@@ -491,7 +527,9 @@ pub async fn serve(
         voice.clone(),
         chat.clone(),
         stages.clone(),
+        code.clone(),
     );
+    let editor = code;
     let (code, generated) = match std::env::var("AOS_APP_CODE") {
         Ok(code) if (12..=256).contains(&code.len()) => (code, false),
         Ok(_) => return Err("AOS_APP_CODE must be 12 to 256 bytes".into()),
@@ -526,6 +564,7 @@ pub async fn serve(
         host,
         voice,
         chat,
+        editor,
         directory,
         code,
         generated,
@@ -883,6 +922,9 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
             if let Some(stages) = &server.stages {
                 stages.disconnect(&subject);
             }
+            if let Some(editor) = &server.editor {
+                editor.disconnect(&subject);
+            }
             for id in grants {
                 server.revoke(&id);
             }
@@ -938,6 +980,7 @@ fn serve_session(
     voice: Option<Arc<app_voice::Voice>>,
     chat: Option<Arc<app_chat::Chat>>,
     stages: Option<Arc<app_stages::Stages>>,
+    editor: Option<Arc<app_code::Code>>,
 ) {
     smol::spawn(async move {
         while let Ok(request) = inbox.recv().await {
@@ -984,6 +1027,24 @@ fn serve_session(
                     }
                 })
                 .detach();
+            } else if let Some(editor) = &editor
+                && app_code::ACTIONS.contains(&kind)
+            {
+                // A question to the language server can take its time, and an
+                // edit must not wait for it. The first step sends the request
+                // on, so they all arrive in the order in which they came.
+                let (editor, actor) = (editor.clone(), actor.clone());
+                let mut answer = Box::pin(async move {
+                    match editor.handle(&request).await {
+                        Ok(payload) => {
+                            let _ = actor.reply(&request, "editor.result", payload);
+                        }
+                        Err(e) => actor.error(&request, "editor", e),
+                    }
+                });
+                if smol::future::poll_once(&mut answer).await.is_none() {
+                    smol::spawn(answer).detach();
+                }
             } else if let Some(voice) = &voice
                 && kind == "_observation"
                 && request.message.payload["signal"] == "state"

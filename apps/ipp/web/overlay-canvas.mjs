@@ -19,6 +19,7 @@ export function overlayCanvas(host, createOverlay, input, reducedMotion) {
     const editor = await input.prepare(scene, action);
     const nextKey = [
       editor?.id,
+      editor?.keys?.name,
       overlay.revision,
       width,
       height,

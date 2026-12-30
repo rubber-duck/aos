@@ -227,6 +227,74 @@ async function paginate(
     nextCursor,
   });
 }
+/** What the code in some lines calls, from the first one to before `end`. */
+async function callsFrom(
+  doc: Document,
+  first: number,
+  end: number,
+): Promise<ObjectValue[]> {
+  const textDocument = { uri: doc.uri };
+  const lines = doc.text.split("\n");
+  // Code that is in no function belongs to its file, and so does that of a
+  // callback. The server knows the file as a caller, but does not prepare it.
+  const top = { line: 0, character: 0 };
+  const none = { start: top, end: top };
+  const callers: ObjectValue[] = [
+    {
+      ...{ name: doc.file, kind: 1, uri: doc.uri },
+      ...{ range: none, selectionRange: none },
+    },
+  ];
+  const visit = async (symbols: ObjectValue[]) => {
+    for (const s of symbols) {
+      const own = range(s.range),
+        { start, end: named } = range(s.selectionRange);
+      if (own.start.line >= end || own.end.line < first) continue;
+      const kind = Number(s.kind);
+      // A method, a constructor and a function, or what can have one as value.
+      const holds =
+        [7, 8, 13, 14].includes(kind) &&
+        /=>|\bfunction\b/.test(
+          lines
+            .slice(named.line, own.end.line + 1)
+            .join("\n")
+            .slice(named.character),
+        );
+      if (
+        holds ||
+        ([6, 9, 12].includes(kind) && !/ callback$/.test(String(s.name)))
+      )
+        callers.push(
+          ...array(
+            await client.request("textDocument/prepareCallHierarchy", {
+              ...{ textDocument, position: start },
+            }),
+          ),
+        );
+      await visit(array(s.children));
+    }
+  };
+  await visit(
+    array(
+      await client.request("textDocument/documentSymbol", { textDocument }),
+    ),
+  );
+  const items: ObjectValue[] = [];
+  for (const item of callers)
+    for (const call of array(
+      await client.request("callHierarchy/outgoingCalls", { item }),
+    )) {
+      const callRanges = array(call.fromRanges)
+        .map(range)
+        .filter((at) => at.start.line >= first && at.end.line < end)
+        .map(publicRange);
+      if (callRanges.length)
+        items.push({ ...(await location(object(call.to))), callRanges });
+    }
+  if ((await docs.hash(doc.file)) !== doc.hash)
+    throw new Error("stale: document changed while looking for calls");
+  return items;
+}
 async function perform(
   operation: string,
   args: ObjectValue,
@@ -294,6 +362,29 @@ async function perform(
           : null,
       },
     );
+  }
+  if (operation === "draft") {
+    const file = String(args.file);
+    if (args.clear === true) {
+      await docs.undraft(file);
+      return response({ file, draft: false });
+    }
+    const zero = (value: Json | undefined): Position => ({
+      line: Number(object(value).line) - 1,
+      character: Number(object(value).column) - 1,
+    });
+    const edits = array(args.edits).map((edit) => ({
+      range: {
+        start: zero(object(edit.range).start),
+        end: zero(object(edit.range).end),
+      },
+      text: String(edit.text),
+    }));
+    return response({
+      file,
+      draft: true,
+      sha256: await docs.draft(file, args.base as string | undefined, edits),
+    });
   }
   if (operation === "sync") {
     for (const file of args.files as string[]) await docs.sync(file);
@@ -382,6 +473,7 @@ async function perform(
     await visit(symbols, null);
     if ((await docs.hash(doc.file)) !== doc.hash)
       throw new Error("stale: document changed while outlining");
+    if (args.whole === true) return response({ items });
     const query = String(args.query ?? "").toLowerCase();
     const selected =
       operation === "outline"
@@ -572,12 +664,19 @@ async function perform(
   }
   if (operation === "find-calls") {
     supported("callHierarchyProvider");
+    if (args.to !== undefined) {
+      if (args.direction !== "outgoing" || args.symbol !== undefined)
+        throw new Error("Lines only have outgoing calls: file, line and to");
+      return response({
+        items: await callsFrom(t.doc, t.position.line, Number(args.to)),
+      });
+    }
     const prepared = array(
       await client.request("textDocument/prepareCallHierarchy", params),
     );
+    const outgoing = args.direction === "outgoing";
     const items: ObjectValue[] = [];
     for (const item of prepared) {
-      const outgoing = args.direction === "outgoing";
       const calls = array(
         await client.request(
           outgoing

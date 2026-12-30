@@ -136,16 +136,27 @@ export async function bundle(platform, target, development = false, web) {
     const ts = "node_modules/typescript";
     await mkdir(join(target, ts, "lib"), { recursive: true });
     for (const name of await readdir(join(ts, "lib"))) {
+      // The code editor also runs its language service.
       if (
-        name === "typescript.js" ||
+        /^(typescript|_?tsserver|_?typingsInstaller|watchGuard)\.js$/.test(
+          name,
+        ) ||
+        name === "typesMap.json" ||
         (name.startsWith("lib.") && name.endsWith(".d.ts"))
       )
         await copyFile(join(ts, "lib", name), join(target, ts, "lib", name));
     }
+    const languages = "node_modules/typescript-language-server";
     for (const file of [
       "runtime/js/compiler.js",
       ts + "/LICENSE.txt",
       ts + "/ThirdPartyNoticeText.txt",
+      ts + "/package.json",
+      languages + "/lib/cli.mjs",
+      languages + "/LICENSE",
+      languages + "/package.json",
+      "runtime/languages/syntax-service.mjs",
+      "runtime/languages/typescript-syntax.mjs",
       "scripts/agents/bridge.mjs",
       "scripts/agents/mcp.mjs",
       "scripts/agents/agy-mcp.json",

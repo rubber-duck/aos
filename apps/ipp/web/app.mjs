@@ -218,6 +218,7 @@ async function attach(voice, shortcuts) {
       };
     },
     shortcuts,
+    copy: (text) => navigator.clipboard.writeText(text),
     openAccess,
     presented(frame, first) {
       if (first) return loading.finish(drawerMark(frame.scene.overlay));

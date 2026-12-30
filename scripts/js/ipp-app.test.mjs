@@ -2053,7 +2053,7 @@ test("chat starts alone under the list and keeps the composer usable at phone wi
   const builds = await page.evaluate(async () =>
     Object.keys(await (await fetch("/apps.json")).json()).sort(),
   );
-  assert.deepEqual(builds, ["chat", "stages"]);
+  assert.deepEqual(builds, ["chat", "editor", "stages"]);
   const fit = async (width, height) => {
     await page.setViewportSize({ width, height });
     await next("screen.layout");

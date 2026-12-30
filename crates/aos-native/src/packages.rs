@@ -1402,6 +1402,7 @@ impl Packages {
             "@rust",
             "@python",
             "@typescript",
+            "@aos/code-editor",
             "@aos/counter",
         ];
         // Exclusion selects a fresh host's installed packages, not an authorization policy.

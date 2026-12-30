@@ -33,6 +33,7 @@ export async function attachShell({
   watchSize,
   capture = false,
   shortcuts,
+  copy,
   openAccess,
   arriving,
   presented,
@@ -55,6 +56,16 @@ export async function attachShell({
         y: canvas.clientHeight - 80,
       }),
     );
+  // An application keeps what was copied in it, so it can always paste that.
+  const toClipboard = async (text) => {
+    try {
+      if (!copy) throw Error("This client has no clipboard");
+      await copy(text);
+    } catch (error) {
+      console.warn(error);
+      notice("Copied in AOS only");
+    }
+  };
   if (renderer) {
     const editor = renderer.createShellInput(
       client,
@@ -64,8 +75,34 @@ export async function attachShell({
       notice,
       (payload) => void call("screen.draft", payload).catch(() => {}),
       attachInput,
+      typed,
     );
     input = platformInput(editor, notice);
+  }
+  // Keys for a text that an application draws itself. What comes while the
+  // last picture is still on its way goes out together, as far as it fits a
+  // message.
+  let typing,
+    size = 0;
+  function typed(target, event) {
+    const more = event.text?.length ?? 0;
+    if (
+      typing?.instance === target.instance &&
+      typing.id === target.id &&
+      typing.events.length < 200 &&
+      size + more <= 10_000
+    ) {
+      typing.events.push(event);
+      size += more;
+      return;
+    }
+    const batch = { ...target, events: [event] };
+    typing = batch;
+    size = more;
+    void draw(() => {
+      if (typing === batch) typing = undefined;
+      return screen.type(batch);
+    });
   }
   const compositor = spatial
     ? overlayCanvas(client, renderer.createOverlay, input, reducedMotion)
@@ -113,6 +150,7 @@ export async function attachShell({
         overlay = frame.scene.overlay;
         menu = overlay?.menu;
         controls = frame.scene.controls;
+        if (frame.scene.copied !== undefined) toClipboard(frame.scene.copied);
         // Any other picture drops a label. What an application reveals stays,
         // and a hint that is still in line comes after this.
         if (frame.action !== "screen.hint" && !hints) visibleHint = revealed();
@@ -155,6 +193,7 @@ export async function attachShell({
     c?.action &&
     !c.editor &&
     !c.area &&
+    !c.select &&
     !c.hover &&
     (!c.scroll || c.scroll.click) &&
     !/^(activate:|front(:|$))/.test(c.action);
@@ -357,6 +396,8 @@ export async function attachShell({
         : target?.overlay
           ? { owner, action }
           : target && { address, action, seen };
+    // Keys that follow are for what this press leaves.
+    typing = undefined;
     const press = () =>
       draw(async () => {
         // What was typed belongs to the answer this press may send.
@@ -385,9 +426,15 @@ export async function attachShell({
   // Resolve registered shortcuts before the IPP text relay consumes a key.
   // Leave navigation inside a nonempty editor and IME candidate selection alone.
   if (spatial) {
+    // A letter gets into the line a few frames after its key, and Enter takes
+    // everything out of it.
+    let written = 0;
+    const empty = ({ value }) => !value && performance.now() - written > 1000;
     shortcutKeys.addEventListener(
       "keydown",
       (event) => {
+        if ([...event.key].length === 1 && !event.ctrlKey && !event.metaKey)
+          written = performance.now();
         if (
           event.isComposing ||
           event.keyCode === 229 ||
@@ -402,24 +449,28 @@ export async function attachShell({
           return;
         const editing = event.target.dataset?.ippNativeText;
         if (editing) {
-          const picker =
-            controls.find((c) => c.editor)?.editor.mode === "search";
+          // An empty line leaves its keys to a list, or to the text that the
+          // application draws.
+          const line = controls.find((c) => c.editor)?.editor;
+          const free = line?.mode === "search" || line?.typing;
           if (
             !event.metaKey &&
             !event.ctrlKey &&
-            !(picker && !event.target.value)
-          )
+            !(free && !input.drawn() && empty(event.target))
+          ) {
+            if (event.key === "Enter") written = 0;
             return;
+          }
         } else if (event.target !== keys.home && event.target !== canvas)
           return;
         const shortcut =
           (event.ctrlKey || event.metaKey ? "mod+" : "") +
           event.key.toLowerCase();
         const field = controls.find((c) => c.editor)?.editor;
-        const written = editing && !!event.target.value?.trim();
+        const filled = editing && !!event.target.value?.trim();
         // Text in the line goes out now. Without any, the key is free for the
         // application.
-        const now = shortcut === "mod+enter" && written && field?.now;
+        const now = shortcut === "mod+enter" && filled && field?.now;
         const action =
           overlay?.shortcuts && Object.hasOwn(overlay.shortcuts, shortcut)
             ? overlay.shortcuts[shortcut]
@@ -428,14 +479,16 @@ export async function attachShell({
         event.preventDefault();
         event.stopPropagation();
         if (now) return void input.send(true);
-        if (shortcut === "mod+enter" && written) return void input.send();
+        if (shortcut === "mod+enter" && filled) return void input.send();
         const value = {
           instance: overlay.active,
           revision: overlay.revision,
           key: shortcut,
           action,
         };
-        draw(() => screen.key(value));
+        const over = draw(() => screen.key(value));
+        // The arrows go through a list, and the line keeps the keyboard.
+        if (!event.key.startsWith("Arrow")) input?.leaving(over);
       },
       true,
     );
@@ -490,7 +543,7 @@ export async function attachShell({
   if (spatial) {
     // At most one command waiting behind a presented frame, even when
     // high-frequency trackpad events arrive faster than the GPU.
-    let pendingMotion, pendingScroll, pendingArea;
+    let pendingMotion, pendingScroll, pendingArea, pendingText;
     navigation(canvas, events, shortcutKeys, {
       activate,
       controlAt,
@@ -505,6 +558,21 @@ export async function attachShell({
           if (pendingArea === update) pendingArea = undefined;
           return screen.reposition(update);
         });
+      },
+      select({ address, select: { id } }, at) {
+        if (modal) return;
+        // Only where a drag is now matters, but never lose its two ends.
+        if (at.phase === "move" && pendingText?.phase === "move")
+          return Object.assign(pendingText, at);
+        const update = { address, id, ...at };
+        pendingText = update;
+        // Keys that follow are for the place that this one chooses.
+        typing = undefined;
+        const over = draw(() => {
+          if (pendingText === update) pendingText = undefined;
+          return screen.select(update);
+        });
+        if (at.phase === "down") input?.expect(address, over);
       },
       scroll(target, change) {
         if (modal) return;

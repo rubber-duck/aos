@@ -1,5 +1,5 @@
 import { useMemo, useRef } from "react";
-import { ShellInput } from "./shell-input.jsx";
+import { KeyTarget, ShellInput } from "./shell-input.jsx";
 import { cyberPaint } from "./cyber-paint.js";
 import { cyberTheme, finishNames, groundOf } from "./cyber-theme.js";
 import {
@@ -368,6 +368,13 @@ export function createOverlay(host, world, contract, reduced) {
               key={editor.id}
               page={extentOf(parts)}
               {...{ editor, font, reduced }}
+            />
+          )}
+          {editor?.keys && (
+            <KeyTarget
+              key={editor.keys.name}
+              typing={editor.keys}
+              world={world}
             />
           )}
         </Surface>,

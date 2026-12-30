@@ -62,7 +62,7 @@ export function nativeInput(canvas, keys) {
           pressed = true;
           const input = { kind: "pointerDown", pointer: 1n };
           run(() => context.send({ ...input, point: point(event) }));
-        } else if (context.nativeText)
+        } else if (context.nativeText && !options.keepsKeyboard?.(event))
           run(() => context.send({ kind: "blur" }));
       },
       pointermove(event) {
@@ -100,13 +100,31 @@ export function nativeInput(canvas, keys) {
       run(() =>
         context.send({ kind: "key", key, ...(shift && { shift: true }) }),
       );
+    // A text that the application draws itself gets every key as it is.
+    const relay = (input) =>
+      options.take?.(input) ||
+      run(() => {
+        const { fence } = context.nativeText ?? {};
+        return fence && context.send({ kind: "clientInput", fence, input });
+      });
+    const own = () => context.nativeText?.clientInput;
     const self = {
       get state() {
         return live && !context.isClosed ? context.nativeText : undefined;
       },
       settled: () => queue.then(() => options.moving?.()),
-      text: (text) => edit({ kind: "text", text }),
-      key({ key, shiftKey, ctrlKey, metaKey }) {
+      text: (text) =>
+        own() ? relay({ kind: "text", text }) : edit({ kind: "text", text }),
+      key({ key, shiftKey, ctrlKey, metaKey, altKey, repeat }) {
+        if (own())
+          return relay({
+            ...{ kind: "key", key, code: key, repeat, pressed: true },
+            modifiers:
+              (shiftKey ? 1 : 0) +
+              (ctrlKey ? 2 : 0) +
+              (altKey ? 4 : 0) +
+              (metaKey ? 8 : 0),
+          });
         if ((ctrlKey || metaKey) && key.toLowerCase() === "a")
           return edit({ kind: "key", key: "selectAll" });
         // As an edit, Enter submits the field. As a key, it adds a line.

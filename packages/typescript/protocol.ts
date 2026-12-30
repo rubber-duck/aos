@@ -18,6 +18,8 @@ const request = (
   properties: ObjectValue = {},
   required: string[] = [],
 ) => message(["incoming"], description, schema(properties, required));
+const point = schema({ line: integer, column: integer }, ["line", "column"]);
+const span = schema({ start: point, end: point }, ["start", "end"]);
 export const typescriptDescription = {
   actorType: "typescript-project",
   description:
@@ -56,8 +58,8 @@ export const typescriptDescription = {
       ["file", "code"],
     ),
     outline: request(
-      "Outline a TypeScript file with reusable symbol handles and optional source. Follow nextCursor using the same message.",
-      { file: string, ...page },
+      "Outline a TypeScript file with reusable symbol handles and optional source. Follow nextCursor using the same message. For programs, whole gives all of it at once, as a named JSON stream if it is large.",
+      { file: string, ...page, whole: { type: "boolean" } },
     ),
     "find-symbol": request(
       "Search TypeScript symbols. With an exact file, search that document only using a case-insensitive name substring (empty matches all); otherwise a non-empty workspace query is required. Optional LSP symbol kind filter.",
@@ -80,11 +82,15 @@ export const typescriptDescription = {
       "Find TypeScript interface/class implementations through typescript-language-server.",
       { ...target, ...page },
     ),
-    "find-calls": request("Find callers or callees of a TypeScript function.", {
-      ...target,
-      direction: { enum: ["incoming", "outgoing"] },
-      ...page,
-    }),
+    "find-calls": request(
+      "Find callers or callees of a TypeScript function. For programs, file, line and to give what all code in those lines calls, in functions and outside of them, at once and as a named JSON stream if it is large.",
+      {
+        ...target,
+        to: integer,
+        direction: { enum: ["incoming", "outgoing"] },
+        ...page,
+      },
+    ),
     diagnostics: request(
       "Get current diagnostics for a file or the files observed by this session. Unknown/stale coverage is explicit; this is not a project build.",
       { file: string, ...page },
@@ -123,6 +129,22 @@ export const typescriptDescription = {
       "Apply a validated single-file replacement preview. Revalidates and writes through filesystem with the original SHA-256 precondition; read-only mounts reject writes.",
       { edit: string },
       ["edit"],
+    ),
+    draft: request(
+      "Let every request read unsaved text in place of one file. base names the text that the edits were made for: the sha256 of the file or the one this returned last. Without base they fill an empty text. Edits are in order and apart. clear goes back to the file. Nothing is written.",
+      {
+        file: string,
+        base: string,
+        edits: {
+          type: "array",
+          items: schema({ range: span, text: { type: "string" } }, [
+            "range",
+            "text",
+          ]),
+        },
+        clear: { type: "boolean" },
+      },
+      ["file"],
     ),
     sync: request(
       "Synchronize explicitly changed project files after filesystem edits. Other opened files are refreshed before semantic requests.",

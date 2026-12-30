@@ -201,6 +201,14 @@ export async function present(
     async key(payload) {
       return draw("screen.key", payload);
     },
+    /** Keys for the text that an application draws itself. */
+    async type(payload) {
+      return draw("screen.type", payload);
+    },
+    /** The pointer in such a text. */
+    async select(payload) {
+      return draw("screen.select", payload);
+    },
     async input(payload) {
       return draw("screen.input", payload);
     },

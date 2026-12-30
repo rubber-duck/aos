@@ -751,6 +751,17 @@ impl Chat {
         let d = self.directory.lock().unwrap();
         d.rooms.values().any(|r| &r.endpoint.actor.actor == agent)
     }
+    /// How the user knows the agent of a conversation: its provider and title.
+    pub fn known_as(&self, address: &str) -> Option<(String, String)> {
+        let d = self.directory.lock().unwrap();
+        let mut rooms = d.rooms.values();
+        let room = rooms.find(|r| r.endpoint.actor.actor.address == address)?;
+        let provider = room.summary["provider"].as_str()?;
+        let entry = self.catalog.iter().find(|e| e["id"] == provider);
+        let label = entry.and_then(|e| e["label"].as_str()).unwrap_or(provider);
+        let title = room.summary["title"].as_str().unwrap_or_default();
+        Some((label.into(), title.into()))
+    }
     pub fn answer(&self, agent: &ActorRef, controller: &str, prompt: String, event: Envelope) {
         let mut d = self.directory.lock().unwrap();
         let Some(room) = d.rooms.values().find(|r| &r.endpoint.actor.actor == agent) else {

@@ -49,6 +49,9 @@ export class Documents implements Lender {
   readonly files = new Map<string, Document>();
   readonly fs: Filesystem;
   readonly project: string;
+  /** Text that an editor has not saved. It stands in for the file. */
+  readonly drafts = new Map<string, { text: string; hash: string }>();
+  private draftSerial = 0;
   revision = 0;
   constructor(
     readonly ctx: Context,
@@ -77,6 +80,8 @@ export class Documents implements Lender {
     }
   }
   async read(file: string): Promise<{ text: string; hash: string }> {
+    const draft = this.drafts.get(file);
+    if (draft) return draft;
     let text = "",
       hash = "",
       offset = 1;
@@ -101,9 +106,72 @@ export class Documents implements Lender {
     return { text, hash };
   }
   async hash(file: string): Promise<string> {
+    const draft = this.drafts.get(file);
+    if (draft) return draft.hash;
     return (
       await this.fs.call("read-lines", { entry: this.entry(file), limit: 1 })
     ).sha256 as string;
+  }
+  /**
+   * Read this text in place of the file, until it is cleared. An edit fits the
+   * text that `base` names, a draft or a file by its SHA-256. Without `base` it
+   * fits an empty text. The hash of a draft is no SHA-256, so nothing that was
+   * derived from unsaved text can pass for an edit of the file on the disk.
+   */
+  async draft(
+    file: string,
+    base: string | undefined,
+    edits: { range: Range; text: string }[],
+  ): Promise<string> {
+    if (!this.pattern.test(relative(file)))
+      throw new Error("Expected a TypeScript/JavaScript module filename");
+    const from =
+      base === undefined
+        ? { text: "", hash: base }
+        : (this.drafts.get(file) ?? (await this.read(file)));
+    if (from.hash !== base)
+      throw new Error("stale: the draft does not begin with this text");
+    let text = "",
+      at = 0;
+    const starts = [0];
+    for (
+      let i = from.text.indexOf("\n");
+      i !== -1;
+      i = from.text.indexOf("\n", i + 1)
+    )
+      starts.push(i + 1);
+    const offset = ({ line, character }: Position) => {
+      const start = starts[line];
+      const end = (starts[line + 1] ?? from.text.length + 1) - 1;
+      if (start === undefined || start + character > end)
+        throw new Error("Edit is outside the draft");
+      return start + character;
+    };
+    for (const edit of edits) {
+      const start = offset(edit.range.start),
+        end = offset(edit.range.end);
+      if (start < at || end < start)
+        throw new Error("Edits of a draft must be in order and apart");
+      text += from.text.slice(at, start) + edit.text;
+      at = end;
+    }
+    text += from.text.slice(at);
+    if (text.includes("\r"))
+      throw new Error(`${file}: source requires LF line endings`);
+    if (text.length > 1024 * 1024)
+      throw new Error("Document exceeds 1 MiB text limit");
+    const hash = `draft:${++this.draftSerial}`;
+    this.drafts.set(file, { text, hash });
+    await this.sync(file);
+    return hash;
+  }
+  /** Read the file on the disk again. */
+  async undraft(file: string): Promise<void> {
+    if (!this.drafts.delete(file)) return;
+    // A file that was never written is closed and has nothing to read.
+    await this.sync(file).catch((error) => {
+      if (!String(error).includes("No such file or directory")) throw error;
+    });
   }
   async sourceFiles(
     directory = "",
@@ -145,6 +213,8 @@ export class Documents implements Lender {
     return file ? this.sync(file) : undefined;
   }
   async absent(file: string): Promise<void> {
+    if (this.drafts.has(file))
+      throw new Error("stale: an editor has an unsaved draft of this module");
     try {
       if (
         (await this.fs.call("stat", { entry: this.entry(file) })).exists ===
@@ -291,8 +361,17 @@ export class Documents implements Lender {
   async refresh(): Promise<void> {
     // A file that cannot be read any more is closed. It must not block requests
     // about other files, and a request that needs it reports the reason.
-    for (const file of [...this.files.keys()])
-      if (this.files.has(file)) await this.sync(file).catch(() => {});
+    const all = [...this.files.values()];
+    // Each request waits for this, so many open files are looked at together.
+    for (let i = 0; i < all.length; i += 32) {
+      const some = all.slice(i, i + 32);
+      const now = await Promise.all(
+        some.map(({ file }) => this.hash(file).catch(() => undefined)),
+      );
+      for (const [n, { file, hash }] of some.entries())
+        if (now[n] !== hash && this.files.has(file))
+          await this.sync(file).catch(() => {});
+    }
   }
   // tsserver searches the project of each open file. It does not know a sibling
   // project, nor who imports a file that no configuration names. Load the files

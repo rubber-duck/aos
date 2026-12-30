@@ -11,7 +11,7 @@ The actor initializes the server, handles callbacks and synchronizes TS, TSX, JS
 | `inspect-symbol` | Signature, types and documentation |
 | `find-definition` | Definition, or `type: "type"` for type definition |
 | `find-references`, `find-implementations` | Usages and interface/class implementations |
-| `find-calls` | Incoming or outgoing call relationships |
+| `find-calls` | Incoming or outgoing call relationships. `file`, `line` and `to` give what all code in those lines calls, whether it is in a function or not |
 | `diagnostics` | Fresh syntax and semantic diagnostics through tsserver; omitted `file` covers opened files only |
 | `rename`, `code-actions` | Content-checked proposals; command-only actions are exposed without implicit execution |
 | `select-node` | TypeScript expression/function ancestors with syntax kinds, ranges and reusable node handles |
@@ -20,10 +20,11 @@ The actor initializes the server, handles callbacks and synchronizes TS, TSX, JS
 | `restart-project` | Replace a failed server and clear document caches, handles and pending previews |
 | `apply-edit` | Revalidate a preview and write through the filesystem with its SHA-256 precondition, or exclusive creation for a new module |
 | `sync` | Synchronize explicitly changed `files` |
+| `draft` | Let every request read unsaved text in place of one file, see [below](#drafts-of-an-editor) |
 | `lsp.request`, `lsp.notify` | Advanced raw server operations within the managed session |
 | `project.close` | Stop the server, syntax helper and child actor |
 
-`protocol.ts` owns schemas. Targets accept `symbol` or `file,line,column`. Coordinates are one-based UTF-16 with exclusive ends; files are project-relative. Lists use `limit` (default 20, maximum 100), `includeSource` and single-use `cursor`. Handles and cursors reject stale source. Replies use `code.result` and the same statuses as Rust: `ok`, `empty`, `incomplete`, `unsupported`, `stale`, `rejected`, `error`. `analysis.scope: "request"` and `workspaceComplete: false` distinguish request completion from workspace-wide analysis.
+`protocol.ts` owns schemas. Targets accept `symbol` or `file,line,column`. Coordinates are one-based UTF-16 with exclusive ends; files are project-relative. Lists use `limit` (default 20, maximum 100), `includeSource` and single-use `cursor`. A program can get an outline with `whole`, or the calls of some lines, in one reply, which names a JSON stream if it is large. Handles and cursors reject stale source. Replies use `code.result` and the same statuses as Rust: `ok`, `empty`, `incomplete`, `unsupported`, `stale`, `rejected`, `error`. `analysis.scope: "request"` and `workspaceComplete: false` distinguish request completion from workspace-wide analysis.
 
 A session closes older documents when their cached source would exceed 16 MiB. Individual documents have a 1 MiB limit. An open file that can no longer be read is closed and does not block requests about other files. References, implementations and calls cover the files that the server has loaded, and open them as their pages are requested. A result in a file that cannot be read has an `error` in place of its `symbol`. Workspace symbol queries use the server’s bounded `navto` operation, exclude library symbols and cap results at 200 before paging; a capped result is explicitly incomplete. File outlines accept up to 2,000 symbols; page source has a shared 6,000-character budget.
 
@@ -46,6 +47,12 @@ The actor checks exact syntax shape and fresh syntax/semantic diagnostics in a t
 New-module previews use an unsaved virtual document. They do not create directories or files until explicit application; a file that appears meanwhile is rejected instead of overwritten. Declaration insertion accepts top-level declarations and imports, not arbitrary statements.
 
 Only a passing preview receives an `edit` handle. `apply-edit {edit}` revalidates and writes through the configured filesystem; read-only mounts reject writes. Validation covers the changed document, not a whole-project build, runtime behavior or every downstream caller. It does not run project scripts, format replacement code or provide atomicity against external filesystem writers.
+
+## Drafts of an editor
+
+`draft {file, base, edits}` gives the session the unsaved text of a file. Definitions, references, diagnostics and all other requests then use it, and nothing is written. `base` names the text that the edits were made for: the SHA-256 of the file, or the `sha256` that the last `draft` returned. Any other base is `stale`. Without `base` the edits fill an empty text, which also covers a file that does not exist yet. `clear: true` goes back to the file.
+
+The hash of a draft is not a SHA-256, so no edit can be applied to a draft by mistake. `apply-edit` refuses a file that has one, because the editor owns that text. The [code editor](../code-editor/README.md) uses this to check what the user types.
 
 ## Raw access and tools
 

@@ -1,0 +1,17 @@
+{
+  "manifestVersion": 1,
+  "name": "@aos/code-editor",
+  "version": "1.0.0",
+  "description": "One code editor that a user and agents share: text, colours, differences and the review session",
+  "exports": {
+    ".": "./index.ts",
+    "./session": {
+      "native": "./session.ts"
+    }
+  },
+  "dependencies": {
+    "@aos": "^2.0.0",
+    "@aos/process": "^2.3.0",
+    "@aos/filesystem": "^1.2.0"
+  }
+}

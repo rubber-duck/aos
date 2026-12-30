@@ -14,12 +14,13 @@ use std::time::Instant;
 
 /// How the host, the Shell and a conversation keep themselves running. What
 /// happens on a Stage is reported by `Chat::answer`, which knows whose hand it was.
-const QUIET: [&str; 11] = [
+const QUIET: [&str; 12] = [
     "access.changed",
     "activity",
     "cancel",
     "describe",
     "discover",
+    "editor.event",
     "get-state",
     "health",
     "healthy",

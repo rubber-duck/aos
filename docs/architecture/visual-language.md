@@ -76,7 +76,7 @@ There are three strengths. Something is **fresh** when it has just happened and 
 | Floor opens | A light runs from its owner, and tiles rise from where it arrives. It closes the other way round |
 | Owner of a floor | A dim line over the ground, only for the floor that has the focus or the pointer |
 | Reading | White marks at the rows an agent has read. They cool |
-| Pointing | An agent that points at something: a white frame around it, and a white line that ends there |
+| Pointing | An agent that points at something: a white frame around it, and a white line that ends there. Rows that follow each other share a frame, which is finer around a single line of text |
 | Voice | Tiles rise in stacks with the loudness, cyan for you and white for an agent |
 | Stage that cannot be drawn | A failed floor without content. The Shell says why on a card, which stays upright |
 | Crashed application | Its floor lies broken and dark, with some of its tiles deeper than others. Its panel sinks a little and stays upright |

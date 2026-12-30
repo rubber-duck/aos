@@ -111,7 +111,16 @@ pub async fn run(bundle: &Path, path: Option<String>) -> Result<()> {
     if build.platform != "native" {
         return Err("Expected native package".into());
     }
-    let local = start_runtime(Host::new("/local"), bundle, &[], false, None, &durable.dir).await?;
+    let local = start_runtime(
+        Host::new("/local"),
+        bundle,
+        &[],
+        BTreeMap::new(),
+        false,
+        None,
+        &durable.dir,
+    )
+    .await?;
     let service = &local.service;
     let driver = &local.driver;
     loop {
@@ -188,12 +197,12 @@ pub async fn start_runtime(
     host: Arc<Host>,
     bundle: &Path,
     names: &[&str],
+    mut profiles: BTreeMap<String, crate::process_actor::Profile>,
     fixture: bool,
     seed: Option<&Path>,
     dir: &Path,
 ) -> Result<LocalHost> {
     start_local(host, bundle, seed, dir, |state| {
-        let mut profiles = BTreeMap::new();
         if !names.is_empty() {
             let root = bundle.canonicalize().map_err(|e| e.to_string())?;
             for &name in names {

@@ -1,6 +1,7 @@
 mod actors;
 mod app;
 mod app_chat;
+mod app_code;
 mod app_development;
 mod app_editor;
 mod app_launch;
@@ -85,6 +86,7 @@ async fn run() -> Result<()> {
                 argument(&args, "--chat-bundle").ok().map(PathBuf::from),
                 args.iter().any(|arg| arg == "--chat-fixture"),
                 app_development::Roots::parse(&args)?,
+                app_code::Project::parse(&args)?,
                 argument(&args, "--port")?
                     .parse()
                     .map_err(|_| "invalid app port")?,
@@ -312,7 +314,7 @@ async fn run() -> Result<()> {
         }
         _ => Err(concat!(
             "usage: aos-native source --root FOLDER [--host /HOST] [--routing] | ",
-            "app-serve --bundle FOLDER --port PORT [--chat-bundle FOLDER [--development AOS --ipp-root IPP]] | ",
+            "app-serve --bundle FOLDER --port PORT [--chat-bundle FOLDER [--project FOLDER] [--development AOS --ipp-root IPP]] | ",
             "js --mode serve --root FOLDER --state PRIVATE_DIR [--graph-config FILE] [--turso-config FILE] | ",
             "lsp-source --root PROJECTS [--server PROGRAM] | ",
             "codex-review --connect ENDPOINT --output FOLDER --harness SCRIPT | ",

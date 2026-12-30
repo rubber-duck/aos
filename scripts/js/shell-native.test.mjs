@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -608,4 +615,160 @@ test("a native client outlives a lost link, and finds its conversations when it 
     client.input({ type: "close" });
     assert.equal(await client.shell.closed, undefined);
   }
+});
+
+test("a native client edits a project, also across a lost link", {
+  timeout: 300000,
+}, async (t) => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "aos-native-code-")),
+  );
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "main.ts");
+  await writeFile(file, "const one = 1;\nconsole.log(one);\n");
+  const server = await startAppServer(undefined, {
+    chatFixture: true,
+    project: root,
+  });
+  t.after(() => server.close());
+  const wire = await cable(server.url);
+  t.after(() => wire.close());
+  const { cookie } = await signIn(wire.url, server.code);
+  const client = await openClient(t, { server: wire.url, cookie });
+  const { shell, input, until, press, shot } = client;
+  const saved = async (text) => {
+    let last;
+    for (let n = 0; n < 200; n++) {
+      last = await readFile(file, "utf8");
+      if (last === text) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(last, text);
+  };
+  const key = (key, more) => ({ type: "key", key, ...more });
+
+  // The first key can come before anything is open. Two goes to the second
+  // floor, which is the one of the editor.
+  await client.control("menu:agents");
+  input({ type: "text", text: "e" });
+  await client.control("page:files");
+  input({ type: "text", text: "2" });
+  let place;
+  await until(({ controls }) => {
+    const { x, y } = controls.find((c) => c.action === "page:files");
+    const last = place;
+    place = `${x} ${y}`;
+    return x < 960 && last === place;
+  }, "the end of the flight");
+  await press("page:files");
+  await press("file:main.ts");
+  await press("text");
+
+  // Keys come one right after the other, and all of them arrive.
+  input(key("Home", { ctrl: true }), key("End"), key("Enter"));
+  input({ type: "text", text: "const two = 2;" }, key("ArrowDown"));
+  input(key("End"), key("ArrowLeft"), key("ArrowLeft"));
+  input({ type: "text", text: " + two" }, key("s", { ctrl: true }));
+  await saved("const one = 1;\nconst two = 2;\nconsole.log(one + two);\n");
+  await shot("native-editor");
+
+  // Escape gives the letters back to the World.
+  input(key("Escape"), { type: "text", text: "x" });
+
+  // What was written is still there after a break, and goes on.
+  await press("text");
+  input(key("End", { ctrl: true }), { type: "text", text: "// three\n" });
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  wire.cut();
+  await until(({ overlay }) => overlay.lost, "a lost link");
+  wire.plug();
+  await until(({ overlay }) => !overlay.lost, "the link");
+  await press("text");
+  input(key("End", { ctrl: true }), { type: "text", text: "// four\n" });
+  input(key("s", { ctrl: true }));
+  await saved(
+    "const one = 1;\nconst two = 2;\nconsole.log(one + two);\n// three\n// four\n",
+  );
+  input({ type: "close" });
+  assert.equal(await shell.closed, undefined);
+});
+
+test("a native client goes from one section of code to the next", {
+  timeout: 300000,
+}, async (t) => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "aos-native-surface-")),
+  );
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const room = "\n// Room.".repeat(45);
+  const files = {
+    "tsconfig.json": '{ "compilerOptions": { "noEmit": true } }',
+    "main.ts": `import { twice } from "./twice";
+
+console.log(twice(21));
+${room}
+`,
+    "twice.ts": `export function twice(n: number): number {
+  return n * 2;
+}
+${room}
+`,
+  };
+  for (const [name, text] of Object.entries(files))
+    await writeFile(join(root, name), text);
+  const server = await startAppServer(undefined, {
+    chatFixture: true,
+    project: root,
+  });
+  t.after(() => server.close());
+  const { cookie } = await signIn(server.url, server.code);
+  const client = await openClient(t, { server: server.url, cookie });
+  const { shell, input, until, control, press, shot } = client;
+  const key = (key, more) => ({ type: "key", key, ...more });
+  /** A control whose name is known only in part, once the view is at rest. */
+  const still = (name) => {
+    let last,
+      since = 0;
+    return until(({ controls }) => {
+      const own = controls.find((c) => name.test(c.action));
+      const place = own && `${own.x} ${own.y}`;
+      since = own && place === last ? since + 1 : 0;
+      last = place;
+      return since > 10 && own;
+    }, String(name));
+  };
+
+  await control("menu:agents");
+  input({ type: "resize", width: 1400, height: 860 });
+  input({ type: "text", text: "e" });
+  await control("surface");
+  input({ type: "text", text: "2" });
+  client.click(await still(/^surface$/));
+  await press("side:files");
+  await press("file:main.ts");
+
+  // A line that calls something leads to it, and an arrow goes there.
+  const door = await still(/^door:\w+:3$/);
+  client.click(door);
+  const [, main] = door.action.split(":");
+  const next = new RegExp(`^section:(?!${main}$)`);
+  const { action, x, y, width, height } = await still(next);
+  assert.ok(x > door.x, "on the right of it");
+  await shot("native-surface");
+
+  // A press in the code of a section begins to write there.
+  client.click({ x, y, width, height: (height * 2 * 1.5) / 3 });
+  const { address } = await control(action);
+  await until(({ overlay }) => overlay.active === address, "the keyboard");
+  input(key("End"), { type: "text", text: " // two" });
+  input(key("s", { ctrl: true }));
+  const saved = "  return n * 2; // two\n";
+  for (let n = 0; n < 200; n++) {
+    if ((await readFile(join(root, "twice.ts"), "utf8")).includes(saved)) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok((await readFile(join(root, "twice.ts"), "utf8")).includes(saved));
+  await shot("native-surface-typing");
+  input({ type: "close" });
+  assert.equal(await shell.closed, undefined);
 });

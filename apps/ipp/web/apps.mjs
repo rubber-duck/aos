@@ -28,12 +28,16 @@ function project(scene, area, pane, viewport) {
       application: area.owner,
       ...(c.tip && { tip: c.tip }),
       ...(c.press && { press: c.press }),
+      ...(c.keeps && { keeps: true }),
       ...(c.hover && {
         hover: c.hover.map((row) => ({
           ...row,
           top: row.top * scale,
           height: row.height * scale,
         })),
+      }),
+      ...(c.select && {
+        select: { id: c.select, width: c.width, height: c.height },
       }),
       ...(c.scroll && {
         scroll: {
@@ -806,14 +810,33 @@ export function applications(
       return host.call(manager, "screen.view", jump(area, hint));
     }
   }
+  /** Look at an area as before, now that it has another size. */
+  async function refit(address) {
+    const area = (await snapshot()).areas.find((a) => a.address === address);
+    if (!area || focused?.address !== address) return;
+    const { hint } = focused;
+    const paneHeight = surfaceOf(area)?.height;
+    const now = hint && shell.viewpoint(address, hint.id);
+    if (now) focused = { address, hint: { ...now, paneHeight } };
+    await host.call(manager, "screen.view", jump(area, focused.hint));
+  }
   async function applyAction(owner, result) {
     for (const surface of result?.surfaces ?? [result?.surface]) {
       if (!surface) continue;
       const key = `${owner} ${surface.address}`;
+      const { width, height } = surfaces.get(key) ?? surface;
       // The rest of one that is too large for a message.
       if (surface.adds)
         surfaces.get(key)?.volumes.push(...(surface.volumes ?? []));
       else surfaces.set(key, checked(surface));
+      // One that `follows` its size with the camera does so only while the user
+      // is where the Shell has framed it.
+      if (
+        surface.follows &&
+        surface.address === focused?.address &&
+        (surface.width !== width || surface.height !== height)
+      )
+        await refit(surface.address);
     }
     if (owner !== stand) return;
     stages.drew(result ?? {});
@@ -864,7 +887,7 @@ export function applications(
   }
   // Only a hand on the controls shows that somebody is there to see a result.
   const present = new Set(
-    "point press navigate view scroll input key reposition"
+    "point press navigate view scroll input key type select reposition"
       .split(" ")
       .map((name) => `screen.${name}`),
   );
@@ -1060,13 +1083,49 @@ export function applications(
       }
       return decorate(await snapshot());
     }
+    if (name === "screen.select") {
+      // Like a drag of a scrollbar, a late one of a window that is gone is
+      // harmless.
+      const { address, id, ...at } = payload;
+      const target = scene.controls.find(
+        (c) => c.select?.id === id && c.address === address,
+      );
+      let result;
+      if (target && !shell.snapshot().dialog) {
+        if (at.phase === "down") shell.dismissMenu();
+        await shell.activate(target.address);
+        const about = { instance: address, id, ...at };
+        result = await ask(target.application, "app.select", about);
+      }
+      const next = await decorate(await snapshot());
+      if (result?.typing) next.overlay.refocus = "typing";
+      return next;
+    }
+    if (name === "screen.type") {
+      const owner = host.entries.get(payload.instance)?.state.owner;
+      let copied;
+      const written = payload.events.some((e) => e.kind !== "focus");
+      // What cannot reach the server would look as if it had been written.
+      if (rests({ owner }) && written) {
+        report(owner, "Not written, no connection");
+        return decorate(await snapshot());
+      }
+      await contain(owner, undone, async () => {
+        const response = await shell.type(payload);
+        copied = response?.result?.copy;
+        if (response) await applyAction(response.owner, response.result);
+      });
+      const next = await decorate(await snapshot());
+      return typeof copied === "string" ? { ...next, copied } : next;
+    }
     if (name === "screen.input" && payload.stage) {
       stages.draft({ ...payload, element: payload.key, value: payload.text });
       stages.next(payload);
       return decorate(await snapshot());
     }
     if (name === "screen.input" || name === "screen.key") {
-      let submitted = false;
+      let submitted = false,
+        typing = false;
       const { active } = shell.snapshot();
       const owner = host.entries.get(payload.instance ?? active)?.state.owner;
       const { editor } = scene.controls.find((c) => c.editor) ?? {};
@@ -1079,9 +1138,13 @@ export function applications(
       await contain(owner, undone, async () => {
         const response = await shell.input(payload, name === "screen.key");
         submitted = response?.result?.submitted === true;
+        // The keyboard can go on to the text that the line has opened.
+        typing = response?.result?.typing === "text";
         if (response) await applyAction(response.owner, response.result);
       });
-      return { ...(await decorate(await snapshot())), submitted };
+      const next = await decorate(await snapshot());
+      if (typing) next.overlay.refocus = "typing";
+      return { ...next, submitted };
     }
     if (name === "world.info") return host.call(manager, name, payload);
     if (name === "screen.open") {
@@ -1147,6 +1210,8 @@ export function applications(
     )
       return decorate(await snapshot());
     if (name === "screen.toggle") {
+      // Nothing gets a floor before what belongs to the start has its turn.
+      while (waiting.length) await openNext();
       await toggle(payload.group);
       focused = undefined;
       return decorate(await snapshot());
@@ -1236,7 +1301,9 @@ export function applications(
           seen: payload.hit?.seen,
         });
         const next = await decorate(await snapshot());
-        if (result?.typing) next.overlay.refocus = true;
+        // The input line, or a text that the application draws itself.
+        if (result?.typing)
+          next.overlay.refocus = result.typing === "text" ? "typing" : true;
         return next;
       }
       return decorate(await snapshot());

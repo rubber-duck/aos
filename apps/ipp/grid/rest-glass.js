@@ -12,8 +12,10 @@ export const restGlass = {
   vertex: `${basics}
 void materialVertex() {
   vec3 vertex=a_position;
-  // Extend only the light falloff outside the snapped bounds of the page.
-  if(p_kind>2.5) vertex.xy+=.32*sign(vertex.xy);
+  // Extend only the light falloff outside the bounds of the page, as far for a
+  // mesh that is scaled.
+  if(p_kind>2.5) vertex.xy+=.32*sign(vertex.xy)
+    /vec2(length(u_model[0].xyz),length(u_model[1].xyz));
   gl_Position=u_mvp*vec4(vertex,1.);
   if(p_kind>1.5) gl_Position.z-=.00004*gl_Position.w;
   v_position=(u_model*vec4(a_position,1.)).xyz;

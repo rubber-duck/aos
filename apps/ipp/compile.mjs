@@ -27,7 +27,7 @@ export async function compileScreen(platform, draft) {
 
 export async function compileApplications(compileApp = compileUI) {
   const builds = await Promise.all(
-    ["chat", "stages"].map(async (name) => [
+    ["chat", "stages", "editor"].map(async (name) => [
       name,
       JSON.parse(await compileApp("browser", `@app/${name}`)),
     ]),
@@ -52,7 +52,14 @@ async function application(target) {
 
 export async function compileAuthoringCatalog(development = false) {
   const sdk = await rendererSdk("browser", development);
-  const packages = await withDependencies(["@ipp", "@aos/stage", sdk]);
+  // The server also runs the session of the code editor from it.
+  const packages = await withDependencies([
+    "@ipp",
+    "@aos/stage",
+    "@aos/code-editor",
+    "@typescript",
+    sdk,
+  ]);
   const catalog = await compile("browser", packages, ".", true);
   if (development) return catalog;
   // Say where each source comes from, so that a server can report a version

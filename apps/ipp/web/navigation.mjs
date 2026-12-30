@@ -139,10 +139,10 @@ export function navigation(
   canvas,
   events,
   keys,
-  { move, activate, controlAt, scroll, reposition },
+  { move, activate, controlAt, scroll, reposition, select },
 ) {
   const pointers = new Map();
-  let dragged, owner, dragScroll, dragArea, blocked;
+  let dragged, owner, dragScroll, dragArea, dragText, blocked;
   canvas.style.touchAction = "none";
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
 
@@ -175,6 +175,32 @@ export function navigation(
     };
   }
 
+  // How often the pointer was pressed at one place: a word, then a line.
+  let clicked = { count: 0, at: 0, x: 0, y: 0 };
+  /** Where the pointer is in a text, in the units of its window. */
+  function beginText(target, start) {
+    const now = performance.now();
+    const again =
+      now - clicked.at < 400 &&
+      Math.hypot(start.offsetX - clicked.x, start.offsetY - clicked.y) < 5;
+    const count = again ? (clicked.count % 3) + 1 : 1;
+    clicked = { count, at: now, x: start.offsetX, y: start.offsetY };
+    const tell = (phase, { offsetX, offsetY }) => {
+      const { x, y, width, height, slope = 0, select: text } = target;
+      const across = offsetX - x;
+      const down = offsetY - y - slope * (across - width / 2);
+      select(target, {
+        phase,
+        x: (across / width) * text.width,
+        y: (down / height) * text.height,
+        clicks: count,
+        extend: !!start.shiftKey,
+        jump: !!(start.ctrlKey || start.metaKey),
+      });
+    };
+    tell("down", start);
+    return tell;
+  }
   function beginScroll(target, event) {
     const { thumb, step, position, max } = target.scroll;
     const origin = event.clientY;
@@ -205,10 +231,17 @@ export function navigation(
       owner = target;
       blocked = !!owner && !owner.volume;
       dragged = event.button !== 0;
+      // A finger scrolls a text, and taps to put the caret there.
+      dragText =
+        owner?.select && !dragged && event.pointerType !== "touch"
+          ? beginText(owner, event)
+          : undefined;
       dragScroll =
-        owner?.scroll && !dragged ? beginScroll(owner, event) : undefined;
+        owner?.scroll && !dragged && !dragText
+          ? beginScroll(owner, event)
+          : undefined;
       dragArea = owner?.area && !dragged ? beginDrag(owner, event) : undefined;
-      if (owner?.scroll?.thumb) dragged = true;
+      if (owner?.scroll?.thumb || dragText) dragged = true;
     } else {
       dragged = true;
       blocked ||= !!target && !target.volume;
@@ -223,15 +256,16 @@ export function navigation(
     const before = pointers.get(event.pointerId);
     const target = controlAt(event.offsetX, event.offsetY);
     if (!before) {
-      canvas.style.cursor = target?.editor
-        ? "text"
-        : target?.scroll?.thumb
-          ? "ns-resize"
-          : target?.area
-            ? "move"
-            : target && (!target.scroll || target.scroll.click)
-              ? "pointer"
-              : "grab";
+      canvas.style.cursor =
+        target?.editor || target?.select
+          ? "text"
+          : target?.scroll?.thumb
+            ? "ns-resize"
+            : target?.area
+              ? "move"
+              : target && (!target.scroll || target.scroll.click)
+                ? "pointer"
+                : "grab";
       return;
     }
     const dx = event.clientX - before.clientX,
@@ -239,6 +273,10 @@ export function navigation(
     if (!dragged && Math.hypot(dx, dy) < 5) return;
     dragged = true;
     pointers.set(event.pointerId, event);
+    if (dragText) {
+      dragText("move", event);
+      return;
+    }
     if (dragScroll) {
       canvas.style.cursor = owner.scroll.thumb ? "ns-resize" : "grabbing";
       dragScroll(event.clientY);
@@ -288,7 +326,12 @@ export function navigation(
       if (event.type === "pointerup") dragArea?.move(event);
       dragArea?.drop();
       const target = controlAt(event.offsetX, event.offsetY);
+      const text = owner?.select && !dragged && event.type === "pointerup";
+      if (text) beginText(owner, event)("up", event);
+      else dragText?.("up", event);
+      dragText = undefined;
       if (
+        !text &&
         !dragged &&
         event.type === "pointerup" &&
         target?.action === owner?.action &&

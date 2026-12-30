@@ -10,7 +10,14 @@ const binary = process.argv[2] ?? "target/release/aos-native";
 const registry = "/js/_packages";
 const log = (record) => console.log(JSON.stringify(record));
 const now = () => performance.now();
-const agents = ["@rust", "@typescript", "@python", "@ipp", "@aos/voice"];
+const agents = [
+  "@rust",
+  "@typescript",
+  "@python",
+  "@ipp",
+  "@aos/voice",
+  "@aos/code-editor",
+];
 const counter = [
   ...agents,
   "@aos/agy",

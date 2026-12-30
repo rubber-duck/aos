@@ -15,8 +15,13 @@ function allowed(routes, path, action, subscription = false) {
     (r) =>
       r.path === parent &&
       (subscription
-        ? child && r.childSubscriptions?.includes(action)
-        : (child ? r.childActions : r.actions)?.includes(action)),
+        ? child
+          ? r.childSubscriptions
+          : r.subscriptions
+        : child
+          ? r.childActions
+          : r.actions
+      )?.includes(action),
   );
 }
 export async function startServices(host, link, repaint) {

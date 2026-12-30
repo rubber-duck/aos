@@ -469,6 +469,10 @@ impl Chat {
         if host.record(&host.address(development)).is_ok() {
             discovery.push(service_role(development, &["discover", "describe"])?);
         }
+        let editor = crate::app_code::PATH;
+        if host.record(&host.address(editor)).is_ok() {
+            discovery.push(service_role(editor, &["discover", "describe"])?);
+        }
         if fixture {
             discovery.push(fixture::start(host)?);
         }

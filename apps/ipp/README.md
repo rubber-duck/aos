@@ -1,6 +1,6 @@
 # AOS with IPP output
 
-The browser bundles [Chat](chat/index.ts), which opens on the [shared grid](grid/world.jsx) when the server offers chat providers. Agents build and launch other applications. Voice belongs to the Shell and has no application of its own. The [world manager](world/index.ts) gives each application its Area and draws floors, their lights and the messages between them. Each application renders its own content into an IPP world. A separate [standalone canvas](screen/screen.ts) provides a small editable colour sample for the native window launcher and screen benchmark.
+The browser bundles [Chat](chat/index.ts), which opens on the [shared grid](grid/world.jsx) when the server offers chat providers. With `--project` it also has a [code editor](#code-editor). Agents build and launch other applications. Voice belongs to the Shell and has no application of its own. The [world manager](world/index.ts) gives each application its Area and draws floors, their lights and the messages between them. Each application renders its own content into an IPP world. A separate [standalone canvas](screen/screen.ts) provides a small editable colour sample for the native window launcher and screen benchmark.
 
 ## Build and launch
 
@@ -211,6 +211,45 @@ The supplied agents use the required provider sandbox with no project binding. T
 
 Run `npm run test:app` for the browser scenarios. Chat tests use a server started with `--chat-fixture` from the repository root. This selects offline CLI fixtures while exercising the same AOS agents, WebSocket link, browser workers, IPP surface and Shell controls.
 
+## Code editor
+
+You and your agents read, review and edit one project in the [code editor](../../docs/architecture/code-editor.md). Name the folder when starting a server with Chat:
+
+```sh
+npm run app:chat -- --project /path/to/project
+```
+
+Then open [the editor](http://127.0.0.1:8787/#editor), which frames it once. In a World that is open already, **E** opens and closes it, and the number of its floor goes there. Git and the TypeScript language server run in the folder with your rights, and a project can bring its own TypeScript. **Only open projects that you trust.**
+
+A wide window shows three panels: the project, the text, and the review with problems, results and history. A narrow one shows one of them at a time. **⌘/Ctrl + .** leaves only the text, with one line above it that names the file and says what is wrong or changed in it. The same keys or a press on that line bring the rest back.
+
+| To | Do this |
+| --- | --- |
+| Go somewhere | Press **⌘/Ctrl + K** and type a file name, `file:line`, `:line`, `@symbol` or `/text`. **Enter** goes there and on to typing |
+| Follow code | **F12** or **⌘/Ctrl** and a click for the definition, **Shift + F12** for everything that uses it, **⌘/Ctrl + F12** for implementations, **Alt + F12** for its type, **⌘/Ctrl + I** for what it is |
+| Come back | **⌘/Ctrl + [** and **]** |
+| Fold code | Press the arrow beside a line, or **⌘/Ctrl + Shift + [** for the block around the caret, and again for the next one around that. **⌘/Ctrl + Shift + ]** opens it. **⌘/Ctrl + Shift + −** and **=** fold and open everything, as does the button above the text. In a browser on a Mac, use **⌥** instead of **Shift** |
+| See errors | They stand behind their line while you type. **F8** goes to the next one |
+| See what changed | **Changes** compares the text with the last commit, or with another git revision that you name |
+| Say something | Write in the line at the bottom. It belongs to the line of the caret, or to what you selected. An agent that follows the review gets it |
+| Leave the text | **Esc**, which gives the keys back to the World |
+
+**To review with an agent**, open a chat and ask it to look at the code editor with you. It finds `/local/editor` and asks for a role. Approve `editor-reader` to let it see the project and what you look at, `editor-reviewer` to let it point, comment and propose, and `editor-writer` only if it should change files itself. With `screen-reader` and `screen-highlighter` it can also put its frame around lines on your screen.
+
+What an agent proposes waits under **Review** until you accept or reject it, all of it or one change. If an agent wants to show you something while you type, a bar above the text offers it and your view stays where it is.
+
+**To go through code in pieces**, press **Show sections beside each other** on top of the project panel. This is a [prototype for review](../../docs/architecture/code-surface.md). Each function has a panel that fits it, arrows lead from calls to what they call, and one panel on the left leads you through. The same button in that panel brings the three panels back.
+
+| To | Do this |
+| --- | --- |
+| Open a section | Choose a file, a result or a `@symbol`. The arrow at the right end of a line opens what that line calls, and **Callers** lists who uses this one |
+| Read a flow | **Next** marks a section as read and goes on. **Lay them out** makes a flow of all changes since the last commit, and an agent can lay one out that you ask for |
+| See all of them | The button **Show all sections as an overview**. A press on a card goes there |
+| Move the group | Turn the wheel between the panels, or drag there. It also moves by itself, just far enough to show where you are |
+| Compare | **Changes** on a section. It turns into its text as soon as you write in it |
+
+The [window](editor/index.ts) keeps only what belongs to one screen. [model.ts](editor/model.ts) follows the session, [buffer.ts](editor/buffer.ts) holds a text with the letters that are still on their way, and [code.ts](editor/code.ts), [files.ts](editor/files.ts) and [review.ts](editor/review.ts) draw the panels. For the sections, [board.ts](editor/board.ts) says where they are on this screen, [section.ts](editor/section.ts) draws one, [arrows.ts](editor/arrows.ts) finds the way of each arrow, and [guide.ts](editor/guide.ts) is the panel that leads.
+
 ## Activation and Shell
 
 Press **A** with focus in the room or choose **Access control** at the end of the list of agents to open [Access control](ACCESS.md). Review the requesting actor’s explanation alongside the host’s live role definition. Choose the current tab’s browser host or, when Chat is enabled, the server for the signed-in login.
@@ -236,11 +275,24 @@ For a tray control, contribute `{ anchor: "top-right", layout: "tray", items: [{
 
 An application can contribute one `layout: "input"` widget at `bottom-center`. Its `input` describes an opaque key, placeholder, character limit, action, label and optional file insertion. `initial` puts a text into the line, for example to edit it. `form` marks one field of several: it can be sent empty, and a press on something else in the window sends it first. `now` names a second action for **⌘/Ctrl + Enter**. `stop` adds a control that ends what the application does, with its action, label and whether it is already at it. A sent text leaves the line at once and comes back if the application does not take it. The [Shell editor](grid/shell-input.jsx) mounts an IPP `GuiTextInput` on the overlay canvas. IPP owns glyph layout, focus, selection, editing and the caret. Its canvas relay mirrors committed text into an invisible platform buffer for IME, clipboard and software keyboards. The Shell retains drafts under the owner, instance and key. Changing destinations replaces the control and invalidates the old focus. If you were typing and the next field is in the same window, it gets the keyboard, and what you type on the way there waits for it. The Shell checks the active instance, current controls, grant and field constraints, then delivers `app.input` with `{instance, key, action, text}`. Validate the binding again inside the actor and reply with `submitted: true` only when the text was consumed. Background widgets cannot mount an editor. The optional shortcut map routes supported keys to `app.press`: **⌘/Ctrl** with **K**, **.** or **Enter**, and **Enter** and the up and down arrows without it. Inline pointer regions publish relative bounds and opaque IDs for `app.hover`. The app chooses what to show.
 
+### An application that draws its text
+
+An application can take the keyboard for a text that it draws itself, as the [code editor](editor/index.ts) does. **This contract is new and not part of the published [`@ipp/shell`](../../packages/ipp/shell.ts) types yet.**
+
+1. Add `typing: { id, label, wanted }` to its `input` widget. The label is what a screen reader says. Raise the number `wanted` to ask for the keyboard, for example when a search has found its place. The Shell grants this only if the line of the same window has the keyboard and is empty.
+2. Give the control of the text `select: "name"` in the layout. A press in it arrives as `app.select {id, phase, x, y, clicks, extend, jump}`, in the units of the control. `extend` is Shift and `jump` is ⌘ or Ctrl. Answer with `typing: "text"` to take the keyboard. An answer to `app.press` or `app.input` can do the same. A press on another control takes the keyboard out of the text. Give that control `keeps: true` if whoever types should go on typing, as for a sign that folds a block.
+3. Handle `app.type {instance, id, events}`. The events are in order: `{kind: "focus", focused}`, `{kind: "text", text, paste}` and `{kind: "key", key, code, shift, alt, mod, repeat}`. Draw the caret and the selection yourself.
+4. Answer with `copy: "text"` to put something on the clipboard. In a client without a clipboard the Shell says so.
+
+**Esc always leaves the text**, and the application never gets it. Its other keys are its own while the text has the focus, except those of the browser window and the shortcuts that the application registered itself. When the connection is lost, the Shell drops letters and says that they were not written.
+
+IPP decides who has the keyboard and writes for input methods and dead keys. It passes on one input per frame, which is too slow for a key that repeats. So the Shell [takes plain keys](web/input-platform.mjs) before IPP does and gives them to the application at once. While something is on its way through IPP, everything goes that way, so the order stays.
+
 With a separate `shell.attention` grant, an owner can call `setAttention(ctx, instance, true)` to show a dot on its window in the list of agents. Chat does not use it, because the list has the state of every conversation anyway. Selecting the window leaves the flag unchanged. Its owner clears it. The Shell only receives a boolean for that instance. Closing the instance or revoking the grant removes the dot.
 
 The native session supplies launch settings, build IDs and allowed routes by application. The [adapter](web/services.mjs) verifies the live caller, pinned build, server-relative path and action before delegating through the authenticated controller. Server checks still apply. The actor can request a redraw through `app.invalidate`. A coalesced `app.refresh` lets it apply pending changes without exposing its event stream to the Shell.
 
-Use [`@ipp/shell`](../../packages/ipp/shell.ts) with a granted `options.shell`. Register or replace the contribution after allocation and when the UI changes. Handle `app.overlay` messages using the returned `instance`, `anchor` and `action`. Targets use Area-local coordinates. View dimensions specify the minimum visible frame in cells. The manager keeps camera authority.
+Use [`@ipp/shell`](../../packages/ipp/shell.ts) with a granted `options.shell`. Register or replace the contribution after allocation and when the UI changes. Handle `app.overlay` messages using the returned `instance`, `anchor` and `action`. Targets use Area-local coordinates. View dimensions specify the minimum visible frame in cells. The manager keeps camera authority. An application that changes the size of its Area can set `follows: true` on its `surface`. The Shell then frames its view again, but only while the user is still where the Shell has taken them.
 
 ```ts
 import { contribute } from "@ipp/shell";
@@ -368,7 +420,7 @@ The AOS worker runs the Rust WASM router and owns the server link. The page brok
 
 `npm run test:app` rebuilds and checks the real hosts, multiple native surfaces, browser sign-in, worker rendering, interactions, reconnect and loss of the server. It also checks a native window when `DISPLAY` is set. `npm run test:ipp` separately exercises the world actor lifecycle with the [existing IPP integration artifacts](../../scripts/js/fixtures/ipp/README.md).
 
-Run `cargo test --locked -p aos-ipp-grid` for coordinate, port and mesh checks. The browser test in `npm run test:app` checks the Shell with no applications, the list of agents and what waits for the user, motion preferences, allocation at the origin, ownership, a turn on the floor of Chat, crashes, actor launch and shutdown, camera gestures and in-place editing. A [test-only actor](../../scripts/js/ipp-world-fixture/index.ts) exercises glass rendering, scoped access, Shell contributions and crashes. [Another test](../../scripts/js/ipp-world.test.mjs) draws the World alone and checks what its floors show. The regular suite checks microphone denial and cancellation without contacting Codex. For a live check, run `AOS_TEST_VOICE_WAV=/path/to/greeting.wav npm run test:app` with a short, non-sensitive spoken request for a reply. This sends the supplied audio to Codex using the server subscription. It verifies nonzero levels in both directions, exclusion of a second tab and release of the browser tracks. Test the physical microphone and speakers on the target device separately.
+Run `cargo test --locked -p aos-ipp-grid` for coordinate, port and mesh checks. The browser test in `npm run test:app` checks the Shell with no applications, the list of agents and what waits for the user, motion preferences, allocation at the origin, ownership, a turn on the floor of Chat, crashes, actor launch and shutdown, camera gestures and in-place editing. A [test-only actor](../../scripts/js/ipp-world-fixture/index.ts) exercises glass rendering, scoped access, Shell contributions and crashes. [Another test](../../scripts/js/ipp-world.test.mjs) draws the World alone and checks what its floors show. The [code editor](../../scripts/js/ipp-editor.test.mjs) has a user with two browsers, an agent and a phone working on one real project. The regular suite checks microphone denial and cancellation without contacting Codex. For a live check, run `AOS_TEST_VOICE_WAV=/path/to/greeting.wav npm run test:app` with a short, non-sensitive spoken request for a reply. This sends the supplied audio to Codex using the server subscription. It verifies nonzero levels in both directions, exclusion of a second tab and release of the browser tracks. Test the physical microphone and speakers on the target device separately.
 
 The browser Performance timeline records `aos.connected` and `aos.first-frame` from authenticated page navigation. The first frame is the empty Shell. A `screen.open` measure follows for each application that opens at startup. Later `screen.press` and `screen.layout` measures include queueing and end at IPP's completed-frame receipt. Their details separate actor call time from presentation time. The native launcher prints these times after the window acknowledges upload. Neither measurement establishes physical scanout.
 

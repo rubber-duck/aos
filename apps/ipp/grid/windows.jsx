@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { Children, Entity, createRoot } from "@ipp/react";
 import { Layout, Style } from "@ipp/react/gui";
 import {
@@ -7,11 +8,13 @@ import {
   windowStackLayout,
 } from "@ipp/react/gui-kit";
 import { cyberGlassSkin, Icon, ink, Surface } from "./cyber-glass.jsx";
+import { Board, placeOf, Sheet, SheetGlow } from "./board.jsx";
 import { FadeParts } from "./fade.jsx";
 import { createTouch } from "./motion.jsx";
 import { createShaders } from "./materials.js";
 import { WindowPane } from "./controls.jsx";
 
+const names = ["pane", "beside"];
 const scope = {
   temporary: true,
   selectedSystems: [
@@ -162,21 +165,28 @@ export async function createWindow(
     x = 1,
     floor = 0,
     // A window hovers above the tiles, clear of the highest one.
-    y = floor + 0.25,
+    y: floorY = floor + 0.25,
     z = 2,
     width = 8,
+    /** Between panes that stand side by side. */
+    gap = 1,
     units = 60,
     depthStep = 0.25,
     sideStep = 0.25,
   } = {},
 ) {
   const root = createRoot(world, { host, contract });
-  const services = { shaders: await createShaders(world, contract, ["rest"]) };
+  const services = {
+    ...{ contract, world, reduced },
+    shaders: await createShaders(world, contract, ["rest"]),
+  };
   const skin = cyberGlassSkin(contract);
   const arrival = { contract, world, reduced };
   // Each window has its own, by the pane and the window's name.
   const touches = new Map();
   let shown = [];
+  /** The panes of a group and its links, see `board`. */
+  let group;
   function touchOf(name) {
     if (!touches.has(name)) touches.set(name, createTouch());
     return touches.get(name);
@@ -199,18 +209,29 @@ export async function createWindow(
             action,
             x: 0,
             y: 0,
-            width: width * units,
+            width: widthOf(layout) * units,
             height: stack.headerHeight ?? 1,
           },
         })),
       ];
     });
   }
-  function place(layout, x, id) {
+  /**
+   * A pane can have a width of its own, in cells. It is not called `width`,
+   * because the surface that an application draws has that, in canvas units.
+   */
+  function widthOf({ cells }) {
+    return cells ?? width;
+  }
+  /** With `inside` the page is drawn below and on the right of its own place. */
+  function place(layout, x, id, y = floorY, inside = false) {
     const { height, stack } = layout;
+    const width = widthOf(layout);
     const bounds = { x, y, z, width, height, unitsPerMetre: units };
+    const at = inside ? [0, -height, 0] : [x, y, z];
     const range = windowStackLayout({
       ...bounds,
+      ...{ x: at[0], y: at[1], z: at[2] },
       depthStep,
       sideStep,
       windows: stack?.windows ?? [{ id: "page" }],
@@ -220,100 +241,170 @@ export async function createWindow(
       position: stack?.position ?? 0,
     });
     const trim = id + "-trim";
-    const node = (
-      <>
-        <FadeParts {...arrival} id={trim} targets={[trim]}>
-          {(appear) => (
-            <WindowPane
-              id={trim}
-              at={[x, y, z]}
-              width={width}
-              height={height}
-              services={services}
-              appear={appear}
+    const parent = inside ? placeOf(id) : undefined;
+    const content = ({ depth, window, headerHeight }) => {
+      const parts = depth
+        ? [
+            {
+              x: 0,
+              y: 0,
+              width: width * units,
+              height: height * units,
+              color: ink.page,
+              finish: "page",
+              layer: 0,
+            },
+          ]
+        : paged(layout);
+      const limit = headerHeight >= 56 ? 19 : Math.round(1368 / headerHeight);
+      const title = Array.from(window.title ?? "");
+      const rule = {
+        x: 0,
+        y: headerHeight - 1,
+        width: width * units,
+        height: 1,
+        color: ink.line,
+        layer: 2,
+      };
+      const header = {
+        x: 2,
+        y: 2,
+        width: width * units - 4,
+        height: headerHeight - 3,
+        finish: "header",
+        layer: 1,
+      };
+      return (
+        <Surface
+          {...{ skin, contract, font, reduced, icons, world }}
+          touch={touchOf(`${id}/${window.id}`)}
+          fontSize={stack ? headerHeight * 0.42 : 17}
+          parts={
+            stack
+              ? [
+                  ...parts,
+                  header,
+                  rule,
+                  ...statusParts(window, width * units, headerHeight),
+                ]
+              : parts
+          }
+          flow={depth ? undefined : layout.flow}
+        >
+          {stack && (
+            <WindowHeader
+              title={
+                title.length > limit
+                  ? title.slice(0, limit - 3).join("") + "..."
+                  : window.title
+              }
+              width={width * units}
+              height={headerHeight}
+              layer={4}
             />
           )}
-        </FadeParts>
-        <WindowStack id={id} create={scope} slots={range.slots}>
-          {({ depth, window, headerHeight }) => {
-            const parts = depth
-              ? [
-                  {
-                    x: 0,
-                    y: 0,
-                    width: width * units,
-                    height: height * units,
-                    color: ink.page,
-                    finish: "page",
-                    layer: 0,
-                  },
-                ]
-              : paged(layout);
-            const limit =
-              headerHeight >= 56 ? 19 : Math.round(1368 / headerHeight);
-            const title = Array.from(window.title ?? "");
-            const rule = {
-              x: 0,
-              y: headerHeight - 1,
-              width: width * units,
-              height: 1,
-              color: ink.line,
-              layer: 2,
-            };
-            const header = {
-              x: 2,
-              y: 2,
-              width: width * units - 4,
-              height: headerHeight - 3,
-              finish: "header",
-              layer: 1,
-            };
-            return (
-              <Surface
-                {...{ skin, contract, font, reduced, icons, world }}
-                touch={touchOf(`${id}/${window.id}`)}
-                fontSize={stack ? headerHeight * 0.42 : 17}
-                parts={
-                  stack
-                    ? [
-                        ...parts,
-                        header,
-                        rule,
-                        ...statusParts(window, width * units, headerHeight),
-                      ]
-                    : parts
-                }
-                flow={depth ? undefined : layout.flow}
-              >
-                {stack && (
-                  <WindowHeader
-                    title={
-                      title.length > limit
-                        ? title.slice(0, limit - 3).join("") + "..."
-                        : window.title
-                    }
-                    width={width * units}
-                    height={headerHeight}
-                    layer={4}
-                  />
-                )}
-                {!depth && stack?.sidebar && (
-                  <Sidebar
-                    sidebar={stack.sidebar}
-                    top={headerHeight}
-                    icons={icons}
-                  />
-                )}
-              </Surface>
-            );
-          }}
-        </WindowStack>
+          {!depth && stack?.sidebar && (
+            <Sidebar sidebar={stack.sidebar} top={headerHeight} icons={icons} />
+          )}
+        </Surface>
+      );
+    };
+    const node = (
+      <>
+        {!layout.bare && (
+          <FadeParts {...arrival} id={trim} targets={[trim]}>
+            {(appear) => {
+              const same = { id: trim, width, height, services, appear };
+              return inside ? (
+                <SheetGlow {...same} parent={parent} />
+              ) : (
+                <WindowPane {...same} at={at} />
+              );
+            }}
+          </FadeParts>
+        )}
+        {inside ? (
+          <Sheet
+            {...{ id, width, height, units }}
+            parent={parent}
+            create={scope}
+          >
+            {content(range.slots[0])}
+          </Sheet>
+        ) : (
+          <WindowStack id={id} create={scope} slots={range.slots}>
+            {content}
+          </WindowStack>
+        )}
       </>
     );
     return {
       node,
       position: range.position,
-      planes: range.slots.map((slot) => projected(slot, layout, range)),
+      planes: range.slots.map((slot) => ({
+        ...projected(slot, layout, range),
+        ...(inside && {
+          ...{ x, y, z, units: units / group.scale },
+          ...{ width: width * group.scale, height: height * group.scale },
+        }),
+      })),
+    };
+  }
+  async function show() {
+    for (const { id, layout } of shown)
+      touches
+        .get(`${id}/${layout.stack?.front ?? "page"}`)
+        ?.keep(layout.controls);
+    const here = new Set(
+      shown.flatMap(({ id, layout }) =>
+        (layout.stack?.windows ?? [{ id: "page" }]).map((w) => `${id}/${w.id}`),
+      ),
+    );
+    let left = x;
+    const placed = shown.map(({ id, layout }) => {
+      if (layout.at) {
+        // Where it comes to rest, which is where the pointer meets it.
+        const { at, height, stays } = layout;
+        const { scale } = group;
+        const shift = stays ? { x: 0, y: 0 } : group.shift;
+        const left = x + (at.x + shift.x) * scale;
+        const down = group.height - at.y - shift.y - height;
+        return {
+          ...{ id, at, stays },
+          ...place(layout, left, id, floorY + down * scale, true),
+        };
+      }
+      if (layout.from !== undefined) left = x + layout.from;
+      const pane = place(layout, left, id);
+      left += widthOf(layout) + gap;
+      return { id, ...pane };
+    });
+    await root.render(
+      <>
+        {placed.map(
+          ({ id, at, node }) => !at && <Fragment key={id}>{node}</Fragment>,
+        )}
+        {group && (
+          <Board
+            key="board"
+            at={[x, floorY + group.height * group.scale, z]}
+            scale={group.scale}
+            shift={group.shift}
+            links={group.links}
+            panes={placed.filter(({ at }) => at)}
+            services={services}
+          />
+        )}
+      </>,
+    );
+    for (const [name, touch] of touches) {
+      if (here.has(name)) continue;
+      touch.close();
+      touches.delete(name);
+    }
+    return {
+      position: placed[0]?.position,
+      planes: placed.flatMap(({ planes }) => planes),
     };
   }
   return {
@@ -328,39 +419,37 @@ export async function createWindow(
       for (const [other, touch] of touches)
         if (other !== name) touch.set(undefined);
     },
-    async render(layout, beside) {
-      shown = [
-        { id: "pane", layout },
-        ...(beside ? [{ id: "beside", layout: beside }] : []),
-      ];
-      for (const { id, layout } of shown)
-        touches
-          .get(`${id}/${layout.stack?.front ?? "page"}`)
-          ?.keep(layout.controls);
-      const here = new Set(
-        shown.flatMap(({ id, layout }) =>
-          (layout.stack?.windows ?? [{ id: "page" }]).map(
-            (w) => `${id}/${w.id}`,
-          ),
-        ),
+    /**
+     * The panes from left to right. Those that are not there are left out. One
+     * that says its `id` and its place `from` the first, in cells, stays as it
+     * is while others come and go.
+     */
+    async render(...panes) {
+      group = undefined;
+      shown = panes.filter(Boolean).map((layout, i) => ({
+        id: layout.id ?? names[i] ?? `beside-${i}`,
+        layout,
+      }));
+      return show();
+    },
+    /**
+     * One pane that stays, and a group of others. Each of them has an `id` and
+     * `at`, the place of its left upper corner in the group. One that is `bare`
+     * has no glow, for things that stand on it by themselves. The group is `height`
+     * above the floor and moves by its `shift`, all in cells with Y down. Its
+     * `links` have an `id` and a `path` of [x, y] between the panes, and can be
+     * `dotted` or `lit`.
+     */
+    async board({ stays, panes, scale = 1, ...rest }) {
+      services.shaders.link ??= (
+        await createShaders(world, contract, ["link"])
+      ).link;
+      group = { ...rest, scale };
+      const still = { at: { x: 0, y: 0 }, stays: true };
+      shown = [...(stays ? [{ ...stays, ...still }] : []), ...panes].map(
+        (layout) => ({ id: layout.id, layout }),
       );
-      const first = place(layout, x, "pane");
-      const second = beside && place(beside, x + width + 1, "beside");
-      await root.render(
-        <>
-          {first.node}
-          {second?.node}
-        </>,
-      );
-      for (const [name, touch] of touches) {
-        if (here.has(name)) continue;
-        touch.close();
-        touches.delete(name);
-      }
-      return {
-        position: first.position,
-        planes: [...first.planes, ...(second?.planes ?? [])],
-      };
+      return show();
     },
     /** Take it off the World. After `close` alone it would stay there. */
     clear: () => root.clear(),

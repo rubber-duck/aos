@@ -15,6 +15,7 @@ AOS loads TypeScript packages, checks and emits them with official TypeScript 6,
 | `@rust` | Rust-analyzer project actors, raw LSP sessions and semantic tool bindings |
 | `@python` | Pyright project actors, Python semantic edits and raw sessions |
 | `@typescript` | TypeScript/JavaScript and TSX/JSX project actors, semantic edits and raw sessions |
+| [`@aos/code-editor`](code-editor/README.md) | The [code editor](../docs/architecture/code-editor.md) that a user and agents share: texts with versions, colors, differences and the review session. Draws nothing |
 | [`@aos/semantic-vocabulary`](semantic-vocabulary/README.md) | What an interface means: roles, state and actions an assistant can read. Draws nothing |
 | [`@aos/semantic-ipp`](semantic-ipp/README.md) | Draws that vocabulary with IPP, in windows and as 3D graphs |
 | [`@aos/stage`](stage/README.md) | What agents present and hear on a [Stage](../docs/architecture/stage.md): message types, a reader’s copy of its tree and the drawing |

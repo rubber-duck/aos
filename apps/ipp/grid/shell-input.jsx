@@ -1,9 +1,10 @@
-import { createRef, useState } from "react";
+import { createRef, useEffect, useMemo, useState } from "react";
 import { Entity, PresentationGate } from "@ipp/react";
 import {
   attachCanvasGuiInput,
   Behavior,
   Font,
+  InputTarget,
   Layout,
   Skin,
   Style,
@@ -21,6 +22,17 @@ export function ShellInput({ editor, font, page, reduced }) {
   const size = height >= 54 ? 18 : 16;
   const [value, setValue] = useState(initial);
   const [typing, setTyping] = useState(false);
+  // IPP says who gets the keyboard, but not who loses it to another control.
+  useEffect(() => {
+    editor.left = () => setTyping(false);
+    return () => {
+      editor.left = undefined;
+    };
+  }, [editor]);
+  function turn({ focused }) {
+    setTyping(focused);
+    if (focused) editor.keys?.blur();
+  }
   const columns = Math.max(1, Math.floor((width - size * 1.6) / (size * 0.54)));
   const twoLines = value.length > columns || value.includes("\n");
   const padding =
@@ -62,7 +74,7 @@ export function ShellInput({ editor, font, page, reduced }) {
             commit(change);
           }}
           onSubmit={send}
-          onFocusChange={({ focused }) => setTyping(focused)}
+          onFocusChange={turn}
         />
       </Entity>
       {typing && (
@@ -78,6 +90,46 @@ export function ShellInput({ editor, font, page, reduced }) {
   );
 }
 
+/**
+ * Takes the keyboard for a text that an application draws itself, such as code.
+ * IPP says who has the keyboard and hands on what an input method writes. It
+ * holds no text here, so nothing shows of this.
+ */
+export function KeyTarget({ typing, world }) {
+  // IPP names the control only once it exists. Listen from then on, before
+  // anything can give it the keyboard.
+  const attach = useMemo(() => {
+    let given;
+    return (control) => {
+      typing.ref.current = control;
+      if (given) {
+        typing.blur();
+        void given.then((events) => events.unsubscribe()).catch(() => {});
+      }
+      given =
+        control &&
+        world.subscribeGuiEffects(
+          ({ effect }) => {
+            if (typing.ref.current !== control) return;
+            if (effect.kind === "input") typing.relayed(effect.input);
+            else if (effect.kind === "focusChanged")
+              effect.focused ? typing.focus() : typing.blur();
+          },
+          { inputTarget: control.target },
+        );
+      given?.catch((error) => console.error("No keys for this text", error));
+    };
+  }, [typing, world]);
+  return (
+    <Entity id={typing.name}>
+      <PresentationGate open />
+      <Layout kind={0} width={1} height={1} />
+      <Behavior enabled focusable semantic_label={typing.label} />
+      <InputTarget ref={attach} capture_tab capture_escape />
+    </Entity>
+  );
+}
+
 /** Whether a message leaves the line when it is sent. A field of a card keeps
  * its text, and so does a line that has nothing to send or too much. */
 function leaves({ bounds }, text) {
@@ -90,6 +142,18 @@ function leaves({ bounds }, text) {
     text.length <= editor.maxLength
   );
 }
+
+/** One step of typing as a key that a drawn text gets. */
+function asKey({ kind, text, key, modifiers = 0 }) {
+  if (kind === "text") return { kind, text };
+  const name = { enter: "Enter", backspace: "Backspace" }[key] ?? key;
+  const press = { modifiers, repeat: false, pressed: true };
+  return { kind, key: name, code: name, ...press };
+}
+/** Keys that only a text which an application draws gets later. */
+const moves = /^(Arrow(Left|Right|Up|Down)|Home|End|Page(Up|Down)|Delete)$/;
+/** The most of a text that goes on in one step, so that it fits a message. */
+const portion = 10_000;
 
 const failed = ({ rejected, cancelled, error }) =>
   !!(rejected || cancelled || error);
@@ -140,17 +204,25 @@ export function createShellInput(
   notice,
   draft,
   attachInput = attachCanvasGuiInput,
+  typed = () => {},
 ) {
   const drafts = new Map();
   // Submitted and not answered yet, in order.
   const pending = [];
+  // How often each application has asked for the keyboard for its text.
+  const wanted = new Map();
   let current,
+    /** The text of the application in front that takes the keyboard itself. */
+    keys,
     selected,
     context,
     detach,
     refocus = false,
     sending = Promise.resolve(),
     serial = 0,
+    // When the line was last pressed, and whether this picture replaces it.
+    aimed = -Infinity,
+    replaced = false,
     moving;
   // From the moment one field closes until the next one has the keyboard, keys
   // have nowhere to go. They wait, or a letter would act as a shortcut.
@@ -158,21 +230,129 @@ export function createShellInput(
     const { promise, resolve } = Promise.withResolvers();
     moving = { promise, resolve, keys: [] };
   }
-  async function arrive() {
+  /** Keys wait for the picture that this action brings, until it is `over`. */
+  function awaiting(action, over) {
+    if (!moving) move();
+    const mine = moving;
+    mine.action = action;
+    void over.then(() => {
+      if (moving === mine) void arrive();
+    });
+  }
+  /** Whether keys go on waiting behind the picture for another action. */
+  const waits = (action) => !!moving?.action && moving.action !== action;
+  /**
+   * The waiting keys go to a field, or to the text that an application draws.
+   * `next` says which of them was just given the keyboard, if one was.
+   */
+  async function arrive(next) {
+    const drawn = next ?? !!context?.nativeText?.clientInput;
     try {
-      // The next field can take a moment to say that it has the keyboard.
-      const end = performance.now() + 1000;
-      while (moving?.keys.length && performance.now() < end) {
-        const fence = context?.nativeText?.fence;
-        const done =
-          fence && !failed(await context.editText(fence, moving.keys[0]));
-        if (done) moving?.keys.shift();
-        else await new Promise((resolve) => setTimeout(resolve, 10));
+      // The next field can take a moment to say that it has the keyboard. Until
+      // then a key would act as a shortcut. Only waiting for nothing ends this:
+      // each step takes a frame, which can be long.
+      let end = performance.now() + 3000;
+      while (moving && performance.now() < end) {
+        const { fence, clientInput } = context?.nativeText ?? {};
+        const there = drawn
+          ? clientInput && keys?.focused && !keys.leaving
+          : !!fence && !clientInput;
+        let [step] = moving.keys,
+          count = 1;
+        if (!step && (there || next === undefined)) break;
+        // Letters that follow each other are one step for a field.
+        if (step?.kind === "text" && !drawn) {
+          const other = moving.keys.findIndex(({ kind }) => kind !== "text");
+          count = other === -1 ? moving.keys.length : other;
+          const letters = moving.keys.slice(0, count).map(({ text }) => text);
+          step = { kind: "text", text: letters.join("") };
+        }
+        let done = false;
+        if (step && !drawn && moves.test(step.key)) done = true;
+        else if (step && there && drawn) {
+          keys.key(asKey(step));
+          done = true;
+        } else if (step && there)
+          done = !failed(await context.editText(fence, step));
+        if (done) {
+          moving?.keys.splice(0, count);
+          end = performance.now() + 3000;
+        } else await new Promise((resolve) => setTimeout(resolve, 10));
       }
     } finally {
       moving?.resolve();
       moving = undefined;
     }
+  }
+  /** What the keys do in a text of `instance` that it draws itself. */
+  function typingIn({ id, label }, instance) {
+    const target = { instance, id };
+    const own = {
+      ...target,
+      label,
+      name: "shell-keys-" + ++serial,
+      ref: createRef(),
+      focused: false,
+      /** How many keys are on their way through IPP. */
+      behind: 0,
+      focus: () => turn(true),
+      blur: () => turn(false),
+      relay() {
+        own.behind++;
+        clearTimeout(own.timer);
+        // Not every one of them comes back.
+        own.timer = setTimeout(() => {
+          own.behind = 0;
+        }, 1000);
+      },
+      relayed(input) {
+        if (input.kind === "text" || input.pressed)
+          own.behind = Math.max(0, own.behind - 1);
+        own.key(input);
+      },
+      key(input) {
+        // Right behind the way out a key is not for the text any more.
+        if (keys !== own || own.leaving) return;
+        if (input.kind === "text") {
+          const { text, paste = false } = input;
+          // Never cut a character that needs two units.
+          for (let at = 0, end; at < text.length; at = end) {
+            end = Math.min(text.length, at + portion);
+            if (/[\uD800-\uDBFF]/.test(text[end - 1]) && end < text.length)
+              end--;
+            const part = text.slice(at, end);
+            typed(target, { kind: "text", text: part, paste, first: at === 0 });
+          }
+        } else if (input.kind === "key" && input.pressed) {
+          // The way out is always the same, whatever the application does.
+          if (input.key === "Escape") {
+            own.leaving = true;
+            const left = Promise.resolve(context?.send({ kind: "blur" }));
+            const over = () => {
+              own.leaving = false;
+            };
+            return void left.then(over, over);
+          }
+          const { key, code, modifiers, repeat } = input;
+          typed(target, {
+            ...{ kind: "key", key, code, repeat },
+            shift: !!(modifiers & 1),
+            alt: !!(modifiers & 4),
+            mod: !!(modifiers & 10),
+            meta: !!(modifiers & 8),
+          });
+        }
+      },
+    };
+    function turn(focused) {
+      if (own.focused === focused) return;
+      own.focused = focused;
+      own.leaving = false;
+      if (focused) current?.left?.();
+      else own.behind = 0;
+      typed(target, { kind: "focus", focused });
+    }
+    return own;
   }
   /** Whether a key waits for the next field. */
   function hold({ key, ctrlKey, metaKey, altKey, shiftKey }) {
@@ -182,6 +362,8 @@ export function createShellInput(
       moving.keys.push({ kind: "key", key: "backspace" });
     else if (key === "Enter" && !shiftKey)
       moving.keys.push({ kind: "key", key: "enter" });
+    else if (moves.test(key))
+      moving.keys.push({ kind: "key", key, modifiers: shiftKey ? 1 : 0 });
     else return false;
     return true;
   }
@@ -232,7 +414,9 @@ export function createShellInput(
           notice("Shorten the draft to " + editor.maxLength + " characters.");
           return;
         }
-        pending.push({ destination, value, stage });
+        // Looking for something leaves the words in the line until it is found.
+        const kept = editor.mode === "search";
+        pending.push({ destination, value, stage, kept });
         field.sent = !!(stage || editor.form);
         // An Enter before can arrive only after the keys that say "now". They
         // are for the text that was in the line then.
@@ -254,8 +438,10 @@ export function createShellInput(
   }
 
   async function prepare(scene, action) {
+    // What is still in the line that this picture takes away.
+    let left = "";
     // The picture before this one failed on the way.
-    if (moving) await arrive();
+    if (moving && !moving.action) await arrive();
     let sent;
     if (action === "screen.input" && pending.length) {
       sent = pending.shift();
@@ -264,7 +450,7 @@ export function createShellInput(
         if (drafts.get(destination) === value) drafts.delete(destination);
         if (current?.bounds.editor.mode === "search")
           await rewrite(current, (text) => (text === value ? "" : undefined));
-      } else if (!sent.stage) await restore(sent);
+      } else if (!sent.stage && !sent.kept) await restore(sent);
     }
     const bounds = scene.overlay.controls.find((c) => c.editor);
     // A card belongs to no window, so its field stays when one closes.
@@ -280,13 +466,15 @@ export function createShellInput(
       // Who types in one window goes on in the next field there.
       const goesOn =
         !!context?.nativeText &&
+        !context.nativeText.clientInput &&
         current?.instance === instance &&
         current.bounds.owner === bounds?.owner;
       let since = "";
-      if (goesOn) move();
+      if (goesOn && !moving) move();
       if (current?.ref.current) {
         await detach?.flushText();
         const { text } = await current.ref.current.read();
+        left = text;
         // What was typed since Enter is for the next field. The line was
         // emptied then, except on a card.
         const kept = sent?.stage ? sent.value : "";
@@ -300,7 +488,11 @@ export function createShellInput(
         else current.commit({ value: text });
       }
       current = bounds && open(bounds, instance, destination);
-      if (since) {
+      replaced = true;
+      // It is for the text that the line has opened, if there is one.
+      if (since && scene.overlay.refocus === "typing" && moving)
+        moving.keys.unshift({ kind: "text", text: since });
+      else if (since) {
         current.initial += since;
         current.commit({ value: current.initial });
       }
@@ -308,9 +500,20 @@ export function createShellInput(
       refocus =
         goesOn || !!(bounds?.stage || bounds?.editor.initial !== undefined);
     }
+    const own = bounds?.stage ? undefined : bounds?.editor.typing;
+    if (keys?.id !== own?.id || (keys && keys.instance !== instance))
+      keys = own && typingIn(own, instance);
+    if (current) current.keys = keys;
     if (sent && current) current.sent = false;
+    // The application has found what the line looked for. Whoever writes
+    // something else there meanwhile stays.
+    if (own && own.wanted !== (wanted.get(instance) ?? 0)) {
+      const line = context?.nativeText;
+      wanted.set(instance, own.wanted);
+      if (line && !line.clientInput && !left) refocus = "typing";
+    }
     // So does a pressed field, even if the input line is for it already.
-    refocus ||= !!scene.overlay.refocus;
+    refocus = scene.overlay.refocus || refocus;
     if (current) current.bounds = bounds;
     for (const key of drafts.keys()) {
       const [owner, address] = JSON.parse(key);
@@ -322,7 +525,7 @@ export function createShellInput(
   async function select(view, action) {
     if (!current) view = undefined;
     if (selected !== view) {
-      const focused = !!context?.nativeText;
+      const focused = context?.nativeText;
       selected = view;
       detach?.();
       detach = undefined;
@@ -334,23 +537,90 @@ export function createShellInput(
         acceptCanvasEvent: (event) =>
           event.type !== "keydown" &&
           !!hit(event.offsetX, event.offsetY)?.editor,
+        /** Whether the keyboard stays where it is after this press. */
+        keepsKeyboard: (event) =>
+          !!context?.nativeText?.clientInput && atKeys(event),
+        take,
         submitOnEnter: true,
         /** Until when keys have to wait, if they have to. */
         moving: () => moving?.promise,
         onError: (error) => notice(error.message),
       });
-      if (focused) await current.ref.current?.focus();
+      if (focused)
+        await (focused.clientInput ? keys : current)?.ref.current?.focus();
     }
     const search =
       action === "screen.key" && current?.bounds.editor.mode === "search";
-    if (current && (search || refocus)) await current.ref.current?.focus();
+    // Who pressed the line while the next one was on its way means that one.
+    if (replaced && performance.now() - aimed < 1000) refocus ||= true;
+    replaced = false;
+    let to;
+    if (refocus === "typing") {
+      await keys?.ref.current?.focus();
+      to = !!keys;
+    } else if (current && (search || refocus)) {
+      await current.ref.current?.focus();
+      to = false;
+    }
     refocus = false;
-    if (moving) await arrive();
+    if (moving && !waits(action)) await arrive(to);
   }
+  const drawn = () => !!keys && !!context?.nativeText?.clientInput;
+  /**
+   * Give a key or a text to the application without waiting for a picture. IPP
+   * passes on one at a time and waits for a frame after each, so a key that
+   * repeats would fall behind. Returns false for what has to go through IPP,
+   * which is everything as long as something is on its way there.
+   */
+  function take(input) {
+    if (!drawn() || moving) return false;
+    if (keys.focused && !keys.behind) {
+      keys.key(input);
+      return true;
+    }
+    keys.relay();
+    return false;
+  }
+  /**
+   * Whether this is in the text that has the keyboard, or gets it, or on a
+   * control that `keeps` the keyboard there.
+   */
+  const atKeys = ({ offsetX, offsetY }) => {
+    const under = hit(offsetX, offsetY);
+    return (
+      !!(under?.select || under?.keeps) && under.address === keys?.instance
+    );
+  };
+  // Before the browser gives the keyboard to the page under the pointer.
+  function press(event) {
+    if (context?.nativeText?.clientInput && atKeys(event))
+      event.preventDefault();
+  }
+  canvas.addEventListener("mousedown", press);
+  function aim({ offsetX, offsetY }) {
+    const line = !!hit(offsetX, offsetY)?.editor;
+    aimed = line ? performance.now() : -Infinity;
+    if (line && replaced && !moving) move();
+  }
+  canvas.addEventListener("pointerdown", aim, true);
   return {
     prepare,
     select,
     hold,
+    take,
+    /** Whether a text that an application draws has the keyboard. */
+    drawn,
+    /** An input method writes something, which goes through IPP. */
+    composed: () => keys?.relay(),
+    /** A press in a text of this window gives it the keyboard. Keys wait. */
+    expect(instance, over) {
+      if (keys?.focused && !keys.leaving && keys.instance === instance) return;
+      awaiting("screen.select", over);
+    },
+    /** A shortcut can give the keyboard to another text. Keys wait for it. */
+    leaving(over) {
+      if (context?.nativeText || moving) awaiting("screen.key", over);
+    },
     flush: () => detach?.flushText(),
     /** With `now` the message goes ahead of what runs, where that works. */
     send(now = false) {
@@ -419,8 +689,11 @@ export function createShellInput(
         await control.focus();
     },
     close() {
+      canvas.removeEventListener("mousedown", press);
+      canvas.removeEventListener("pointerdown", aim, true);
       moving?.resolve();
       moving = undefined;
+      keys = undefined;
       detach?.();
       void context?.close().catch(() => {});
       current = undefined;

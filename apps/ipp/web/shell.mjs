@@ -77,6 +77,7 @@ function widget(
       form = false,
       now,
       stop,
+      typing,
     } = input;
     if (
       !token(key) ||
@@ -96,6 +97,8 @@ function widget(
       (initial !== undefined &&
         (typeof initial !== "string" || initial.length > maxLength)) ||
       (now !== undefined && !token(now)) ||
+      (typing !== undefined &&
+        !(token(typing?.id) && Number.isSafeInteger(typing.wanted ?? 0))) ||
       (stop !== undefined &&
         (!token(stop?.action) || typeof (stop.busy ?? false) !== "boolean"))
     )
@@ -123,6 +126,13 @@ function widget(
         ...(form && { form }),
         ...(now && { now }),
         ...(stop && { stop: { ...stop, label: label(stop.label) } }),
+        ...(typing && {
+          typing: {
+            id: typing.id,
+            label: label(typing.label),
+            wanted: typing.wanted ?? 0,
+          },
+        }),
       },
     };
   }
@@ -585,6 +595,22 @@ export async function startShell(host, manager, changed) {
           action,
           text,
         }),
+      };
+    },
+    /**
+     * Keys for the text that the active application draws itself. They name it,
+     * so they never land in another one that came in front meanwhile.
+     */
+    async type({ instance, id, events }) {
+      if (instance !== active || dialog) return;
+      const app = applications.get(active);
+      if (!app || !owns(app.owner, active)) return;
+      const { input } = app.widgets.find((w) => w.layout === "input") ?? {};
+      if (input?.typing?.id !== id) return;
+      const payload = { instance: active, id, events };
+      return {
+        owner: app.owner.address,
+        result: await host.call(app.owner, "app.type", payload),
       };
     },
     dialogs,

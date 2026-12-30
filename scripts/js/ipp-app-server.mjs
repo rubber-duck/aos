@@ -13,6 +13,8 @@ export async function startAppServer(
     voice = false,
     chatFixture = false,
     development = false,
+    /** The folder that the code editor opens. */
+    project,
     historyHome,
     historyCode = historyHome && chatFixture
       ? randomBytes(16).toString("hex")
@@ -39,6 +41,7 @@ export async function startAppServer(
       ...(development
         ? ["--development", process.cwd(), "--ipp-root", ipp]
         : []),
+      ...(project ? ["--project", project] : []),
       ...(voice ? ["--voice-bundle", "work/ipp-app/native"] : []),
     ],
     {
