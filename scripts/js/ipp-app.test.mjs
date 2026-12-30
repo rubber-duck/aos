@@ -24,6 +24,7 @@ import {
   verifyReview,
 } from "./ipp-access-world.mjs";
 import { boxProjection } from "../../apps/ipp/web/projection.mjs";
+import { withRendererSdk } from "../../apps/ipp/web/renderer-sdk.mjs";
 import { cable } from "./fixtures/cable.mjs";
 import { startAppServer } from "./ipp-app-server.mjs";
 import { launchBrowser } from "./launch-browser.mjs";
@@ -6803,6 +6804,100 @@ test("a restored Muse chat shows what the user typed and no setup text", {
     messages.map((m) => m.prompt),
     ["What is in here ?", "And now?", "Go on", prompts[3]],
   );
+});
+
+test("a build runs with the IPP SDK of the renderer, whichever version it was made with", () => {
+  const make = (version, contract) => {
+    const sdk = `/@ipp/sdk@${version}/index`;
+    return {
+      id: contract,
+      files: { "/@app@1.0.0/index.js": contract, [sdk + ".js"]: contract },
+      imports: {
+        "/@app@1.0.0/index.ts": { "@ipp/sdk": sdk + ".ts" },
+        [sdk + ".ts"]: { "@ipp/sdk": sdk + ".ts" },
+      },
+    };
+  };
+  const own = make("1.1.0", "new");
+  assert.deepEqual(withRendererSdk(make("1.0.0", "old"), own), {
+    ...own,
+    id: "old",
+    files: { ...own.files, "/@app@1.0.0/index.js": "old" },
+  });
+  // Most actors never draw, so they have no SDK and need none.
+  const plain = { id: "plain", files: { "/@a@1.0.0/i.js": "" }, imports: {} };
+  assert.equal(withRendererSdk(plain, own), plain);
+});
+
+test("a published app still draws after the server moves to another IPP build", {
+  timeout: 150000,
+}, async (t) => {
+  const state = await mkdtemp(join(tmpdir(), "aos-sdk-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  let server;
+  t.after(async () => server?.close());
+  async function start(code) {
+    server = await startAppServer(undefined, {
+      state,
+      code,
+      chatFixture: true,
+    });
+    const desk = await room(t, "", { server });
+    await desk.page.emulateMedia({ reducedMotion: "reduce" });
+    await desk.login();
+    return desk;
+  }
+  const first = await start();
+  const address = await startChat(first);
+  const chat = (prompt) => fixtureTurn(first, address, prompt);
+  for (const request of ["request publish", "request launch"]) {
+    const { id } = await chat(request);
+    await operatorChange(first, "/server", { op: "approve", id });
+    if (request === "request publish") await chat("publish skills");
+  }
+  const panel = await chat("launch");
+  assert.equal(panel.status, "started", JSON.stringify(panel));
+  const { pending } = await first.call("/local/_auth", "auth.access.read", {
+    host: "/local",
+    args: {},
+  });
+  await operatorChange(first, "/local", { op: "approve", id: pending[0].id });
+  const drawn = (desk) =>
+    desk.page.waitForFunction(
+      () => window.frame?.scene.controls.some((c) => c.action === "increment"),
+      undefined,
+      { timeout: 20000 },
+    );
+  await drawn(first);
+  await first.page.close();
+  await server.close();
+
+  // Everything this server saved comes from an IPP with another protocol.
+  const file = join(state, "packages/catalog.json");
+  const sdk = "@ipp/sdk@1.1.0";
+  const catalog = JSON.parse(await readFile(file, "utf8"));
+  const { modules } = catalog.packages[sdk];
+  const current = modules["./generated.ts"];
+  const older = (text) => text.replace(/(SCHEMA_HASH = )\d+n/, "$11n");
+  modules["./generated.ts"] = older(current);
+  assert.notEqual(modules["./generated.ts"], current);
+  for (const { files } of Object.values(catalog.builds)) {
+    const path = `/${sdk}/generated.js`;
+    if (files[path]) files[path] = older(files[path]);
+  }
+  delete catalog.versions[sdk];
+  catalog.inputs = {};
+  await writeFile(file, JSON.stringify(catalog));
+
+  // The window comes back with the very build it had.
+  const second = await start(server.code);
+  await drawn(second);
+  const { apps } = (await second.call("/server/session", "shell.load")).data;
+  assert.ok(apps.some((app) => app.build === panel.build));
+  assert.deepEqual(second.failures, []);
+  // New apps are checked against the SDK that they will run with.
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  assert.equal(saved.packages[sdk].modules["./generated.ts"], current);
 });
 
 test("remote Shell and Access survive a server restart with fresh browser actors", {

@@ -1,25 +1,5 @@
 import { Worker } from "node:worker_threads";
-
-const sdk = /^\/@ipp\/sdk@[^/]+\//;
-
-// The browser and the native renderer lay out their data differently, so
-// each has its own IPP SDK. It is a separate package inside every build.
-// Replace that one and keep every other file the server authorized.
-function forRenderer(build, native) {
-  const files = Object.fromEntries(
-    Object.entries(build.files).filter(([path]) => !sdk.test(path)),
-  );
-  const imports = Object.fromEntries(
-    Object.entries(build.imports).filter(([path]) => !sdk.test(path)),
-  );
-  for (const [from, to] of [
-    [native.files, files],
-    [native.imports, imports],
-  ])
-    for (const [path, value] of Object.entries(from))
-      if (sdk.test(path)) to[path] = value;
-  return { ...build, files, imports };
-}
+import { withRendererSdk } from "../renderer-sdk.mjs";
 
 // A worker thread is not a sandbox: its code could read files and use the
 // network. Only the applications that ship with this client may run in one.
@@ -37,8 +17,9 @@ const prelude = `
 
 /** Run the actors of the Shell. `connect` gives each its own renderer link. */
 export function actorThreads({ library, binary, bundled, native, connect }) {
+  // The browser and the native renderer lay out their data differently.
   const trusted = new Map(
-    bundled.map((build) => [build.id, forRenderer(build, native)]),
+    bundled.map((build) => [build.id, withRendererSdk(build, native)]),
   );
   const threads = new Set();
   return {

@@ -297,6 +297,10 @@ pub struct Packages {
     unrecorded: bool,
 }
 const COMPILER: &str = "typescript@6.0.3";
+/// It is generated from the IPP build in the bundle and works with no other, so
+/// clients run every application with the one they came with. The registry keeps
+/// the same source, because it has to check applications against what they run.
+const RENDERER_SDK: &str = "@ipp/sdk";
 fn key(name: &str, version: &str) -> String {
     format!("{name}@{version}")
 }
@@ -1308,6 +1312,7 @@ impl Packages {
     /// Offer the versions that a newer bundle brings. A saved version never
     /// changes, so applications keep building against the ones they name. If the
     /// bundle has other source for one of them, remember that for the report.
+    /// The one exception is the renderer's SDK, which the bundle replaces.
     /// Only a bundle that does not check on its own is refused.
     pub fn add_bundled(&mut self, path: &Path) -> Result<Vec<String>> {
         let bundled: Bundle =
@@ -1335,6 +1340,9 @@ impl Packages {
             match candidate.versions.get_mut(id) {
                 Some(saved) if saved.hash != version.hash => {
                     saved.bundled = Some(version.hash.clone());
+                    if bundle.packages[id].manifest.name == RENDERER_SDK {
+                        new.push(id.clone());
+                    }
                 }
                 Some(saved) => saved.confirm(version.clone()),
                 None => new.push(id.clone()),
@@ -1886,6 +1894,50 @@ mod tests {
             .unwrap();
         assert_eq!(native.graph, ranged.graph);
         assert_eq!(programs(&restored), 0);
+    }
+
+    #[test]
+    fn a_bundle_replaces_the_sdk_of_the_renderer_it_brings() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bundle = |sdk: &str| {
+            let root = tempfile::tempdir().unwrap();
+            let mut registry = Packages::new(root.path(), &repository).unwrap();
+            let sdk = package(RENDERER_SDK, "1.1.0", sdk, json!({}));
+            registry.publish_bundled(vec![sdk]).unwrap();
+            root
+        };
+        let old = bundle("export const contract: number = 1; export const gone = 1;");
+        let next = bundle("export const contract: number = 2;");
+        let root = tempfile::tempdir().unwrap();
+        let mut server = Packages::new(root.path(), &repository).unwrap();
+        let add = |server: &mut Packages, bundle: &tempfile::TempDir| {
+            server.add_bundled(&bundle.path().join("catalog.json"))
+        };
+        add(&mut server, &old).unwrap();
+        let app = |name, member: &str| {
+            let source = format!("export {{{member}}} from '@ipp/sdk';");
+            package(name, "1.0.0", &source, json!({RENDERER_SDK: "1.1.0"}))
+        };
+        server.publish(app("@test/works", "contract")).unwrap();
+        server.publish(app("@test/breaks", "gone")).unwrap();
+        let broken = server.published_browser("@test/breaks", "1.0.0").unwrap();
+
+        assert_eq!(add(&mut server, &next).unwrap(), ["@ipp/sdk@1.1.0"]);
+        assert!(add(&mut server, &next).unwrap().is_empty());
+        let mut server = Packages::new(root.path(), &repository).unwrap();
+        let sdk = |build: &Build| build.files["/@ipp/sdk@1.1.0/index.js"].clone();
+        let build = server
+            .build("@test/works", "1.0.0", ".", "browser")
+            .unwrap();
+        assert!(sdk(&build).contains("contract = 2"));
+        let error = server.publish(app("@test/late", "gone")).unwrap_err();
+        assert!(error.contains("gone"), "{error}");
+        // What no longer checks keeps its build, and the operator is told.
+        let kept = server.published_browser("@test/breaks", "1.0.0").unwrap();
+        assert_eq!(kept.id, broken.id);
+        let report = server.report();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(report[0].starts_with("@test/breaks@1.0.0 does not build"));
     }
 
     #[test]

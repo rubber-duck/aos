@@ -6,6 +6,7 @@ import { connection } from "./connection.mjs";
 import { startNotifications } from "./notifications.mjs";
 import { startReading } from "./reading.mjs";
 import { connectRegistry } from "./registry.mjs";
+import { withRendererSdk } from "./renderer-sdk.mjs";
 import { BrowserHost } from "./runtime/browser/host.mjs";
 import { uploadScreen } from "./screen-image.mjs";
 import { startScreenService } from "./screen-service.mjs";
@@ -29,6 +30,9 @@ const entered = new Promise((resolve) => {
 const entering = ({ value }) =>
   value?.op === "call" && value.args?.type === "world.allocate";
 
+// The build that came with this page and its renderer.
+let bundled;
+
 // Only the page can create the opaque-origin sandbox. Give the AOS host
 // a private channel for the ordinary startActor protocol.
 function createWorker(source, deferred = false) {
@@ -36,7 +40,11 @@ function createWorker(source, deferred = false) {
   postMessage({ type: "isolate", source, deferred, channel: port2 }, [port2]);
   return {
     enableRendering: () => port1.postMessage({ kind: "render" }),
-    send: (value) => port1.postMessage(value),
+    send(value) {
+      if (value.kind === "start")
+        value = { ...value, build: withRendererSdk(value.build, bundled) };
+      port1.postMessage(value);
+    },
     onMessage(callback) {
       port1.onmessage = async ({ data }) => {
         if (entering(data)) {
@@ -85,6 +93,7 @@ async function run({ standalone = false, server, speech = true }) {
     await load(standalone ? "/screen.json" : "/world.json")
   ).json();
   if ((standalone ? session.build : session.world) !== build.id) throw updated;
+  bundled = build;
   let apps;
   async function fetchApps() {
     const loaded = await (await load("/apps.json")).json();

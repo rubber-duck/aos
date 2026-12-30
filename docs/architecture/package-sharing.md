@@ -51,7 +51,7 @@ This fits the code. The [registry](../../crates/aos-native/src/packages.rs) work
 
 **No `@aos` package depends on an `@ipp` package.** `@ipp/…` packages build on `@aos/…`, and applications use both. The registry finds a dependency by name and version, so a package never says which repository another one is in.
 
-An AOS release is therefore built from two repositories and includes both halves. Its bundle records the repository and commit of every package. `@ipp/sdk` has no directory: it is generated from the IPP build it has to match and always comes with the bundle.
+An AOS release is therefore built from two repositories and includes both halves. Its bundle records the repository and commit of every package. `@ipp/sdk` has no directory: it is generated from the IPP build it has to match and always comes with the bundle. It is the only package whose saved source a newer bundle replaces under the same version.
 
 **Core can grow first.** A new Stage element or Shell message is published in the `@aos` package, and the `@ipp` package adopts it when it is ready. Until then the [rules for vocabulary versions](semantic-view.md#versions) apply: only add within a major version, and report a gap instead of failing a build.
 

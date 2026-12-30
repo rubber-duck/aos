@@ -107,7 +107,13 @@ test("the native client runs only the apps it was installed with", async (t) => 
   const actors = actorThreads({
     library: "globalThis.ippGrid = { initialize() {} };",
     binary: new ArrayBuffer(8),
-    bundled: [{ id: "known", files: { "/a.js": "installed" }, imports: {} }],
+    bundled: [
+      {
+        id: "known",
+        files: { "/a.js": "installed", "/@ipp/sdk@1.0.0/index.js": "browser" },
+        imports: {},
+      },
+    ],
     native: {
       files: { "/@ipp/sdk@1.0.0/index.js": "native", "/other.js": "no" },
       imports: { "/@ipp/sdk@1.0.0/index.ts": {} },

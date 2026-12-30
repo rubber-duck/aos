@@ -127,7 +127,7 @@ The following versioning policy remains a proposal for future releases.
 | The API that actor authors use | `@aos`, by SemVer | `@aos`, within one major version. A saved build also keeps the `@aos` it was built with |
 | The host interface beneath `@aos` | A version of its own | The host |
 | Messages of system actors, which packages such as `@aos/process` send | The message name | The system actor |
-| The IPP protocol beneath `@ipp/sdk` | An exact match with the IPP host | Nobody. The package is rebuilt |
+| The IPP protocol beneath `@ipp/sdk` | An exact match with the IPP host | The client. It [runs every build](../../apps/ipp/web/renderer-sdk.mjs) with the SDK of its own renderer |
 
 Proposed rules:
 
