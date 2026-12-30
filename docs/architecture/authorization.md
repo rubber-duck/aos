@@ -50,6 +50,12 @@ The actor uses a private, read-only adapter to Studio's source filters and sandb
 
 The server sends the requesting Chat execution an `auth.access.decision` inbox event on a request decision or withdrawal of its issued grant. The conversation can wake while idle or queue the event behind active work. A notification grants nothing. The actor checks its current permission on use. A replacement execution cannot inherit a pending notification.
 
+### Project workspace grants
+
+**Accepted direction, pending implementation.** The [workspace manager](rust-lsp.md#workspace-manager) checks catalog discovery, creation from an approved source and opening a particular workspace separately. None of these operations assigns rights over a checkout. The authorization service grants access to the exact workspace. Sharing a manager, repository, commit or filesystem path gives no access to a sibling or replacement. Never copy a blanket set of child permissions to the opener.
+
+One reader grant covers files and semantic queries within that workspace. Policy grants build, test, run and debug actions independently. Reading an approved build product can be allowed independently of reading its source or requesting a new build. Declaring a dependency or suggesting a [tool or skill](agent-skills.md) cannot extend a grant.
+
 ### Administration and recovery
 
 **Accepted direction, pending implementation.** A full administrator can change approval policy within the assigned scope. Grant a GUI or remote operator only the permissions intended for that interface. A GUI used to review a prompt gains no authority to edit policy by displaying the Administrator’s controls. The [Administrator actor](#administrator-and-coordinator) verifies the operator, their authority and the exact edit independently before using its own authority. Neither the GUI nor the Coordinator can act through a more privileged session by supplying an operator ID.
@@ -61,6 +67,10 @@ Implement authenticated message references before relying on forwarded operator 
 First setup and recovery after losing administrative access are host-local operations authenticated by the operating system. They are outside the Administrator role and cannot be invoked by an actor, approval, gateway or Web login. An authorized host operator can bootstrap an ordinary scoped grant on a headless server. Record its origin and resulting grant ID in the host audit. An administrator with an existing assignment right can still restore someone else’s access within that right.
 
 Access Control offers an authorized, read-only view of [who can authorize an effect](../plans/delegation.md#who-can-authorize-an-effect). Include approval grants and ancestors, direct assignment, onward delegation, gateway authority and the ability to change credentials, policy or trusted actors. Distinguish current paths from permissions that could create a path. Include indirect administrative approvals, browser login delegation and proxy assignment. Bound the depth and size of the query. Mark truncated, restricted or unresolved paths as incomplete. Identify host recovery as an external trust assumption. Never infer exclusivity from a tag, the Coordinator’s narrower eligibility lookup or an incomplete view.
+
+### Representing a user
+
+The [host and session proposal](host-sessions.md#who-can-grant-access) separates the actor that manages a resource from the local actor allowed to administer access on a person's behalf. A login establishes an authenticated session. Its age, the approval grant's lifetime and the resulting use grant's lifetime are separate checks. See [remote review](host-sessions.md#reviewing-access-on-another-host) for the distinction between signing in and confirming an exact decision.
 
 ## Durable grants
 

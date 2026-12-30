@@ -46,6 +46,16 @@ Implement the [identity contract](../architecture/routing-discovery.md#actor-and
 
 **Migration.** Keep legacy exact-registration grants under their original semantics until they expire, are revoked or are explicitly replaced. Never turn them into durable grants by dropping the registration ID. The current [browser store](../../apps/ipp/web/access-store.mjs) and [server restoration path](../../crates/aos-native/src/authorization/access/persistence.rs) match selected approved identities and effects. Verify ownership, scope and the original revision before importing a saved assignment. If the reviewed effects cannot be established, require reacquisition. An address or a matching package alone cannot establish continuity. Reject an unsupported grant format instead of silently omitting a constraint. The durable storage format, recovery ordering and update authorization policy remain implementation questions.
 
+### Host, user and session scenarios
+
+Exercise the [session proposal](../architecture/host-sessions.md) through the host, authorization service, real app launches and two independently authenticated clients. Use controlled credentials and synthetic resources. Start with one local user, then add a second without changing how providers identify resources.
+
+1. **Boot without a login.** Start two hosts on the same device with separate stores. Verify distinct identities. Reconnect a known peer under an effective connection grant. Deny project reads, policy edits and a new connection after Forget. A host without trusted identity or policy state must withhold prior authority.
+2. **Open two sessions.** Sign Alice in on a laptop and phone. Attach two browser tabs to one login. Grant different apps different actions. Reject an app that names Alice in its payload, tries to reuse another tab's gateway or attempts onward delegation from an execution-constrained grant.
+3. **Switch users.** Run an independent agent and a login-bound app. Lock and unlock the laptop, then end its login while a review is open. Deny a late approval, close the attached views and verify the phone and agent keep their own access. Sign Bob in on the laptop. Deny access to Alice's history, pending requests and agent until explicitly shared. Repeat after a session crash.
+4. **Review remotely.** Show requests from two hosts in one inbox. Vary verification age independently of token renewal and grant expiry. Reject a decision sent to the wrong host, a changed request and a click when the issuer requires its own passkey. Disconnect before remote sign-out completes and distinguish local credential removal from confirmed remote invalidation.
+5. **Restart and revoke.** Revoke access to one resource while its client is offline. Restart the host, reconnect and verify only eligible durable grants return. Reject old session credentials, references and prompts. Check that removing an independent task grant affects that task even if the initiating user remains signed in.
+
 ### Limiting access in time
 
 Apply the [grant deadline](../architecture/authorization.md#grant-deadlines) as an absolute instant on the issuing host. When no deadline is needed, leave `notAfter` unset. An execution constraint needs no timer. Persist deadlines and check them at every new authorization, even on a cache hit. Do not issue a credential usable past the effective deadline of the authority it represents. Reevaluate independent grants separately.
@@ -82,7 +92,7 @@ Add an authorized read-only view to Access Control. Start with one resolved assi
 | Change policy or trusted code | Who can publish and apply role changes, authorize credentials, configure or replace a relevant authorizer or administrator. Show required combinations of rights separately. |
 | Recover | Identify local OS recovery as an external route to restoring administrative authority. |
 
-For a personal machine, an operator might let the GUI administer the entire workspace. On Production the same GUI could inspect and revoke connection grants, including Forget, without rights to assign connections, change credentials, delegate approval or install code. The trusted Administrator still has the configured right to change policy. Show it as such. A passkey can be the only current pairing interface while administrators retain the ability to change that choice. Verify a GUI-only session cannot exercise those administrative rights through the Administrator.
+For a personal host, an operator might let the GUI administer the entire workspace. On Production the same GUI could inspect and revoke connection grants, including Forget, without rights to assign connections, change credentials, delegate approval or install code. The trusted Administrator still has the configured right to change policy. Show it as such. A passkey can be the only current pairing interface while administrators retain the ability to change that choice. Verify a GUI-only session cannot exercise those administrative rights through the Administrator.
 
 ## Pinned role revisions
 

@@ -66,7 +66,7 @@ Add standard filesystem scratch facilities with explicit lifetime and cleanup. M
 
 ## Rust semantic actor strategy
 
-The [agent development proposal](agent-development.md) explores how a Chat agent could edit, test and restart AOS and IPP using private Git trees, language actors and Studio. Its repository, workspace and deployment interfaces are pending review.
+The [implementation sequence for agent development](agent-development.md#implementation-sequence) covers the workspace manager, independently authorized checkouts, semantic actors, generated tools, skill discovery, isolated tests, debugging, builds and program runs. The repository storage, editing and deployment interfaces remain proposals.
 
 Follow the accepted [language-specific LSP direction](../architecture/rust-lsp.md). Bind the TypeScript Rust project actor directly to rust-analyzer and keep raw access available. Validate automatic initialization, file synchronization, semantic navigation, trait implementation and macro queries, bounded output, stale handles, versioned edit previews and independent observation through real actors and transport. Preserve the transparent raw-session scenarios. Keep semantic behavior in actor messages; optional model tools only bind to them.
 
@@ -105,6 +105,14 @@ The validation gate must launch both real processes with bounded readiness/compl
 The [actor lifetime subscription plan](actor-lifetime.md) extends `_registry` for authorized local and remote observers. Exercise optional cleanup by a service or supervising parent, including silent actor removal on a live link, address reuse, missed updates and reconnection.
 
 Follow the [host-scoped routing and discovery contract](../architecture/routing-discovery.md). Bind authenticated connections to local gateway registrations and expose mounted resources through the local registry. Keep alias translation, export discovery and reply routing outside `_auth`. Preserve named stream and observation behavior across aliases. Maintained two-process scenarios must exercise colliding host prefixes, requester-relative registry results, description initialization/update/removal, lookup while a target inbox is busy, exact/one-level/recursive recipient sets, changed membership on later sends and rejection of missing/wildcard host prefixes. Core sends must not gather responses. The Codex actor adapter is a subsequent task.
+
+### Host protocol compatibility
+
+Implement [host protocol negotiation](../architecture/routing-discovery.md#host-protocol-compatibility) in the shared core and exercise it through native and browser transports. First define shared contract fixtures covering behavior as well as message formats. Specify a transition for existing peers before changing the initial exchange. The [native control handshake](../../crates/aos-native/src/transport.rs) currently rejects unknown fields. Verify either a supported transition or a clear refusal against an unchanged peer.
+
+Test a single upgraded host against the previous release, then reverse the roles. Exercise native peers and a browser connected to a native host. Vary build IDs independently of contract fingerprints. Check newest shared selection, a same-version disagreement with an explicitly supported fallback, a prohibited downgrade, altered offers, no common contract and reconnection. A failed negotiation must leave no usable route.
+
+On each supported contract, verify actor addressing, discovery filtering, delegation limits and revocation across real peers. Include peers with different local policies and one without the optional build service. Have an older peer describe an actor with new optional skill hints and invoke a supported action. Verify that unrelated calls still work and denied operations stay denied. Include a changed authorization rule with unchanged message shapes to test whether a behavioral change is reflected in the contract.
 
 ## Contract exploration
 

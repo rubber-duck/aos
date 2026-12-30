@@ -114,6 +114,8 @@ Under the [durable identity contract](routing-discovery.md#actor-and-resource-id
 
 ## Compatibility between `@aos` and the host
 
+This section covers a package running on its local host. [Host protocol compatibility](routing-discovery.md#host-protocol-compatibility) separately covers the contracts that two hosts must share, including the behavior of foundational system actors across a connection.
+
 **Prototype exception approved December 28, 2026.** The [runtime observation cutover](../plans/runtime-observation.md) advances the wire to `aos/0.4`, bridge to 2 and `@aos` to 2.0.0 together. Rebuild consumers from source. Reject incompatible saved builds before starting the actor. Preserve immutable artifacts and managed data. There is no compatibility layer across this break.
 
 The earlier decision of December 26 to retain compatibility for saved builds applies to future updates outside this prototype exception. A saved build contains the exact framework source it was compiled with. The [bridge](../../runtime/js/actor.js) checks that source's bridge version before evaluating the actor entry. The previous native host ran the package scenarios for `@aos` 1.5.0, 1.8.0 and 1.9.0. That historical result does not imply support for them on bridge 2.

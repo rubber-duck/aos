@@ -30,9 +30,13 @@ Cargo and Git run through configured profiles on the [generic process service](a
 
 The [filesystem service and common agent tools](architecture/filesystem-tools.md) extend scoped access with writes and file operations, and bind familiar text-oriented tools directly to filesystem actors while preserving named streams.
 
+The planned [workspace manager](architecture/rust-lsp.md#workspace-manager) catalogs approved repository sources and starts workspace actors on demand. Each workspace represents one checkout of one repository. A single scoped read grant covers files and semantic queries there. Builds, tests, program runs and debugging have separate authority. The planned [agent tools and skills](architecture/agent-skills.md) let actors expose typed calls and suggest optional, independently published guides. Hosted Chat currently supports [read-only project inspection](architecture/authorization.md#read-only-development-from-chat).
+
 The [runtime observation contract](plans/runtime-observation.md) supersedes the [Codex actor](architecture/codex-actor.md) outboxes. Both hosts own observation per registration, including the router. Applications retain ownership of domain history and visibility.
 
 The approved [routing and discovery extension](architecture/routing-discovery.md) adds host-local aliases and host-scoped wildcard sends. Actors provide descriptions at initialization and can update host-owned records; discovery uses each host’s registry actor independently of target inboxes. This supersedes the initial actor-inbox `describe` contract.
+
+The planned [host protocol negotiation](architecture/routing-discovery.md#host-protocol-compatibility) selects a shared version and contract fingerprint for communication, identity, authorization, routing and discovery. Ordinary service actors advertise their own capabilities independently. Hosts may run different platform builds.
 
 The accepted [observable filesystem MVP](architecture/filesystem-mvp.md) is the first implementation slice: three application actors across two native processes, common actor inspection and observation messages, runtime observation, named binary streams and a real-process integration scenario. It supersedes the proposed initial sequence below. Browser execution and managed-state persistence were outside that initial slice and are now covered by the package and IPP integration contracts; general crash recovery remains open.
 
@@ -162,6 +166,10 @@ Each host’s Access Control application can tag permissions [Low, Medium or Hig
 
 The proposed [WebAuthn authorizer](architecture/authorization.md#webauthn-authorizer) supports YubiKeys and mobile passkeys. A user can [review an assistant’s project request on a phone](plans/delegation.md#approving-project-access-from-a-phone) directly with the server, even after the laptop disconnects. The actor split, scoped authorizers, permission tags and approval of new peer enrollments remain unimplemented. See the [authorization review](authorization.md) for deployment assumptions.
 
+### Hosts, users and login sessions
+
+The [session design sketch](architecture/host-sessions.md) proposes a system actor for each running AOS host, a durable local actor representing a user and a temporary actor for each login. A host can run as an application. It can maintain authorized peer connections without an interactive login. Apps and agents need explicit grants. Signing out ends interactive access while separately authorized work can continue on a running host.
+
 ### Browser sessions and shared server work
 
 Accepted November 22, 2026. The primary web deployment is a thin client. The host serves the static application and provides login. A browser session can run local actors and delegate work to server actors. Standalone browser builds remain useful for demos. This is the deployment direction. Each tab runs a distinct host. In the [browser gateway design](architecture/routing-discovery.md#browser-gateways), a durable server actor for an account and workspace delegates access to each authenticated tab’s gateway execution. Each tab keeps its own routes and private streams. Login and session-resumption mechanisms remain open.
@@ -185,7 +193,7 @@ Resolve the questions relevant to each implementation step. Authorization implem
 | Authorization and actor trust | Native and browser hosts implement scoped RBAC, delegation to actor registrations, router-managed JWTs, peer key proofs and tracked revocation. Local gateway actors for cross-host access, scoped authorizers and trusted voice confirmation need implementation. External identity enrollment, durable policy storage, other OS sandbox backends and general untrusted actor isolation remain open |
 | Audit reliability | Required records, permitted gaps, storage failure behavior, and media retention |
 | Resource semantics | Finite-content retention; stream buffering, fan-out, deadlines, and reconnection |
-| Protocol discovery and evolution | Schema publication, supported operations, versioning, and compatibility |
+| Protocol discovery and evolution | Canonical contract representation, handshake transition, support lifetime for older versions and service-specific compatibility |
 
 Automatic placement, transparent migration, replicated hosts, and cluster consensus have not been selected as requirements. Planned suspension and recovery after an unexpected crash should be treated as separate guarantees.
 

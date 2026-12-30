@@ -12,6 +12,31 @@ For a durable server, the accepted restart contract uses a persistent server ide
 
 Credential storage, rotation of operator credentials, the authentication provider and how the authorization service obtains current policy remain implementation design questions. Rebuilding authenticated access tells a client what it may do now. Recovery of actor execution, mailboxes, live streams and unfinished external operations requires separate evidence.
 
+The [host and session sketch](host-sessions.md#three-lifetimes) proposes a system actor that manages connections for the running host. Peer connections, local accounts and interactive logins have separate lifetimes. Two hosts on one device can have independent identities.
+
+## Host protocol compatibility
+
+**Accepted direction, pending implementation.** Hosts negotiate the smallest set of contracts needed to communicate safely. A native macOS client, a Linux server and a browser host can use different builds. A build identifier or source commit helps diagnose differences. Compatibility depends on the protocols the running builds implement.
+
+Today the [native handshake](../../crates/aos-native/src/transport.rs) and [browser handshake](../../runtime/browser/host.mjs) require an exact `aos/0.4` match. The [actor description schema](../../crates/aos-core/src/schema.rs) uses the same fixed version. Neither side advertises a set of supported contracts or negotiates a fallback.
+
+### What must agree
+
+The shared contract covers control messages and their association with data channels, peer and actor identity, routing and delivery, discovery and the interpretation of descriptions. Include the cross-host behavior of foundational system actors, in particular [authentication and authorization](authorization.md#cross-host-delegation). Both hosts must agree on whose authority a request carries, what a grant covers, how delegation is bounded and when revocation takes effect. Each host chooses its own local policy. Different access decisions are legitimate.
+
+Ordinary services remain [discoverable actors](#host-owned-descriptions-and-registry). Their presence, actions, versions and optional capabilities can differ. A browser without a build service can connect to a server. A caller that needs a particular build or debugging operation checks the target's description and access separately. An unavailable operation affects that interaction. It does not prevent unrelated traffic.
+
+For example, the format for conveying [skill hints](agent-skills.md#optional-hints-in-an-actor-description) belongs to the description contract. The skill registry and the guides it contains are optional. A host serving an older contract must still provide descriptions that peer can interpret. Never omit a required authorization constraint to make a description fit.
+
+### Selecting a version
+
+1. Each host advertises the protocol versions it actually supports and a fingerprint of the agreed contract for each version. The contract includes the behavior above as well as message formats. Exclude local policy, optional services, platform and build identity from the fingerprint.
+2. Select the newest version both hosts allow with an identical fingerprint. A higher version implies no support for an earlier one. For example, two builds with different definitions of `1.2` may select `1.1` only if both explicitly support the same `1.1` contract and both permit its guarantees.
+3. Bind both offers and the selection to the authenticated connection. Verify agreement before making a route available. Refuse an inconsistent selection or the absence of an acceptable shared contract and report the reason. Never relax the local security minimum to reconnect.
+4. Use the selected contract for the lifetime of that connection. Negotiate again on reconnect. A successful negotiation grants no access and does not restore an earlier session.
+
+Matching fingerprints identify the same declared contract. Behavioral compatibility still needs [mixed-build testing](../plans/README.md#host-protocol-compatibility). The canonical representation, fingerprint format, initial handshake transition and support lifetime for older contracts remain open. The [local package bridge](packages.md#compatibility-between-aos-and-the-host) has its own compatibility rules.
+
 ## Peer enrollment and removal
 
 **Accepted direction, pending implementation.** For persistent enrollment, the connecting host authenticates the receiving host and proves possession of its own persistent key. The receiving host’s pairing service reserves a local gateway identity and creates an immutable candidate under the intended workspace’s enrollment resource. It can request connection access for that gateway on that candidate. Bind the request to both hosts, the verified peer key, login or workspace, gateway and candidate. Limit pending candidates per source and overall. A pending candidate has a short lifetime and exposes no route. On denial or expiry invalidate the code and offers and release the candidate and reserved identity. Order cleanup against issuance so a late reply cannot activate a discarded candidate.
@@ -121,6 +146,8 @@ A native host unmounts a peer that sends nothing for 15 seconds, even if the con
 An actor must provide a valid description during registration. The host stores the latest accepted description and exposes an explicit actor-to-host update interface. Invalid registration/update descriptions are rejected; an invalid update preserves the previous record. Host registration and removal maintain those records automatically. The registry is an actor interface over host records, not another lifecycle authority, and actors do not announce their lifecycle separately.
 
 A system actor at `/<host>/_registry` lists that host's registered actors and returns their current descriptions. Lookup does not contact the described actor or wait for its inbox, including when the actor is busy. Only `get-state` and `health` remain as common application requests. The generic description format still requires `actorType`, `description`, `protocolVersion` and one `messages` map with incoming/outgoing directions and JSON Schemas. The host adds reserved observation actions to this map.
+
+The planned [agent metadata](agent-skills.md#optional-hints-in-an-actor-description) adds optional tool declarations and skill hints to this description. The host validates tool references against the actor's messages locally. A skill reference can be unresolved. Describing an actor never depends on looking up the guide.
 
 The native registry accepts `registry.search` with optional `prefix`, `actorType`, `accepts`, `text`, `limit` and `cursor`. It checks both discovery and description access per record before matching. It ranks exact names before partial names and descriptive words, then sorts by address and registration ID. The default page has five entries and the maximum is twenty. The opaque cursor belongs to the caller, registry instance and identical query including its limit. Each page rechecks visibility against live records. Supplying `action` to `registry.describe` returns the host record with only that incoming definition in its message map. Changes before the cursor can require a fresh search. No result or saved cursor confers permission to send. The native Chat profile searches only its local server.
 
