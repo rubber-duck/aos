@@ -76,6 +76,17 @@ export class Buffer {
   private folded: number[] = [];
   private found: { lines: Lines; blocks: Map<number, Block> } | undefined;
   private view: { lines: Lines; folded: number[]; folds: Folds } | undefined;
+  /** What differs from the text of the session, as `here` found it last. */
+  private ahead:
+    | {
+        of: string;
+        sent: Buffer["sent"];
+        lines: Lines;
+        own: Edit[];
+        server: Lines;
+        typed: Edit[];
+      }
+    | undefined;
 
   constructor(
     readonly file: string,
@@ -235,21 +246,32 @@ export class Buffer {
   /** Problems as the session found them. False if the text went on since. */
   place(version: number, problems: readonly Problem[]): boolean {
     if (version !== this.version) return false;
-    const lines = new Lines(this.server);
-    const own = this.sent?.edits ?? [];
-    const typed = revision(applyEdits(this.server, own), this.text);
-    const at = (offset: number, after: boolean) =>
-      moved(moved(offset, own, after), typed, after);
-    const placed = ({ start, end }: Range) => ({
-      start: at(lines.offset(start), true),
-      end: at(lines.offset(end), false),
-    });
     this.problems = problems.map((problem) => ({
-      ...placed(problem.range),
+      ...this.here(problem.range),
       problem,
     }));
     this.checked = version;
     return true;
+  }
+  /** Where a range of the session's text is here, with what was typed since. */
+  here({ start, end }: Range): { start: number; end: number } {
+    const { server, sent, lines } = this;
+    let known = this.ahead;
+    if (known?.of !== server || known.sent !== sent || known.lines !== lines) {
+      const own = sent?.edits ?? [];
+      known = this.ahead = {
+        ...{ of: server, sent, lines, own },
+        server: new Lines(server),
+        typed: revision(applyEdits(server, own), this.text),
+      };
+    }
+    const { own, typed } = known;
+    const at = (offset: number, after: boolean) =>
+      moved(moved(offset, own, after), typed, after);
+    return {
+      start: at(known.server.offset(start), true),
+      end: at(known.server.offset(end), false),
+    };
   }
 
   /** What the lines before this one leave open. */
@@ -332,6 +354,12 @@ export class Buffer {
       const block = this.blocks.get(lines.point(at).line);
       return block && (block.to < from || block.from > to);
     });
+  }
+  /** Fold the block that begins in this line, or open it again. */
+  toggle(line: number): void {
+    const block = this.blocks.get(line);
+    if (this.folds.begins(line)) this.unfold(line, line);
+    else if (block) this.fold([block]);
   }
   /** Fold everything around these lines. */
   foldAround(from: number, to: number): void {

@@ -79,6 +79,8 @@ const across = 3;
 /** What is not longer shows as a whole instead of one of its parts. */
 const comfortable = 40;
 
+/** How far down a line is that has so many above it in its section. */
+const down = (lines: number) => Math.min(comfortable, Math.max(0, lines));
 const size = ({ count }: { count: number }) => Math.min(count, tall) + around;
 
 /** Sections, links and flows. This does no input or output of its own. */
@@ -378,7 +380,13 @@ export class Surface implements Follower {
    */
   arrange(
     parts: readonly { key: string; from: number; count: number }[],
-    links: readonly { from: string; to: string; line: number }[],
+    /** `above` says how many lines the other one has over the one it leads to. */
+    links: readonly {
+      from: string;
+      to: string;
+      line: number;
+      above?: number;
+    }[],
   ): Map<string, { column: number; row: number }> {
     const places = new Map<string, { column: number; row: number }>();
     const own = new Map(parts.map((part) => [part.key, part]));
@@ -424,8 +432,8 @@ export class Surface implements Follower {
         const place = places.get(link.from);
         const source = own.get(link.from);
         if (link.to !== key || !place || !source) continue;
-        const down = Math.min(tall, Math.max(0, link.line - source.from));
-        wished = place.row + down + 1;
+        wished =
+          place.row + down(link.line - source.from) - down(link.above ?? 0);
         break;
       }
       put(key, at(rank, key), wished, count);
@@ -457,11 +465,22 @@ export class Surface implements Follower {
     const ends = [...this.sections.values()].map((s) => s.row + size(s));
     return ends.length ? Math.max(...ends) : 0;
   }
-  /** Beside a line of a section, so that an arrow from there is straight. */
-  beside(section: Section, line: number, by: 1 | -1) {
+  /**
+   * Beside a line of a section, so that an arrow between that line and one of
+   * the new section is straight. That one has `above` lines over it.
+   */
+  beside(section: Section, line: number, by: 1 | -1, above = 0) {
     const [from] = this.span(section);
-    const down = Math.min(tall, Math.max(0, line - from));
-    return { column: section.column + by, row: section.row + down + 1 };
+    const row = section.row + down(line - from) - down(above);
+    return { column: section.column + by, row };
+  }
+  /** The line that says what a section is, below its comments. */
+  opening(section: Section): number {
+    const [from, to] = this.span(section);
+    const lines = this.review.docs.get(section.file)?.lines;
+    let line = from;
+    while (lines && line < to && introduces.test(lines.line(line))) line++;
+    return line;
   }
 
   save(): ObjectValue {
@@ -533,7 +552,7 @@ const whole = (doc: Doc): Extent => ({
 });
 /** Symbols that are a section of their own, however few lines they have. */
 export const units =
-  /^(?:class|method|constructor|enum|interface|function|module|namespace)$/;
+  /^(?:class|method|constructor|enum|interface|type|function|module|namespace)$/;
 /** What is in these can stand alone. */
 const holds = /^(?:class|lines|module|namespace)$/;
 /** Without a language service only the first line says what a block is. */

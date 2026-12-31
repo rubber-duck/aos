@@ -10,14 +10,25 @@ export type Panel = {
   width: number;
   height: number;
 };
-/** From a line at the height `y` of one panel to the name of another. */
-export type Way = { id: string; from: string; y: number; to: string };
+/**
+ * From the height `y` of one panel to the height `end` of another. Without that
+ * it ends where the other one has its name.
+ */
+export type Way = {
+  id: string;
+  from: string;
+  y: number;
+  to: string;
+  end?: number;
+};
 export type Path = [number, number][];
 
 /** Where an arrow ends: at the line with the name of its target. */
 const name = [0.1, 0.27] as const;
 /** A step that is smaller than this looks like a mistake. */
 const step = 0.2;
+/** One that is too small for two bends is spread over the whole way. */
+const slight = 0.11;
 /** What a head and a bend need in front of a panel, and beside one. */
 const before = 0.32,
   beside = 0.12;
@@ -27,7 +38,7 @@ const apart = 0.2;
 type Lane = { key: string; order: [number, number]; ways: number };
 
 /**
- * `left` says where a column begins. All ways to one panel share a lane, so many
+ * `left` says where a column begins. All ways to one place share a lane, so many
  * uses of the same thing come together before they get there.
  */
 export function route(
@@ -48,12 +59,11 @@ export function route(
   });
   // One that is alone goes straight if it can.
   const ends = new Map<string, number>();
-  for (const { to, y } of known) {
-    if (ends.has(to.id)) continue;
+  for (const { to, y, end: given } of known) {
+    if (given !== undefined || ends.has(to.id)) continue;
     const end = Math.max(to.y + name[0], Math.min(to.y + name[1], y));
     ends.set(to.id, y > end && y - end < step ? y : end);
   }
-  const endOf = (to: Panel) => ends.get(to.id) as number;
 
   // The gap before each column has lanes. Gap n is on the left of column n.
   const gaps = new Map<number, Map<string, Lane>>();
@@ -64,8 +74,9 @@ export function route(
     lane.ways++;
     lanes.set(key, lane);
   };
-  const plans = known.map(({ id, from, to, y }) => {
-    const end = endOf(to);
+  const plans = known.map(({ id, from, to, y, end: given }) => {
+    const end = given ?? (ends.get(to.id) as number);
+    const key = `${to.id} ${end}`;
     const forward = to.column > from.column;
     const same = to.column === from.column;
     // It leaves on the side that its target is on. Within a column that is the
@@ -79,9 +90,10 @@ export function route(
     const order: [number, number] = same
       ? [0, Math.abs(end - y)]
       : [1, down === forward ? -end : end];
-    take(first, to.id, order);
-    if (last !== first) take(last, to.id, order);
-    return { id, to, y, end, first, last, start, stop };
+    const slants = !same && first === last && Math.abs(end - y) < slight;
+    if (!slants) take(first, key, order);
+    if (last !== first) take(last, key, order);
+    return { id, key, y, end, first, last, start, stop, slants };
   });
   const laneAt = (gap: number, key: string): number => {
     const lanes = [...(gaps.get(gap) as Map<string, Lane>).values()].sort(
@@ -109,14 +121,16 @@ export function route(
       .sort((p, q) => far(p) - far(q))[0];
   };
   return new Map(
-    plans.map(({ id, to, y, end, first, last, start, stop }) => {
-      const x = laneAt(first, to.id);
+    plans.map(({ id, key, y, end, first, last, start, stop, slants }) => {
       const path: Path = [[start, y]];
-      if (first === last) path.push([x, y], [x, end]);
-      else {
-        const at = pass(first, last, y, end) ?? end;
-        const next = laneAt(last, to.id);
-        path.push([x, y], [x, at], [next, at], [next, end]);
+      if (!slants) {
+        const x = laneAt(first, key);
+        if (first === last) path.push([x, y], [x, end]);
+        else {
+          const at = pass(first, last, y, end) ?? end;
+          const next = laneAt(last, key);
+          path.push([x, y], [x, at], [next, at], [next, end]);
+        }
       }
       path.push([stop, end]);
       return [id, tidy(path)];

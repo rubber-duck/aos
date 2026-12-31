@@ -242,7 +242,10 @@ export class Language {
       ...(result.nextCursor && { cursor: String(result.nextCursor) }),
     };
   }
-  async outline(file: string): Promise<Declared[]> {
+  /** What a file declares. `lines` is its text. */
+  async outline(file: string, lines: Lines): Promise<Declared[]> {
+    // The language server calls a type with a name a variable.
+    const type = /^(?:export\s+|default\s+|declare\s+)*type\s/;
     return this.enqueue(async () => {
       await this.sync();
       const depths = new Map<string, number>();
@@ -252,11 +255,18 @@ export class Language {
           ? (depths.get(String(item.parent)) ?? 0) + 1
           : 0;
         depths.set(String(item.symbol), depth);
+        const kind = kinds[Number(item.kind)] ?? "symbol";
+        const range = item.range as unknown as Range;
+        const start = lines.offset(range.start);
         return {
           name: String(item.name),
-          kind: kinds[Number(item.kind)] ?? "symbol",
+          kind:
+            kind === "variable" &&
+            type.test(lines.text.slice(start, start + 99))
+              ? "type"
+              : kind,
           depth,
-          range: item.range as unknown as Range,
+          range,
           selection: (item.selection ?? item.range) as unknown as Range,
         };
       });

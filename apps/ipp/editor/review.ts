@@ -1,95 +1,14 @@
-import type { ObjectValue } from "@aos";
-import {
-  element,
-  type Region,
-  type SemanticNode,
-} from "@aos/semantic-vocabulary";
 import type {
   By,
   ChangeState,
   CommentEntry,
   Happened,
   ProposalEntry,
-  Range,
 } from "@aos/code-editor";
-import { did, type Editor, nameOf, type Side, spanOf } from "./model";
-import { advance, folded, type Ink, Page } from "./page";
-
-type Draw = (y: number, scroll: ObjectValue) => void;
-
-/** What there is to talk about: proposals, comments, problems and results. */
-export function reviewPane(
-  editor: Editor,
-  ink: Ink,
-  size: { cells: number; rows: number; large: boolean; alone: boolean },
-): Page {
-  const page = new Page(ink, size.cells, size.rows, size.large);
-  const { width, bar, edge } = page;
-  page.header();
-  let left = edge;
-  if (size.alone) {
-    page.icon("page:code", "backIcon", "Back to the text", 0, 0);
-    left = bar + 6;
-  }
-  const errors = editor
-    .all<{ problems: { errors: number } }>("file/")
-    .reduce((n, [, { problems }]) => n + problems.errors, 0);
-  const open = editor.proposals.filter(([, p]) => p.state === "open").length;
-  const sides: [Side, string][] = [
-    ["review", open ? `Review ${open}` : "Review"],
-    ["problems", errors ? `Problems ${errors}` : "Problems"],
-    ["results", "Found"],
-    ["history", "History"],
-  ];
-  page.choice(
-    "side",
-    "What to list",
-    sides.map(([side, label]) => ({
-      action: `side:${side}`,
-      label,
-      on: editor.side === side,
-    })),
-    left,
-    4,
-    width - left - edge,
-    bar - 7,
-  );
-  reviewList(editor, page, bar + 6);
-  return page;
-}
-
-/** What says something in a list. */
-export type Tell = {
-  say: (label: string, options?: Say) => void;
-  words: (text: string, color: number[], indent?: number) => void;
-  buttons: (list: Button[]) => void;
-  gap: () => void;
-  /** One of the changes of a proposal, with what the user can do about it. */
-  change: (
-    id: string,
-    file: string,
-    index: number,
-    change: ChangeState,
-  ) => void;
-  /** Everything until its answer is called has one meaning. */
-  about: (make: (at: Region) => SemanticNode) => () => void;
-};
-type Button = {
-  action: string;
-  label: string;
-  finish?: string;
-  on?: boolean;
-  tip?: string;
-};
-type Say = {
-  color?: number[];
-  action?: string;
-  bold?: boolean;
-  right?: string;
-  indent?: number;
-  tip?: string;
-  on?: boolean;
-};
+import { fileIcon } from "./icons";
+import { Lines } from "./lines";
+import { did, type Editor, nameOf, spanOf } from "./model";
+import type { SideRow, Tone } from "./side";
 
 /** What the language service says about a proposal. */
 export const checked = ({ checks }: ProposalEntry): string =>
@@ -103,405 +22,289 @@ export const checked = ({ checks }: ProposalEntry): string =>
 /** One of several changes can be taken alone. */
 export const several = ({ files }: ProposalEntry): boolean =>
   files.length > 1 || files.some(({ changes }) => changes.length > 1);
+export const toneOf = (by: By): Tone =>
+  by.kind === "user" ? "accent" : "normal";
+const last = (file: string) => file.split("/").at(-1) as string;
 
-/**
- * One of the lists below a header. `lead` says what comes before a review, and
- * answers with the proposals that it has told of.
- */
-export function reviewList(
-  editor: Editor,
-  page: Page,
-  top: number,
-  lead?: (tell: Tell) => Set<string>,
+/** One of the changes of a proposal, with what the user can do about it. */
+export function change(
+  lines: Lines,
+  id: string,
+  file: string,
+  index: number,
+  { range, state }: ChangeState,
 ): void {
-  const { width, row, edge, small, ink } = page;
-  const { file } = editor;
-  const rows: Draw[] = [];
-  const nodes: SemanticNode[] = [];
-  const room = width - 2 * edge - 10;
-  const columns = Math.floor(room / (small * advance));
-  const lit = (by: By) => (by.kind === "user" ? ink.accent : ink.text);
-  const gap = () => rows.push(() => {});
-  const say = (
-    label: string,
-    {
-      color = ink.text,
-      action,
-      bold,
-      right,
-      indent = 0,
-      tip,
-      on = false,
-    }: Say = {},
-  ) =>
-    rows.push((y, scroll) => {
-      const end = right ? page.widthOf(right, small) + 8 : 0;
-      if (on) page.box(4, y, width - 14, row, { finish: "current" });
-      if (action)
-        page.press(
-          action,
-          { x: 4, y, width: width - 14, height: row },
-          { ...(tip && { tip }), ...scroll },
-        );
-      page.line(edge + indent, y, label, {
-        size: small,
-        color,
-        bold,
-        room: room - indent - end,
-      });
-      if (right)
-        page.line(width - 14 - edge - page.widthOf(right, small), y, right, {
-          size: small,
-          color: ink.neutral,
-        });
+  const span = spanOf(range);
+  const text = `${span.includes("–") ? "Lines" : "Line"} ${span}`;
+  const own = `${id}:${index}:${file}`;
+  if (state !== "open")
+    lines.say(text, { depth: 1, tone: "quiet", end: state });
+  else
+    lines.say(text, {
+      ...{ depth: 1, tone: "quiet" },
+      tools: ["Accept", "Reject"].map((label) => ({
+        action: `${label.toLowerCase()}:${own}`,
+        text: label,
+        tip: `${label} ${span} of ${file}`,
+      })),
     });
-  const words = (text: string, color: number[], indent = 0) => {
-    const fit = Math.floor((room - indent) / (small * advance));
-    for (const line of folded(text, fit)) say(line, { color, indent });
-  };
-  const buttons = (list: Button[]) =>
-    rows.push((y) => {
-      let x = edge;
-      for (const { action, label, ...look } of list)
-        x += page.button(action, label, x, y, look) + 6;
-    });
-  /** Everything from here on belongs to one thing with this meaning. */
-  const about = (make: (at: Region) => SemanticNode) => {
-    const from = rows.length;
-    return () => {
-      const own = rows.slice(from);
-      let drawn = false;
-      own.forEach((draw, i) => {
-        rows[from + i] = (y, scroll) => {
-          // The first row in view stands for all of them.
-          if (!drawn) {
-            drawn = true;
-            const height = Math.min(
-              (own.length - i) * row,
-              page.height - 6 - y,
-            );
-            nodes.push(make({ x: 4, y, width: width - 14, height }));
-          }
-          draw(y, scroll);
-        };
-      });
-    };
-  };
-
-  const change: Tell["change"] = (id, file, index, { range, state }) =>
-    rows.push((y) => {
-      page.line(edge + 10, y, inWords(range), {
-        size: small,
-        color: ink.neutral,
-      });
-      let right = width - 14 - edge;
-      if (state !== "open") {
-        page.line(right - page.widthOf(state, small), y, state, {
-          size: small,
-          color: ink.neutral,
-        });
-        return;
-      }
-      for (const [verb, label] of [
-        ["reject", "Reject"],
-        ["accept", "Accept"],
-      ]) {
-        right -= page.widthOf(label, small) + small * 1.5;
-        page.button(`${verb}:${id}:${index}:${file}`, label, right, y, {
-          tip: `${label} ${spanOf(range)} of ${file}`,
-        });
-        right -= 5;
-      }
-    });
-
-  if (editor.side === "review") {
-    const told = lead?.({ say, words, buttons, gap, change, about });
-    const agents = editor.agents;
-    if (!agents.length)
-      words(
-        "No agent has joined yet. Ask one in Chat to review this project with you in the code editor.",
-        ink.neutral,
-      );
-    for (const [address, agent] of agents) {
-      const done = about((at) =>
-        element("item", `agent:${address}`, agent.name, {
-          kind: "agent in the editor",
-          at,
-          state: {
-            status: agent.file ? did[agent.doing] : "joined",
-            detail: agent.file ? `${agent.file}:${agent.from}` : "",
-          },
-        }),
-      );
-      say(agent.name, {
-        bold: true,
-        ...(agent.file && {
-          action: `agent:${address}`,
-          tip: `Go to where ${agent.name} is`,
-          right: `${did[agent.doing]} ${agent.file.split("/").at(-1)}:${agent.from}`,
-        }),
-      });
-      if (agent.title) say(agent.title, { color: ink.neutral });
-      done();
-    }
-    const proposals = editor.proposals
-      .filter(([, p]) => p.state === "open")
-      .concat(editor.proposals.filter(([, p]) => p.state !== "open").reverse());
-    for (const [id, proposal] of proposals) {
-      if (told?.has(id)) continue;
-      gap();
-      propose(id, proposal);
-    }
-    const threads = editor.comments
-      .filter(([, c]) => !c.thread)
-      .sort(
-        ([, a], [, b]) =>
-          Number(a.resolved) - Number(b.resolved) ||
-          Number(b.file === file) - Number(a.file === file) ||
-          a.file.localeCompare(b.file) ||
-          a.range.start.line - b.range.start.line,
-      );
-    if (threads.length) {
-      gap();
-      say("Comments", { color: ink.neutral });
-    }
-    for (const [id, comment] of threads) thread(id, comment);
-    const marks = editor.marks;
-    if (marks.length) {
-      gap();
-      say("Marked", { color: ink.neutral });
-      for (const [id, mark] of marks) {
-        const done = about((at) =>
-          element("item", `marked:${id}`, mark.note || "Marked lines", {
-            kind: "mark",
-            at,
-            state: { detail: `${mark.file}:${spanOf(mark.range)}` },
-          }),
-        );
-        say(mark.note || "Marked lines", {
-          color: lit(mark.by),
-          action: `mark:${id}`,
-          tip: `Go to ${mark.file}:${spanOf(mark.range)}`,
-          right: `${mark.file.split("/").at(-1)}:${spanOf(mark.range)}${mark.lost ? " (gone)" : ""}`,
-        });
-        done();
-      }
-      buttons([{ action: "unmark", label: "Clear marks" }]);
-    }
-  } else if (editor.side === "problems") {
-    const { problems } = editor;
-    if (!problems.length)
-      say(
-        editor.project?.language.state === "ready"
-          ? "No problems in the open files"
-          : editor.project?.language.state === "failed"
-            ? "The language service does not run"
-            : "The language service starts…",
-        { color: ink.neutral },
-      );
-    let last = "";
-    problems.forEach((problem, i) => {
-      if (problem.file !== last) {
-        if (last) gap();
-        last = problem.file;
-        say(problem.file, { color: ink.neutral });
-      }
-      const { line, column } = problem.range.start;
-      const color = problem.severity === "error" ? ink.error : ink.text;
-      const label = problem.message;
-      const done = about((at) =>
-        element(
-          "item",
-          `problem:${problem.file}:${line}:${column}:${i}`,
-          label,
-          {
-            kind: problem.severity,
-            at,
-            state: { detail: `${problem.file}:${line}` },
-          },
-        ),
-      );
-      folded(label, columns - 6).forEach((text, part) => {
-        say(text, {
-          color,
-          action: `problem:${i}`,
-          ...(!part && { right: String(line) }),
-        });
-      });
-      done();
-    });
-  } else if (editor.side === "results") {
-    const { results } = editor;
-    say(results.title, {
-      color: ink.neutral,
-      right: results.busy
-        ? "…"
-        : results.items.length
-          ? String(results.items.length)
-          : "",
-    });
-    if (!results.busy && !results.items.length) say("Nothing found", {});
-    results.items.forEach((item, i) => {
-      const on = i === results.at && !!item.file;
-      const done = about((at) =>
-        element("item", `result:${i}`, item.text || (item.detail ?? ""), {
-          kind: "search result",
-          at,
-          state: { selected: on, detail: item.detail },
-        }),
-      );
-      if (item.file) {
-        say(item.text, {
-          action: `result:${i}`,
-          on,
-          indent: 12 * (item.depth ?? 0),
-        });
-        if (item.detail && item.detail !== item.text)
-          say(item.detail, { action: `result:${i}`, color: ink.neutral, on });
-      } else words(item.text, ink.text);
-      done();
-    });
-  } else {
-    if (!editor.history.length)
-      say("Nothing happened yet", { color: ink.neutral });
-    for (const entry of editor.history) {
-      const place = entry.file
-        ? `${entry.file.split("/").at(-1)}${entry.line ? `:${entry.line}` : ""}`
-        : "";
-      const done = about((at) =>
-        element("item", `history:${entry.id}`, sentence(entry), {
-          kind: "event",
-          at,
-          state: { detail: entry.file },
-        }),
-      );
-      say(sentence(entry), {
-        color: lit(entry.by),
-        ...(entry.file && { action: `history:${entry.id}`, tip: entry.file }),
-        right:
-          `${place} ${new Date(entry.at).toTimeString().slice(0, 5)}`.trim(),
-      });
-      done();
-    }
-  }
-
-  function inWords(range: Range): string {
-    const span = spanOf(range);
-    return `${span.includes("–") ? "Lines" : "Line"} ${span}`;
-  }
-  function propose(id: string, proposal: ProposalEntry) {
-    const waits = proposal.state === "open";
-    const done = about((at) =>
-      element("item", `proposal:${id}`, proposal.title, {
-        kind: "proposed change",
-        at,
-        state: {
-          status: proposal.state,
-          attention: waits,
-          detail: `by ${nameOf(proposal.by)}`,
-        },
-      }),
-    );
-    say(proposal.title, {
-      bold: true,
-      color: waits ? ink.amber : ink.neutral,
-      right: waits ? "" : proposal.state,
-      action: `proposal:${id}`,
-      tip: "Show what would change",
-    });
-    say(nameOf(proposal.by), {
-      color: ink.neutral,
-      right: checked(proposal),
-    });
-    if (waits) {
-      if (proposal.note) words(proposal.note, ink.text);
-      for (const { file, added, removed, changes } of proposal.files) {
-        say(file, {
-          action: `proposal:${id}:${file}`,
-          right: `+${added} −${removed}`,
-          tip: `Show the changes in ${file}`,
-        });
-        if (several(proposal))
-          changes.forEach((one, index) => {
-            change(id, file, index, one);
-          });
-      }
-      buttons([
-        { action: `accept:${id}`, label: "Accept all", finish: "primary" },
-        { action: `reject:${id}`, label: "Reject" },
-        { action: `proposal:${id}`, label: "Show" },
-      ]);
-    }
-    done();
-  }
-  function thread(id: string, comment: CommentEntry) {
-    const answers = editor.comments
-      .filter(([, c]) => c.thread === id)
-      .sort(([, a], [, b]) => a.at - b.at);
-    const on = editor.input === "reply" && editor.thread === id;
-    const where = `${comment.file.split("/").at(-1)}:${spanOf(comment.range)}`;
-    const done = about((at) =>
-      element("item", `thread:${id}`, comment.text, {
-        kind: "comment",
-        at,
-        state: {
-          selected: on,
-          status: comment.resolved ? "resolved" : "open",
-          detail: `${nameOf(comment.by)} on ${comment.file}:${spanOf(comment.range)}`,
-        },
-      }),
-    );
-    say(nameOf(comment.by), {
-      bold: true,
-      color: comment.resolved ? ink.neutral : lit(comment.by),
-      right: `${where}${comment.lost ? " (gone)" : ""}`,
-      action: `comment:${id}`,
-      tip: `Go to ${comment.file}:${spanOf(comment.range)}`,
-    });
-    if (comment.resolved) {
-      say(comment.text.replace(/\s+/g, " "), {
-        color: ink.neutral,
-        right: "resolved",
-      });
-      buttons([{ action: `reopen:${id}`, label: "Open again" }]);
-    } else {
-      words(comment.text, ink.text);
-      for (const [, answer] of answers) {
-        say(nameOf(answer.by), {
-          bold: true,
-          color: lit(answer.by),
-          indent: 12,
-        });
-        words(answer.text, ink.text, 12);
-      }
-      buttons([
-        { action: `reply:${id}`, label: "Answer", on },
-        { action: `resolve:${id}`, label: "Resolve" },
-        ...(comment.by.kind === "user" && !answers.length
-          ? [{ action: `uncomment:${id}`, label: "Delete" }]
-          : []),
-      ]);
-    }
-    gap();
-    done();
-  }
-
-  const id = `side/${editor.side}`;
-  editor.scroll[id] = page.list(
-    id,
-    top,
-    page.height - 6,
-    rows,
-    editor.scroll[id] ?? 0,
-  );
-  page.elements.push(
-    element("group", "review", "Review", {
-      at: { x: 0, y: top, width, height: page.height - top },
-      children: nodes,
-    }),
-  );
 }
 
+/** The proposals that wait for the user. `told` are those that a flow shows. */
+export function waitingList(
+  editor: Editor,
+  lines: Lines,
+  told: ReadonlySet<string>,
+): void {
+  for (const [id, proposal] of editor.proposals)
+    if (proposal.state === "open" && !told.has(id))
+      propose(lines, id, proposal);
+  lines.gap();
+}
+
+/** What there is to talk about: agents, comments, marks and what is decided. */
+export function reviewList(
+  editor: Editor,
+  lines: Lines,
+  told: ReadonlySet<string>,
+): void {
+  const { file, agents, marks } = editor;
+  lines.gap();
+  if (!agents.length)
+    lines.words(
+      "No agent has joined yet. Ask one in Chat to review this project with you in the code editor.",
+      { tone: "quiet" },
+    );
+  for (const [address, agent] of agents) {
+    const place = agent.file && `${last(agent.file)}:${agent.from}`;
+    lines.say(agent.name, {
+      about: {
+        ...{ id: `agent:${address}`, kind: "agent in the editor" },
+        state: {
+          status: agent.file ? did[agent.doing] : "joined",
+          detail: agent.file ? `${agent.file}:${agent.from}` : undefined,
+        },
+      },
+      bold: true,
+      ...(agent.file && {
+        action: `agent:${address}`,
+        tip: `Go to where ${agent.name} is`,
+        end: `${did[agent.doing]} ${place}`,
+      }),
+    });
+    if (agent.title) lines.words(agent.title, { tone: "quiet" });
+  }
+  const threads = editor.comments
+    .filter(([, c]) => !c.thread)
+    .sort(
+      ([, a], [, b]) =>
+        Number(a.resolved) - Number(b.resolved) ||
+        Number(b.file === file) - Number(a.file === file) ||
+        a.file.localeCompare(b.file) ||
+        a.range.start.line - b.range.start.line,
+    );
+  if (threads.length) {
+    lines.gap();
+    lines.say("Comments", { tone: "quiet" });
+  }
+  for (const [id, comment] of threads) thread(editor, lines, id, comment);
+  if (marks.length) {
+    lines.gap();
+    lines.say("Marked", {
+      tone: "quiet",
+      tools: [{ action: "unmark", text: "Clear marks" }],
+    });
+  }
+  for (const [id, mark] of marks) {
+    const span = spanOf(mark.range);
+    lines.say(mark.note || "Marked lines", {
+      about: {
+        ...{ id: `marked:${id}`, kind: "mark" },
+        state: { detail: `${mark.file}:${span}` },
+      },
+      tone: toneOf(mark.by),
+      action: `mark:${id}`,
+      tip: `Go to ${mark.file}:${span}`,
+      end: `${last(mark.file)}:${span}${mark.lost ? " (gone)" : ""}`,
+    });
+  }
+  for (const [id, proposal] of [...editor.proposals].reverse())
+    if (proposal.state !== "open" && !told.has(id))
+      propose(lines, id, proposal);
+}
+
+function propose(lines: Lines, id: string, proposal: ProposalEntry): void {
+  const waits = proposal.state === "open";
+  lines.gap();
+  lines.words(proposal.title, {
+    about: {
+      ...{ id: `proposal:${id}`, label: proposal.title },
+      kind: "proposed change",
+      state: {
+        ...{ status: proposal.state, attention: waits },
+        detail: `by ${nameOf(proposal.by)}`,
+      },
+    },
+    ...{ bold: true, tone: waits ? "attention" : "quiet" },
+    ...{ action: `proposal:${id}`, tip: "Show what would change" },
+  });
+  lines.say(nameOf(proposal.by), {
+    tone: "quiet",
+    end: waits ? checked(proposal) : proposal.state,
+  });
+  if (!waits) return;
+  if (proposal.note) lines.words(proposal.note);
+  for (const { file, added, removed, changes } of proposal.files) {
+    lines.say(last(file), {
+      ...{ icon: fileIcon(file), action: `proposal:${id}:${file}` },
+      note: file.slice(0, Math.max(0, file.lastIndexOf("/"))),
+      end: `+${added} −${removed}`,
+      tip: `Show the changes in ${file}`,
+    });
+    if (several(proposal))
+      changes.forEach((one, index) => {
+        change(lines, id, file, index, one);
+      });
+  }
+  lines.buttons([
+    { action: `accept:${id}`, text: "Accept all", primary: true },
+    { action: `reject:${id}`, text: "Reject" },
+    { action: `proposal:${id}`, text: "Show" },
+  ]);
+}
+
+function thread(
+  editor: Editor,
+  lines: Lines,
+  id: string,
+  comment: CommentEntry,
+): void {
+  const answers = editor.comments
+    .filter(([, c]) => c.thread === id)
+    .sort(([, a], [, b]) => a.at - b.at);
+  const on = editor.input === "reply" && editor.thread === id;
+  const span = spanOf(comment.range);
+  lines.say(nameOf(comment.by), {
+    about: {
+      ...{ id: `thread:${id}`, label: comment.text, kind: "comment" },
+      state: {
+        ...{ selected: on, status: comment.resolved ? "resolved" : "open" },
+        detail: `${nameOf(comment.by)} on ${comment.file}:${span}`,
+      },
+    },
+    bold: true,
+    tone: comment.resolved ? "quiet" : toneOf(comment.by),
+    end: `${last(comment.file)}:${span}${comment.lost ? " (gone)" : ""}`,
+    action: `comment:${id}`,
+    tip: `Go to ${comment.file}:${span}`,
+  });
+  if (comment.resolved)
+    lines.say(comment.text, {
+      tone: "quiet",
+      tools: [{ action: `reopen:${id}`, text: "Open again" }],
+    });
+  else {
+    lines.words(comment.text);
+    for (const [, answer] of answers) {
+      const tone = toneOf(answer.by);
+      lines.say(nameOf(answer.by), { bold: true, tone, depth: 1 });
+      lines.words(answer.text, { depth: 1 });
+    }
+    lines.buttons([
+      { action: `reply:${id}`, text: "Answer", on },
+      { action: `resolve:${id}`, text: "Resolve" },
+      ...(comment.by.kind === "user" && !answers.length
+        ? [{ action: `uncomment:${id}`, text: "Delete" }]
+        : []),
+    ]);
+  }
+  lines.gap();
+}
+
+export function problemsList(editor: Editor, lines: Lines): void {
+  const { problems, project } = editor;
+  if (!problems.length)
+    lines.words(
+      project?.language.state === "ready"
+        ? "No problems in the open files."
+        : project?.language.state === "failed"
+          ? "The language service does not run."
+          : "The language service starts…",
+      { tone: "quiet" },
+    );
+  let before = "";
+  problems.forEach(({ file, range, severity, message }, i) => {
+    if (file !== before) {
+      lines.gap();
+      before = file;
+      const note = file.slice(0, Math.max(0, file.lastIndexOf("/")));
+      lines.say(last(file), { icon: fileIcon(file), note });
+    }
+    const { line, column } = range.start;
+    const about: SideRow["about"] = {
+      ...{ id: `problem:${file}:${line}:${column}:${i}`, label: message },
+      ...{ kind: severity, state: { detail: `${file}:${line}` } },
+    };
+    const words = new Lines(lines.columns - 6);
+    words.words(message, {
+      ...{ about, action: `problem:${i}`, depth: 1 },
+      tone: severity === "error" ? "error" : "normal",
+    });
+    Object.assign(words.rows[0], { end: String(line) });
+    lines.rows.push(...words.rows);
+  });
+}
+
+export function resultsList(editor: Editor, lines: Lines): void {
+  const { results } = editor;
+  const { title, items, busy } = results;
+  lines.words(title, { tone: "quiet" });
+  if (busy) lines.say("Looking…", { tone: "quiet" });
+  else if (items.length)
+    Object.assign(lines.rows[0], { end: String(items.length) });
+  else lines.say("Nothing found");
+  for (const [i, item] of items.entries()) {
+    const on = i === results.at && !!item.file;
+    const about = {
+      ...{ id: `result:${i}`, kind: "search result" },
+      label: item.text || item.detail,
+      state: { selected: on, detail: item.detail },
+    };
+    if (!item.file) {
+      lines.words(item.text, { about });
+      continue;
+    }
+    const action = `result:${i}`;
+    const depth = item.depth ?? 0;
+    const icon = fileIcon(item.file);
+    lines.say(item.text, { about, action, on, depth, icon });
+    if (item.detail && item.detail !== item.text)
+      lines.say(item.detail, { action, depth: depth + 1, tone: "quiet" });
+  }
+}
+
+export function historyList(editor: Editor, lines: Lines): void {
+  if (!editor.history.length)
+    lines.say("Nothing happened yet", { tone: "quiet" });
+  for (const entry of editor.history) {
+    const place = entry.file
+      ? `${last(entry.file)}${entry.line ? `:${entry.line}` : ""}`
+      : "";
+    const text = sentence(entry);
+    lines.say(text, {
+      about: {
+        ...{ id: `history:${entry.id}`, kind: "event" },
+        state: { detail: entry.file },
+      },
+      tone: toneOf(entry.by),
+      ...(entry.file && {
+        ...{ action: `history:${entry.id}`, tip: `${text}, ${place}` },
+      }),
+      end: new Date(entry.at).toTimeString().slice(0, 5),
+      note: place,
+    });
+  }
+}
 function sentence({ by, what, detail }: Happened): string {
   const done =
     what === "edited" && detail

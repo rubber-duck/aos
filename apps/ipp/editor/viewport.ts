@@ -20,8 +20,6 @@ export interface Viewport {
   readonly focus: boolean;
   /** The numbers of the lines. */
   readonly numbers: boolean;
-  /** The signs that fold a block. The text stays in place without them. */
-  readonly signs: boolean;
   /**
    * Room for the scroll bar also while every line fits, so that the text does
    * not move when there are more. With `never` something else moves the lines.
@@ -57,7 +55,6 @@ export function whole(buffer: Buffer): Viewport {
     },
     focus: true,
     numbers: true,
-    signs: true,
     bar: true,
   };
 }

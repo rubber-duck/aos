@@ -33,6 +33,8 @@ The order is an estimate. Nothing has been measured yet.
 
 **The line, bottom.** It is always there, whatever is in front. It names the agent that gets the message, which is the one whose floor you are on until you pick another. The thing you point at goes along as a reference that you can remove. Enter always sends.
 
+**A panel of the application in front, at the left edge.** It is there only if that application has something to lead through, such as the [files and functions of a project](code-surface.md#the-navigator). Its button stands beside **Agents** and opens and closes it. The application says which lines are in it and the Shell draws them, so it cannot look like a part of the Shell that asks or approves. On a wide screen the World is framed beside it. The user asked for this on 30 December 2026. Whether every application may have one is [open](code-surface.md#decisions-for-review).
+
 ![The same line in Find mode with matches for the word events](shell-find.jpg)
 
 **⌘K turns the line into Find.** It searches agents, windows and the [elements inside them](semantic-view.md#naming-elements), and offers what you can do with them. Esc goes back to the message you were writing. Chat uses ⌘K for its own search today, which Find replaces.

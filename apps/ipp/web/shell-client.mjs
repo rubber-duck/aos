@@ -221,9 +221,11 @@ export async function attachShell({
     if (own || touched?.own)
       compositor.touch(own && { ...target, action: name }, pressed);
     if (key === touched?.key) return;
-    if ((target && !own) || (touched && !touched.own))
-      tell(target && !own ? { address, action, nth, pressed } : {});
-    touched = target && { key, own };
+    // What an application has in the Shell can light up something in its window.
+    const tells = !!target && (!own || !!target.application);
+    if (tells || touched?.tells)
+      tell(tells ? { address, action, nth: own ? 0 : nth, pressed } : {});
+    touched = target && { key, own, tells };
     moved();
   }
   /** The pointer on the tiles of a floor, in steps that nobody can see. */

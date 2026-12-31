@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@app/editor",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "The code editor that a user shares with agents, on a spatial IPP canvas",
   "exports": {
     ".": "./index.ts"

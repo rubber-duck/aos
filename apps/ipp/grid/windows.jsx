@@ -364,13 +364,12 @@ export async function createWindow(
     const placed = shown.map(({ id, layout }) => {
       if (layout.at) {
         // Where it comes to rest, which is where the pointer meets it.
-        const { at, height, stays } = layout;
-        const { scale } = group;
-        const shift = stays ? { x: 0, y: 0 } : group.shift;
+        const { at, height } = layout;
+        const { scale, shift } = group;
         const left = x + (at.x + shift.x) * scale;
         const down = group.height - at.y - shift.y - height;
         return {
-          ...{ id, at, stays },
+          ...{ id, at },
           ...place(layout, left, id, floorY + down * scale, true),
         };
       }
@@ -433,22 +432,18 @@ export async function createWindow(
       return show();
     },
     /**
-     * One pane that stays, and a group of others. Each of them has an `id` and
-     * `at`, the place of its left upper corner in the group. One that is `bare`
-     * has no glow, for things that stand on it by themselves. The group is `height`
-     * above the floor and moves by its `shift`, all in cells with Y down. Its
-     * `links` have an `id` and a `path` of [x, y] between the panes, and can be
-     * `dotted` or `lit`.
+     * A group of panes. Each of them has an `id` and `at`, the place of its left
+     * upper corner in the group. One that is `bare` has no glow, for things that
+     * stand on it by themselves. The group is `height` above the floor and moves
+     * by its `shift`, all in cells with Y down. Its `links` have an `id` and a
+     * `path` of [x, y] between the panes, and can be `dotted` or `lit`.
      */
-    async board({ stays, panes, scale = 1, ...rest }) {
+    async board({ panes, scale = 1, ...rest }) {
       services.shaders.link ??= (
         await createShaders(world, contract, ["link"])
       ).link;
       group = { ...rest, scale };
-      const still = { at: { x: 0, y: 0 }, stays: true };
-      shown = [...(stays ? [{ ...stays, ...still }] : []), ...panes].map(
-        (layout) => ({ id: layout.id, layout }),
-      );
+      shown = panes.map((layout) => ({ id: layout.id, layout }));
       return show();
     },
     /** Take it off the World. After `close` alone it would stay there. */

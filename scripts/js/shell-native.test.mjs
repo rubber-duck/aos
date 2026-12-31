@@ -651,16 +651,8 @@ test("a native client edits a project, also across a lost link", {
   // floor, which is the one of the editor.
   await client.control("menu:agents");
   input({ type: "text", text: "e" });
-  await client.control("page:files");
+  await client.control("navigator");
   input({ type: "text", text: "2" });
-  let place;
-  await until(({ controls }) => {
-    const { x, y } = controls.find((c) => c.action === "page:files");
-    const last = place;
-    place = `${x} ${y}`;
-    return x < 960 && last === place;
-  }, "the end of the flight");
-  await press("page:files");
   await press("file:main.ts");
   await press("text");
 
@@ -741,10 +733,9 @@ ${room}
   await control("menu:agents");
   input({ type: "resize", width: 1400, height: 860 });
   input({ type: "text", text: "e" });
-  await control("surface");
+  await control("surface:on");
   input({ type: "text", text: "2" });
-  client.click(await still(/^surface$/));
-  await press("side:files");
+  client.click(await still(/^surface:on$/));
   await press("file:main.ts");
 
   // A line that calls something leads to it, and an arrow goes there.

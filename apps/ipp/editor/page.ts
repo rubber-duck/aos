@@ -259,39 +259,6 @@ export class Page {
     this.box(0, y, this.width, 0.8, { color: this.ink.line, layer: 2 });
   }
 
-  /**
-   * Rows of one height, as many as fit. `at` is the first one in view, and what
-   * comes back is that number as it can be.
-   */
-  list(
-    id: string,
-    top: number,
-    bottom: number,
-    rows: readonly ((y: number, scroll: ObjectValue) => void)[],
-    at: number,
-  ): number {
-    const { row: step, width } = this;
-    const fit = Math.max(1, Math.floor((bottom - top) / step));
-    const max = Math.max(0, rows.length - fit);
-    const position = Math.max(0, Math.min(max, at));
-    const first = Math.round(position);
-    const range = { id, position, max, step };
-    const scroll: ObjectValue = max
-      ? { scroll: { ...range, click: true } }
-      : {};
-    // The wheel also works between the rows.
-    if (max)
-      this.press(
-        `scroll:${id}`,
-        { x: 0, y: top, width, height: fit * step },
-        { scroll: range },
-      );
-    rows.slice(first, first + fit).forEach((draw, i) => {
-      draw(top + i * step, scroll);
-    });
-    this.bars(range, top, fit * step, fit, rows.length);
-    return position;
-  }
   bars(
     range: { id: string; position: number; max: number; step: number },
     top: number,

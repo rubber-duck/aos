@@ -239,7 +239,8 @@ test("sections stay on their code and arrows say who found them", {
           ["deliver", 15, 18, 1],
         ],
       );
-      assert.equal(all[0].row, 3);
+      // The line that defines it is level with the call.
+      assert.equal(all[0].row, 2);
       // Nobody has to claim what the service has found.
       assert.deepEqual(seen.all("link"), []);
     });

@@ -3,15 +3,19 @@ import type { ProposalEntry, Range } from "@aos/code-editor";
 import { type FloorState, openArea } from "@ipp/area";
 import { type IppClient, IppHostClient, PortTransport } from "@ipp/sdk";
 import * as contract from "@ipp/sdk";
-import { contribute, type InputField, type Viewpoint } from "@ipp/shell";
+import {
+  contribute,
+  type InputField,
+  type Viewpoint,
+  type Widget,
+} from "@ipp/shell";
 import type { Buffer } from "./buffer";
 import { codePane, type Shown, textAt } from "./code";
 import { Board, type Region } from "./board";
-import { filesPane } from "./files";
-import { guidePage } from "./guide";
-import { type Diff, Editor, type Page as Name, type Side } from "./model";
+import { type Diff, Editor, type Side } from "./model";
+import { navigator } from "./navigator";
 import { cut, type Page } from "./page";
-import { reviewPane } from "./review";
+import type { SideRoom } from "./side";
 import { linesOf, press, type, type Typed, wordAt, write } from "./typing";
 
 declare const ippEndpoint: { port: MessagePort; connection: bigint };
@@ -34,7 +38,6 @@ declare const ippGrid: {
   ): Promise<{
     render(...panes: Layout[]): Promise<{ planes: ObjectValue[] }>;
     board(surface: {
-      stays?: Omit<Layout, "from">;
       panes: (Omit<Layout, "from"> & { at: { x: number; y: number } })[];
       links: object[];
       height: number;
@@ -54,8 +57,10 @@ let board: Board;
 /** The size of the window in pixels. */
 const screen = { width: 1240, height: 760 };
 let shown: Shown | undefined;
-/** `wide` shows all panes, and the others one at a time. */
-let form: "wide" | "single" | "phone" = "wide";
+/** A phone shows one text at a time, with larger letters. */
+let form: "wide" | "phone" = "wide";
+/** What the Shell leaves free above and below the window, in pixels. */
+const margin = { wide: 150, phone: 234 };
 let contributed = "";
 let drawing = false;
 /** News came after the panes of this drawing were laid out. */
@@ -64,121 +69,103 @@ let behind = false;
 let drag: { from: number; to: number; clicks: number } | undefined;
 
 const gap = 1;
-const cells = { files: 4, code: 12, review: 5 };
-const lines = { wide: 11, single: 11, phone: 12 };
+/** How many cells a window with one text is high. */
+const lines = { wide: 11, phone: 12 };
 
-/** Whether all panels are in view, and not one that leads to the others. */
-const spread = () => form === "wide" && !editor.bare;
+/** How much of the width the navigator leaves, in pixels. */
+const free = () =>
+  screen.width - (editor.listed && editor.room.docked ? editor.room.covers : 0);
 
-function panes(): { name: Name; page: Page; cells: number }[] {
-  const { ink } = ippGrid;
+/** The one text that shows, as wide as there is room for beside the list. */
+function single(): { page: Page; cells: number; rows: number } {
   const rows = lines[form];
-  const all = spread();
-  const size = (name: Name) => ({
-    cells: all ? cells[name] : form === "phone" ? 8 : 12,
-    rows,
-    large: form === "phone",
-    alone: !all,
-    bare: editor.bare,
+  const large = form === "phone";
+  // The Shell fits the height, with this much around it.
+  const cell = (screen.height - margin.wide) / rows;
+  const fit = Math.floor(free() / cell) - 1;
+  const cells = large ? 8 : Math.max(12, Math.min(18, fit));
+  const drawn = codePane(editor, ippGrid.ink, {
+    ...{ cells, rows, large, bare: editor.bare },
   });
-  const names: Name[] = all ? ["files", "code", "review"] : [editor.page];
-  return names.map((name) => {
-    const at = size(name);
-    if (name === "files")
-      return { name, page: filesPane(editor, ink, at), cells: at.cells };
-    if (name === "review")
-      return { name, page: reviewPane(editor, ink, at), cells: at.cells };
-    const { page, shown: rows } = codePane(editor, ink, at);
-    shown = rows;
-    return { name, page, cells: at.cells };
-  });
+  shown = drawn.shown;
+  return { page: drawn.page, cells, rows };
 }
 
 /**
  * How many cells the surface has. Letters are about as large in every window, and
- * a larger one shows more. The guide stands on the left if both fit.
+ * a larger one shows more.
  */
-function surfaceSize(): {
-  width: number;
-  height: number;
+function surfaceSize(): Region & {
   /** How large a cell of the surface is in the World. */
   scale: number;
-  guide: number;
-  region: Region;
 } {
-  if (form === "phone") {
-    const [width, height] = [8, lines.phone];
-    const region = { width, height, large: true, alone: true, leads: true };
-    return { width, height, scale: 1, guide: 0, region };
-  }
-  // In pixels. Three sections fit beside the guide from 1730 on.
+  if (form === "phone")
+    return {
+      width: 8,
+      height: lines.phone,
+      scale: 1,
+      large: true,
+      alone: true,
+    };
+  // In pixels.
   const cell = Math.max(51.6, Math.min(57.3, screen.width / 33.5));
-  const all = screen.width / cell - 1;
+  const all = free() / cell - 1;
   // A floor is at most 32 cells wide, and keeps one free on each side.
   const scale = Math.min(1, 30 / all);
   const width = scale < 1 ? all : Math.floor(all);
   const height = Math.max(8, Math.floor((screen.height / cell - 3.2) * 4) / 4);
-  const beside = width >= cells.review + gap + 8;
-  const guide = beside ? cells.review : 0;
-  const leads = !beside || editor.bare;
-  const region = {
-    width: width - (beside ? guide + gap : 0),
-    ...{ height, large: false, alone: false, leads },
-  };
-  return { width, height, scale, guide, region };
+  return { width, height, scale, large: false, alone: false };
 }
-/** The guide, and the sections that are in view beside it. */
-function drawSurface(): {
+type Drawing = {
   width: number;
   height: number;
+  /** Whether there is a text that can take the keyboard. */
+  text: boolean;
   render: () => Promise<{ planes: ObjectValue[] }>;
-} {
-  const { ink } = ippGrid;
-  const { width, height, scale, guide, region } = surfaceSize();
-  const large = form === "phone";
-  // Without a place for both, one leads to the other.
-  const only = !guide && (editor.page !== "code" || !board.sections.length);
-  const layout = (page: Page, cells: number, height: number) => ({
-    ...{ parts: page.parts, controls: page.controls, elements: page.elements },
-    ...{ cells, height },
-  });
-  const wide = guide || Math.min(8, width);
-  const page =
-    (guide && !editor.bare) || only
-      ? guidePage(editor, board, ink, {
-          ...{ cells: wide, rows: height, large, alone: only },
-        })
-      : undefined;
-  const stays = page && { id: "guide", ...layout(page, wide, height) };
-  const left = guide ? guide + gap : 0;
-  const { panes, links, shift, cards } = only
-    ? { panes: [], links: [], shift: { x: 0, y: 0 }, cards: undefined }
-    : board.draw(ink, region);
+};
+const layout = (page: Page, cells: number, height: number) => ({
+  ...{ parts: page.parts, controls: page.controls, elements: page.elements },
+  ...{ cells, height },
+});
+/** One text, or the word that nothing is open. */
+function drawText(): Drawing {
+  const { page, cells, rows } = single();
+  return {
+    ...{ width: cells, height: rows, text: !!editor.buffer },
+    render: () =>
+      (pane as NonNullable<typeof pane>).render({
+        ...{ id: "code", from: 0 },
+        ...layout(page, cells, rows),
+      }),
+  };
+}
+/** The sections that are in view, and the arrows between them. */
+function drawSurface(): Drawing {
+  const region = surfaceSize();
+  const { width, height, scale } = region;
+  const { panes, links, shift, cards } = board.draw(ippGrid.ink, region);
   shown = board.shown;
   if (shown) editor.view = shown.diff ? "changes" : "code";
   return {
-    width: (only ? wide : width) * scale,
-    height: height * scale,
+    ...{ width: width * scale, height: height * scale },
+    text: !!editor.buffer && !!shown,
     async render() {
       const { planes } = await (pane as NonNullable<typeof pane>).board({
-        ...(stays && { stays }),
         panes: panes.map(({ id, at, drawn, cells, height }) => ({
           ...layout(drawn.page, cells, height),
           ...{ id, at, bare: drawn.page.bare },
         })),
-        ...{ links, height, scale },
-        shift: { x: shift.x + left, y: shift.y },
+        ...{ links, height, scale, shift },
       });
-      if (only || region.alone) return { planes };
+      if (region.alone) return { planes };
       // What is between the panels takes the wheel and moves the group.
       const ground = {
-        ...{ x: 1 + left * scale, y: 0.25, z: 1.7, units: 60 / scale },
-        ...{ width: region.width * scale, height: height * scale },
+        ...{ x: 1, y: 0.25, z: 1.7, units: 60 / scale },
+        ...{ width: width * scale, height: height * scale },
         controls: [board.ground(region), ...(cards?.controls ?? [])],
         ...(cards && { elements: cards.elements as unknown as ObjectValue[] }),
       };
-      const others = cards ? planes.slice(0, stays ? 1 : 0) : planes;
-      return { planes: [ground, ...others] };
+      return { planes: [ground, ...(cards ? [] : planes)] };
     },
   };
 }
@@ -263,20 +250,7 @@ function viewpoints(width: number, height: number): Viewpoint[] {
     ...{ id: "area", label: "Area", yaw: 21, pitch: 18 },
     ...{ width: width + 4, height: height + 5 },
   };
-  if (editor.surface && form !== "phone") return [all, area];
-  if (form !== "wide") return [all];
-  const middle = 1 + cells.files + gap + cells.code / 2;
-  return [
-    all,
-    {
-      ...all,
-      id: "text",
-      label: "Text",
-      target: [middle, y, 2],
-      width: cells.code + 1,
-    },
-    area,
-  ];
+  return form === "phone" ? [all] : [all, area];
 }
 
 /** What waits for the user, or went wrong, in the light of the floor. */
@@ -295,37 +269,15 @@ async function draw(
 ): Promise<ObjectValue> {
   if (!pane) throw new Error("No canvas");
   behind = false;
-  const surface = editor.surface ? drawSurface() : undefined;
-  const placed = surface ? [] : panes();
-  // The text stays where it is while the panels beside it are away.
-  const alone = form === "wide" && placed.length === 1;
-  const middle = cells.files + gap;
-  const wide = surface
-    ? surface.width
-    : form === "wide"
-      ? cells.files + cells.code + cells.review + gap * 2
-      : placed[0].cells;
-  const width = Math.ceil(wide) + 2;
+  const sections = editor.surface && board.sections.length > 0;
+  const drawn = sections ? drawSurface() : drawText();
+  const width = Math.ceil(drawn.width) + 2;
   const state = floor();
   if (area.allocation.width !== width || area.allocation.state !== state)
     await area.configure(ctx, { width, state, allowFallback: true });
-  const { planes } = await (surface?.render() ??
-    pane.render(
-      ...placed.map(({ name, page, cells }, i) => ({
-        id: name,
-        from: alone
-          ? middle
-          : placed.slice(0, i).reduce((n, p) => n + p.cells + gap, 0),
-        parts: page.parts,
-        controls: page.controls,
-        elements: page.elements,
-        cells,
-        height: page.rows,
-      })),
-    ));
+  const { planes } = await drawn.render();
+  const { text, height } = drawn;
   const input = field();
-  const text =
-    editor.buffer && (surface ? shown : placed.some((p) => p.name === "code"));
   // Not part of the published type yet: the text that takes the keys itself.
   const line = input && {
     ...input,
@@ -338,17 +290,22 @@ async function draw(
       },
     }),
   };
-  const height = surface?.height ?? lines[form];
-  const listed = editor.input === "find" && editor.results.items.length > 0;
-  const next: [InputField[], Viewpoint[], Record<string, string>] = [
-    line ? [line] : [],
+  const found = editor.input === "find" && editor.results.items.length > 0;
+  const next: [ObjectValue[], Viewpoint[], Record<string, string>] = [
+    [
+      ...(line
+        ? [{ anchor: "bottom-center", layout: "input", input: line }]
+        : []),
+      navigator(editor, board),
+    ] as unknown as ObjectValue[],
     viewpoints(width, height),
     {
       "mod+k": "find",
       "mod+.": "bare",
+      "mod+b": "navigator",
       // The keys of an empty line. Enter goes on to the text.
       ...(text && !editor.typing && { enter: "write" }),
-      ...(listed &&
+      ...(found &&
         !editor.typing && {
           arrowdown: "next",
           arrowup: "previous",
@@ -359,24 +316,21 @@ async function draw(
   const told = JSON.stringify(next);
   if (told !== contributed) {
     contributed = told;
-    const [inputs, points, shortcuts] = next;
+    const [widgets, points, shortcuts] = next;
     await contribute(
       ctx,
       area.address,
-      inputs.map((input) => ({
-        anchor: "bottom-center",
-        layout: "input",
-        input,
-      })),
+      // The navigator is not part of the published type yet either.
+      widgets as unknown as Widget[],
       points,
       shortcuts,
     );
   }
   editor.tell();
-  const { file, view, page, bare, typing, surface: all, section } = editor;
+  const { file, view, listed: list, bare, typing, surface, section } = editor;
   const now = {
-    ...{ file, view, page, bare, typing },
-    ...{ surface: all, section: section ?? null },
+    ...{ file, view, list, bare, typing, surface },
+    section: section ?? null,
   };
   if (JSON.stringify(now) !== published) {
     published = JSON.stringify(now);
@@ -387,17 +341,13 @@ async function draw(
   return {
     ...more,
     surface: {
-      address: area.address,
-      x: alone ? 1 + middle : 1,
-      y: 0,
-      z: 2,
-      width: alone ? cells.code : wide,
-      height,
-      touch: true,
-      verticalMargin: form === "phone" ? 234 : 150,
-      // The surface has other sizes than the panels. A bare text stays where it
-      // is.
-      follows: !alone,
+      ...{ address: area.address, x: 1, y: 0, z: 2 },
+      ...{ width: drawn.width, height, touch: true },
+      verticalMargin: margin[form],
+      // It has another size with every section and with the list beside it.
+      follows: true,
+      // Code reads best from the front, however the user comes here.
+      view: viewpoints(width, height)[0] as unknown as ObjectValue,
       planes,
     },
   };
@@ -408,14 +358,20 @@ const lead = (text: string, mark: string): [string, string] => {
   return at < 0 ? [text, ""] : [text.slice(0, at), text.slice(at + 1)];
 };
 
+/** What one can do without having found what one searches. */
+const aside = new Set(
+  "find next previous choose result side navigator bare folder outline listing refresh".split(
+    " ",
+  ),
+);
+
 /** A press on something in the window, or a shortcut for it. */
 async function act(action: string): Promise<ObjectValue> {
   const [verb, rest] = lead(action, ":");
-  const { file, buffer } = editor;
+  const { file, buffer, listed } = editor;
   editor.notice = undefined;
   // Pressing somewhere else ends a search.
-  if (!["find", "next", "previous", "choose", "result", "side"].includes(verb))
-    if (editor.input === "find") editor.input = "comment";
+  if (!aside.has(verb) && editor.input === "find") editor.input = "comment";
   const compare = async (file: string, of: Diff["of"]) => {
     if (editor.file !== file && editor.change(file)?.status !== "deleted")
       await editor.open(file);
@@ -425,23 +381,26 @@ async function act(action: string): Promise<ObjectValue> {
     editor.diff = { file, of, key: "", rows: [], added: 0, removed: 0 };
     editor.compare();
   };
-  if (editor.surface) {
+  // What belongs together stands beside each other, wherever that was pressed.
+  if (["layout", "flow", "step", "enter"].includes(verb)) editor.surface = true;
+  if (editor.surface || verb === "clear") {
     const done = await board.act(verb, rest);
     if (done) return done;
   }
   switch (verb) {
     case "surface":
-      editor.surface = !editor.surface;
+      editor.surface = rest ? rest === "on" : !editor.surface;
       editor.page = "code";
-      editor.side = "review";
       // What was open goes on there.
       if (editor.surface && file && !board.sections.length)
         await editor.open(file, buffer && here(buffer));
       editor.uncover();
       break;
-    case "page":
-      editor.page = rest as Name;
-      if (editor.surface) editor.bare = false;
+    case "navigator":
+      editor.page = listed ? "code" : "list";
+      // Where it lies over the code, it goes away by itself.
+      if (editor.room.docked) editor.closed = listed;
+      editor.uncover();
       break;
     case "bare":
       editor.bare = !editor.bare;
@@ -457,19 +416,38 @@ async function act(action: string): Promise<ObjectValue> {
       if (rest === "history") editor.findHistory();
       break;
     case "folder":
+      editor.scroll.reveal = 0;
       if (!editor.unfolded.delete(rest)) {
         editor.unfolded.add(rest);
+        editor.unfolding = action;
         editor.refresh();
       }
       break;
+    case "outline":
+      editor.scroll.reveal = 0;
+      if (!editor.outlined.delete(rest)) {
+        editor.outlined.add(rest);
+        editor.unfolding = action;
+        editor.outline(rest);
+      }
+      break;
+    case "symbol": {
+      const [line, more] = lead(rest, ":");
+      const [column, name] = lead(more, ":");
+      const at = { line: Number(line), column: Number(column) };
+      await editor.open(name, { start: at, end: at });
+      break;
+    }
     case "file":
     case "tab":
-      if (rest === file) {
+      if (rest === file && !editor.surface) {
         editor.page = "code";
         editor.view = "code";
       } else await editor.open(rest);
       break;
     case "changes":
+      // A file that is gone has no section, only its old text.
+      if (editor.change(rest)?.status === "deleted") editor.surface = false;
       if (editor.surface) {
         if (await editor.open(rest)) board.compare(editor.section, "base");
       } else await compare(rest, "base");
@@ -567,12 +545,9 @@ async function act(action: string): Promise<ObjectValue> {
     case "foldall":
     case "unfoldall": {
       if (!buffer) break;
-      const line = Number(rest.split(":").at(-1));
-      const block = buffer.blocks.get(line);
       if (verb === "foldall") buffer.fold([...buffer.blocks.values()]);
       else if (verb === "unfoldall") buffer.unfold();
-      else if (buffer.folds.begins(line)) buffer.unfold(line, line);
-      else if (block) buffer.fold([block]);
+      else buffer.toggle(Number(rest.split(":").at(-1)));
       if (verb !== "fold") editor.uncover();
       break;
     }
@@ -903,6 +878,7 @@ function shortcut(key: Extract<Typed, { kind: "key" }>): string | undefined {
     v: "paste",
     i: "inspect",
     ".": "bare",
+    b: "navigator",
     "[": "back",
     "]": "forward",
   }[key.key.toLowerCase()];
@@ -1004,7 +980,7 @@ export default defineActor<ObjectValue>({
   initialState: {
     file: null,
     view: "code",
-    page: "code",
+    list: true,
     bare: false,
     typing: false,
   } as ObjectValue,
@@ -1018,7 +994,7 @@ export default defineActor<ObjectValue>({
       x: 8,
       z: 3,
       allowFallback: true,
-      width: 24,
+      width: 18,
       depth: 3,
       elevation: 1.25,
       title: "Code",
@@ -1052,12 +1028,8 @@ export default defineActor<ObjectValue>({
         const width = Number(payload.width),
           height = Number(payload.height);
         Object.assign(screen, { width, height });
-        form =
-          width < 680 || height > 1.3 * width
-            ? "phone"
-            : width < 1200
-              ? "single"
-              : "wide";
+        form = width < 680 || height > 1.3 * width ? "phone" : "wide";
+        editor.room = payload.side as unknown as SideRoom;
         if (!pane) {
           pane = await ippGrid.createWindow(
             host,
@@ -1113,5 +1085,6 @@ function scroll({ id, position, delta }: ObjectValue): void {
     return;
   }
   const name = String(id);
+  if (name !== "here") editor.scroll.reveal = 0;
   editor.scroll[name] = Number(position ?? editor.scroll[name] ?? 0) + by;
 }

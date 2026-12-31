@@ -94,6 +94,17 @@ All figures come from one system, so that they look like one set and not like a 
 - **Upright.** A figure stands straight. A slope is only where the sign itself has one, such as a roof, a tick or a play sign.
 - **Its own motion.** At work it does what the real thing does, and nothing else.
 
+## The icons of files and code
+
+A tree of files has an icon in front of each name, and so do the functions and types below a file. They have one color, which is that of the row, because color already says who or what. So kinds differ by their shape alone:
+
+- **What it is for comes first.** A test, a list of dependencies, a lock file and settings have their own icon, whatever language they are written in. Only then the language counts.
+- **An outline of its own.** A sheet of paper is only for text and for what AOS does not know. All others have another outline, because sheets with a small sign on them look alike in a long list. Languages that are known by letters also differ by the tile around them: a square for TypeScript, a hexagon for JavaScript, a circle for Python and a gear for Rust.
+- **Folders have more light.** A closed folder has a light back, and an open one is only a rim.
+- **Made for 18 pixels.** That is their grid. A line is one pixel wide and straight ones cover whole pixels, so they are as thin as the letters beside them. Buttons have a grid of 24 and stronger lines.
+
+The [drawings](../../apps/ipp/web/icons.mjs) are in one font together with the icons of buttons, and the editor says [which one a name has](../../apps/ipp/editor/icons.ts).
+
 ## Lines that stay
 
 A line on the ground that does not move means one of three things: dim teal is who owns the floor you are on, a thin white or cyan line with an open mark is a question without an answer, and a white line that ends at a thing is an agent that points at it. All of them leave and arrive at the front of a floor where they can, follow the gaps between the tiles and are drawn by [one router](../../apps/ipp/grid/ways.js) and [one material](../../apps/ipp/grid/way-glass.js).

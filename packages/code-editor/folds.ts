@@ -31,10 +31,98 @@ function held(language: string, state: string): boolean {
   return /^(?!\{).+$/.test(state.split(" ").at(-1) ?? "");
 }
 
+/** Languages whose blocks stand between brackets, and not only further in. */
+const braces = new Set([
+  "typescript",
+  "tsx",
+  "javascript",
+  "rust",
+  "json",
+  "css",
+  "code",
+]);
+
+/**
+ * The brackets of a text, one line after the other. A line begins one pair at
+ * most: the last one that it leaves open.
+ */
+class Pairs {
+  private readonly open: { line: number; mark: string; last?: boolean }[] = [];
+  private readonly found: { from: number; to: number }[] = [];
+  /** The first line that something goes back to which ends in a line. */
+  private readonly back = new Map<number, number>();
+  /** Some bracket has no other one. */
+  private odd = false;
+  /** The lines that begin something: a bracket, a tag or a case. */
+  readonly begins = new Set<number>();
+
+  line(line: number, text: string, { tokens }: Coloured): void {
+    const { open } = this;
+    for (const { start, end, kind } of tokens) {
+      if (kind !== "punctuation") continue;
+      for (const mark of text.slice(start, end)) {
+        if ("{[(".includes(mark)) open.push({ line, mark });
+        const of = "{[("["}])".indexOf(mark)];
+        if (!of) continue;
+        const at = open.map((one) => one.mark).lastIndexOf(of);
+        // Only a brace ends what is still open in it.
+        const lost = open.slice(at + 1);
+        if (lost.length) this.odd = true;
+        if (at < 0 || (of !== "{" && lost.some((one) => one.mark === "{"))) {
+          this.odd = true;
+          continue;
+        }
+        const { line: from, last } = open[at];
+        open.length = at;
+        if (last) this.found.push({ from, to: line });
+        if (from < line)
+          this.back.set(line, Math.min(from, this.back.get(line) ?? from));
+      }
+    }
+    const last = open.at(-1);
+    if (last?.line === line) last.last = true;
+    if (
+      last?.line === line ||
+      tokens.some(({ kind }) => kind === "tag") ||
+      /^\s*(?:case|default)\b.*:\s*$/.test(text)
+    )
+      this.begins.add(line);
+  }
+  /** Every bracket has its other one. */
+  private get sure(): boolean {
+    return !this.odd && !this.open.length;
+  }
+  /**
+   * The last line of what begins in a line, up to `to`. It ends before a line
+   * that closes something from further above, as the last case of a switch.
+   */
+  end(from: number, to: number): number {
+    if (this.sure)
+      for (let line = from + 1; line <= to; line++)
+        if ((this.back.get(line) ?? from) < from) return line - 1;
+    return to;
+  }
+  /**
+   * The pairs over several lines, the last one to end first. If a bracket is
+   * missing somewhere, only those that the indentation confirms.
+   */
+  all(lines: Lines): { from: number; to: number }[] {
+    const { sure } = this;
+    return this.found
+      .filter(({ from, to }) => {
+        if (sure) return true;
+        const [first, end] = [lines.line(from), lines.line(to)];
+        return closes.test(end) && indentOf(first) === indentOf(end);
+      })
+      .sort((a, b) => b.to - a.to);
+  }
+}
+
 /**
  * What can be folded, by the line that it begins in. Blocks follow the
- * indentation, which every language has. Texts and comments of several lines
- * say nothing about it, and are blocks of their own.
+ * indentation, which every language has. Where a language has brackets, a block
+ * begins with one and goes on to its end. Texts and comments of several lines
+ * say nothing about the indentation, and are blocks of their own.
  */
 export function blocks(
   lines: Lines,
@@ -51,6 +139,7 @@ export function blocks(
   const closing: Block[] = [];
   const sections: { line: number; level: number }[] = [];
   const prose = language === "markdown";
+  const pairs = new Pairs();
   // Where a text or a comment began, and a run of comment lines.
   let long: number | undefined,
     said: { from: number; to: number } | undefined,
@@ -67,7 +156,9 @@ export function blocks(
   };
   for (let line = 1; line <= lines.count; line++) {
     const text = lines.line(line);
-    const { tokens, state: next } = colours(line);
+    const coloured = colours(line);
+    const { tokens, state: next } = coloured;
+    if (!prose) pairs.line(line, text, coloured);
     const inside = held(language, state);
     const goes = held(language, next);
     if (inside) {
@@ -128,6 +219,28 @@ export function blocks(
     if (!more) put(from, to, kind);
     else if (/^\s*[)\]]/.test(lines.line(to)) || kind === "text")
       put(from, more.to, kind);
+  }
+  /** The same line, or the last one above it that says something. */
+  const filled = (line: number) => {
+    while (!lines.line(line).trim()) line--;
+    return line;
+  };
+  for (const [from, { to, kind }] of found) {
+    if (kind !== "code") continue;
+    // A line that only goes on further in, such as a long sum, is no block.
+    const own = !braces.has(language) || pairs.begins.has(from);
+    const end = own ? pairs.end(from, to) : from;
+    if (end === to) continue;
+    found.delete(from);
+    put(from, filled(end), kind);
+  }
+  // What is not indented is in the block too, such as the cases of a switch.
+  for (const { from, to } of pairs.all(lines)) {
+    const more = found.get(to);
+    const goes = more && /^\s*[)\]]/.test(lines.line(to));
+    const end = goes ? more.to : more ? filled(to - 1) : to;
+    const own = found.get(from);
+    if (end > (own?.to ?? from)) put(from, end, own?.kind ?? "code");
   }
   if (!prose) together(lines, found, put);
   return found;

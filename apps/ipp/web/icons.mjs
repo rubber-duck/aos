@@ -7,7 +7,7 @@
 // every straight line covers whole pixels.
 
 const size = 24;
-const weight = 2;
+const usual = 2;
 // How strongly the glass shows on a page, and on a canvas of IPP, which mixes
 // light and not sRGB values.
 const glass = 0.26;
@@ -39,6 +39,16 @@ function turned(points, degrees) {
     12 + (x - 12) * s + (y - 12) * c,
   ]);
 }
+
+// Points as in an SVG, and a rectangle. Both go clockwise around a closed shape.
+const path = (points) =>
+  points.split(", ").map((point) => point.split(" ").map(Number));
+const box = (x, y, width, height) => [
+  [x, y],
+  [x + width, y],
+  [x + width, y + height],
+  [x, y + height],
+];
 
 // `lines` are open, `shapes` closed with glass inside, `solids` filled.
 const drawings = {
@@ -394,10 +404,290 @@ const drawings = {
     ],
     solids: [arc(12, 12, 2.6, 0, 351)],
   },
+  search: {
+    shapes: [arc(10, 10, 7, 0, 351)],
+    lines: [path("15 15, 21.3 21.3")],
+  },
+  // Something that is said about code.
+  comment: {
+    shapes: [path("3 3, 21 3, 21 15, 12 15, 7 20, 7 15, 3 15")],
+    lines: [path("7 7, 17 7"), path("7 11, 13 11")],
+  },
+  // A root with branches: the files of a project.
+  tree: {
+    lines: [path("5 7, 5 19, 13 19"), path("5 11, 13 11")],
+    solids: [box(2, 2, 9, 5), box(13, 9, 9, 4), box(13, 17, 9, 4)],
+  },
 };
 
+// The icons of a tree of files: folders, kinds of files and symbols of code.
+// They stand beside names and are 18 pixels wide there, so this is their grid. A
+// line is one of its pixels wide, and covers whole ones when it lies on a half.
+const grid = 18;
+const mirrored = (points) => points.map(([x, y]) => [grid - x, y]).reverse();
+// A part of a circle that is seen from above, such as the rim of a drum.
+const rim = (x, y, width, height, from, to) =>
+  arc(0, 0, 1, from, to).map(([a, b]) => [x + width * a, y + height * b]);
+// A wheel with teeth, clockwise from the top.
+const gear = (inner, outer, teeth) =>
+  Array.from({ length: teeth }, (_, i) =>
+    [
+      [inner, -1.5],
+      [outer, -1.5],
+      [outer, 1.5],
+      [inner, 1.5],
+    ].map(([y, x]) => {
+      const angle = (i * 2 * Math.PI) / teeth;
+      const [c, s] = [Math.cos(angle), Math.sin(angle)];
+      return [9 + x * c + y * s, 9 + x * s - y * c];
+    }),
+  ).flat();
+const sheet = path("3.5 16.5, 3.5 1.5, 10.5 1.5, 14.5 5.5, 14.5 16.5");
+const chevron = path("5.3 4.7, 1 9, 5.3 13.3");
+const brace = path(
+  "6.5 2.5, 4.5 2.5, 4.5 7, 2.5 9, 4.5 11, 4.5 15.5, 6.5 15.5",
+);
+const kinds = {
+  // A closed folder has the most light, so that the order of the tree stands out
+  // from its files.
+  folder: {
+    shapes: [box(1.5, 6.5, 15, 9)],
+    solids: [path("1 2, 7 2, 9 4, 17 4, 17 7, 1 7")],
+  },
+  folderOpen: {
+    lines: [path("1.5 15.5, 1.5 3.5, 6.8 3.5, 8.8 5.5, 14.5 5.5, 14.5 8")],
+    shapes: [path("4.2 8.5, 17.2 8.5, 14.5 15.5, 1.5 15.5")],
+  },
+  file: { shapes: [sheet] },
+  text: {
+    shapes: [sheet],
+    lines: [
+      path("6 7.5, 12 7.5"),
+      path("6 10.5, 12 10.5"),
+      path("6 13.5, 10 13.5"),
+    ],
+  },
+  markdown: {
+    lines: [
+      path("1.5 14, 1.5 4.7, 5 8.7, 8.5 4.7, 8.5 14"),
+      path("13.5 4, 13.5 13"),
+      path("10.3 10.3, 13.5 13.5, 16.7 10.3"),
+    ],
+  },
+  // Languages that are known by letters. The tile around them differs too,
+  // because letters alone are hard to tell apart in a long list.
+  typescript: {
+    shapes: [box(1.5, 1.5, 15, 15)],
+    lines: [
+      path("4 6.5, 9 6.5"),
+      path("6.5 6.5, 6.5 15"),
+      path("15 6.5, 10.5 6.5, 10.5 10.5, 14.5 10.5, 14.5 14.5, 10 14.5"),
+    ],
+  },
+  javascript: {
+    shapes: [path("9 0.9, 16.5 5, 16.5 13, 9 17.1, 1.5 13, 1.5 5")],
+    lines: [
+      path("7.5 5, 7.5 12.5, 4.5 12.5, 4.5 10"),
+      path("14 5.5, 10.5 5.5, 10.5 8.5, 13.5 8.5, 13.5 12.5, 10 12.5"),
+    ],
+  },
+  component: {
+    lines: [chevron, mirrored(chevron)],
+    solids: [path("9 5.8, 12.2 9, 9 12.2, 5.8 9")],
+  },
+  rust: {
+    shapes: [gear(5.5, 7.5, 8)],
+    lines: [
+      path("7.5 12, 7.5 6.5, 10.5 6.5, 10.5 9.5, 7.5 9.5"),
+      path("8.9 9.5, 11 12"),
+    ],
+  },
+  python: {
+    shapes: [arc(9, 9, 7.8, 0, 351)],
+    lines: [
+      path("4.5 13, 4.5 5.5, 7.5 5.5, 7.5 9.5, 4.5 9.5"),
+      path("10.5 5, 10.5 9.5, 13.5 9.5"),
+      path("13.5 5, 13.5 13.5, 10 13.5"),
+    ],
+  },
+  code: { lines: [chevron, mirrored(chevron), path("10.6 3, 7.4 15")] },
+  data: {
+    lines: [brace, mirrored(brace)],
+    solids: [box(8, 6, 2, 2), box(8, 10, 2, 2)],
+  },
+  settings: {
+    lines: [
+      path("1 3.5, 17 3.5"),
+      path("1 8.5, 17 8.5"),
+      path("1 13.5, 17 13.5"),
+    ],
+    solids: [box(11, 2, 3, 3), box(3, 7, 3, 3), box(8, 12, 3, 3)],
+  },
+  web: {
+    shapes: [arc(8.5, 8.5, 7, 0, 351)],
+    lines: [path("1.5 8.5, 15.5 8.5"), rim(8.5, 8.5, 3, 7, 0, 360)],
+  },
+  styles: {
+    lines: [
+      path("7.6 2, 5.4 16"),
+      path("12.6 2, 10.4 16"),
+      path("2.5 6.5, 16 6.5"),
+      path("2 11.5, 15.5 11.5"),
+    ],
+  },
+  shell: { lines: [path("2 4, 7 9, 2 14")], solids: [box(9, 13, 7, 2)] },
+  test: {
+    shapes: [path("7.5 2, 10.5 2, 10.5 6.5, 15.5 16.5, 2.5 16.5, 7.5 6.5")],
+    lines: [path("5 1.5, 13 1.5")],
+    solids: [path("4.75 12, 13.25 12, 15.25 16, 2.75 16")],
+  },
+  package: {
+    shapes: [
+      box(1.5, 6.5, 15, 10),
+      path("4.5 1.5, 13.5 1.5, 16.5 6.5, 1.5 6.5"),
+    ],
+    solids: [box(8, 2, 2, 9)],
+  },
+  archive: {
+    shapes: [box(2.5, 6.5, 13, 9), box(1.5, 2.5, 15, 4)],
+    solids: [box(7, 9, 4, 2)],
+  },
+  lock: {
+    shapes: [box(3.5, 8.5, 11, 8)],
+    lines: [[[5.5, 8], ...arc(9, 5, 3.5, 180, 360), [12.5, 8]]],
+    solids: [box(8, 11, 2, 3)],
+  },
+  git: {
+    lines: [path("4.5 4, 4.5 14"), path("13.5 7, 13.5 10.5, 4.5 10.5")],
+    solids: [box(3, 1, 3, 3), box(3, 14, 3, 3), box(12, 4, 3, 3)],
+  },
+  picture: {
+    shapes: [box(1.5, 3.5, 15, 11)],
+    lines: [path("1.5 14, 6.5 8.5, 10 12, 12 10, 16.5 14")],
+    solids: [box(11, 6, 2, 2)],
+  },
+  font: {
+    lines: [
+      path("4 15.5, 9 3, 14 15.5"),
+      path("5.6 11.5, 12.4 11.5"),
+      path("1.5 15.5, 6.5 15.5"),
+      path("11.5 15.5, 16.5 15.5"),
+    ],
+  },
+  sound: {
+    lines: [
+      path("1.5 7, 1.5 11"),
+      path("4.5 4, 4.5 14"),
+      path("7.5 6, 7.5 12"),
+      path("10.5 2, 10.5 16"),
+      path("13.5 5, 13.5 13"),
+      path("16.5 7, 16.5 11"),
+    ],
+  },
+  video: {
+    shapes: [box(1.5, 3.5, 15, 11)],
+    solids: [path("7 6, 12.5 9, 7 12")],
+  },
+  model: {
+    shapes: [path("8.5 1, 15.5 4.6, 15.5 12.4, 8.5 16, 1.5 12.4, 1.5 4.6")],
+    lines: [path("1.5 4.6, 8.5 8.2, 15.5 4.6"), path("8.5 8.2, 8.5 16")],
+  },
+  // A ball that light falls on.
+  shader: {
+    shapes: [arc(9, 9, 7.5, 0, 351)],
+    solids: [arc(6.5, 6.5, 2, 0, 351)],
+  },
+  database: {
+    shapes: [
+      [...rim(9, 4, 6.5, 2.5, 180, 360), ...rim(9, 14, 6.5, 2.5, 0, 180)],
+    ],
+    lines: [rim(9, 4, 6.5, 2.5, 180, 0), rim(9, 9, 6.5, 2.5, 180, 0)],
+  },
+  // Boxes on a ship.
+  container: {
+    shapes: [box(1.5, 9.5, 6, 6), box(9.5, 9.5, 6, 6), box(5.5, 1.5, 6, 6)],
+  },
+  licence: {
+    shapes: [arc(9, 6, 4.5, 0, 351)],
+    lines: [path("6.5 9.5, 6.5 16, 9 13.5, 11.5 16, 11.5 9.5")],
+  },
+  key: {
+    shapes: [arc(5, 8.5, 3.5, 0, 351)],
+    lines: [
+      path("8.5 8.5, 17 8.5"),
+      path("12.5 8.5, 12.5 12"),
+      path("16.5 8.5, 16.5 13"),
+    ],
+  },
+  // A chip: a program that only a machine reads.
+  binary: {
+    shapes: [box(4.5, 4.5, 9, 9)],
+    lines: [6.5, 11.5].flatMap((n) => [
+      path(`${n} 1, ${n} 4`),
+      path(`${n} 14, ${n} 17`),
+      path(`1 ${n}, 4 ${n}`),
+      path(`14 ${n}, 17 ${n}`),
+    ]),
+    solids: [box(7, 7, 4, 4)],
+  },
+  function: {
+    lines: [
+      path("13.5 5, 13.5 2.5, 9.5 2.5, 9.5 15.5, 5.5 15.5, 5.5 13"),
+      path("6 8.5, 13 8.5"),
+    ],
+  },
+  // A name, and below it what it has and what it does.
+  class: {
+    shapes: [box(3.5, 1.5, 11, 15)],
+    lines: [path("4 10.5, 14 10.5")],
+    solids: [box(3, 1, 12, 4)],
+  },
+  // Only the corners of a tile: what another thing has to fit into.
+  type: {
+    lines: [
+      path("2.5 6, 2.5 2.5, 6 2.5"),
+      path("12 2.5, 15.5 2.5, 15.5 6"),
+      path("15.5 12, 15.5 15.5, 12 15.5"),
+      path("6 15.5, 2.5 15.5, 2.5 12"),
+    ],
+  },
+  // One of several.
+  enum: {
+    shapes: [box(10.5, 2.5, 5, 5), box(2.5, 10.5, 5, 5), box(10.5, 10.5, 5, 5)],
+    solids: [box(2, 2, 6, 6)],
+  },
+  // A tile with something in it.
+  value: { shapes: [box(3.5, 3.5, 11, 11)], solids: [box(7, 7, 4, 4)] },
+  // A stack of tiles.
+  module: {
+    shapes: [path("9 1.5, 16.5 5.2, 9 9, 1.5 5.2")],
+    lines: [path("1.2 9, 9 12.8, 16.8 9"), path("1.2 12.5, 9 16.3, 16.8 12.5")],
+  },
+  // A piece of a file that has no name.
+  lines: {
+    lines: [
+      path("2.5 2, 2.5 15"),
+      path("5 4.5, 14 4.5"),
+      path("7 8.5, 17 8.5"),
+      path("5 12.5, 12 12.5"),
+    ],
+  },
+};
+for (const [name, drawing] of Object.entries(kinds)) {
+  const larger = ([part, all]) => [
+    part,
+    all.map((points) =>
+      points.map((point) => point.map((n) => (n * size) / grid)),
+    ),
+  ];
+  drawings[name] = {
+    ...Object.fromEntries(Object.entries(drawing).map(larger)),
+    weight: size / grid,
+  };
+}
+
 // One side of a line at half its weight. Corners stay sharp.
-function side(points, closed) {
+function side(points, weight, closed) {
   const n = points.length;
   const normal = (i) => {
     const [[ax, ay], [bx, by]] = [points[i], points[(i + 1) % n]];
@@ -423,12 +713,16 @@ const clean = (points) =>
 
 // The outlines of an icon's lines, and of its glass. All of them run the same
 // way round, so that lines may cross.
-function outlines({ lines = [], shapes = [], solids = [] }) {
+function outlines(drawing) {
+  const { lines = [], shapes = [], solids = [], weight = usual } = drawing;
   const bright = [...solids];
   for (const line of lines.map(clean))
-    bright.push([...side(line), ...side(line.toReversed())]);
+    bright.push([...side(line, weight), ...side(line.toReversed(), weight)]);
   for (const shape of shapes.map(clean))
-    bright.push(side(shape, true), side(shape.toReversed(), true));
+    bright.push(
+      side(shape, weight, true),
+      side(shape.toReversed(), weight, true),
+    );
   return [bright, shapes.map(clean)];
 }
 

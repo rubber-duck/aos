@@ -40,6 +40,8 @@ export type Shown = {
   /** Where the letters begin, and how wide one is. */
   left: number;
   letter: number;
+  /** How many letters a row has. */
+  columns: number;
   view?: Viewport;
   wrap?: Wrap;
   diff?: Diff;
@@ -81,8 +83,6 @@ export type Size = {
   cells: number;
   rows: number;
   large: boolean;
-  /** It is the only panel in view, so it leads to the others. */
-  alone: boolean;
   /** One line with a name, and the text. */
   bare?: boolean;
 };
@@ -99,21 +99,30 @@ export function codePane(
   const comparing = editor.view === "changes" ? editor.diff : undefined;
   const file = comparing?.file ?? editor.file ?? "";
   const bare = size.bare && !!file;
-  let y = bare ? nameLine(editor, page, file) : tools(editor, page, size, file);
-  y = bars(editor, page, y);
+  const own = !buffer && !comparing && editor.surface;
+  // Connected, there are no tools to stand above a panel without code.
+  let y = own
+    ? 0
+    : bare
+      ? nameLine(editor, page, file)
+      : tools(editor, page, size, file);
+  if (!own) y = bars(editor, page, y);
   const font = size.large ? 16 : 11.5;
   const shown: Shown = {
     top: y + 4,
     row: size.large ? 25 : 16.5,
     left: 0,
+    columns: 0,
     letter: font * advance,
     rows: [],
   };
   if (!buffer && !comparing) {
     const lines = editor.loaded
-      ? ["Open a file on the left,", "or type its name below."]
+      ? [
+          `Open a file ${editor.listed && editor.room.docked ? "on the left" : "from the list"},`,
+          "or type its name below.",
+        ]
       : ["Opening the project…"];
-    if (editor.loaded && size.alone) lines[0] = "Open a file from the list,";
     lines.forEach((line, i) => {
       page.line(edge * 2, y + 30 + i * row * 1.2, line, { color: ink.neutral });
     });
@@ -204,7 +213,7 @@ function nameLine(editor: Editor, page: Page, file: string): number {
   const errors = entry?.problems.errors ?? 0;
   // All of the line is the button.
   const at = { x: 0, y: 0, width, height: row + 4 };
-  const tip = "Show the other panels";
+  const tip = "Show the tools and the files";
   const glyph = Math.round(row * 0.6);
   page.press("bare", at, { tip, keeps: true });
   page.elements.push(element("button", "bare", tip, { at }));
@@ -220,10 +229,7 @@ function nameLine(editor: Editor, page: Page, file: string): number {
     page.button(action, label, right, 0, { height: row + 4 });
     right -= 5;
   };
-  // What waits for the user is not hidden, and neither is the way out of a
-  // comparison.
-  const waits = editor.proposals.filter(([, p]) => p.state === "open").length;
-  if (waits) button("page:review", `Review ${waits}`);
+  // The way out of a comparison is not hidden.
   if (comparing) button("view:code", "Back to the text");
   return caption(page, {
     file,
@@ -261,20 +267,9 @@ function tools(editor: Editor, page: Page, size: Size, file: string): number {
   page.header();
   const y = size.large ? bar + 2 : 0;
   const h = size.large ? 48 : bar;
-  let left = 4,
-    right = width - 4,
-    // Above the ground of the first row there is only room for the files.
-    end = right;
-  if (size.alone) {
-    page.icon("page:files", "historyIcon", "Files", 0, 0);
-    left = bar;
-    const waits = editor.proposals.filter(([, p]) => p.state === "open").length;
-    const label = waits ? `Review ${waits}` : "Review";
-    const wide = page.widthOf(label, small) + small * 1.5;
-    end -= wide + 4;
-    page.button("page:review", label, end + 4, 2, { height: bar - 3 });
-    if (!size.large) right = end;
-  }
+  const left = 4;
+  let right = width - 4;
+  const end = right;
   const icon = (
     action: string,
     name: string,
@@ -377,7 +372,7 @@ function tabs(editor: Editor, page: Page, left: number, right: number): void {
   let x = left;
   for (const file of names.slice(from, to)) {
     const w = Math.min(widthOf(file), right - left);
-    const on = file === editor.file;
+    const on = file === editor.displayed;
     const entry = editor.state(file);
     const at = { x, y: 3, width: w - 3, height: bar - 5 };
     if (on) page.box(at.x, at.y, at.width, at.height, { finish: "current" });
@@ -570,6 +565,7 @@ export function text(
   if (barred) wrap = wrapped(margin.bar);
   const end = until(barred ? margin.bar : margin.none);
   shown.wrap = wrap;
+  shown.columns = wrap.width;
   view.top = all
     ? folds.from
     : folds.first(Math.max(folds.from, Math.min(folds.to, view.top)));
@@ -772,11 +768,11 @@ export function text(
         color: line === caret ? ink.neutral : ink.line,
         key: `n${name}`,
       });
-    if (block && (view.signs || folded)) {
-      const size = large ? 12 : 8;
+    if (block) {
+      const size = large ? 14 : 10;
       page.box(gutter - aside + 3, y + (row - size) / 2, size, size, {
         finish: folded ? "nextIcon" : "expandIcon",
-        color: folded ? ink.text : ink.line,
+        color: folded ? ink.text : ink.neutral,
         layer: 3,
         key: `f${name}`,
       });
@@ -1133,6 +1129,7 @@ export function comparison(
   shown.left = gutter;
   const end = width - (large ? 34 : 22);
   const columns = Math.floor((end - gutter) / letter);
+  shown.columns = columns;
   const max = Math.max(0, rows.length - fit);
   const position = Math.max(0, Math.min(max, editor.scroll[id] ?? 0));
   editor.scroll[id] = position;

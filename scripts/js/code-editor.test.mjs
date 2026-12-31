@@ -1121,6 +1121,34 @@ foo(\`
     "1-5 code",
     "2-4 code",
   ]);
+  // A pair of brackets is a block whatever the indentation says, and nothing
+  // goes on past the end of what it is in.
+  for (const [file, text, ...found] of [
+    ["a.ts", "if (a) {\nb();\n\n} else {\nc('}');\n}\n", "1-2", "4-6"],
+    ["a.ts", "for (const a of b\n  .c()) {\n  d();\n}\n", "1-4", "2-4"],
+    ["a.cpp", "namespace a {\nclass B {\n  int c;\n};\n}\n", "1-5", "2-4"],
+    [
+      "a.go",
+      "func f() {\n\tswitch a {\n\tcase 1:\n\t\tb()\n\tcase 2:\n\t\tc()\n\t}\n}\n",
+      ...["1-8", "2-7", "3-4", "5-6"],
+    ],
+    ["a.c", "int f() {\n  a();\nend:\n  b();\n}\n", "1-5"],
+    // What only goes on further in is no block where brackets make them.
+    [
+      "a.tsx",
+      "const a =\n  b &&\n  c(\n    <p>\n      d\n    </p>,\n  );\n",
+      ...["3-7", "4-6"],
+    ],
+    ["a.py", "if a:\n  b(\n    c)\n", "1-3", "2-3"],
+    // With a bracket missing, only the pairs that the indentation confirms.
+    ["a.c", "int f() {\n  a(;\nend:\n  b();\n}\n", "1-5"],
+    ["a.ts", "a({\n  b(\n  }\nc {\n", "1-3"],
+  ])
+    assert.deepEqual(
+      blocks(file, text),
+      found.map((lines) => `${lines} code`),
+      text,
+    );
 
   // Whatever happens to a text: the lines, their colors and what is folded are
   // the same as in a text that was only just opened, and the caret is in view.
@@ -1334,6 +1362,209 @@ async function screen(t, folder) {
     },
   };
 }
+
+test("an arrow leads from a call to the name that it calls", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "aos-code-arrows-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const { Board, Buffer, Editor, route } = await bundled(
+    folder,
+    `export { route } from "./apps/ipp/editor/arrows.ts";
+     export { Board } from "./apps/ipp/editor/board.ts";
+     export { Buffer } from "./apps/ipp/editor/buffer.ts";
+     export { Editor } from "./apps/ipp/editor/model.ts";`,
+  );
+  const files = {
+    "main.ts": `import { put as keep, last } from "./store";
+
+/** Goes through all. */
+export function run(all: string[]) {
+  for (const one of all) {
+    keep(one);
+  }
+  last(); keep(all.last());
+}
+`,
+    "store.ts": `const all: string[] = [];
+
+// To put something into it.
+export function put(one: string) {
+  all.push(one);
+}
+export function last() {
+  return run(all);
+}
+`,
+  };
+  const editor = new Editor(
+    { options: { services: "none" }, call: async () => ({}) },
+    () => false,
+  );
+  for (const [file, text] of Object.entries(files))
+    editor.buffers.set(file, new Buffer(file, text, 1));
+  const section = (id, file, from, to, name, column, row) =>
+    editor.entries.set(`section/${id}`, {
+      ...{ file, from, to, name, column, row },
+      ...{ kind: "function", by: { kind: "user" } },
+    });
+  /** The calls of a section, each as the words of its line and its target. */
+  const calls = (id, ...all) => {
+    const { file } = editor.entries.get(`section/${id}`);
+    editor.entries.set(`calls/${id}`, {
+      calls: all.map(([line, word, nth, name, to]) => {
+        let at = -1;
+        const text = files[file].split("\n")[line - 1];
+        for (let n = 0; n < nth; n++) at = text.indexOf(word, at + 1);
+        const [column, end] = [at + 1, at + 1 + word.length];
+        return { ...{ line, column, end, name }, to };
+      }),
+    });
+  };
+  section("run", "main.ts", 3, 9, "run", 0, 0);
+  section("put", "store.ts", 3, 6, "put", 1, 1);
+  section("last", "store.ts", 7, 9, "last", 1, 12);
+  const put = { file: "store.ts", line: 4, section: "put" },
+    last = { file: "store.ts", line: 7, section: "last" };
+  calls(
+    "run",
+    [6, "keep", 1, "put", put],
+    [8, "last", 1, "last", last],
+    [8, "keep", 1, "put", put],
+    [8, "all.last", 1, "last", last],
+  );
+  calls("last", [
+    ...[8, "run", 1, "run"],
+    { file: "main.ts", line: 4, section: "run" },
+  ]);
+  editor.section = "run";
+  const board = new Board(editor);
+  const ink = new Proxy({}, { get: (_, name) => name });
+  const region = { width: 26, height: 24, large: false, alone: false };
+  const row = 16.5,
+    letter = 11.5 * 0.54;
+  /** What is drawn, and where the words of a line are in units of the group. */
+  const draw = () => {
+    const { panes, links } = board.draw(ink, region);
+    const pane = (id) => panes.find((p) => p.id === `section-${id}`);
+    const parts = (id) =>
+      pane(id).drawn.page.parts.filter((part) => /^lead/.test(part.key));
+    return {
+      parts,
+      ways: new Map(links.map((link) => [link.id, link])),
+      /** Just below a row, and the side of its panel. */
+      at(id, index, side) {
+        const { at, cells } = pane(id);
+        const { shown } = board.drawn.get(id);
+        const y = at.y + (shown.top + (index + 1) * row) / 60;
+        return [at.x + (side === "right" ? cells : 0), y];
+      },
+      /** Below which columns there is a line, those of the name first. */
+      below(id, index, thick) {
+        const { shown } = board.drawn.get(id);
+        const y = shown.top + (index + 1) * row;
+        return parts(id)
+          .filter((p) => Math.abs(p.y + p.height / 2 - y) < 0.1)
+          .filter(({ height }) => height > 1.5 === thick)
+          .map((p) => [p.x, p.x + p.width])
+          .map((ends) => ends.map((x) => (x - shown.left) / letter))
+          .map((ends) => ends.map((x) => Math.round(x * 10) / 10))
+          .sort(([a], [b]) => a - b);
+      },
+    };
+  };
+  const near = (a, b) =>
+    assert.ok(
+      a.every((n, i) => Math.abs(n - b[i]) < 0.001),
+      `${a} is not ${b}`,
+    );
+
+  // It begins below the name in the call, also if an import calls it another
+  // one, and runs on below the rest of the line to the edge of its panel.
+  let now = draw();
+  const first = now.ways.get("run-put");
+  near(first.path[0], now.at("run", 3, "right"));
+  assert.deepEqual(now.below("run", 3, true), [[4, 8]]);
+  const [[from, to]] = now.below("run", 3, false);
+  assert.equal(from, 8);
+  const { page, shown } = board.drawn.get("run");
+  assert.ok(Math.abs(shown.left + to * letter - page.width) < 1);
+  // It ends at the line that defines it, and not at the comment above that.
+  near(first.path.at(-1), now.at("put", 1, "left"));
+  assert.deepEqual(now.below("put", 1, true), [[16, 19]]);
+  // Every call of a line has its name marked, without what stands in front of
+  // that. The same thing has one arrow from there.
+  assert.deepEqual(now.below("run", 5, true), [
+    [2, 6],
+    [10, 14],
+    [19, 23],
+  ]);
+  assert.deepEqual([...now.ways.keys()].sort(), [
+    "last-run",
+    "run-last",
+    "run-put",
+    "run-put.1",
+  ]);
+  // One that leads back leaves on the left, and comes in on the right.
+  const back = now.ways.get("last-run");
+  near(back.path[0], now.at("last", 1, "left"));
+  near(back.path.at(-1), now.at("run", 1, "right"));
+  assert.deepEqual(now.below("last", 1, true), [[9, 12]]);
+  assert.deepEqual(now.below("run", 1, true), [[16, 19]]);
+
+  // What is typed in front of a name moves the line below it at once.
+  const main = editor.buffers.get("main.ts");
+  const start = main.lines.start(8);
+  main.select(start);
+  main.change([{ start, end: start, text: "  void 0; " }]);
+  assert.deepEqual(draw().below("run", 5, true)[0], [12, 16]);
+  main.change([{ start, end: start + 10, text: "" }]);
+  // What a folded line hides begins at the words that stand for it.
+  main.toggle(5);
+  now = draw();
+  near(now.ways.get("run-put").path[0], now.at("run", 2, "right"));
+  const [[chip]] = now.below("run", 2, true);
+  assert.equal(chip, "  for (const one of all) {".length + 0.5);
+  main.toggle(5);
+
+  // Two things that a line uses can be in one section, and are two arrows.
+  section("both", "store.ts", 1, 9, "store.ts", 1, 30);
+  const both = { ...put, section: "both" };
+  calls(
+    "run",
+    [8, "last", 1, "last", { ...both, line: 7 }],
+    [8, "keep", 1, "put", both],
+  );
+  now = draw();
+  near(now.ways.get("run-both").path.at(-1), now.at("both", 6, "left"));
+  near(now.ways.get("run-both.1").path.at(-1), now.at("both", 3, "left"));
+  editor.entries.delete("section/both");
+
+  // An agent says it of a whole line, or of the function if it names no line.
+  editor.entries.delete("calls/run");
+  editor.entries.delete("calls/last");
+  const by = { kind: "agent", name: "Ada", address: "/ada" };
+  const ends = { by, to: { section: "last", line: 7 } };
+  editor.entries.set("link/1", { ...ends, from: { section: "run", line: 6 } });
+  editor.entries.set("link/2", { ...ends, from: { section: "run", line: 3 } });
+  now = draw();
+  assert.deepEqual(now.below("run", 3, true), [[4, 14]]);
+  assert.deepEqual(now.below("run", 1, true), [[16, 19]]);
+  assert.ok(now.below("run", 3, false).length > 5, "dashes");
+  assert.deepEqual(now.below("last", 0, true), [[16, 20]]);
+
+  // A step that is too small for two bends is no step.
+  const panels = [0, 1].map((column) => ({
+    ...{ id: `${column}`, column, x: column * 5, y: 0, width: 4, height: 4 },
+  }));
+  const way = { id: "a", from: "0", to: "1", y: 1 };
+  const path = (end) =>
+    route(panels, [{ ...way, end }], (column) => column * 5).get("a");
+  assert.deepEqual(path(1), [
+    [4, 1],
+    [5, 1],
+  ]);
+  assert.equal(path(1.05).length, 2);
+  assert.equal(path(1.3).length, 4);
+});
 
 test("a window keeps its letters when an answer or the server is lost", {
   timeout: 240000,

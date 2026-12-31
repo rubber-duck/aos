@@ -209,6 +209,7 @@ export function Touches({ touch, ...props }) {
 // How long each kind of group takes to come, in seconds.
 const entrances = {
   menu: seconds.turn,
+  side: seconds.turn,
   dialog: seconds.turn,
   veil: seconds.turn,
   notice: seconds.turn,

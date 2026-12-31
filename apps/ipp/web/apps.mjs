@@ -4,6 +4,7 @@ import { pickControl } from "./navigation.mjs";
 import { needsServer, overlayLayout } from "./overlay-layout.mjs";
 import { boxProjection, planeProjection } from "./projection.mjs";
 import { drawMarks } from "./screen-marks.mjs";
+import { sideRoom } from "./side-panel.mjs";
 
 // Input regions are in canvas units on a plane in their owner's local world.
 function project(scene, area, pane, viewport) {
@@ -157,6 +158,9 @@ export function applications(
     focused,
     // The application whose window is under the pointer.
     touching,
+    // What the panel of the application in front takes of the screen's width.
+    // How much of the screen a panel covered when something was framed last.
+    aimed = 0,
     // What is still to open. The Shell arrives empty.
     waiting = [],
     // Where the camera was last time. It starts in the World's home view,
@@ -545,8 +549,13 @@ export function applications(
       waiting: { count: items.length, open: stages.open },
       lost: lost() && {
         since: connection.current.since,
-        input: state.widgets.some(
-          (w) => w.layout === "input" && rests({ owner: w.owner.address }),
+        ...Object.fromEntries(
+          ["input", "side"].map((layout) => [
+            layout,
+            state.widgets.some(
+              (w) => w.layout === layout && rests({ owner: w.owner.address }),
+            ),
+          ]),
         ),
       },
     };
@@ -562,6 +571,19 @@ export function applications(
       next = await host.call(manager, "screen.active", {
         address: state.active,
       });
+    }
+    const overlay = overlayLayout(state, viewport);
+    const { covers = 0, elements, over = 0 } = overlay.side ?? {};
+    // What the Shell has framed stays in the middle of what is free, also if its
+    // panel comes only now that it is in front.
+    if (covers !== aimed && focused?.address === state.active) {
+      const area = next.areas.find((a) => a.address === state.active);
+      if (area)
+        next = await host.call(
+          manager,
+          "screen.view",
+          jump(area, focused.hint),
+        );
     }
     const controls = [...next.controls];
     const resting = [];
@@ -616,7 +638,6 @@ export function applications(
         }
       }
     }
-    const overlay = overlayLayout(state, viewport);
     voice?.mark(overlay);
     if (overlay.modal) controls.length = 0;
     const seen = {
@@ -633,7 +654,11 @@ export function applications(
       modal: !!overlay.modal,
       viewport,
       controls,
+      ...(elements && {
+        side: { area: state.active, owner: overlay.side.owner, elements },
+      }),
     };
+    delete overlay.side;
     view.update(seen);
     const line = overlay.controls.find((c) => c.editor);
     const cards = overlay.modal ? undefined : addCards(overlay);
@@ -652,7 +677,7 @@ export function applications(
     if (cards) {
       const who = view.by && agents.nameOf(agentOf(view.by));
       drawMarks(overlay, view.marks(), viewport, {
-        base: cards.parts.length ? 8 : 0,
+        base: Math.max(over, cards.parts.length ? 8 : 0),
         read: senses.cards,
         who,
       });
@@ -704,8 +729,27 @@ export function applications(
     overlay.controls.unshift(...cards.controls);
     return cards;
   }
+  /** How to look at an Area, in what its panel leaves of the screen. */
   function jump(area, hint) {
     if (!area) return { view: "world" };
+    const side = shell
+      .snapshot()
+      .widgets.find((w) => w.layout === "side" && w.open);
+    const covers =
+      side && shell.snapshot().active === area.address
+        ? viewport.side.covers
+        : 0;
+    aimed = covers;
+    const free = viewport.width - covers;
+    const aim = (x, y, z, yaw, pitch, height) => {
+      // The camera moves to the side by half of what is covered.
+      const aside = (covers / 2) * (height / viewport.height);
+      const turn = (yaw * Math.PI) / 180;
+      return [
+        ...[x - aside * Math.cos(turn), y, z + aside * Math.sin(turn)],
+        ...[yaw, pitch, height],
+      ];
+    };
     const pane = surfaceOf(area);
     hint ??= pane?.view;
     // Keep the focused canvas clear of the Shell on short landscape screens.
@@ -720,7 +764,7 @@ export function applications(
       const delta = hint.paneHeight && pane ? pane.height - hint.paneHeight : 0;
       return {
         address: area.address,
-        pose: [
+        pose: aim(
           area.x + x,
           area.elevation + y + delta / 2,
           area.z + z,
@@ -730,15 +774,15 @@ export function applications(
             3,
             hint.height + delta,
             pane && hint.width <= pane.width + 1 ? fit : 0,
-            (hint.width * viewport.height) / viewport.width,
+            (hint.width * viewport.height) / free,
           ),
-        ],
+        ),
       };
     }
     if (!pane) return { address: area.address };
     return {
       address: area.address,
-      pose: [
+      pose: aim(
         area.x + pane.x + pane.width / 2,
         area.elevation + pane.y + pane.height / 2,
         area.z + pane.z,
@@ -747,9 +791,9 @@ export function applications(
         Math.max(
           pane.height + 2.25,
           fit,
-          ((pane.width + 1) * viewport.height) / viewport.width,
+          ((pane.width + 1) * viewport.height) / free,
         ),
-      ],
+      ),
     };
   }
   async function fly(area) {
@@ -1161,7 +1205,7 @@ export function applications(
     }
     if (name === "screen.layout") {
       const first = !viewport;
-      viewport = payload;
+      viewport = { ...payload, side: sideRoom(payload) };
       services.reducedMotion = viewport.reducedMotion;
       const { width, height, reducedMotion } = payload;
       const saved = first && shell.session.saved;
@@ -1281,10 +1325,15 @@ export function applications(
           const next = await shellAction(target.action);
           return decorate(next ?? (await snapshot()));
         }
-        await contain(target.owner, undone, async () =>
-          applyAction(target.owner, await shell.dispatch(target)),
-        );
-        return decorate(await snapshot());
+        const result = await contain(target.owner, undone, async () => {
+          const result = await shell.dispatch(target);
+          await applyAction(target.owner, result);
+          return result;
+        });
+        const next = await decorate(await snapshot());
+        if (result?.typing)
+          next.overlay.refocus = result.typing === "text" ? "typing" : true;
+        return next;
       }
       if (
         scene.overlay.modal ||

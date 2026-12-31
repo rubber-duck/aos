@@ -1,10 +1,13 @@
-// The surface of the code editor in the World: one panel that leads through a
-// review, sections of code beside it and arrows between them, with screens in
-// real browsers and an agent in a real conversation.
+// The surface of the code editor: sections of code in the World with arrows
+// between them, and the panel of the Shell that leads through them, with screens
+// in real browsers and an agent in a real conversation.
 import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { agent, desk, editor, pause, project, until } from "./editor-desk.mjs";
 import { startAppServer } from "./ipp-app-server.mjs";
+import { picture } from "./picture.mjs";
 
 // More lines than a section shows at once, so that a function is one.
 const room = (n) => `\n${"// Room.\n".repeat(n)}`;
@@ -101,8 +104,8 @@ test("a user follows the code from section to section", {
   const { user, read } = await begin(t);
   const { page } = user;
 
-  // One panel stands for all of those around the text.
-  await user.press("surface");
+  // The list of what there is belongs to the Shell. The World has only code.
+  await user.press("surface:on");
   await until(
     "the surface",
     () => state(user),
@@ -114,6 +117,10 @@ test("a user follows the code from section to section", {
     () => actions(user),
     (now) => lists.every((side) => now.includes(`side:${side}`)),
   );
+  const { controls } = await user.scene();
+  for (const { action, overlay } of controls)
+    if (/^(?:side|file|folder|surface|navigator)\b/.test(action))
+      assert.ok(overlay, `${action} is in the World`);
 
   // A place opens as the function around it, in a panel that fits it.
   const { id: route, ...own } = await user.go("router.ts:10", "route");
@@ -131,23 +138,67 @@ test("a user follows the code from section to section", {
   const { id: put } = await user.in("Store.put");
   const beside = await apart(user, route, put);
   assert.ok(beside.x > whole.width, "on the right of it");
-  assert.ok(Math.abs(beside.y) < 80, "at the height of the line");
-  const stays = async () => {
-    const { x, y } = await apart(user, route, put);
-    const moved = Math.abs(x - beside.x) + Math.abs(y - beside.y);
-    assert.ok(moved < 4, JSON.stringify([beside, { x, y }]));
-  };
+  // The line that defines it is level with the call, three lines down.
+  const scale = whole.height / whole.select.height;
+  assert.ok(Math.abs(beside.y - 3 * 16.5 * scale) < 2, `${beside.y}`);
+  // One that the group still slides into view is not whole yet.
+  const stays = () =>
+    until(
+      "both where they were",
+      () => apart(user, route, put),
+      ({ x, y }) => Math.abs(x - beside.x) + Math.abs(y - beside.y) < 4,
+    );
   await until(
     "a door that is open",
     () => user.words(),
     (text) => text.includes("Go to put · src/store.ts:6"),
   );
+  // Its arrow begins below the name in the call and runs on to the edge. In the
+  // other panel it goes on from there to the name that this line defines.
+  const light = async (id, row, column) => {
+    const { x, y } = await user.control(`section:${id}`);
+    const at = [51.6 + column * 6.21, (row + 1) * 16.5].map((n) => n * scale);
+    const [left, top] = [Math.round(x + at[0]), Math.round(y + at[1])];
+    const pixel = await picture(page);
+    return Math.max(...[-1, 0, 1].map((n) => pixel(left, top + n)[1]));
+  };
+  await until(
+    "an arrow from the call",
+    () => light(route, 3, 9.5),
+    (green) => green > 120,
+  );
+  assert.ok((await light(route, 3, 24)) > 100, "below the rest of the line");
+  assert.ok((await light(route, 3, 4)) < 80, "nothing in front of the call");
+  assert.ok((await light(put, 0, 3.5)) > 120, "below what it defines");
+  assert.ok((await light(put, 0, 8)) < 80, "nothing behind the name");
   await user.press(`enter:${route}`);
   await user.press(`door:${route}:9`);
   const { id: check } = await user.in("check");
   await user.place(check);
   await stays();
   await user.shot("surface-calls");
+
+  // Every section shows what folds in it, not only the one with the caret. It
+  // folds where it is, also in another file, and the panel fits what is left.
+  const signs = [
+    [route, 8],
+    [put, 6],
+    [check, 3],
+  ].map(([id, line]) => `fold:section:${id}:${line}`);
+  await until(
+    "what folds in every section",
+    () => actions(user),
+    (now) => signs.every((sign) => now.includes(sign)),
+  );
+  const tall = async () => (await user.control(`section:${put}`)).height;
+  const open = await tall();
+  await user.press(signs[1]);
+  await until("a folded method", tall, (now) => now < open - 20);
+  await user.shot("surface-folded");
+  assert.equal((await state(user)).section, check);
+  await user.press(signs[1]);
+  await until("the open method", tall, (now) => Math.abs(now - open) < 2);
+  await stays();
 
   // A press in the code goes on in that section, and the keys go there.
   await user.click(put, 7);
@@ -241,6 +292,122 @@ test("a user follows the code from section to section", {
   );
   await stays();
 
+  assert.deepEqual(user.failures, []);
+});
+
+test("the list in the Shell leads through the code and what it calls", {
+  timeout: 300000,
+}, async (t) => {
+  const { root, user } = await begin(t);
+  const { page } = user;
+  /** What a press in the list can do. */
+  const rows = async () =>
+    (await user.scene()).controls
+      .filter(({ overlay, application }) => overlay && application === editor)
+      .map(({ action }) => action);
+  await user.press("surface:on");
+  const { id: route } = await user.go("router.ts:10", "route");
+
+  // An open section stands below its file, and the file unfolds to the rest.
+  await until("its row", rows, (now) => now.includes(`enter:${route}`));
+  await user.press("outline:src/router.ts");
+  const other = "symbol:14:10:src/router.ts";
+  await until("a function that is not open", rows, (now) =>
+    now.includes(other),
+  );
+  await user.shot("surface-list");
+
+  // Below it is what the section calls, and a press opens that beside it.
+  const calls = await until("its calls", rows, (now) =>
+    ["3:src/auth.ts", "6:src/store.ts", "14:src/router.ts"].every((to) =>
+      now.includes(`call:${route}:${to}`),
+    ),
+  );
+  assert.equal(
+    calls.filter((action) => action.startsWith("call:")).length,
+    3,
+    "every function once",
+  );
+  await user.press(`call:${route}:6:src/store.ts`);
+  const { id: put } = await user.in("Store.put");
+  const { x } = await apart(user, route, put);
+  assert.ok(x > 100, "on the right of it");
+  const links = Object.values(await user.entries()).filter(
+    (entry) => entry?.from?.section === route,
+  );
+  assert.deepEqual(links, [], "a call needs no arrow of its own");
+  // What leads here is the way back.
+  const words = await until(
+    "the graph in words",
+    () => user.words(),
+    (text) => /section with the user "Store\.put"/.test(text),
+  );
+  assert.match(words, /open section "route" · detail src\/router\.ts:7/);
+
+  // The pointer on a row lights up its section in the World.
+  const tools = async () => (await actions(user)).includes(`shut:${route}`);
+  assert.equal(await tools(), false);
+  const { y, ...row } = await user.control(`enter:${route}`);
+  await page.mouse.move(row.x + 60, y + row.height / 2);
+  await until("the section of that row", tools);
+  await user.press(`enter:${route}`);
+  await user.in("route");
+
+  // The first choice of something that is not open opens it.
+  await user.press(other);
+  await user.in("deliver");
+
+  // The World has all of the screen while the list is closed.
+  const wide = async () => (await user.find("board")).width;
+  const before = await wide();
+  await page.keyboard.press("Control+b");
+  await until("a closed list", rows, (now) => !now.includes("side:files"));
+  await until("more room", wide, (now) => now > before + 100);
+  await user.shot("surface-list-closed");
+  await user.press("navigator");
+  await until("the list", rows, (now) => now.includes("side:files"));
+  await until("the same room as before", wide, (now) => now === before);
+
+  // Closing it does not end a search.
+  const searches = async () =>
+    (await user.scene()).controls.some(({ editor }) => editor?.key === "find");
+  await page.keyboard.press("Control+k");
+  await until("the search", searches);
+  await page.keyboard.press("Control+b");
+  await until("a closed list", rows, (now) => !now.includes("side:files"));
+  assert.ok(await searches(), "still the search");
+  await page.keyboard.press("Control+b");
+  await until("the list", rows, (now) => now.includes("side:files"));
+  await page.keyboard.press("Escape");
+
+  // Who comes to the window first and works in it then finds the code beside
+  // the list, and not below it.
+  const left = async () => (await user.find("board")).x;
+  const beside = await left();
+  await page.mouse.click(650, 40);
+  await until("no window in front", rows, (now) => !now.length);
+  await page.keyboard.press("1");
+  await until("the window in the middle", left, (now) => now < beside - 100);
+  await user.press(new RegExp(`^section:${route}$`));
+  await until("the list again", rows, (now) => now.includes("side:files"));
+  await until("the code beside it", left, (now) => now === beside);
+
+  // A file that is gone has no functions to open. Its old text shows alone.
+  await rm(join(root, "src/main.ts"));
+  await user.press("refresh");
+  await user.press("listing:changed");
+  await user.press("changes:src/main.ts");
+  await until(
+    "the text that is gone",
+    () => state(user),
+    ({ view, surface }) => view === "changes" && !surface,
+  );
+  await until(
+    "its row",
+    () => user.words(),
+    (text) => /file "main\.ts" · deleted.*\[selected/.test(text),
+  );
+  await user.shot("surface-gone");
   assert.deepEqual(user.failures, []);
 });
 
@@ -339,6 +506,22 @@ test("an agent lays out a flow and the user decides on a proposal", {
   assert.equal(senses.pointing.things[0].id, line);
   await user.shot("surface-pointing");
 
+  // A line of the list in the Shell can have its frame too.
+  const list = (await codex.shell("read")).text;
+  const [, step] = /^\s*(\d+) section to read "Store\.get/m.exec(list);
+  await codex.shell("focus", { elements: [Number(step)], note: "Then this" });
+  await until(
+    "a frame in the list",
+    async () => {
+      const { overlay } = await user.scene();
+      return overlay.parts.filter(
+        ({ group, x, w }) => group === "mark:all" && x < 60 && w > 200,
+      );
+    },
+    (lines) => lines.length >= 2,
+  );
+  await user.shot("surface-pointing-list");
+
   // A proposal comes as the sections that it would change.
   const { proposal } = await codex.ask("review", {
     op: "propose",
@@ -431,7 +614,8 @@ test("a review of many files stays in reach", {
     entries,
     (now) => now.project?.language.state === "ready",
   );
-  await user.press("surface");
+  // This leads from the view of one file to the sections.
+  await user.press("side:review");
   await user.press("layout");
   const laid = await until(
     "the flow",
@@ -483,7 +667,9 @@ for (const [form, screen] of Object.entries({
     deviceScaleFactor: 2,
   },
 }))
-  test(`${form} shows one after the other`, { timeout: 240000 }, async (t) => {
+  test(`${form} shows the code, and the list over it`, {
+    timeout: 240000,
+  }, async (t) => {
     const own = await project(t, files, changed);
     const server = await startAppServer(undefined, {
       chatFixture: true,
@@ -496,25 +682,23 @@ for (const [form, screen] of Object.entries({
       () => user.entries(),
       (now) => now.project?.language.state === "ready",
     );
-    await user.press("page:files");
-    await user.press("surface");
+    // The list lies over the World. What the user chooses there closes it.
+    const listed = async () => (await state(user)).list;
+    await until("the list, since nothing is open", listed);
+    await user.press("surface:on");
+    await user.press("navigator");
     // The changes since the last commit, laid out.
+    await user.press("side:review");
     await user.press("layout");
     const { id: check } = await user.in("check");
-    const visible = async (id) =>
-      (await actions(user)).includes(`section:${id}`);
-    await until("the code", () => visible(check));
+    await until("only the code", listed, (now) => !now);
+    await user.control(`section:${check}`);
     await user.shot(`surface-${screen.width}-changes`);
-    // The guide is one press away, and leads back.
-    await user.press("page:files");
-    await until(
-      "the guide",
-      () => actions(user),
-      (now) => now.includes("side:files"),
-    );
-    assert.equal(await visible(check), false);
-    await user.shot(`surface-${screen.width}-guide`);
-    await user.press("page:code");
-    await until("the code again", () => visible(check));
+    await user.press("navigator");
+    await until("the list again", listed);
+    await user.press("side:files");
+    await user.shot(`surface-${screen.width}-list`);
+    await user.press("navigator");
+    await until("the code again", listed, (now) => !now);
     assert.deepEqual(user.failures, []);
   });

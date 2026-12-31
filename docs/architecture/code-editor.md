@@ -24,9 +24,9 @@ flowchart LR
 | --- | --- |
 | [Session](../../packages/code-editor/README.md), `@aos/code-editor` | The text of open files with its versions, who changed what, unsaved text, marks, comments, proposals, the place of the user and of each agent, and the history |
 | [`@typescript`](../../packages/typescript/README.md) | The language service. It checks text that nobody has saved, because the session gives it [drafts](../../packages/typescript/README.md#drafts-of-an-editor) |
-| [Window](../../apps/ipp/editor/index.ts), `/apps/editor` | What one screen shows: which panels, how far it is scrolled, what is folded, and letters that are on their way to the session |
+| [Window](../../apps/ipp/editor/index.ts), `/apps/editor` | What one screen shows: which sections and lists, how far it is scrolled, what is folded, and letters that are on their way to the session |
 | [Host](../../crates/aos-native/src/app_code.rs) | The folder, the programs, who may send what, and the names of agents |
-| [Shell](semantic-view.md) | Numbers for what is on the screen, and the white frame around what an agent points at |
+| [Shell](semantic-view.md) | Numbers for what is on the screen, the white frame around what an agent points at, and how the [navigator](code-surface.md#the-navigator) looks. The window says what is in it |
 
 The session draws nothing and does not know IPP. Another client can use it with the same messages.
 
@@ -52,7 +52,7 @@ Unsaved text, comments, proposals and the history are written to the state folde
 
 **The agent sees where the user is.** The `user` entry has the file, the selection, the lines in view, which of them are folded, and whether they are typing.
 
-**The user sees where the agent is.** The review panel lists each agent with the last thing it did and where. In the text, white belongs to agents as [everywhere](visual-language.md): a bar beside the lines that an agent has marked or commented on, and its words behind them.
+**The user sees where the agent is.** **Review** lists each agent with the last thing it did and where. In the text, white belongs to agents as [everywhere](visual-language.md): a bar beside the lines that an agent has marked or commented on, and its words behind them.
 
 There are three ways to point, for different lengths of time:
 
@@ -66,13 +66,15 @@ There are three ways to point, for different lengths of time:
 
 ## What stands around the text
 
-Everything around the code takes room from it, more so when several texts are in view. So one row above the text has the open files and the tools, and no row says what is visible anyway, such as the line of the caret. The user can hide all of it, together with the other panels. Then one line names the file and says what is wrong or changed in it. Something that waits for the user still shows: a proposal, a conflict, or an agent that wants to show a place.
+Everything around the code takes room from it, more so when several texts are in view. So the files, the review and the other lists are in the [navigator](code-surface.md#the-navigator), a panel of the flat Shell. One row above the text has the open files and the tools, and no row says what is visible anyway, such as the line of the caret. The user can hide all of it, together with the navigator. Then one line names the file and says what is wrong or changed in it. Something that waits for the user still shows: a proposal, a conflict, or an agent that wants to show a place.
 
-One function draws every text. A [viewport](../../apps/ipp/editor/viewport.ts) says which lines show, whether they have numbers and signs to fold, and whether the caret is in it. So a panel with a piece of a text is the same editor as the window.
+One function draws every text. A [viewport](../../apps/ipp/editor/viewport.ts) says which lines show, whether they have numbers, and whether the caret is in it. So a panel with a piece of a text is the same editor as the window.
 
 ## Folding
 
-Blocks of code, long texts, comments, runs of imports and the sections of a Markdown file can fold to their first line. They are found by indentation and by the colors of the text, so this works in every language that has colors, without a language service, and while the code has errors.
+Blocks of code, long texts, comments, runs of imports and the sections of a Markdown file can fold to their first line. Where a language has brackets, a block of code begins at a line that leaves one open and ends with the line that closes it, also when nothing in it is indented. In other languages, such as Python and YAML, the indentation says it. The [colors of the text](../../packages/code-editor/folds.ts) tell brackets from those in a string or a comment, so this needs no language service. While a bracket is missing, only pairs that the indentation confirms count.
+
+An arrow stands beside every line that folds, in every panel with code. A press on it folds the block there and leaves the caret where it is, unless the caret is in the block.
 
 What is folded belongs to one screen, stays with its code while the text changes, and is forgotten when the file is closed. Nothing in it gets lost from view:
 
@@ -82,7 +84,7 @@ What is folded belongs to one screen, stays with its code while the text changes
 
 ## Sections beside each other
 
-A [proposal with a prototype](code-surface.md) shows pieces of code in panels that fit them, with arrows between them and one panel that leads through a review. The session has these sections, so an agent can lay out how something works. The proposal waits for review, and the window with three panels stays as it is.
+A [proposal with a prototype](code-surface.md) shows pieces of code in panels that fit them, with arrows between them. The session has these sections, so an agent can lay out how something works. The proposal waits for review. The navigator switches between this and one file.
 
 ## Permission
 

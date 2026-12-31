@@ -129,22 +129,25 @@ export async function desk(
       return `${user.file} ${place(user.anchor)}-${place(user.head)}`;
     },
     /** A control that stays where it is, because panels still move. */
-    async control(action) {
+    async control(action, own) {
       for (let last; ; ) {
-        const now = await self.find(action);
+        const now = await self.find(action, own);
         const place = JSON.stringify([now.x, now.y, now.width, now.height]);
         if (place === last) return now;
         last = place;
         await pause(150);
       }
     },
-    find: (action) =>
+    /** `own` finds only what stands in the World, and not in the Shell. */
+    find: (action, own = false) =>
       until(`the control ${action}`, async () => {
         const { controls } = await scene();
-        return controls.findLast((c) =>
-          typeof action === "string"
-            ? c.action === action
-            : action.test(c.action),
+        return controls.findLast(
+          (c) =>
+            !(own && c.overlay) &&
+            (typeof action === "string"
+              ? c.action === action
+              : action.test(c.action)),
         );
       }),
     async press(action) {
@@ -186,7 +189,7 @@ export async function desk(
         .map(([key, value]) => ({ id: key.slice(8), ...value })),
     /** Where a section stands on the screen, once it rests there. */
     async place(id) {
-      const { x, y } = await self.control(`enter:${id}`);
+      const { x, y } = await self.control(`enter:${id}`, true);
       return { x: Math.round(x), y: Math.round(y) };
     },
     /** Press on a line of a section, none of whose lines goes on in a row. */

@@ -18,8 +18,10 @@ import type {
   UserEntry,
 } from "@aos/code-editor";
 import { Buffer } from "./buffer";
+import type { SideRoom } from "./side";
 
-export type Page = "files" | "code" | "review";
+/** What the user looks at: the code, or first at a list that leads there. */
+export type Page = "code" | "list";
 export type Side = "review" | "files" | "problems" | "results" | "history";
 export type Input = "comment" | "reply" | "find" | "compare" | "create";
 export type Item = {
@@ -28,6 +30,15 @@ export type Item = {
   files?: number;
   changed?: number;
   status?: ChangeEntry["status"];
+};
+/** Something that a file declares, and how deep within others. */
+export type Declared = {
+  name: string;
+  kind: string;
+  depth: number;
+  range: Range;
+  /** Where its name is. */
+  selection: Range;
 };
 /** One place in a list of places, or a line that only says something. */
 export type Found = {
@@ -84,6 +95,10 @@ export const did: Record<AgentEntry["doing"], string> = {
   proposing: "proposed a change at",
   editing: "edited",
 };
+/** What the language service calls a function that has no name. */
+const nameless = /^<|\bcallback$/;
+/** Within a symbol only what one can go through on its own is worth a line. */
+const within = /^(?:method|constructor|function|class|enum|interface)$/;
 const parentOf = (path: string) => path.slice(0, path.lastIndexOf("/") + 1);
 
 /** Whether one cursor of the session is behind another, or from another run. */
@@ -117,7 +132,17 @@ export class Editor {
   page: Page = "code";
   /** Only the text shows, and one line that names it. */
   bare = false;
-  side: Side = "review";
+  /** How much of the navigator fits, and whether it has a place of its own. */
+  room: SideRoom = { rows: 20, columns: 38, docked: true, covers: 0 };
+  /** The user has closed the navigator, although it has a place of its own. */
+  closed = false;
+  /** What the files declare that are unfolded in the tree, or why nobody knows. */
+  readonly outlines = new Map<string, Declared[]>();
+  readonly unlisted = new Map<string, string>();
+  readonly outlined = new Set<string>();
+  /** The press that has just unfolded something in the tree. */
+  unfolding: string | undefined;
+  side: Side = "files";
   listing: "files" | "changed" = "files";
   scroll: Record<string, number> = {};
   input: Input = "comment";
@@ -152,6 +177,8 @@ export class Editor {
   /** What was copied here last, for a screen that has no clipboard to paste. */
   clipboard = "";
   loaded = false;
+  /** The files that changed, once somebody has asked for them. */
+  private altered: [string, ChangeEntry][] | undefined;
   private cursor = "";
   /** The pieces of an entry that is larger than a message. */
   private pieces = "";
@@ -180,6 +207,18 @@ export class Editor {
     private readonly settled: () => boolean,
   ) {}
 
+  /** Whether the navigator is open. */
+  get listed(): boolean {
+    // Without the panels of one file, only it can say what became of a press.
+    const said = this.surface && !!this.notice;
+    const stays = this.room.docked && !this.bare && !this.closed;
+    return stays || said || this.page === "list";
+  }
+  /** The file that shows while there is one text. A comparison can be of one
+   * that is gone, and so not of the one that is open. */
+  get displayed(): string | null {
+    return (this.view === "changes" && this.diff?.file) || this.file;
+  }
   get project(): ProjectEntry | undefined {
     return this.entries.get("project") as ProjectEntry | undefined;
   }
@@ -195,6 +234,13 @@ export class Editor {
   }
   change(file: string): ChangeEntry | undefined {
     return this.entries.get(`change/${file}`) as ChangeEntry | undefined;
+  }
+  /** All files that changed, by their path. */
+  get changed(): readonly [string, ChangeEntry][] {
+    this.altered ??= this.all<ChangeEntry>("change/").sort(([a], [b]) =>
+      a < b ? -1 : 1,
+    );
+    return this.altered;
   }
   all<T>(kind: string): [string, T][] {
     const found: [string, T][] = [];
@@ -333,6 +379,7 @@ export class Editor {
     const reset = data.reset === true;
     if (reset) {
       this.entries.clear();
+      this.altered = undefined;
       this.folders.clear();
       // What this screen had may be from before the server started again.
       for (const file of this.buffers.keys()) this.stale.add(file);
@@ -360,9 +407,11 @@ export class Editor {
       const [kind] = key.split("/", 1);
       const name = key.slice(kind.length + 1);
       if (kind === "change" || kind === "project") changed = true;
+      if (kind === "change") this.altered = undefined;
       if (kind === "mark" || kind === "comment" || kind === "proposal")
         reviewed = true;
       if (kind === "file") {
+        if (this.outlined.has(name)) this.outline(name);
         const buffer = this.buffers.get(name);
         if (value && buffer) this.renew(name);
         else if (buffer && after(this.cursor, buffer.since)) buffer.gone = true;
@@ -385,6 +434,8 @@ export class Editor {
       this.loaded = true;
       this.seenShow = show?.id ?? 0;
       if (user) await this.arrive(user);
+      // With nothing to look at, the list says what there is.
+      if (this.file === null) this.page = "list";
     } else if (this.buffer?.gone && !more) {
       // Another screen has closed it.
       if (user && user.file !== this.file) await this.arrive(user);
@@ -402,9 +453,45 @@ export class Editor {
     void this.later("folders", async () => {
       for (const folder of [...this.unfolded]) await this.list(folder);
     });
+    for (const file of this.outlined) this.outline(file);
     if (this.side === "problems") this.findProblems();
     if (this.side === "history") this.findHistory();
     this.compare();
+  }
+  /** List what a file declares, as long as it is unfolded in the tree. */
+  outline(file: string): void {
+    void this.later(`outline ${file}`, async () => {
+      if (!this.outlined.has(file)) return;
+      try {
+        const { list } = await this.pages({ op: "outline", file });
+        const all = list as unknown as Declared[];
+        this.outlines.set(
+          file,
+          all.filter(
+            ({ name, kind, depth }) =>
+              !nameless.test(name) &&
+              (!depth || (depth === 1 && within.test(kind))),
+          ),
+        );
+        this.unlisted.delete(file);
+      } catch (error) {
+        // It is asked again with the next news, and when the link is back.
+        const why = error instanceof Error ? error.message : String(error);
+        this.unlisted.set(file, why);
+      }
+    });
+  }
+  /** What the caret is in, the smallest one that the tree lists. */
+  symbolAt(file: string): Declared | undefined {
+    const { buffer } = this;
+    if (buffer?.file !== file) return;
+    const { line } = buffer.lines.point(buffer.head);
+    return this.outlines
+      .get(file)
+      ?.filter(
+        ({ range }) => range.start.line <= line && line <= range.end.line,
+      )
+      .at(-1);
   }
   async pages(
     data: ObjectValue,
@@ -751,7 +838,10 @@ export class Editor {
   async goto(show: ShowEntry): Promise<void> {
     const { file, range } = show;
     // Only the surface can show how sections belong together.
-    if (show.flow) this.surface = true;
+    if (show.flow) {
+      this.surface = true;
+      this.side = "review";
+    }
     const start = { start: range.start, end: range.start };
     if (await this.open(file, start, true)) {
       const { buffer } = this;
@@ -833,7 +923,7 @@ export class Editor {
   ): void {
     const mine = { title, items: [], busy: true, at: 0 };
     this.results = mine;
-    this.scroll.results = 0;
+    this.scroll["side/results"] = 0;
     if (!choose) this.side = "results";
     this.opened = work()
       .then(async (items) => {
@@ -847,12 +937,13 @@ export class Editor {
           return open;
         }
         this.side = "results";
-        if (this.page !== "files") this.page = "review";
+        this.page = "list";
         return false;
       })
       .catch((error) => {
         if (this.results !== mine) return false;
         this.side = "results";
+        this.page = "list";
         const text = error instanceof Error ? error.message : String(error);
         this.results = { title, items: [{ text }], at: 0 };
         return false;

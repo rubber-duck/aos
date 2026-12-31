@@ -93,7 +93,9 @@ export function screenView(identify) {
     const list = [];
     if (!input) return { list, byNumber: new Map() };
     const { areas, surfaceOf, camera, viewport, active } = input;
-    const { stageOf = () => undefined, cards = [] } = input;
+    const { stageOf = () => undefined, cards = [], side } = input;
+    // What the Shell draws is in screen coordinates already.
+    const flat = { rect: (at) => ({ ...at, slope: 0 }) };
     const box = boxProjection(viewport.width, viewport.height, camera);
     const planeOf = (area, pane) => {
       const plane = planeProjection(viewport, camera, area, pane);
@@ -246,8 +248,14 @@ export function screenView(identify) {
       for (const pane of shown.planes ?? [])
         if (pane.elements) report(pane.elements, planeOf(area, pane));
       report(shown.elements);
+      // Its panel in the Shell is flat, like a card, and stays its own.
+      if (side?.area === area.address && side.owner === area.owner) {
+        app.silent = false;
+        const { nodes } = readNodes(side.elements);
+        describer(owner, { area, card: true })(nodes, app, flat);
+      }
     }
-    // Cards are drawn by the Shell itself, already in screen coordinates.
+    // Cards are drawn by the Shell itself.
     for (const { address, title, rect, elements, ...stage } of cards) {
       const card = add({
         key: address,
@@ -257,7 +265,6 @@ export function screenView(identify) {
         rect: { ...rect, slope: 0 },
         card: true,
       });
-      const flat = { rect: (at) => ({ ...at, slope: 0 }) };
       const collect = describer(address, { card: true });
       collect(readNodes(elements).nodes, card, flat);
     }
@@ -268,9 +275,12 @@ export function screenView(identify) {
     if (!pointer || input.modal) return;
     // A tray icon or menu on top of the scene is not part of any application.
     const hit = pickControl(input.controls, pointer.x, pointer.y);
-    if (hit?.overlay && !hit.stage) return;
+    const own = hit?.overlay && hit.application;
+    if (hit?.overlay && !hit.stage && !own) return;
+    const under = (e) =>
+      own ? e.card && e.area : hit?.stage ? e.card && !e.area : !e.card;
     const targets = list
-      .filter((e) => e.rect && (hit?.stage ? e.card : e.parent && !e.card))
+      .filter((e) => e.rect && (hit?.stage || e.parent) && under(e))
       .map((entry) => ({ ...entry.rect, entry }));
     // Prefer one node over the outline of the whole graph around it.
     const solids = targets.filter((t) => t.volume);

@@ -11,10 +11,14 @@ import type { Shown } from "./code";
 import { type Diff, type Editor, found, lineRange, nameOf } from "./model";
 import { type Ink, Page } from "./page";
 import {
+  type About,
   type Drawn,
+  lead,
   linesOf,
+  named,
   partOf,
   type Size,
+  type Spot,
   cardPage,
   sectionPage,
   sizeOf,
@@ -23,15 +27,18 @@ import {
 
 const gap = 1;
 /** Fewer cells than this make too many lines go on in the next row, and more
- * than that is only air. */
+ * than that is only air. Two columns can be narrower, because an arrow needs
+ * both of its ends. */
 const narrow = 9,
+  pair = 7.5,
   wide = 11;
 /**
  * From one column to the next. Every column has the same room, so none moves
  * when another gets a wider section. A panel is at most a gap narrower.
  */
 export function pitchOf(width: number): number {
-  const columns = Math.max(1, Math.floor((width + gap) / narrow));
+  const two = width + gap >= 2 * pair ? 2 : 1;
+  const columns = Math.max(two, Math.floor((width + gap) / narrow));
   return Math.min(wide, (width + gap) / columns);
 }
 /** Between two panels in a column. */
@@ -54,8 +61,6 @@ export type Region = {
   large: boolean;
   /** One section at a time. */
   alone: boolean;
-  /** The guide is out of view, and a section leads to it. */
-  leads: boolean;
 };
 
 /**
@@ -187,9 +192,7 @@ export class Board {
       )[0];
     return {
       ...{ id, entry, buffer, diff, changes, focus },
-      calls:
-        (editor.entries.get(`calls/${id}`) as CallsEntry | undefined)?.calls ??
-        [],
+      calls: this.callsOf(id),
       notes: this.links
         .filter(([, link]) => link.from.section === id && link.note)
         .map(([, { from, by, note }]) => ({
@@ -204,11 +207,70 @@ export class Board {
         : Math.min(this.pitch - gap, region.width),
       highest: region.height,
       large: region.large,
-      leads: region.leads && focus,
     };
+  }
+  /** What a section calls, in the text as it is on this screen. */
+  private callsOf(id: string): CallsEntry["calls"] {
+    const { entries, buffers } = this.editor;
+    const known = entries.get(`calls/${id}`) as CallsEntry | undefined;
+    const buffer = buffers.get(this.entry(id)?.file ?? "");
+    if (!known || !buffer || buffer.settled) return known?.calls ?? [];
+    return known.calls.map((call) => {
+      const { line, column, end } = call;
+      const at = buffer.here({
+        start: { line, column },
+        end: { line, column: end },
+      });
+      const start = buffer.lines.point(at.start);
+      const wide = Math.max(0, at.end - at.start);
+      return { ...call, ...start, end: start.column + wide };
+    });
   }
   private get links(): [string, LinkEntry][] {
     return this.editor.all<LinkEntry>("link/");
+  }
+  /** The open sections that lead to this one, with a call or an arrow. */
+  before(id: string): string[] {
+    return this.sections
+      .map(([from]) => from)
+      .filter(
+        (from) =>
+          from !== id &&
+          (this.callsOf(from).some(({ to }) => to.section === id) ||
+            this.links.some(
+              ([, link]) =>
+                link.from.section === from && link.to.section === id,
+            )),
+      );
+  }
+  /** What a section leads to, each once, in the order of its lines. */
+  after(id: string): {
+    name: string;
+    file: string;
+    line: number;
+    section?: string;
+    action: string;
+  }[] {
+    const found = new Map<string, ReturnType<Board["after"]>[number]>();
+    for (const { name, to } of this.callsOf(id)) {
+      const { file, line, section } = to;
+      const key = section ?? `${file}:${line}`;
+      if (section !== id && !found.has(key))
+        found.set(key, {
+          ...{ name, file, line, section },
+          action: `call:${id}:${line}:${file}`,
+        });
+    }
+    for (const [, { from, to }] of this.links) {
+      const { section, line } = to;
+      const entry = this.entry(section);
+      if (from.section === id && entry && !found.has(section))
+        found.set(section, {
+          ...{ name: entry.name, file: entry.file, line, section },
+          action: `enter:${section}`,
+        });
+    }
+    return [...found.values()];
   }
 
   /**
@@ -239,10 +301,7 @@ export class Board {
     if (this.led === id) return lines;
     this.led = id;
     for (const [from] of this.sections) {
-      const calls = this.editor.entries.get(`calls/${from}`) as
-        | CallsEntry
-        | undefined;
-      const call = calls?.calls.find(({ to }) => id && to.section === id);
+      const call = this.callsOf(from).find(({ to }) => id && to.section === id);
       if (call && from !== id) lines.set(from, call.line);
     }
     return lines;
@@ -327,7 +386,7 @@ export class Board {
       if (x < left - 0.01 || x + width > left + region.width + 0.01) return [];
       const top = Math.max(y, this.down);
       const end = Math.min(y + height, this.down + region.height);
-      if (end - top < Math.min(least, height)) return [];
+      if (end - top < Math.min(least, height) - 0.01) return [];
       const scrolled = this.scrolled.get(id) ?? {
         top: view.entry.from,
         slide: 0,
@@ -370,7 +429,7 @@ export class Board {
    * their columns and their order, and stand beside what leads to them.
    */
   private overview(ink: Ink, region: Region): ReturnType<Board["draw"]> {
-    const { sections, editor } = this;
+    const { sections } = this;
     const columns = sections.map(([, { column }]) => column);
     const first = Math.min(...columns);
     const count = Math.max(...columns) - first + 1;
@@ -383,10 +442,8 @@ export class Board {
     const tops = new Map<string, number>();
     const leads = (id: string) => [
       ...sections.flatMap(([from]) => {
-        const calls = editor.entries.get(`calls/${from}`) as
-          | CallsEntry
-          | undefined;
-        return calls?.calls.some(({ to }) => to.section === id) ? [from] : [];
+        const to = this.callsOf(from).map(({ to }) => to.section);
+        return to.includes(id) ? [from] : [];
       }),
       ...this.links
         .filter(([, { to }]) => to.section === id)
@@ -455,7 +512,7 @@ export class Board {
       links: this.arrows(
         panels,
         new Set(places.map(({ view }) => view.id)),
-        () => 0.27,
+        true,
       ),
       shift: { x: -left, y: -this.down },
       cards,
@@ -482,48 +539,116 @@ export class Board {
       step,
     };
   }
-  private arrows(
-    panels: Panel[],
-    known: Set<string>,
-    height = (id: string, line: number) => this.drawn.get(id)?.at(line),
-  ): Link[] {
-    const { editor } = this;
-    const ways = new Map<string, Way & Omit<Link, "path">>();
+  /**
+   * The line that defines something in a section, or else what all of it is
+   * about. The service says which line that is, but not while the text goes on.
+   */
+  private defines(id: string, name?: string, near?: number): About | undefined {
+    const entry = this.entry(id);
+    const buffer = entry && this.editor.buffers.get(entry.file);
+    if (!entry || !buffer) return;
+    const { from, to, kind } = entry;
+    if (name === undefined && /^(?:file|lines)$/.test(kind)) return;
+    const own = name ?? entry.name.split(".").at(-1) ?? "";
+    const found = named(buffer, own, { from, to, near });
+    return found ?? (near === undefined ? undefined : { line: near });
+  }
+  /** Arrows between the panels. On `cards` there is no code to begin at. */
+  private arrows(panels: Panel[], known: Set<string>, cards = false): Link[] {
+    const { editor, drawn } = this;
+    /** `spots` are the words that it is about, on the page of their section. */
+    type Known = Way &
+      Omit<Link, "path"> & { spots: { at: "from" | "to"; spot: Spot }[] };
+    const ways = new Map<string, Known>();
     const from = new Map(panels.map((panel) => [panel.id, panel]));
     const near = [editor.section, this.near];
     const add = (
       id: string,
       a: string,
-      line: number,
       b: string,
       by: string,
+      begins: About,
+      ends: About | undefined,
     ) => {
       const panel = from.get(a);
-      const at = height(a, line);
-      if (!panel || at === undefined || !known.has(b)) return;
-      ways.set(id, {
-        ...{ id, from: a, to: b, y: panel.y + at },
+      const start = drawn.get(a)?.spot(begins);
+      if (!panel || !(start || cards) || !known.has(b)) return;
+      const y = panel.y + (start?.y ?? 0.27);
+      const first = start ? [{ at: "from" as const, spot: start }] : [];
+      const stop = ends && drawn.get(b)?.spot(ends);
+      const target = from.get(b);
+      const end = target && stop?.words && target.y + stop.y;
+      // The same call once more in a row has the same arrow. A line says nothing
+      // in the name, so that an arrow stays the same one while lines move.
+      let name = id;
+      for (let n = 1; ways.has(name); n++) {
+        const old = ways.get(name);
+        if (old?.y === y && old.end === end) return old.spots.push(...first);
+        name = `${id}.${n}`;
+      }
+      ways.set(name, {
+        ...{ id: name, from: a, to: b, y },
+        ...(end !== undefined && { end }),
         ...{ by, dotted: by !== "language" },
         lit: near.includes(a) || near.includes(b),
+        spots: [...first, ...(stop ? [{ at: "to" as const, spot: stop }] : [])],
       });
     };
     for (const { id } of panels) {
-      const calls = editor.entries.get(`calls/${id}`) as CallsEntry | undefined;
-      for (const { line, to } of calls?.calls ?? [])
-        if (to.section)
-          add(`${id}-${to.section}-${line}`, id, line, to.section, "language");
+      const buffer = editor.buffers.get(this.entry(id)?.file ?? "");
+      for (const { line, column, end, name, to } of this.callsOf(id)) {
+        if (!to.section) continue;
+        // Of `store.put` only the last word is what is called.
+        const words = buffer?.lines.line(line).slice(column - 1, end - 1);
+        const start = words?.endsWith(name) ? end - name.length : column;
+        add(
+          `${id}-${to.section}`,
+          id,
+          to.section,
+          "language",
+          { line, at: [start - 1, end - 1] },
+          this.defines(to.section, name, to.line),
+        );
+      }
     }
-    for (const [id, { by, from: a, to: b }] of this.links)
-      add(id, a.section, a.line, b.section, by.kind);
+    for (const [id, { by, from: a, to: b }] of this.links) {
+      const { line, section } = a;
+      const entry = this.entry(section);
+      const buffer = entry && editor.buffers.get(entry.file);
+      const name = this.entry(b.section)?.name.split(".").at(-1);
+      // The service says what is used there. An agent speaks of the line, or of
+      // all of the section if it begins there.
+      const about =
+        by.kind === "language"
+          ? buffer && name && named(buffer, name, { from: line, to: line })
+          : line === entry?.from && this.defines(section);
+      const ends = this.defines(b.section);
+      add(id, section, b.section, by.kind, about || { line }, ends);
+    }
     const paths = route(
       panels,
       [...ways.values()],
       (column) => column * this.pitch,
     );
-    return [...paths].map(([id, path]) => {
-      const { dotted, lit, by } = ways.get(id) as Omit<Link, "path">;
-      return { id, path, dotted, lit, by };
-    });
+    const links = [...paths]
+      .map(([id, path]) => ({ ...(ways.get(id) as Known), path }))
+      .sort((a, b) => Number(b.lit) - Number(a.lit));
+    // Uses of one thing come in together, and what the user is at comes first.
+    const led = new Set<string>();
+    for (const { path, spots, lit, dotted, ...way } of links)
+      for (const { at, spot } of spots) {
+        const panel = from.get(way[at]) as Panel;
+        const [x] = path[at === "from" ? 0 : path.length - 1];
+        const right = x > panel.x + panel.width / 2;
+        const key = JSON.stringify([way[at], spot, right]);
+        const page = drawn.get(way[at])?.page;
+        if (!page || led.has(key)) continue;
+        led.add(key);
+        lead(page, spot, { right, lit, dotted });
+      }
+    return links.map(({ id, path, dotted, lit, by }) => ({
+      ...{ id, path, dotted, lit, by },
+    }));
   }
 
   // What the user does.
@@ -592,7 +717,7 @@ export class Board {
   touch(action: unknown): boolean {
     const [verb, id] = String(action ?? "").split(":");
     const near =
-      /^(?:enter|shut|pin|callers|differs|widen|door)$/.test(verb) &&
+      /^(?:enter|shut|pin|callers|differs|widen|door|call)$/.test(verb) &&
       this.entry(id)
         ? id
         : undefined;
@@ -656,6 +781,14 @@ export class Board {
       case "callers":
         this.callers(rest);
         return {};
+      case "fold": {
+        // It can be in another section than the caret, and in another file.
+        const [, id, line] = rest.split(":");
+        const entry = this.entry(id);
+        if (!entry) break;
+        editor.need(entry.file)?.toggle(Number(line));
+        return {};
+      }
       case "flow":
         this.followed = rest;
         for (const { section } of this.flowEntry(rest)?.sections.slice(0, 1) ??
@@ -690,14 +823,21 @@ export class Board {
         await editor.act({ op: "layout", ...(rest && { proposal: rest }) });
         this.followed = undefined;
         editor.side = "review";
+        if (!editor.room.docked) editor.page = "list";
         return {};
       }
-      case "door": {
-        const [id, line] = rest.split(":");
+      case "door":
+      case "call": {
+        // What a line calls, or the calls of one thing that a list has.
+        const [id, line, ...file] = rest.split(":");
         const calls = (
           (editor.entries.get(`calls/${id}`) as CallsEntry | undefined)
             ?.calls ?? []
-        ).filter((call) => call.line === Number(line));
+        ).filter((call) =>
+          verb === "door"
+            ? call.line === Number(line)
+            : call.to.line === Number(line) && call.to.file === file.join(":"),
+        );
         // Along its arrow, or else to what the line calls first.
         const along = calls.find(({ to }) => to.section)?.to.section;
         const [next] = calls;
@@ -706,7 +846,7 @@ export class Board {
           const { file, line: there } = next.to;
           const at = lineRange(there).start;
           await editor.open(file, { start: at, end: at }, false, {
-            from: { section: id, line: Number(line) },
+            from: { section: id, line: next.line },
           });
         }
         editor.page = "code";
@@ -725,18 +865,9 @@ export class Board {
       { entry, focus: id === editor.section },
       buffer,
     );
-    const { lines } = buffer;
     // `Queue.add` is called `add` where it stands.
-    const own = entry.name.split(".").at(-1) ?? "";
-    const word = own.replace(/[^\w$]/g, "").replaceAll("$", "\\$");
-    let place: { line: number; column: number } | undefined;
-    for (let line = from; word && line <= to && !place; line++) {
-      const text = lines.line(line);
-      const at = /^\s*(?:\/\/|\/?\*)/.test(text)
-        ? -1
-        : text.search(new RegExp(`(?<![\\w$])${word}(?![\\w$])`));
-      if (at >= 0) place = { line, column: at + 1 };
-    }
+    const name = entry.name.split(".").at(-1) ?? "";
+    const place = named(buffer, name, { from, to });
     editor.search(
       `Uses of ${entry.name}`,
       async () => {
@@ -745,7 +876,8 @@ export class Board {
         const { list } = await editor.pages({
           op: "references",
           file,
-          ...place,
+          line: place.line,
+          column: (place.at?.[0] ?? 0) + 1,
         });
         return list
           .map(found)

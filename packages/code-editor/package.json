@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@aos/code-editor",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "One code editor that a user and agents share: text, colours, differences and the review session",
   "exports": {
     ".": "./index.ts",

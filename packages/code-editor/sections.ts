@@ -49,7 +49,13 @@ export type Part = {
   note?: string;
 };
 export type Claim = { from: string; to: string; line?: number; note?: string };
-type Way = { from: string; to: string; line: number };
+type Way = {
+  from: string;
+  to: string;
+  line: number;
+  /** How many lines the other one has above the one that this leads to. */
+  above: number;
+};
 type Ready = { part: Part; doc: Doc; extent: Extent };
 type How = {
   /** The section with the line that leads to the new one. */
@@ -86,7 +92,7 @@ export class Sections {
       return [];
     let known = this.outlines.get(file);
     if (known?.version !== version) {
-      known = { version, symbols: this.language.outline(file) };
+      known = { version, symbols: this.language.outline(file, doc.lines) };
       this.outlines.set(file, known);
       known.symbols.catch(() => this.outlines.delete(file));
     }
@@ -162,6 +168,7 @@ export class Sections {
     const { surface } = this;
     const all = [...surface.sections.values()];
     const what = line === undefined ? whole(doc) : extent(doc, line, symbols);
+    const above = (line ?? what.from) - what.from;
     const put = (place: { column: number; row: number }) =>
       surface.open(doc, what, place, {
         ...{ by, alone: true },
@@ -175,16 +182,17 @@ export class Sections {
       return put({ column, row });
     }
     const source = from && surface.sections.get(from.section);
-    if (source) return put(surface.beside(source, from.line, 1));
+    if (source) return put(surface.beside(source, from.line, 1, above));
     const target = to === undefined ? undefined : surface.sections.get(to);
-    if (target) return put(surface.beside(target, surface.span(target)[0], -1));
+    if (target)
+      return put(surface.beside(target, surface.opening(target), -1, above));
     // Something here can call it already.
     for (const caller of all)
       for (const { file, line, start } of caller.calls)
         if (file === doc.file && line >= what.from && line <= what.to) {
           const text = this.review.docs.get(caller.file);
           const at = text?.lines.point(start).line ?? 1;
-          return put(surface.beside(caller, at, 1));
+          return put(surface.beside(caller, at, 1, line - what.from));
         }
     return put({ column: 0, row: surface.below });
   }
@@ -368,7 +376,8 @@ export class Sections {
         );
         if (!other || other.part === part) continue;
         const { line } = doc.lines.point(call.start);
-        found.push({ from: part.key, to: other.part.key, line });
+        const above = call.line - other.extent.from;
+        found.push({ from: part.key, to: other.part.key, line, above });
       }
     }
     return found;

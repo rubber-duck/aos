@@ -30,6 +30,7 @@ import {
 import { type Claim, type Part, Sections, thorough } from "./sections";
 import { type Flow, type Section, Surface } from "./surface";
 import {
+  Lines,
   bytes,
   type Edit,
   fitting,
@@ -869,7 +870,10 @@ async function read(message: Message, args: Args): Promise<ObjectValue> {
       const file = path(args.file);
       known_language(file);
       present(message, "reading", file);
-      return { file, ...page(await language.outline(file), cursor) };
+      const lines =
+        review.docs.get(file)?.lines ??
+        new Lines((await project.read(file))?.text ?? "");
+      return { file, ...page(await language.outline(file, lines), cursor) };
     }
     case "definition":
     case "type":

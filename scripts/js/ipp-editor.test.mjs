@@ -418,16 +418,16 @@ test("a window can show little more than its text", {
   const window = async () => (await user.call(editor, "get-state")).state;
   const actions = async () =>
     (await user.scene()).controls.map(({ action }) => action);
-  const around = /^(tab|close|page|side|listing|folder|file|back|refresh)\b/;
+  const around = /^(tab|close|side|listing|folder|file|back|refresh)\b/;
   await user.go("queue.ts:17");
   const wide = await until(
-    "all panels",
+    "the text with its tools, and the files",
     actions,
     (now) => now.includes("tab:src/queue.ts") && now.includes("side:problems"),
   );
   assert.ok(wide.filter((action) => around.test(action)).length > 8);
   await user.shot("editor-tools");
-  const { x: before } = await user.control("text");
+  const { width: before } = await user.control("text");
 
   // The text, its name and nothing else. The keyboard stays in the text.
   await user.press("bare");
@@ -437,8 +437,9 @@ test("a window can show little more than its text", {
     (now) => now.includes("text") && !now.some((action) => around.test(action)),
   );
   assert.equal((await window()).typing, true);
-  const { x: after } = await user.control("text");
-  assert.ok(Math.abs(after - before) < 2, `${before} ${after}`);
+  // It takes the room that the list had.
+  const { width: after } = await user.control("text");
+  assert.ok(after > before + 50, `${before} ${after}`);
   await user.shot("editor-bare");
   assert.equal((await numbers()).length, 23);
   await page.keyboard.press("End");
@@ -451,17 +452,13 @@ test("a window can show little more than its text", {
   // Several results need a list, so that comes instead of the text.
   await user.click(17, 11);
   await page.keyboard.press("Shift+F12");
-  await until(
-    "a list of uses",
-    window,
-    ({ page, bare }) => page === "review" && bare,
-  );
+  await until("a list of uses", window, ({ list, bare }) => list && bare);
   await user.press("result:0");
-  await until("the text again", window, (now) => now.page === "code");
+  await until("the text again", window, (now) => !now.list);
   await until("a use of it", here, ({ head }) => [17, 18].includes(head.line));
 
   await page.keyboard.press("Control+.");
-  await until("all panels again", actions, (now) =>
+  await until("the files again", actions, (now) =>
     now.includes("side:problems"),
   );
   await until("the window", window, ({ bare }) => !bare);
@@ -639,6 +636,7 @@ test("a user reads, writes and checks a project in the World", {
 
   // A revision that does not exist changes nothing, and its name can be put
   // right in the line.
+  await user.press("side:files");
   await user.press("listing:changed");
   await user.press("compare");
   await page.waitForFunction(
@@ -821,6 +819,7 @@ test("an agent and the user review the same code", {
     ],
   });
   assert.equal(await user.text("src/queue.ts"), changed);
+  await user.press("side:review");
   await user.press(`proposal:${proposal}`);
   await pause(500);
   await user.shot("editor-proposal");
@@ -946,7 +945,7 @@ test("an agent and the user review the same code", {
   assert.deepEqual(user.failures, []);
 });
 
-test("a phone shows one page of the editor at a time", {
+test("a phone shows the text, and the files over it", {
   timeout: 240000,
 }, async (t) => {
   const { root } = await project(t);
@@ -956,10 +955,14 @@ test("a phone shows one page of the editor at a time", {
   });
   t.after(() => server.close());
   const user = await desk(t, server, { width: 390, height: 800 });
-  await user.press("page:files");
+  const listed = async () => (await user.call(editor, "get-state")).state.list;
+  // Nothing is open yet, so the list is. It goes away with the first choice.
+  await until("the files", listed);
   await user.press("folder:src");
+  await user.shot("editor-phone-files");
   await user.press("file:src/queue.ts");
   await user.control("text");
+  await until("only the text", listed, (now) => !now);
   await until(
     "an error in the text",
     () => user.entries(),
@@ -974,7 +977,7 @@ test("a phone shows one page of the editor at a time", {
     ({ user }) => user.folded[0]?.from === 14,
   );
   await user.shot("editor-phone-folded");
-  await user.press("page:review");
+  await user.press("navigator");
   await user.press("side:problems");
   await user.press("problem:0");
   await until("the place of the error", user.at, (at) =>

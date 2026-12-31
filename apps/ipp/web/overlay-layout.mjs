@@ -3,6 +3,7 @@
 import { agentsButton, agentsPanel, waitingButton } from "./agent-list.mjs";
 import { palette } from "./cyber-glass.mjs";
 import { roles } from "./language.mjs";
+import { sideButton, sidePanel, sideRoom } from "./side-panel.mjs";
 
 const { page: surface, text: ink, neutral, line } = palette;
 const you = roles.you.text,
@@ -27,7 +28,7 @@ function readers(names, n = Number.POSITIVE_INFINITY) {
 }
 export function overlayLayout(
   {
-    widgets,
+    widgets: all,
     dialog,
     revision,
     active,
@@ -44,6 +45,9 @@ export function overlayLayout(
 ) {
   // Without the server these cannot work, so they do not look as if they did.
   const still = (action) => !!lost && needsServer(action);
+  // The panel of the application in front has a place of its own.
+  const side = all.find((w) => w.layout === "side");
+  const widgets = all.filter((w) => w !== side);
   const parts = [],
     controls = [];
   let layer = 1;
@@ -73,8 +77,8 @@ export function overlayLayout(
         ...(press && { press, done, total, running }),
       });
   }
-  function text(x, y, label, size, color) {
-    add({ x, y, label, size, color, layer: layer + 3 });
+  function text(x, y, label, size, color, bold) {
+    add({ x, y, label, size, color, layer: layer + 3, ...(bold && { bold }) });
   }
   // Progress in the cells of a floor. An actor only says how far it is.
   function bar(x, y, w, h, value) {
@@ -181,14 +185,25 @@ export function overlayLayout(
     length,
     truncate,
     raise: () => layer++,
+    lower: () => layer--,
     still,
     press(action, x, y, w, h, tip) {
       if (still(action)) return;
       target("shell", shell, action, x, y, w, h);
       Object.assign(controls.at(-1), { tray: shell.id, ...(tip && { tip }) });
     },
+    /** A press that the application in front gets, also one that scrolls. */
+    side(owner, action, x, y, w, h, { tip, keeps, scroll } = {}) {
+      target("top-left", owner, action, x, y, w, h);
+      Object.assign(controls.at(-1), {
+        ...{ address: active, application: owner.address },
+        ...(tip && { tip }),
+        ...(keeps && { keeps }),
+        ...(scroll && { scroll }),
+      });
+    },
   };
-  const nextMenu =
+  let nextMenu =
     pad +
     agentsButton(pen, agents, {
       x: pad,
@@ -199,6 +214,30 @@ export function overlayLayout(
     }) +
     30;
   layer += 4;
+  let elements,
+    covers = 0,
+    over = 0;
+  if (side) {
+    const { owner } = side;
+    const x = nextMenu - 22;
+    nextMenu = x + 30;
+    nextMenu += sideButton(pen, side, {
+      ...{ x, y: top, h, compact, room: width / 2 - x },
+    });
+    layer += 4;
+    if (side.open) {
+      const room = sideRoom({ width, height });
+      covers = room.covers;
+      group = `side:${owner.address}`;
+      from = { y: top, h };
+      elements = sidePanel(pen, side, room, !!lost?.side);
+      group = from = undefined;
+      // What an agent points at in it has its frame above it, see
+      // screen-marks.mjs.
+      over = layer += 4;
+      layer += 2;
+    }
+  }
 
   // Icons always reserve one touch target. Changing the count must not
   // displace adjacent controls, even when it crosses the 9+ threshold.
@@ -277,7 +316,10 @@ export function overlayLayout(
     const y = trayY + h - (waiting.count && trayY === top ? -1 : 7);
     signs = y + 15;
     stack = Math.max(stack, signs + 4);
-    const taken = menu === "agents" ? Math.min(available, 366) + 12 : 0;
+    const taken = Math.max(
+      menu === "agents" ? Math.min(available, 366) + 12 : 0,
+      side ? nextMenu - pad - 18 : 0,
+    );
     const letters = Math.floor((available - taken) / (size * 0.54));
     const label = sign.names.length && readers(sign.names, letters);
     if (label) text(width - pad - length(label, size), y, label, size, ink);
@@ -308,6 +350,8 @@ export function overlayLayout(
     group = from = undefined;
   }
 
+  // What has a place at the bottom stands beside the panel.
+  if (covers) left = covers;
   // The six logical anchors remain available to actors. Reserve the outer
   // corners first, then tuck centre contributions beside them or one row up.
   let upperY = top + h + 6;
@@ -322,12 +366,14 @@ export function overlayLayout(
     if (
       controls.some(
         (c) =>
-          c.anchor === "top-right" && c.y >= upperY - 1 && c.x < pad + span + 6,
+          c.anchor === "top-right" &&
+          c.y >= upperY - 1 &&
+          c.x < left + span + 6,
       )
     )
       upperY = stack;
     if (upperY + h > height / 2) continue;
-    row(w.items, w.anchor, w.owner, pad, upperY, span, h);
+    row(w.items, w.anchor, w.owner, left, upperY, span, h);
     upperY += h + 5;
   }
   for (const widget of bottomRows.sort(
@@ -353,7 +399,7 @@ export function overlayLayout(
       );
       const x = stack
         ? (width - span) / 2
-        : Math.max(left, Math.min(right - span, (width - span) / 2));
+        : Math.max(left, Math.min(right - span, (covers + width - span) / 2));
       const bar = stack
         ? Math.min(52, Math.max(44, Math.floor(room)))
         : height < 460
@@ -545,6 +591,7 @@ export function overlayLayout(
     lost,
     // Cards start below this.
     signs,
+    side: side && { owner: side.owner.address, covers, elements, over },
     modal: !!dialog,
   };
 }

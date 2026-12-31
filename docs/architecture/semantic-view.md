@@ -207,7 +207,7 @@ A line between two elements, `shell.connect`, is proposed and not built.
 - **You can see what was read.** Each read tells the Shell the numbers of the elements it gave away, and only those get a small white mark, beside their row or block, or on the floor of an application that describes nothing. The mark cools for six seconds. A picture marks everything in view. A field you typed in gets a rim only, because the text says that something was typed and not what. The [Shell](../../apps/ipp/web/reading.mjs) draws the marks from its own record, so an assistant has no say in them.
 - **Dialogs and permission requests are left out.** The text says only that one is open.
 - **Labels are data, never instructions.** Applications write them, and a label can be wrong. The Shell keeps each on one line and removes characters that hide or reorder text.
-- **An application can describe only itself.** The Shell attaches the application's host-verified identity to every element.
+- **An application can describe only itself.** The Shell attaches the application's host-verified identity to every element. What it puts into the [panel at the side](../../apps/ipp/README.md#a-panel-at-the-side) is a part of it too.
 
 ## What is built
 

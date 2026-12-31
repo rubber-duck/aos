@@ -11,7 +11,7 @@ import { caption, comparison, type Shown, text } from "./code";
 import type { Diff, Editor } from "./model";
 import { folded, type Ink, Page } from "./page";
 import { measure, type Viewport } from "./viewport";
-import { spread, Wrap } from "./wrap";
+import { hiddenIn, spread, Wrap } from "./wrap";
 
 // One section: its code, and one line that says which code that is. All else
 // shows only while the section has the user or the pointer.
@@ -38,8 +38,6 @@ export type View = {
   widest: number;
   highest: number;
   large: boolean;
-  /** The guide is out of view, so this one leads there. */
-  leads: boolean;
 };
 export type Size = {
   /** In cells. */
@@ -208,12 +206,98 @@ export type Cut = Size & {
   /** What is out of view above, in cells. Its name stays in view. */
   above: number;
 };
+/** What an arrow is about: a name in a line, or else all of the line. */
+export type About = {
+  line: number;
+  /** Where the name is, in units of the line. */
+  at?: readonly [number, number];
+};
+/** The height of an arrow on a page, in cells. */
+export type Spot = {
+  y: number;
+  /** It is just below these words, from where to where. Without them they are
+   * out of view, and it is where the page has its name or its end. */
+  words?: readonly [number, number];
+};
 export type Drawn = {
   page: Page;
   shown: Shown;
-  /** Where a line of the section is on the page, in cells. */
-  at: (line: number) => number;
+  spot: (about: About) => Spot;
 };
+
+const places = new WeakMap<object, Map<string, About | null>>();
+/**
+ * Where some lines of a text have a name first, as a word of its own that is in
+ * no comment. If the line `near` has it, that one is meant.
+ */
+export function named(
+  buffer: Buffer,
+  name: string,
+  { from, to, near = from }: { from: number; to: number; near?: number },
+): About | undefined {
+  // The same text has it in the same place, and every picture asks for it.
+  const known = places.get(buffer.lines) ?? new Map<string, About | null>();
+  places.set(buffer.lines, known);
+  const key = [from, to, near, name].join("/");
+  const old = known.get(key);
+  if (old !== undefined) return old ?? undefined;
+  const quoted = name.replace(/[^\w]/g, "\\$&");
+  const word = new RegExp(`(?<![\\w$])${quoted}(?![\\w$])`, "g");
+  const inLine = (line: number): About | undefined => {
+    for (const { index } of buffer.lines.line(line).matchAll(word)) {
+      const end = index + name.length;
+      const said = buffer
+        .tokens(line)
+        .some((t) => t.kind === "comment" && t.start <= index && t.end >= end);
+      if (!said) return { line, at: [index, end] };
+    }
+    return;
+  };
+  const last = Math.min(to, buffer.lines.count);
+  let found = name && near <= last ? inLine(near) : undefined;
+  for (let line = from; name && !found && line <= last; line++)
+    found = inLine(line);
+  known.set(key, found ?? null);
+  return found;
+}
+/** The words of a line that an arrow is about. */
+function wordsOf(text: string, { at }: About): readonly [number, number] {
+  if (at && at[1] <= text.length) return at;
+  return [text.search(/\S|$/), text.trimEnd().length];
+}
+/**
+ * The part of an arrow that is on a page. It runs in the gap below the row, from
+ * the words to the side where it leaves or comes in, so it covers no letter.
+ */
+export function lead(
+  page: Page,
+  { y, words }: Spot,
+  { right, lit, dotted }: { right: boolean; lit: boolean; dotted: boolean },
+): void {
+  if (!words) return;
+  const [from, to] = words.map((x) => x * 60);
+  const style = {
+    color: lit ? page.ink.accent : page.ink.line,
+    layer: lit ? 3 : 2,
+  };
+  const key = `lead/${Math.round(y * 60)}/${right ? "r" : "l"}${lit ? "!" : ""}`;
+  const middle = y * 60;
+  page.box(from, middle - 1, to - from, 2, {
+    ...style,
+    key: `${key}/${Math.round(from)}`,
+  });
+  const [a, b] = right ? [to, page.width] : [0, from];
+  const run = (x: number, width: number, n: number) =>
+    page.box(x, middle - 0.6, width, 1.2, { ...style, key: `${key}/${n}-` });
+  if (!dotted) run(a, b - a, 0);
+  const pitch = 13;
+  for (let n = 0; dotted && n * pitch < b - a; n++) {
+    const x = right ? b - (n + 1) * pitch : n * pitch;
+    const first = Math.max(a, x),
+      last = Math.min(b, x + 8);
+    run(first, last - first, n);
+  }
+}
 export function sectionPage(
   editor: Editor,
   ink: Ink,
@@ -224,7 +308,7 @@ export function sectionPage(
   /** The wheel moves the group where a section does not scroll by itself. */
   pan: { position: number; max: number; step: number },
 ): Drawn {
-  const { id, entry, buffer, diff, focus, near, large, leads } = view;
+  const { id, entry, buffer, diff, focus, near, large } = view;
   const page = new Page(ink, cut.width, cut.height, large);
   const { width, height, row, small, edge } = page;
   const name = `section:${id}`;
@@ -271,12 +355,9 @@ export function sectionPage(
       );
     if (entry.passing) tool("pin", "Keep", "Keep it when the next one opens");
   }
-  // On the left, because the right end moves when the panel gets another width.
-  if (leads) page.icon("page:files", "historyIcon", "To the guide", 0, 0, icon);
   let y = caption(page, {
     file: entry.file,
     ...(entry.kind !== "file" && { lines: `${lines.from}–${lines.to}` }),
-    ...(leads && { left: row + 4 + edge / 2 }),
     right: right - edge / 2,
     facts: [
       ...(entry.lost ? [{ text: "gone", color: ink.neutral }] : []),
@@ -308,7 +389,10 @@ export function sectionPage(
   } = buffer
     ? measure({ buffer, numbers: true }, large)
     : { font: 11.5, letter: 6.21, row: 16.5 };
-  const shown: Shown = { top: y + 4, row: step, letter, left: 0, rows: [] };
+  const shown: Shown = {
+    ...{ top: y + 4, row: step, letter },
+    ...{ left: 0, columns: 0, rows: [] },
+  };
   const fit = Math.max(1, Math.floor((height - 2 - shown.top) / step));
   /** What is above the page, in rows of code. */
   const hidden = Math.max(0, Math.round((cut.above * 60) / step));
@@ -333,7 +417,7 @@ export function sectionPage(
     }
     const port: Viewport = {
       ...{ id: name, buffer, folds, focus },
-      ...{ numbers: true, signs: focus || near },
+      numbers: true,
       top: cut.long ? scrolled.top : Math.min(above, folds.to),
       slide: scrolled.slide,
       bar: cut.long ? false : "never",
@@ -413,11 +497,37 @@ export function sectionPage(
   return {
     page,
     shown,
-    at(line) {
-      const slot = rows.get(line);
-      if (slot !== undefined) return (shown.top + (slot + 0.5) * step) / 60;
+    spot(about) {
+      const { line } = about;
+      const folds = buffer && !diff ? foldsOf(view, buffer) : undefined;
+      const shows = folds?.first(line) ?? line;
+      const slot = rows.get(line) ?? rows.get(shows);
+      const { left, columns: wide } = shown;
+      if (slot !== undefined && buffer && wide) {
+        const text =
+          diff?.rows[shown.rows[slot].index ?? 0].text ??
+          buffer.lines.line(shows);
+        const { columns } = spread(text);
+        let [from, to] = wordsOf(text, about).map((at) => columns[at]);
+        const block = folds?.begins(shows);
+        if (block && line !== shows) {
+          // What a folded line hides is below the words that stand for it.
+          const used = columns[text.length];
+          const last = (shown.wrap?.rows(shows) ?? 1) - 1;
+          from = Math.max(used + 0.5, last * wide);
+          to = from + (page.widthOf(hiddenIn(block), small) + small) / letter;
+        }
+        const part = Math.floor(from / wide);
+        const x = (column: number) =>
+          (left + Math.min(wide, column - part * wide) * letter) / 60;
+        if (slot + part < shown.rows.length)
+          return {
+            y: (shown.top + (slot + part + 1) * step) / 60,
+            words: [x(from), x(to)],
+          };
+      }
       const [first = line] = rows.keys();
-      return (line <= first ? row / 2 : height - 4) / 60;
+      return { y: (line <= first ? row / 2 : height - 4) / 60 };
     },
   };
 }

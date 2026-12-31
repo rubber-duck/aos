@@ -11,6 +11,7 @@ const { outputFiles } = await build({
       export { screenView } from "./apps/ipp/web/screen-view.mjs";
       export { drawMarks } from "./apps/ipp/web/screen-marks.mjs";
       export { overlayLayout } from "./apps/ipp/web/overlay-layout.mjs";
+      export { checkedSide, sideRoom } from "./apps/ipp/web/side-panel.mjs";
       export { syllables } from "./apps/ipp/web/voice.mjs";
       export { parseMermaid } from "@ipp/graph";`,
     resolveDir: process.cwd(),
@@ -35,6 +36,7 @@ const { outputFiles } = await build({
   write: false,
 });
 const {
+  checkedSide,
   drawElements,
   drawMarks,
   element,
@@ -44,6 +46,7 @@ const {
   parseMermaid,
   readNodes,
   screenView,
+  sideRoom,
   syllables,
   vocabulary,
 } = await import(
@@ -749,6 +752,207 @@ test("the Shell names everyone who reads, as many as fit", () => {
     narrow.controls.find((c) => c.action === "reading:access").tip,
     "Codex, Claude and Voice are reading your screen",
   );
+});
+
+/** The panel of an application, with one list of `count` lines in view. */
+function listed(count, { open = true, total = count, ...more } = {}) {
+  const rows = Array.from({ length: count }, (_, i) => ({
+    about: { id: `file:${i}`, kind: "file" },
+    ...{ text: `part${i}.ts`, icon: "typescript", action: `file:${i}` },
+    ...{ open: false, toggle: `outline:${i}`, end: "M" },
+  }));
+  return checkedSide(
+    { address: "/apps/code", id: "code" },
+    {
+      ...{ layout: "side", anchor: "top-left", title: "Project", icon: "tree" },
+      ...{ toggle: "navigator", open },
+      tabs: [
+        { action: "side:files", text: "Files", icon: "folder", on: true },
+        { action: "side:review", text: "Review", icon: "comment", badge: 2 },
+      ],
+      blocks: [
+        { id: "files", rows, position: 0, total, tree: true },
+        {
+          ...{ id: "tools", end: true },
+          rows: [
+            {
+              buttons: [{ action: "one", text: "One", on: true }],
+              tools: [
+                { action: "back", text: "Back", icon: "back", off: true },
+                { action: "on", text: "Forward", icon: "next" },
+              ],
+            },
+          ],
+        },
+      ],
+      ...more,
+    },
+  );
+}
+const overlayOf = (side, width, height, more = {}) =>
+  overlayLayout(
+    {
+      widgets: [
+        side,
+        {
+          ...{ anchor: "bottom-center", layout: "input" },
+          owner: { address: "/apps/code", id: "code" },
+          items: [],
+          input: { key: "a", placeholder: "Say", label: "Send" },
+        },
+      ],
+      active: "/world/code",
+      owner: { address: "/world/shell", id: "shell" },
+      agents: { available: true, agents: [], windows: [], count: () => 0 },
+      waiting: { count: 0 },
+      views: [],
+      page: 0,
+      ...more,
+    },
+    { width, height },
+  );
+
+test("the panel of an application stands beside the World or over it, with every line in it", () => {
+  for (const [width, height, docked] of [
+    [2560, 1300, true],
+    [1600, 900, true],
+    [1000, 560, true],
+    [900, 700, false],
+    [390, 844, false],
+    [360, 480, false],
+  ]) {
+    const room = sideRoom({ width, height });
+    assert.equal(room.docked, docked);
+    // An application fills the lines that it is told of.
+    const { side, parts, controls, input } = overlayOf(
+      listed(room.rows - 1, { total: 500 }),
+      width,
+      height,
+    );
+    assert.equal(side.covers, room.covers);
+    assert.equal(side.covers > 0, docked);
+    const right = room.x + room.width,
+      bottom = room.y + room.height;
+    assert.ok(right <= width && bottom <= height, `${width}`);
+    const own = controls.filter((c) => c.application === "/apps/code");
+    const all = Array.from({ length: room.rows - 1 }, (_, i) => `file:${i}`);
+    for (const action of [...all, "side:review", "one", "on"])
+      assert.ok(
+        own.some((c) => c.action === action),
+        `${action} at ${width}`,
+      );
+    assert.ok(!own.some((c) => c.action === "back"), "it has nothing to do");
+    for (const { action, x, y, width: w, height: h } of own)
+      if (action !== "navigator")
+        assert.ok(
+          x >= room.x && y >= room.y && x + w <= right && y + h <= bottom,
+          `${action} at ${width}`,
+        );
+    // No two lines share a place, and a line is as high as a finger needs.
+    const lines = own.filter(({ action }) => action.startsWith("file:"));
+    lines.sort((a, b) => a.y - b.y);
+    lines.forEach(({ y, height: h }, i) => {
+      assert.ok(h >= (docked ? 28 : 40));
+      if (i) assert.ok(y >= lines[i - 1].y + h - 0.01);
+    });
+    const words = parts.filter((p) => p.label && p.group === "side:/apps/code");
+    assert.ok(words.length > room.rows);
+    for (const { label, x, size } of words)
+      assert.ok(x >= room.x && x + label.length * size * 0.54 <= right, label);
+    // The line at the bottom stays free.
+    const line = input ?? controls.find((c) => c.editor);
+    if (docked) assert.ok(line.x >= right, `${line.x} at ${width}`);
+    else assert.ok(line.y >= bottom, `${line.y} at ${width}`);
+  }
+});
+
+test("a closed panel leaves its button, which says how much waits in it", () => {
+  const { side, controls, parts } = overlayOf(
+    listed(3, { open: false, waits: 2 }),
+    1200,
+    700,
+  );
+  assert.equal(side.covers, 0);
+  assert.equal(side.elements, undefined);
+  const own = controls.filter((c) => c.application === "/apps/code");
+  assert.deepEqual(
+    own.filter((c) => !c.editor).map((c) => [c.action, c.tip]),
+    [["navigator", "Show Project"]],
+  );
+  assert.ok(parts.some((p) => p.label === "2"));
+  // What cannot work while the connection is lost can still be read.
+  const lost = overlayOf(listed(3), 1200, 700, { lost: { side: true } });
+  assert.ok(lost.parts.some((p) => p.label === "part1.ts"));
+  assert.ok(!lost.controls.some((c) => c.action === "file:1"));
+});
+
+test("a long line in a panel keeps its text before what stands behind it", () => {
+  const { parts } = overlayOf(
+    listed(0, {
+      blocks: [
+        {
+          id: "files",
+          rows: [
+            { text: "now", end: `${"long".repeat(20)}:9`, note: "somewhere" },
+            { text: "word".repeat(30), end: "sections.ts:101" },
+          ],
+        },
+      ],
+    }),
+    1100,
+    700,
+  );
+  const labels = parts.flatMap(({ label }) => label ?? []);
+  assert.ok(labels.includes("now"));
+  assert.ok(labels.some((label) => /^(?:long)+\w*…$/.test(label)));
+  assert.ok(labels.some((label) => /^(?:word){3}.*…$/.test(label)));
+});
+
+test("a panel of an application is taken only if all of it makes sense", () => {
+  const row = (value) => ({ blocks: [{ id: "a", rows: [value] }] });
+  for (const [wrong, why] of [
+    [{ title: "" }, /title/],
+    [{ icon: "nothing" }, /icon/],
+    // An application cannot look as if it listened or read the screen.
+    [{ icon: "mic" }, /icon/],
+    [row({ text: "x", icon: "eye" }), /icon/],
+    [row({ text: 7 }), /text/],
+    [row({ text: "x", action: "" }), /action/],
+    [row({ text: "x", tone: "red" }), /tone/],
+    [row({ text: "x", depth: -1 }), /depth/],
+    [row({ buttons: [{ action: "x" }] }), /text/],
+    [{ blocks: [1, 2].map(() => ({ id: "a", rows: [] })) }, /id/],
+    [{ anchor: "top-right" }, /anchor/],
+  ])
+    assert.throws(() => listed(1, wrong), why, JSON.stringify(wrong));
+  // A path can be in an action, and a line break cannot be in a line.
+  const { items, blocks } = listed(
+    1,
+    row({ text: "a\nb", action: "file:src/a b/ü.ts" }),
+  );
+  assert.ok(items.some(({ action }) => action === "file:src/a b/ü.ts"));
+  assert.equal(blocks[0].rows[0].text, "a b");
+});
+
+test("agents read the panel of an application as a part of it", () => {
+  const view = screenView((address) => address);
+  const scene = room();
+  const [area] = scene.areas.filter(({ owner }) => owner === "/apps/ops");
+  const { side } = overlayOf(listed(3), 1600, 900);
+  view.update({
+    ...scene,
+    side: { area: area.address, owner: "/apps/ops", elements: side.elements },
+  });
+  const { text } = view.read();
+  assert.match(text, /^ {2}\d+ group "Project"$/m);
+  assert.match(text, /^ {4}\d+ choice "What to list" · selected Files/m);
+  assert.match(text, /^ {4}\d+ file "part1\.ts"/m);
+  // Another application cannot put a panel into this one.
+  view.update({
+    ...scene,
+    side: { area: area.address, owner: "/apps/x", elements: side.elements },
+  });
+  assert.doesNotMatch(view.read().text, /group "Project"/);
 });
 
 test("an application cannot describe another one or repeat an ID across its surfaces", () => {

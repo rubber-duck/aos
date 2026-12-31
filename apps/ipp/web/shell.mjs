@@ -1,4 +1,5 @@
 import { role } from "./areas.mjs";
+import { checkedSide } from "./side-panel.mjs";
 
 const anchors = new Set([
   "top-left",
@@ -38,6 +39,7 @@ function token(value) {
 }
 /** The keys an application may use. The browser and the Shell have the rest. */
 const appKeys = [
+  "mod+b",
   "mod+k",
   "mod+.",
   "mod+enter",
@@ -56,11 +58,12 @@ const trayIcons = new Set([
 /** Only the Shell's own actors can say that somebody listens or reads. */
 const systemIcons = new Set(["mic", "muted", "eye"]);
 
-function widget(
-  owner,
-  { anchor, items, progress, layout = "row", input },
-  contextual = false,
-) {
+function widget(owner, value, contextual = false) {
+  const { anchor, items, progress, layout = "row", input } = value;
+  if (layout === "side") {
+    if (!contextual) throw Error("A side panel requires an active application");
+    return checkedSide(owner, value);
+  }
   if (layout === "input") {
     if (!contextual || anchor !== "bottom-center" || !input)
       throw Error("Input requires an active application slot");
@@ -455,10 +458,14 @@ export async function startShell(host, manager, changed) {
               payload,
             );
             // An application says the same again for each new picture. That
-            // must not refuse a key that is pressed meanwhile.
-            controlsChanged =
-              JSON.stringify(applications.get(instance)) !==
-              JSON.stringify(next);
+            // must not refuse a key that is pressed meanwhile. Neither must the
+            // panel at the side, where a press names its action.
+            const meant = (app) =>
+              JSON.stringify({
+                ...app,
+                widgets: app?.widgets.filter((w) => w.layout !== "side"),
+              });
+            controlsChanged = meant(applications.get(instance)) !== meant(next);
             applications.set(instance, next);
           } else if (type === "dialog.set") {
             if (instance !== active || !applications.has(instance))
