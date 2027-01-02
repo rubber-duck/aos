@@ -84,6 +84,10 @@ async function start({ systems, reduced, areas, settings }) {
       }
       return values;
     },
+    async ids() {
+      const { entities } = await world.inspect();
+      return entities.flatMap((e) => e.metadata.symbolicId ?? []);
+    },
     /** All different `values` that a part has in the next seconds. */
     async follow(id, seconds) {
       const seen = [];
@@ -108,7 +112,7 @@ async function start({ systems, reduced, areas, settings }) {
 let bundled;
 const bundle = () =>
   (bundled ??= build({
-    entryPoints: [join(root, "apps/ipp/grid/world.jsx")],
+    entryPoints: [join(root, "apps/ipp/grid/world.tsx")],
     format: "esm",
     write: false,
     bundle: true,
@@ -117,6 +121,37 @@ const bundle = () =>
     alias: { "grid-wasm": resolve(root, "work/ipp-grid/lattice.js") },
     define: { "process.env.NODE_ENV": '"production"', "import.meta.url": '""' },
   }).then(({ outputFiles }) => outputFiles[0].text));
+
+/** The module that places floors and the assistant, without a World. */
+export async function worldManager() {
+  const { outputFiles } = await build({
+    stdin: {
+      contents: 'export * from "./apps/ipp/world/world-manager.ts";',
+      resolveDir: root,
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    alias: { "@aos": join(root, "packages/aos/index.ts") },
+    plugins: [
+      {
+        name: "ipp",
+        setup(build) {
+          build.onResolve({ filter: /^@ipp$/ }, () => ({
+            path: "ipp",
+            namespace: "ipp",
+          }));
+          build.onLoad({ filter: /.*/, namespace: "ipp" }, () => ({
+            contents: "export const storeWorld = (world) => world;",
+          }));
+        },
+      },
+    ],
+  });
+  return import(
+    `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
+  );
+}
 
 /**
  * Opens a World of `width` by `height` pixels with the `areas` and `settings`
@@ -175,6 +210,8 @@ export async function openWorld({
      * nothing if it is not there.
      */
     values: (id) => page.evaluate((id) => window.bench.values(id), id),
+    /** The ids of all parts that are there. */
+    ids: () => page.evaluate(() => window.bench.ids()),
     /** All different `values` of a part in the next `seconds`, or null. */
     follow: (id, seconds) =>
       page.evaluate((args) => window.bench.follow(...args), [id, seconds]),

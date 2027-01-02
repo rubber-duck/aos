@@ -1,11 +1,12 @@
 import type { ObjectValue } from "@aos";
-import { markdown, type Line } from "./markdown";
+import { ascent, cut, type Letters, widthOf } from "@ipp/letters";
+import { lettersOf, type Line, markdown, pad } from "./markdown";
 import { pending } from "./model";
 import { scaleOf } from "./scale";
 import { hadEffects, toolLog } from "./tool-log";
 
 type Row = { line: Line; start: number; height: number; note?: boolean };
-type Flow = { columns: number; portrait: boolean; rows: Row[]; height: number };
+type Flow = { space: number; portrait: boolean; rows: Row[]; height: number };
 
 // ChatModel replaces the last reply object when new output arrives. Earlier
 // messages keep their identity, so scrolling never has to parse them again.
@@ -13,25 +14,26 @@ const cache = new WeakMap<ObjectValue, Flow>();
 
 function layout(
   message: ObjectValue,
-  columns: number,
+  /** The width of a line, in sizes of its letters. */
+  space: number,
   portrait: boolean,
 ): Flow {
   const saved = cache.get(message);
-  if (saved?.columns === columns && saved.portrait === portrait) return saved;
+  if (saved?.space === space && saved.portrait === portrait) return saved;
   let lines: Line[] = [];
   // A comfortable line for reading, however wide the window is.
-  const measure = portrait ? columns : Math.min(columns, 72);
+  const measure = portrait ? space : Math.min(space, 36);
   if (typeof message.prompt === "string")
     lines = markdown(message.prompt, measure, true);
   else if (typeof message.text === "string") {
     lines = markdown(
       message.text || (pending(String(message.status)) ? "" : "(Empty reply)"),
-      columns,
+      space,
       false,
       measure,
     );
     if (message.truncated)
-      lines.push(...markdown("[Reply truncated]", columns, true));
+      lines.push(...markdown("[Reply truncated]", space, true));
   } else if (!pending(String(message.status))) {
     const detail =
       message.status === "interrupted"
@@ -43,7 +45,7 @@ function layout(
             : message.status === "stopped"
               ? ""
               : "Could not confirm the response. Reopen this chat to check.";
-    if (detail) lines = markdown(detail, columns, true);
+    if (detail) lines = markdown(detail, space, true);
   }
   let notes = 0;
   if (message.status === "stopped") {
@@ -51,14 +53,14 @@ function layout(
     const note =
       "Stopped by you." +
       (hadEffects(message) ? " What it already did stays done." : "");
-    const added = markdown(note, columns, true);
+    const added = markdown(note, space, true);
     notes = added.length;
     lines.push(...added);
   }
   if (message.status === "conflict")
     lines = markdown(
       "Could not confirm write to original. Check provider history before continuing.",
-      columns,
+      space,
       true,
     );
   // Body lines and scrolling use a common unit. Table cells get additional
@@ -78,7 +80,7 @@ function layout(
     height += row.height;
     return row;
   });
-  const result = { columns, portrait, rows, height: Math.ceil(height) };
+  const result = { space, portrait, rows, height: Math.ceil(height) };
   cache.set(message, result);
   return result;
 }
@@ -145,20 +147,13 @@ export function transcript(
 ) {
   const scale = scaleOf(portrait);
   const { step, font } = scale;
-  const advance = font * 0.54;
-  const name = Array.from(agentLabel);
-  const agent =
-    name.length > 14 ? name.slice(0, 13).join("") + "…" : agentLabel;
-  const labelSize = font;
+  const speaks: Letters = { size: font, face: "name" };
+  const agent = cut(agentLabel, speaks, 7.5 * font);
   const speaker = portrait ? 26 : 50;
   const left = portrait
     ? 26
-    : Math.max(
-        98,
-        Math.ceil(speaker + 18 + Math.min(14, name.length) * advance),
-      );
+    : Math.max(100, Math.ceil(speaker + 18 + widthOf(agent, speaks)));
   const width = 460 - left;
-  const columns = Math.floor(width / advance);
   let total = 0;
   const blocks: {
     index: number;
@@ -172,7 +167,7 @@ export function transcript(
     live: boolean;
   }[] = [];
   for (const [index, message] of messages.entries()) {
-    const { rows, height } = layout(message, columns, portrait);
+    const { rows, height } = layout(message, width / font, portrait);
     const expanded = expandedTools.has(index);
     const runs =
       !!live &&
@@ -255,7 +250,7 @@ export function transcript(
         ? ink.accent
         : block.error
           ? ink.error
-          : ink.text;
+          : ink.agent;
       // The message that was sent last is a press like any other.
       const sent =
         block.index === messages.length - 2 && block.prompt && !block.tools
@@ -307,7 +302,7 @@ export function transcript(
       const clockRow = spoken && block.end - block.start > 1 ? 2 : 1;
       if (spoken && (portrait || !timed || clockRow > 1))
         parts.push({
-          x: portrait ? speaker + 3 * advance : speaker,
+          x: speaker + (portrait ? widthOf(label, speaks) : 0),
           y: portrait ? y + 2 : y + step,
           label: portrait ? " · spoken" : "spoken",
           color: tone,
@@ -326,8 +321,7 @@ export function transcript(
         y,
         label,
         color: tone,
-        size: labelSize,
-        bold: true,
+        ...speaks,
         layer: 4,
       });
 
@@ -338,7 +332,7 @@ export function transcript(
         const text = portrait ? date + "  " + clock : clock;
         // Both gutters are reserved, so hover never shifts the body.
         parts.push({
-          x: portrait ? 456 - text.length * size * 0.54 : speaker,
+          x: portrait ? 456 - widthOf(text, { size }) : speaker,
           y: portrait ? y + 2 : y + clockRow * step,
           label: text,
           size,
@@ -389,9 +383,7 @@ export function transcript(
           parts.push({
             x: left + font * 1.5,
             y: yAt(row),
-            label: Array.from(live)
-              .slice(0, columns - 4)
-              .join(""),
+            label: cut(live, { size: font }, width - font * 1.5),
             color: ink.neutral,
             size: font,
             layer: 4,
@@ -408,7 +400,7 @@ export function transcript(
         const textRow = start + (row.height - 1) / 2;
         const lineY = yAt(textRow);
         if (tableWidth) {
-          const w = tableWidth * advance;
+          const w = tableWidth * font;
           const a = yAt(Math.max(from, start)),
             b = yAt(Math.min(to, end));
           rect(
@@ -435,8 +427,9 @@ export function transcript(
         else if (kind === "rule")
           rect(left, lineY + step / 2, width, 1, ink.line);
         for (const run of runs) {
-          const x = left + advance * (run.x + (kind === "code" ? 1 : 0));
-          const w = advance * run.width;
+          const x = left + font * (run.x + (kind === "code" ? pad : 0));
+          const w = font * run.width;
+          const { size, face } = lettersOf(run);
           const color = block.error
             ? ink.error
             : row.note
@@ -444,16 +437,18 @@ export function transcript(
               : kind === "quote" || run.strike
                 ? ink.neutral
                 : ink.text;
-          if (run.code && !tableWidth)
+          if (run.code && !tableWidth && kind !== "code")
             rect(x - 1, lineY, w + 2, step, ink.surface);
           if (run.link) rect(x, lineY + step - 2, w, 1, color);
           if (run.strike) rect(x, lineY + step / 2, w, 1, color);
           parts.push({
             x,
-            y: lineY,
+            // On the same line as words of another size.
+            y: lineY + ascent * font * (1 - size),
             label: run.text,
             color,
-            size: font,
+            size: font * size,
+            ...(face && { face }),
             layer: 4,
             bold: !!run.bold,
             italic: !!run.italic,

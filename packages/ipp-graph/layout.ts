@@ -368,21 +368,29 @@ export function settle(
       `from ${source}`,
       `to ${target}`,
     ];
-    for (const { index } of items)
-      if (kept[index] && field.keep(kept[index], keys(edges[index])))
+    // A link never goes below both of its ends.
+    const low = (a: number, b: number) =>
+      Math.min(plan.blocks[a].y, plan.blocks[b].y);
+    for (const { index, a, b } of items)
+      if (kept[index] && field.keep(kept[index], keys(edges[index]), low(a, b)))
         routes[index] = kept[index];
     for (const { index, a, b } of items) {
       if (routes[index]) continue;
-      const target_ports = field.nodePorts(b);
-      const path = field.route({
-        source:
-          a === b
-            ? field.nodePorts(a).filter((p) => p.way === 0)
-            : field.nodePorts(a),
-        target:
-          a === b ? target_ports.filter((p) => p.way === 2) : target_ports,
-        keys: keys(edges[index]),
-      });
+      const path = field.route(
+        (height) => {
+          const [source, target] = [a, b].map((n) =>
+            field.nodePorts(n, height),
+          );
+          const own = (ports: typeof source, way: number) =>
+            a === b ? ports.filter((p) => p.way === way) : ports;
+          return {
+            source: own(source, 0),
+            target: own(target, 2),
+            keys: keys(edges[index]),
+          };
+        },
+        low(a, b),
+      );
       if (!path.length) missing++;
       if (field.overlaps + 10 * missing >= limit) return;
       routes[index] = path.length ? path : leap(plan.blocks[a], plan.blocks[b]);
@@ -609,12 +617,17 @@ export function settle(
       const paths = new Map<Pair, Point[]>();
       for (const pair of [...pairs].sort((a, b) => far(a) - far(b))) {
         const { source, target } = pair;
-        const path = field.route({
-          source: field.platformPorts(required(at.get(source))),
-          target: field.platformPorts(required(at.get(target))),
-          keys: [source, target],
-          around: true,
-        });
+        const pairKeys = [source, target];
+        const ends = [source, target].map((id) => required(at.get(id)));
+        const path = field.route(
+          (height) => {
+            const [source, target] = ends.map((n) =>
+              field.platformPorts(n, height),
+            );
+            return { source, target, keys: pairKeys, around: true };
+          },
+          Math.min(...ends.map((n) => plan.platforms[n].low)),
+        );
         paths.set(pair, path.length ? path : leap(area(source), area(target)));
       }
       memory.bundles = pairs.map((pair) => ({

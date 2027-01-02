@@ -1,7 +1,10 @@
-// Markdown for a fixed-pitch IPP canvas. Positions and widths are in glyph
-// advances, so wrapping, the scrollbar and painting share one row model.
-// No HTML, image loading or navigation is delegated to the browser.
+// Markdown for a canvas of IPP. Positions and widths are in sizes of its letters,
+// so wrapping, the scrollbar and painting share one row model. No HTML, image
+// loading or navigation is delegated to the browser.
+import { type Letters, lengthIn, widthOf } from "@ipp/letters";
+
 type Style = {
+  title?: boolean;
   bold?: boolean;
   italic?: boolean;
   code?: boolean;
@@ -15,13 +18,20 @@ export type Line = {
   tableWidth?: number;
   end?: boolean;
 };
+/** The space on both sides of what is in a cell or in a block of code. */
+export const pad = 0.5;
+/** How the words of a run are written. Letters of code are a little larger. */
+export const lettersOf = ({ code, title }: Style): Letters =>
+  code
+    ? { size: 0.92, face: "code" }
+    : { size: 1, face: title ? "name" : "text" };
 
 function inline(text: string, style: Style = {}, depth = 0) {
   const runs: Run[] = [];
   let x = 0;
   function add(value: string, marks: Style) {
     if (!value) return;
-    const width = Array.from(value).length;
+    const width = widthOf(value, lettersOf(marks));
     runs.push({ ...marks, text: value, x, width });
     x += width;
   }
@@ -74,40 +84,67 @@ function inline(text: string, style: Style = {}, depth = 0) {
   return runs;
 }
 
-function wrap(runs: Run[], columns: number, literal = false): Line[] {
-  columns = Math.max(1, columns);
-  const chars = Array.from(runs.map((r) => r.text).join(""));
-  if (!chars.length) return [{ runs: [] }];
-  const rows: Line[] = [];
-  let index = 0;
-  for (let start = 0; start < chars.length; ) {
-    let end = Math.min(start + columns, chars.length);
-    if (!literal && end < chars.length && chars[end] !== " ") {
-      for (let j = end - 1; j > start; j--) {
-        if (chars[j] !== " ") continue;
-        end = j;
-        break;
-      }
+type Spot = { run: number; at: number };
+/** Where a line from `from` on has no more space. */
+function full(runs: Run[], from: Spot, space: number): Spot {
+  // What needs exactly this much still fits after some arithmetic.
+  let left = space + 1e-6;
+  let { run, at } = from;
+  for (; run < runs.length; run++, at = 0) {
+    const text = runs[run].text.slice(at);
+    const letters = lettersOf(runs[run]);
+    const fits = lengthIn(text, letters, left);
+    if (fits < text.length) {
+      const [first = ""] = text;
+      const stuck = run === from.run && !fits;
+      return { run, at: at + (stuck ? first.length : fits) };
     }
+    left -= widthOf(text, letters);
+  }
+  return { run, at };
+}
+/** The last gap between two words up to there, if the line has one. */
+function gap(runs: Run[], from: Spot, end: Spot): Spot {
+  if (end.run === runs.length || runs[end.run].text[end.at] === " ") return end;
+  let { run, at } = end;
+  for (;;) {
+    const found = at && runs[run].text.lastIndexOf(" ", at - 1);
+    if (at && found > (run === from.run ? from.at : -1))
+      return { run, at: found };
+    if (run === from.run) return end;
+    at = runs[--run].text.length;
+  }
+}
+function wrap(all: Run[], space: number, literal = false): Line[] {
+  const runs = all.filter((run) => run.text);
+  const rows: Line[] = [];
+  let from: Spot = { run: 0, at: 0 };
+  do {
+    const stop = full(runs, from, space);
+    const end = literal ? stop : gap(runs, from, stop);
     const row: Run[] = [];
-    while (index < runs.length && runs[index].x < end) {
-      const r = runs[index];
-      const a = Math.max(start, r.x);
-      const b = Math.min(end, r.x + r.width);
-      if (b > a)
-        row.push({
-          ...r,
-          x: a - start,
-          width: b - a,
-          text: chars.slice(a, b).join(""),
-        });
-      if (r.x + r.width > end) break;
-      index++;
+    let x = 0;
+    for (let run = from.run; run <= end.run && run < runs.length; run++) {
+      const text = runs[run].text.slice(
+        run === from.run ? from.at : 0,
+        run === end.run ? end.at : undefined,
+      );
+      if (!text) continue;
+      const width = widthOf(text, lettersOf(runs[run]));
+      row.push({ ...runs[run], text, x, width });
+      x += width;
     }
     rows.push({ runs: row });
-    start = end;
-    if (!literal) while (chars[start] === " ") start++;
-  }
+    // The next line starts with a word.
+    from = end;
+    while (from.run < runs.length) {
+      const { run, at } = from;
+      if (at === runs[run].text.length) from = { run: run + 1, at: 0 };
+      else if (!literal && runs[run].text[at] === " ")
+        from = { run, at: at + 1 };
+      else break;
+    }
+  } while (from.run < runs.length);
   return rows;
 }
 
@@ -119,32 +156,46 @@ function cells(text: string) {
     .map((s) => s.trim());
 }
 
+const widthOfAll = (runs: Run[]) => runs.reduce((n, run) => n + run.width, 0);
+/** A column of a table is at least this wide. */
+const least = 1.7;
+/**
+ * Gives short columns their natural width, and shares what is left among longer
+ * ones. The outside edges stay flush, even when every cell is short.
+ */
+function share(natural: number[], space: number) {
+  let left = space;
+  let most = Infinity;
+  for (const [i, width] of [...natural].sort((a, b) => a - b).entries()) {
+    const part = left / (natural.length - i);
+    if (width > part) {
+      most = part;
+      break;
+    }
+    left -= width;
+  }
+  const widths = natural.map((width) => Math.min(width, most));
+  const spare = space - widths.reduce((a, b) => a + b, 0);
+  return widths.map((width) => width + spare / widths.length);
+}
+
 function table(
   raw: string[][],
   align: string[],
-  columns: number,
+  space: number,
   minWidth: number,
 ) {
   const rows: Line[] = [];
   const matrix = raw.map((row, i) =>
     row.map((cell) => inline(cell, { bold: i === 0 })),
   );
-  // Give short columns their natural width and share the remainder among
-  // longer ones. Keep a character of breathing room around each cell.
-  const widths = align.map((_, i) =>
-    Math.max(
-      3,
-      ...matrix.map((row) => row[i].reduce((n, run) => n + run.width, 0)),
-    ),
+  const natural = align.map((_, i) =>
+    Math.max(least, ...matrix.map((row) => widthOfAll(row[i]))),
   );
-  const natural = widths.reduce((a, b) => a + b, align.length * 2);
-  const tableWidth = Math.min(columns, Math.max(minWidth, natural));
-  const budget = tableWidth - align.length * 2;
-  for (let n = widths.reduce((a, b) => a + b, 0); n > budget; n--)
-    widths[widths.indexOf(Math.max(...widths))]--;
-  // Keep the outside edges flush, even when every cell is short.
-  const spare = budget - widths.reduce((a, b) => a + b, 0);
-  for (let j = 0; j < spare; j++) widths[j % widths.length]++;
+  const around = align.length * 2 * pad;
+  const whole = natural.reduce((a, b) => a + b, around);
+  const tableWidth = Math.min(space, Math.max(minWidth, whole));
+  const widths = share(natural, tableWidth - around);
   for (const [i, row] of matrix.entries()) {
     const wrapped = row.map((r, j) => wrap(r, widths[j]));
     const count = Math.max(...wrapped.map((c) => c.length));
@@ -153,14 +204,14 @@ function table(
       let x = 0;
       for (const [j, cell] of wrapped.entries()) {
         const marks = cell[k]?.runs ?? [];
-        const room = widths[j] - marks.reduce((n, r) => n + r.width, 0);
+        const room = widths[j] - widthOfAll(marks);
         const shift = align[j].endsWith(":")
           ? align[j].startsWith(":")
             ? room / 2
             : room
           : 0;
-        for (const r of marks) runs.push({ ...r, x: r.x + x + 1 + shift });
-        x += widths[j] + 2;
+        for (const r of marks) runs.push({ ...r, x: r.x + x + pad + shift });
+        x += widths[j] + 2 * pad;
       }
       rows.push({
         runs,
@@ -173,15 +224,16 @@ function table(
   return rows;
 }
 
-function literal(text: string) {
-  return [{ text, width: Array.from(text).length, x: 0 }];
-}
+const literal = (text: string, code = false): Run[] => [
+  { text, x: 0, width: 0, ...(code && { code }) },
+];
 
 export function markdown(
   source: string,
-  columns: number,
+  /** The width of a line. */
+  space: number,
   plain = false,
-  minTableWidth = columns,
+  minTableWidth = space,
 ): Line[] {
   const rows: Line[] = [];
   const lines = source.replace(/\r\n?/g, "\n").replace(/\t/g, "  ").split("\n");
@@ -189,14 +241,14 @@ export function markdown(
   for (let i = 0; i < lines.length; i++) {
     const value = lines[i];
     if (plain) {
-      rows.push(...wrap(literal(value), columns));
+      rows.push(...wrap(literal(value), space));
       continue;
     }
     const ticks = value.match(/^\s*(`{3,}|~{3,})/);
     if (fence) {
       if (ticks?.[1].startsWith(fence) && value.trim() === ticks[1]) fence = "";
       else
-        for (const row of wrap(literal(value), columns - 2, true))
+        for (const row of wrap(literal(value, true), space - 2 * pad, true))
           rows.push({ ...row, kind: "code" });
       continue;
     }
@@ -209,7 +261,7 @@ export function markdown(
       const first = cells(value);
       if (
         align.length === first.length &&
-        align.length * 5 <= columns &&
+        align.length * (least + 2 * pad) <= space &&
         align.every((s) => /^:?-+:?$/.test(s))
       ) {
         const data = [first];
@@ -220,7 +272,7 @@ export function markdown(
           data.push(row);
           i++;
         }
-        rows.push(...table(data, align, columns, minTableWidth));
+        rows.push(...table(data, align, space, minTableWidth));
         continue;
       }
     }
@@ -232,19 +284,21 @@ export function markdown(
     const quote = value.match(/^\s*>\s?/);
     const list = value.match(/^( *)([-*+]|\d{1,6}[.)])\s+/);
     const prefix = list ? (list[2].length === 1 ? "•" : list[2]) : "";
-    const indent = list ? Math.min(list[1].length, 6) : 0;
-    const pad = list ? indent + prefix.length + 1 : quote ? 2 : 0;
+    const indent = list ? Math.min(list[1].length, 6) * 0.5 : 0;
+    const mark = widthOf(prefix, { size: 1 });
+    const start = list ? indent + mark + 0.5 : quote ? 1 : 0;
     const body = value.slice((heading ?? quote ?? list)?.[0].length ?? 0);
-    const wrapped = wrap(inline(body, { bold: !!heading }), columns - pad);
+    const style = heading ? { title: true } : {};
+    const wrapped = wrap(inline(body, style), space - start);
     for (const [i, line] of wrapped.entries()) {
       if (heading) line.kind = "heading";
       if (quote) line.kind = "quote";
-      for (const run of line.runs) run.x += pad;
+      for (const run of line.runs) run.x += start;
       if (list && !i)
         line.runs.unshift({
           text: prefix,
           x: indent,
-          width: prefix.length,
+          width: mark,
           bold: true,
         });
       rows.push(line);

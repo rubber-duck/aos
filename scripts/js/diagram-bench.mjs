@@ -8,7 +8,8 @@ import { openWorld } from "./world-bench.mjs";
 const root = resolve(import.meta.dirname, "../..");
 const ipp = resolve(process.env.IPP_ROOT ?? "../ipp");
 const entry = `
-export { createDiagramScene } from "./apps/ipp/grid/diagram.jsx";
+export { createFonts, fontFiles } from "./apps/ipp/presentation.mjs";
+export { createDiagramScene } from "./apps/ipp/grid/diagram.tsx";
 export { createGraphScene, graphView, parseMermaid } from "./packages/ipp-graph/index.ts";`;
 
 let bundled;
@@ -20,15 +21,19 @@ const bundle = () =>
     bundle: true,
     jsx: "automatic",
     nodePaths: [join(ipp, "node_modules")],
-    alias: { "grid-wasm": resolve(root, "work/ipp-grid/lattice.js") },
+    alias: {
+      "grid-wasm": resolve(root, "work/ipp-grid/lattice.js"),
+      "@ipp/letters": resolve(root, "packages/ipp/letters.ts"),
+    },
     define: { "process.env.NODE_ENV": '"production"', "import.meta.url": '""' },
   }).then(({ outputFiles }) => outputFiles[0].text));
 
 /** Runs in the page. */
 async function attach({ floor, reduced }) {
   const load = (path) => import(path);
-  const { createDiagramScene, createGraphScene, graphView, parseMermaid } =
+  const { createDiagramScene, createFonts, fontFiles, ...graph } =
     await load("/diagram.js");
+  const { createGraphScene, graphView, parseMermaid } = graph;
   globalThis.ippGrid = { createDiagramScene };
   const { bench } = window;
   const { host, contract } = bench;
@@ -36,10 +41,13 @@ async function attach({ floor, reduced }) {
   const letters = await host.createWorld({
     selectedSystems: ["ipp.asset-dependencies", "ipp.canvas", "ipp.gui"],
   });
-  const bytes = await (await fetch("/shure-tech-mono.ippf")).arrayBuffer();
-  const { source: font } = await (
-    await host.openWorld(letters.reference)
-  ).createAsset(17, bytes);
+  const fonts = await Promise.all(
+    fontFiles.map(async (path) => (await fetch(path)).arrayBuffer()),
+  );
+  const font = await createFonts(
+    await host.openWorld(letters.reference),
+    fonts,
+  );
   const scene = await createGraphScene(world, contract, host, reduced);
   bench.diagrams = {
     draw: (graphs) =>

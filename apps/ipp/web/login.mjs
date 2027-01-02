@@ -1,3 +1,13 @@
+// Its colors, see schemes.mjs. The style sheet has all of them. This page can not
+// load anything else yet, so it reads what remembered.mjs has written.
+function colors() {
+  const asked = new URLSearchParams(location.search).get("scheme");
+  if (asked) return asked;
+  try {
+    return JSON.parse(localStorage.getItem("aos-light")).scheme;
+  } catch {}
+}
+document.documentElement.dataset.scheme = colors() ?? "";
 const form = document.querySelector("form");
 if (form) {
   const code = form.querySelector("input");

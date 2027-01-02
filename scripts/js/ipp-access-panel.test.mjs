@@ -22,8 +22,9 @@ before(async () => {
     build({
       stdin: {
         contents: `
-          export * from "./apps/ipp/grid/access-panel.jsx";
+          export * from "./apps/ipp/grid/access-panel.tsx";
           export { accessDesk } from "./apps/ipp/web/access-desk.mjs";
+          export { createFonts, fontFiles } from "./apps/ipp/presentation.mjs";
           export { iconFont } from "./apps/ipp/web/icons.mjs";
           export { attachCanvasGuiInput } from "@ipp/react/gui";`,
         resolveDir: root,
@@ -48,6 +49,7 @@ async function start({ states, systems, reduced }) {
   const load = (path) => import(path);
   const { createAccessPanel, panelSize, accessDesk, iconFont, ...gui } =
     await load("/panel.js");
+  const { createFonts, fontFiles } = gui;
   const contract = await load("/ipp/generated.js");
   const { createWorkerHost } = await load("/ipp/worker.js");
   const canvas = document.querySelector("canvas");
@@ -63,11 +65,13 @@ async function start({ states, systems, reduced }) {
   const surface = await host.presentation.surface();
   const { reference } = await host.createWorld({ selectedSystems: systems });
   const world = await host.openWorld(reference);
-  const file = await fetch("/shure-tech-mono.ippf");
-  const font = await world.createAsset(17, await file.arrayBuffer());
+  const fonts = await Promise.all(
+    fontFiles.map(async (path) => (await fetch(path)).arrayBuffer()),
+  );
+  const font = await createFonts(world, fonts);
   const icons = await world.createAsset(17, iconFont());
   const panel = createAccessPanel(host, world, contract, {
-    font: font.source,
+    font,
     icons: icons.source,
     reduced,
     close: () => {
@@ -395,14 +399,12 @@ async function look({ page, drawn }) {
 test("one line shows the focus and goes along with it", async (t) => {
   for (const reduced of [true, false]) {
     const ui = await open(t, { ...desktop, reduced });
-    await ui.page.locator("canvas").focus();
-    // What is chosen has a rim in the same cyan, but only the line is thicker
-    // than one pixel.
+    let before;
+    // What is chosen and written is white, too, but it was there before.
     const line = async () => {
       const at = await look(ui);
       const lit = (x, y) => {
-        const [r, g, b] = at(x, y);
-        return g > 200 && b > 200 && r < 0.8 * g;
+        return Math.min(...at(x, y)) > 200 && !before?.has(`${x} ${y}`);
       };
       const found = [];
       for (let y = 0; y < 735; y++)
@@ -411,6 +413,8 @@ test("one line shows the focus and goes along with it", async (t) => {
             found.push([x, y]);
       return found;
     };
+    before = new Set((await line()).map((p) => p.join(" ")));
+    await ui.page.locator("canvas").focus();
     const places = [];
     for (let n = 0; n < 4; n++) {
       await ui.page.keyboard.press("Tab");
@@ -451,21 +455,27 @@ test("a decision stays down until its result is known", async (t) => {
     }, outcome);
     await ui.page.waitForTimeout(200);
     const at = await look(ui);
-    const colors = { cyan: 0, red: 0 };
+    const colors = { white: 0, red: 0 };
     for (let y = 640; y < 710; y++)
       for (let x = 780; x < 1030; x++) {
         const [r, g, b] = at(x, y);
-        if (g > 130 && g > 1.7 * r && b > 1.7 * r) colors.cyan++;
+        if (Math.min(r, g, b) > 170) colors.white++;
         if (r > 130 && r > 1.6 * g) colors.red++;
       }
     return colors;
   };
   const rest = await rim(undefined);
-  assert.deepEqual(rest, { cyan: 0, red: 0 });
+  // Only the text of the buttons is white.
+  assert.equal(rest.red, 0);
   const held = await rim("held");
-  assert.ok(held.cyan > 300 && held.red === 0, JSON.stringify(held));
+  const more = held.white - rest.white;
+  assert.ok(more > 300 && held.red === 0, JSON.stringify({ rest, held }));
   const failed = await rim("failed");
-  assert.ok(failed.red > 300 && failed.cyan === 0, JSON.stringify(failed));
-  assert.deepEqual(await rim("unknown"), rest);
+  assert.ok(failed.red > 300, JSON.stringify(failed));
+  const unknown = await rim("unknown");
+  assert.equal(unknown.red, 0);
+  // The edges of the letters take a little of the color behind them.
+  for (const { white } of [failed, unknown])
+    assert.ok(Math.abs(white - rest.white) < 30, `${white}, ${rest.white}`);
   assert.deepEqual(ui.errors, []);
 });

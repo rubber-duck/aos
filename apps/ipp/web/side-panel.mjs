@@ -5,6 +5,7 @@
 import { palette } from "./cyber-glass.mjs";
 import { icons } from "./icons.mjs";
 import { roles } from "./language.mjs";
+import { cut, widthOf } from "./semantics.mjs";
 
 const { text: ink, neutral, line: rule, error } = palette;
 const tones = {
@@ -12,12 +13,16 @@ const tones = {
   strong: ink,
   quiet: neutral,
   accent: roles.you.text,
+  agent: roles.agent.text,
   attention: roles.waits.text,
   error,
 };
 /** Only the Shell's own actors can say that somebody listens or reads. */
 const system = new Set(["mic", "muted", "eye", "shield"]);
-const advance = 0.54;
+/** What a line can be written with, see packages/ipp/letters.ts. */
+const faces = new Set(["name", "label"]);
+/** Capitals look larger than they are. */
+const caps = (size) => ({ size: Math.round(size * 0.78), face: "label" });
 const pad = 14;
 /** Between two blocks, with the line that parts them. */
 const apart = 9;
@@ -46,8 +51,8 @@ export function sideRoom({ width, height }) {
   return {
     ...{ x: edge, y, width: w, height: h, row, size, bar, docked },
     rows: Math.max(1, Math.floor(free / row)),
-    /** How many letters a line without an icon has. */
-    columns: Math.floor((w - 2 * pad - 4) / (size * advance)),
+    /** How long a line without an icon is, in sizes of its letters. */
+    space: (w - 2 * pad - 4) / size,
     /** How much of the screen it takes from everything else. */
     covers: docked ? edge + w + 14 : 0,
   };
@@ -78,6 +83,10 @@ function tone(value = "normal") {
 }
 const list = (value, what) =>
   value === undefined ? [] : Array.isArray(value) ? value : fail(what);
+function face(value) {
+  if (value !== undefined && !faces.has(value)) fail("face");
+  return value;
+}
 const flag = (value) => value === true;
 const count = (value, what) =>
   value === undefined || (Number.isFinite(value) && value >= 0)
@@ -97,7 +106,7 @@ function button(one) {
   };
 }
 function row(one) {
-  const { about, action, toggle, open, depth, on, keeps, bold } = one ?? {};
+  const { about, action, toggle, open, depth, on, keeps } = one ?? {};
   return {
     ...(about && {
       about: {
@@ -117,7 +126,7 @@ function row(one) {
     ...(action !== undefined && { action: name(action, "action") }),
     ...(toggle !== undefined && { toggle: name(toggle, "toggle") }),
     ...(open !== undefined && { open: flag(open) }),
-    ...{ on: flag(on), keeps: flag(keeps), bold: flag(bold) },
+    ...{ on: flag(on), keeps: flag(keeps), face: face(one.face) },
     buttons: list(one.buttons, "buttons").map(button),
     tools: list(one.tools, "tools").map(button),
   };
@@ -161,27 +170,20 @@ export function checkedSide(owner, value) {
   };
 }
 
-const cut = (label, room, size) => {
-  const chars = Array.from(label);
-  const n = Math.floor(room / (size * advance));
-  if (chars.length <= n) return label;
-  return n < 2 ? "" : `${chars.slice(0, n - 1).join("")}…`;
-};
-const wide = (label, size) => Array.from(label).length * size * advance;
-
 /** The button beside that of the agents. It answers with its width. */
 export function sideButton(pen, side, { x, y, h, compact, room }) {
   const { title, open, waits, owner } = side;
-  const size = 18;
+  // A project keeps the letters of its name.
+  const letters = { size: 16, face: "name" };
   const label = compact
     ? ""
-    : cut(title, Math.min(200, Math.max(0, room - 150)), size);
+    : cut(title, letters, Math.min(200, Math.max(0, room - 150)));
   const badge = waits && !open ? String(waits) : "";
   let end = x + 12 + 22;
   const at = end + 10;
-  if (label) end = at + wide(label, size);
+  if (label) end = at + widthOf(label, letters);
   const mark = end + 10;
-  if (badge) end = mark + 26 + wide(badge, size);
+  if (badge) end = mark + 26 + widthOf(badge, letters);
   const w = Math.ceil(end - x) + 36;
   pen.ground(
     x,
@@ -192,10 +194,10 @@ export function sideButton(pen, side, { x, y, h, compact, room }) {
   );
   pen.raise();
   pen.box(x + 12, y + (h - 22) / 2, 22, 22, ink, 1, side.icon);
-  if (label) pen.text(at, y + (h - size) / 2 - 1, label, size, ink);
+  if (label) pen.middle(at, y, h, label, letters, ink);
   if (badge) {
     pen.mark("attention", mark, y + h / 2, "side");
-    pen.text(mark + 26, y + (h - size) / 2 - 1, badge, size, ink);
+    pen.middle(mark + 26, y, h, badge, letters, ink);
   }
   const way = open ? "collapseIcon" : "expandIcon";
   pen.box(x + w - 28, y + (h - 18) / 2, 18, 18, ink, 1, way);
@@ -211,7 +213,10 @@ export function sideButton(pen, side, { x, y, h, compact, room }) {
 export function sidePanel(pen, side, room, still) {
   const { x, y, width, height, bar, size } = room;
   const { owner, tabs, blocks } = side;
-  const small = size - 2;
+  /** The letters of a line, of what stands beside it, and of its buttons. */
+  const plain = { size };
+  const small = { size: size - 2 };
+  const keys = caps(size);
   /** What the lines of every block mean. */
   const drawn = [];
   const nodes = [];
@@ -227,9 +232,8 @@ export function sidePanel(pen, side, room, still) {
     if (!still && w > 0 && inside)
       pen.side(owner, action, left, top, w, h, more);
   };
-  const say = (label, x, y, h, size, color, bold) => {
-    if (label.trim())
-      pen.text(x, y + (h - size * 1.12) / 2, label, size, color, bold);
+  const say = (label, x, y, h, letters, color) => {
+    if (label.trim()) pen.middle(x, y, h, label, letters, color);
   };
   const glyph = (name, x, y, h, size, color) =>
     pen.box(x, y + (h - size) / 2, size, size, color, 1, name);
@@ -241,26 +245,26 @@ export function sidePanel(pen, side, room, still) {
   const numberOf = ({ badge }) =>
     !badge ? "" : badge > 99 ? "99+" : String(Math.ceil(badge));
   const natural = (tab) =>
-    tab.on ? 0 : 42 + (tab.badge ? wide(numberOf(tab), small) + 5 : 0);
+    tab.on ? 0 : 42 + (tab.badge ? widthOf(numberOf(tab), small) + 5 : 0);
   const rest = width - 12 - tabs.reduce((sum, tab) => sum + natural(tab), 0);
   let left = x + 6;
   for (const tab of tabs) {
     const w = natural(tab) || Math.max(42, rest);
     if (left + w > right) break;
     const number = numberOf(tab);
-    const label = tab.on ? cut(tab.text, w - 48, size) : "";
+    const label = tab.on ? cut(tab.text, keys, w - 48) : "";
     const inner =
       18 +
-      (label ? 8 + wide(label, size) : 0) +
-      (number ? 6 + wide(number, small) : 0);
+      (label ? 8 + widthOf(label, keys) : 0) +
+      (number ? 6 + widthOf(number, small) : 0);
     let at = left + (w - inner) / 2;
     if (tab.on) pen.ground(left + 2, y + 6, w - 4, bar - 10, "current");
     const shade = still ? rule : tab.on ? ink : neutral;
     glyph(tab.icon, at, y + 1, bar, 18, shade);
     at += 18;
     if (label) {
-      say(label, at + 8, y + 1, bar, size, shade);
-      at += 8 + wide(label, size);
+      say(label, at + 8, y + 1, bar, keys, shade);
+      at += 8 + widthOf(label, keys);
     }
     if (number) say(number, at + 6, y + 1, bar, small, color(tab.tone));
     press(tab.action, left, y + 2, w, bar - 2, {
@@ -281,12 +285,12 @@ export function sidePanel(pen, side, room, still) {
     });
   pen.box(x + 1, y + bar + 1, width - 2, 1, rule);
 
-  const widthOf = ({ icon, text }, h) =>
-    icon ? h + 4 : Math.ceil(wide(text, small)) + 20;
+  const keyWidth = ({ icon, text }, h) =>
+    icon ? h + 4 : Math.ceil(widthOf(text, keys)) + 20;
   function buttons(all, at, y, h, tell) {
     for (const one of all) {
       const label = one.icon ? "" : one.text;
-      const w = widthOf(one, h);
+      const w = keyWidth(one, h);
       const place = { x: at, y: y + 2, width: w, height: h - 4 };
       if (at + w > right) break;
       const finish = one.primary ? "primary" : one.on ? "selected" : "key";
@@ -294,7 +298,7 @@ export function sidePanel(pen, side, room, still) {
       else if (one.on) pen.ground(at, y + 2, w, h - 4, "selected");
       pen.raise();
       const shade = one.off || still ? rule : color(one.tone);
-      if (label) say(label, at + 10, y, h, small, shade);
+      if (label) say(label, at + 10, y, h, keys, shade);
       else glyph(one.icon, at + (w - 18) / 2, y, h, 18, shade);
       pen.lower();
       if (!one.off) {
@@ -369,6 +373,8 @@ export function sidePanel(pen, side, room, still) {
         left += 13;
       }
       const shade = color(one.tone);
+      const letters =
+        one.face === "label" ? keys : { ...plain, face: one.face };
       if (one.icon) {
         const dim = ["quiet", "normal"].includes(one.tone) && !one.on;
         glyph(
@@ -393,8 +399,8 @@ export function sidePanel(pen, side, room, still) {
       for (const tool of one.tools) {
         // The sign of the last one ends where the words above it do.
         const over = tool.icon ? (step - 14) / 2 : 0;
-        const all = tools.reduce((n, t) => n + widthOf(t, step) + 6, 0);
-        const wanted = all + widthOf(tool, step) - over;
+        const all = tools.reduce((n, t) => n + keyWidth(t, step) + 6, 0);
+        const wanted = all + keyWidth(tool, step) - over;
         if (wanted > free) break;
         tools.push(tool);
         used = wanted;
@@ -409,18 +415,18 @@ export function sidePanel(pen, side, room, still) {
       if (one.end) {
         // The text comes first, but not all of a long one.
         const free = end - left - 8;
-        const kept = Math.min(wide(one.text, size), free * 0.6);
-        const last = cut(one.end, free - kept, small);
-        end -= wide(last, small);
+        const kept = Math.min(widthOf(one.text, letters), free * 0.6);
+        const last = cut(one.end, small, free - kept);
+        end -= widthOf(last, small);
         say(last, end, y, step, small, still ? rule : neutral);
         end -= 8;
       }
-      const label = cut(one.text, end - left, size);
-      say(label, left, y, step, size, shade, one.bold);
-      left += wide(label, size) + 8;
+      const label = cut(one.text, letters, end - left);
+      say(label, left, y, step, letters, shade);
+      left += widthOf(label, letters) + 8;
       if (one.note && end - left > 40)
         say(
-          cut(one.note, end - left, small),
+          cut(one.note, small, end - left),
           left,
           y,
           step,

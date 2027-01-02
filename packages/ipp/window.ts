@@ -1,5 +1,6 @@
 import type { ObjectValue } from "@aos";
 import type { FloorState } from "@ipp/area";
+import { cut, type Letters, widthOf } from "./letters";
 
 export type WindowAction = {
   action: string;
@@ -18,12 +19,6 @@ type Surface = {
   dense?: boolean;
 };
 
-function fit(value: string, size: number, space: number) {
-  const chars = Array.from(value);
-  const n = Math.max(3, Math.floor(space / (size * 0.54)));
-  return chars.length > n ? chars.slice(0, n - 3).join("") + "..." : value;
-}
-
 // A simple title bar for single pages such as a settings form.
 export function windowHeader(
   { ink, parts, controls, width, height, compact, dense }: Surface,
@@ -34,6 +29,7 @@ export function windowHeader(
   const left = header.back ? row + 2 : 16;
   const right = actions.length ? width - actions.length * row - 6 : width - 16;
   const titleSize = compact ? 23 : dense ? 13 : 17;
+  const title: Letters = { size: titleSize, face: "name" };
   const end = compact ? 68 : dense ? 42 : 54;
   const icon = (item: WindowAction, x: number) => {
     const size = compact ? 30 : dense ? 14 : 18;
@@ -63,9 +59,8 @@ export function windowHeader(
     {
       x: left,
       y: (end - 5 - titleSize * 1.1) / 2,
-      label: fit(header.title, titleSize, right - left),
-      size: titleSize,
-      bold: true,
+      label: cut(header.title, title, right - left),
+      ...title,
       color: ink.text,
       layer: 4,
     },
@@ -193,12 +188,12 @@ export function windowStack(
     const size = compact ? 18 : dense ? 9.5 : 13;
     const row = compact ? 56 : dense ? 23 : 32;
     const x = left + (dense && !compact ? 10 : 16);
-    const detail = fit(label, size, width - x - 16 - size * 2);
+    const detail = cut(label, { size }, width - x - 16 - size * 2);
     const top = headerHeight + (row - size * 1.1) / 2;
     parts.push(
       { x, y: top, label: detail, size, color: ink.text, layer: 4 },
       {
-        x: x + Array.from(detail).length * size * 0.54 + 7,
+        x: x + widthOf(detail, { size }) + 7,
         y: top + 1,
         width: size,
         height: size,

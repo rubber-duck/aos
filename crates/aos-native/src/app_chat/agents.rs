@@ -31,7 +31,7 @@ pub(super) fn row(conversation: &Conversation) -> Value {
     let mut row = json!({"path":format!("{}/{}",
         summary["provider"].as_str().unwrap_or_default(), summary["id"].as_str().unwrap_or_default())});
     for name in [
-        "id", "provider", "title", "status", "count", "updated", "ended",
+        "id", "provider", "title", "status", "count", "updated", "ended", "queued", "held",
     ] {
         row[name] = summary[name].clone();
     }

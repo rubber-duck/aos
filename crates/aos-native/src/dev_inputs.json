@@ -23,7 +23,6 @@
     "node_modules/@esbuild"
   ],
   "bindgen": "work/build-tools/bin/wasm-bindgen",
-  "mono": "target/font-assets/shure-tech-mono.ippf",
   "ipp": [
     "Cargo.toml",
     "Cargo.lock",
@@ -37,5 +36,12 @@
     "rust-toolchain.toml"
   ],
   "v8": "target/debug/gn_out/obj/librusty_v8.a",
-  "font": "target/font-assets/noto-sans.ippf"
+  "fonts": [
+    "target/font-assets/saira-text.ippf",
+    "target/font-assets/saira-wide.ippf",
+    "target/font-assets/jetbrains-mono.ippf",
+    "target/font-sources/saira-text.ttf",
+    "target/font-sources/saira-wide.ttf",
+    "target/font-sources/jetbrains-mono.ttf"
+  ]
 }

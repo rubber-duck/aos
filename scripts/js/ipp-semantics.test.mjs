@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { build } from "esbuild";
+import { widthOf } from "../../packages/ipp/letters.ts";
 
 // The Shell's worker modules import a bundle that only exists in a build.
 const { outputFiles } = await build({
@@ -20,6 +21,7 @@ const { outputFiles } = await build({
     "@aos/semantic-vocabulary": "./packages/semantic-vocabulary/index.ts",
     "@aos/semantic-ipp": "./packages/semantic-ipp/index.ts",
     "@ipp/graph": "./packages/ipp-graph/index.ts",
+    "@ipp/letters": "./packages/ipp/letters.ts",
   },
   plugins: [
     {
@@ -252,8 +254,7 @@ test("forms, pictures and long text are drawn within their width", () => {
   assert.ok(controls.some((c) => c.action === "job:a:1"));
   assert.equal(by.jobs.children[0].state.selected, true);
   for (const p of parts)
-    if (p.label)
-      assert.ok(p.x + p.label.length * p.size * 0.54 <= 461, p.label);
+    if (p.label) assert.ok(p.x + widthOf(p.label, p) <= 461, p.label);
   assert.throws(
     () =>
       window([
@@ -746,7 +747,7 @@ test("the Shell names everyone who reads, as many as fit", () => {
     assert.ok(busy.signs >= bottom);
     assert.equal(draw([], 1200, more).signs, busy.signs);
   }
-  const narrow = draw(names, 360);
+  const narrow = draw(names, 300);
   assert.equal(line(narrow), "Codex and 2 more are reading your screen");
   assert.equal(
     narrow.controls.find((c) => c.action === "reading:access").tip,
@@ -857,8 +858,11 @@ test("the panel of an application stands beside the World or over it, with every
     });
     const words = parts.filter((p) => p.label && p.group === "side:/apps/code");
     assert.ok(words.length > room.rows);
-    for (const { label, x, size } of words)
-      assert.ok(x >= room.x && x + label.length * size * 0.54 <= right, label);
+    for (const { label, x, size, face } of words)
+      assert.ok(
+        x >= room.x && x + widthOf(label, { size, face }) <= right,
+        label,
+      );
     // The line at the bottom stays free.
     const line = input ?? controls.find((c) => c.editor);
     if (docked) assert.ok(line.x >= right, `${line.x} at ${width}`);
@@ -919,6 +923,7 @@ test("a panel of an application is taken only if all of it makes sense", () => {
     [row({ text: 7 }), /text/],
     [row({ text: "x", action: "" }), /action/],
     [row({ text: "x", tone: "red" }), /tone/],
+    [row({ text: "x", face: "code" }), /face/],
     [row({ text: "x", depth: -1 }), /depth/],
     [row({ buttons: [{ action: "x" }] }), /text/],
     [{ blocks: [1, 2].map(() => ({ id: "a", rows: [] })) }, /id/],

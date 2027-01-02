@@ -6,6 +6,7 @@ import {
   type SemanticNode,
   vocabulary,
 } from "@aos/semantic-vocabulary";
+import { cut, type Face, widthOf, wrap } from "@ipp/letters";
 import {
   formatMermaid,
   type Graph,
@@ -102,6 +103,16 @@ export type Element =
       selected?: string;
     });
 
+/** How a text looks. Without a size it has that of its page. */
+type Writing = {
+  font?: number;
+  face?: Face;
+  color?: number[];
+  bold?: boolean;
+  /** `x` is where it ends. */
+  end?: boolean;
+};
+
 const drawn = [
   "group",
   "text",
@@ -127,32 +138,6 @@ export type Surface = {
   /** Size of text and targets. Follows `compact` when left out. */
   scale?: number;
 };
-
-const advance = 0.54;
-function fit(value: string, size: number, space: number) {
-  const chars = Array.from(value);
-  const n = Math.max(1, Math.floor(space / (size * advance)));
-  return chars.length > n ? `${chars.slice(0, n - 1).join("")}…` : value;
-}
-// Break between words, and inside a word only when it is wider than a line.
-function wrap(value: string, size: number, space: number) {
-  const n = Math.max(1, Math.floor(space / (size * advance)));
-  const lines: string[] = [];
-  let line = "";
-  for (const word of value.split(/\s+/)) {
-    const joined = line ? `${line} ${word}` : word;
-    if (Array.from(joined).length <= n) {
-      line = joined;
-      continue;
-    }
-    if (line) lines.push(line);
-    const chars = Array.from(word);
-    while (chars.length > n) lines.push(chars.splice(0, n).join(""));
-    line = chars.join("");
-  }
-  if (line) lines.push(line);
-  return lines;
-}
 
 /**
  * Draw elements from top to bottom in `area`. Put the returned `elements` in
@@ -191,10 +176,16 @@ export function drawElements(
     top: number,
     value: string,
     space: number,
-    { font = size, color = ink.text, bold = false, end = false } = {},
+    {
+      font = size,
+      face,
+      color = ink.text,
+      bold = false,
+      end = false,
+    }: Writing = {},
   ) {
-    const label = fit(value, font, space);
-    const width = Array.from(label).length * font * advance;
+    const label = cut(value, { size: font, face }, space);
+    const width = widthOf(label, { size: font, face });
     if (label)
       parts.push({
         x: end ? x - width : x,
@@ -203,6 +194,7 @@ export function drawElements(
         size: font,
         color,
         layer: 4,
+        ...(face && { face }),
         ...(bold && { bold }),
       });
     return width;
@@ -260,20 +252,27 @@ export function drawElements(
     return nodes;
   }
 
+  // What an agent wants to stand out has the light of agents.
+  const inkOf = (tone: string) => (tone === "accent" && ink.agent) || ink[tone];
+
   function draw(value: Element, x: number): SemanticNode | undefined {
     const { id, label, emphasis, attention, disabled } = value;
     const bold = emphasis === "high";
     const quiet = disabled || emphasis === "low";
     // What a label looks like, unless its element says otherwise.
     const plain = quiet && !attention ? ink.neutral : ink.text;
-    const heading = { font: small, color: attention ? ink.text : ink.neutral };
+    const heading: Writing = {
+      font: small,
+      face: "name",
+      color: attention ? ink.text : ink.neutral,
+    };
     switch (value.type) {
       case "group": {
         const font = bold ? size : small;
         const at = strip(font * 1.4, x);
         if (!at) return;
         const color = bold ? plain : heading.color;
-        text(x, at.y, label, at.width, { font, color, bold });
+        text(x, at.y, label, at.width, { ...heading, font, color });
         const inside = x + 12 * scale;
         const children = place(value.children, inside, value.arrange).filter(
           (node) => node !== undefined,
@@ -287,14 +286,18 @@ export function drawElements(
       case "text": {
         const large = value.large || value.size === "large";
         const font = size * (large ? 1.7 : value.size === "small" ? 0.8 : 1);
-        const lines = wrap(label, font, edge - x);
+        const face = large ? "name" : undefined;
+        const lines = wrap(label, { size: font, face }, edge - x);
         const at = strip(font * 1.3 * lines.length, x);
         if (!at) return;
-        const color = value.tone && !attention ? ink[value.tone] : plain;
+        const color = value.tone && !attention ? inkOf(value.tone) : plain;
         for (const [i, line] of lines.entries()) {
           const top = at.y + i * font * 1.3;
           if (i) stops.push(top);
-          text(x, top, line, at.width, { font, color, bold: large || bold });
+          text(x, top, line, at.width, {
+            ...{ font, face, color },
+            bold: bold && !large,
+          });
         }
         return element("text", id, label, { at, state: { attention } });
       }
@@ -308,7 +311,7 @@ export function drawElements(
           1,
           selected ? "current" : attention ? "strong" : "row",
         );
-        const edge = ink[tone ?? (attention ? "text" : "line")];
+        const edge = inkOf(tone ?? (attention ? "text" : "line"));
         parts.push({ ...at, width: 5, color: edge, layer: 2 });
         const mark = doing ? 1.3 * size : 0;
         const start = x + 14 * scale + (mark && mark + 8 * scale);
@@ -329,14 +332,14 @@ export function drawElements(
               {
                 font: small,
                 color:
-                  selected || attention ? ink.text : ink[tone ?? "neutral"],
+                  selected || attention ? ink.text : inkOf(tone ?? "neutral"),
                 end: true,
               },
             )
           : 0;
         text(start, at.y + 8 * scale, label, room - used - gap, {
+          face: "name",
           color: quiet ? ink.neutral : ink.text,
-          bold,
         });
         if (detail)
           text(start, at.y + 28 * scale, detail, room, {
@@ -356,17 +359,15 @@ export function drawElements(
       case "button": {
         const at = strip(row, x);
         if (!at) return;
-        if (value.type === "button")
-          box(at, ink.surface, 2, bold && !disabled ? "primary" : "key", value);
+        const key = value.type === "button" ? value : undefined;
+        if (key)
+          box(at, ink.surface, 2, bold && !disabled ? "primary" : "key", key);
         const width = text(
           x + 14 * scale,
           middle(at, size),
           label,
           at.width - 28,
-          {
-            color: plain,
-            bold,
-          },
+          key ? { face: "name", color: plain } : { color: plain, bold },
         );
         if (value.type === "link")
           box(
@@ -393,15 +394,14 @@ export function drawElements(
         const above = small * 1.5;
         // Share one row while every label fits, then use more rows.
         const longest = Math.max(
-          ...options.map((o) => Array.from(o.label).length),
+          ...options.map((o) => widthOf(o.label, { size })),
         );
         const columns = Math.max(
           1,
           Math.min(
             options.length,
-            Math.floor(
-              (edge - x) / (longest * size * advance + 20 * scale + 4),
-            ),
+            // With a hair more, or the longest would lose its end.
+            Math.floor((edge - x) / (longest + 20 * scale + 4.01)),
           ),
         );
         const lines = Math.ceil(options.length / columns);

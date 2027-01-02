@@ -15,8 +15,11 @@ import { useGuiKit } from "@ipp/react/gui-kit";
 import {
   cyberGlassSkin,
   Surface,
-} from "../../../apps/ipp/grid/cyber-glass.jsx";
-import { createTouch } from "../../../apps/ipp/grid/motion.jsx";
+} from "../../../apps/ipp/grid/cyber-glass.tsx";
+import { fontOf } from "../../../apps/ipp/grid/letters.tsx";
+import { setLook } from "../../../apps/ipp/grid/look.ts";
+import { createLevels } from "../../../apps/ipp/grid/ground.tsx";
+import { createTouch } from "../../../apps/ipp/grid/motion.tsx";
 
 // Without a look a control has the one that the theme gives to its kind.
 const kinds = {
@@ -41,7 +44,7 @@ function Native({ id, font, native }) {
       <Style x={x} y={y} layer={3} />
       <Layout kind={0} width={width} height={height} />
       <Behavior enabled={!disabled} semantic_label={id} />
-      <Font source={font} font_size={size} />
+      <Font source={fontOf(font)} font_size={size} />
       {look && <Skin theme={kit.theme(look)} />}
       {kinds[kind](native, look && { skin: false })}
     </Entity>
@@ -53,6 +56,7 @@ export function createBench(host, world, contract, options) {
   const skin = cyberGlassSkin(contract);
   const root = createRoot(world, { host, contract });
   const touch = createTouch();
+  const levels = createLevels();
   const ground = {
     x: 0,
     y: 0,
@@ -62,10 +66,12 @@ export function createBench(host, world, contract, options) {
     layer: 0,
   };
   return {
+    /** The plain or the neon look, see grid/look.js. */
+    look: setLook,
     render: (parts, natives = []) =>
       root.render(
         <Surface
-          {...{ skin, contract, font, icons, reduced, touch }}
+          {...{ skin, contract, font, icons, reduced, touch, levels }}
           parts={[ground, ...parts]}
         >
           {natives.map((native, i) => (
@@ -77,6 +83,8 @@ export function createBench(host, world, contract, options) {
           ))}
         </Surface>,
       ),
+    /** How loud somebody is, for parts with a `voice`. */
+    hear: levels.hear,
     touch: (at, pressed) =>
       touch.set(at && { action: "touched", ...at }, pressed),
   };

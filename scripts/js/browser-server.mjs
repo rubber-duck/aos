@@ -1,6 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
+import { bundledWebModule } from "./web-module.mjs";
+
+const web = resolve("apps/ipp/web");
 
 export async function browserServer() {
   const server = createServer(async (req, res) => {
@@ -9,16 +12,18 @@ export async function browserServer() {
       path.startsWith(`${process.cwd()}/runtime/browser/`) ||
       path.startsWith(`${process.cwd()}/work/browser/`) ||
       path === resolve("runtime/typescript-editor/protocol.mjs") ||
-      ["screen-service", "shell", "areas", "traffic"].some(
-        (name) => path === resolve(`apps/ipp/web/${name}.mjs`),
-      )
+      (dirname(path) === web && path.endsWith(".mjs"))
     ) {
       try {
         res.setHeader(
           "Content-Type",
           path.endsWith(".wasm") ? "application/wasm" : "text/javascript",
         );
-        res.end(await readFile(path));
+        res.end(
+          dirname(path) === web
+            ? await bundledWebModule(basename(path))
+            : await readFile(path),
+        );
       } catch {
         res.writeHead(404);
         res.end();

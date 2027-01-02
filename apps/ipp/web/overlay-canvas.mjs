@@ -97,5 +97,7 @@ export function overlayCanvas(host, createOverlay, input, reducedMotion) {
     select: input.select,
     /** Light up the control at `at`, a rectangle on the screen, or none. */
     touch: (at, pressed) => surface?.touch(at, pressed),
+    /** How loud somebody is, from 0 to 1, for the meters beside the microphone. */
+    hear: (who, level) => surface?.hear(who, level),
   };
 }

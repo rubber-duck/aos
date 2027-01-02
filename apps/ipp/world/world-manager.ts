@@ -3,6 +3,7 @@ import { storeWorld, type WorldReference } from "@ipp";
 import type {
   Allocation,
   FloorAnswer,
+  FloorQueue,
   FloorState,
   FloorWait,
   FloorWork,
@@ -60,6 +61,22 @@ const coordinates: ObjectValue = {
     },
     description:
       "What waits for the user on the floor, the newest last, with the row in front of it",
+  },
+  queued: {
+    anyOf: [
+      {
+        type: "object",
+        properties: {
+          count: { type: "integer", minimum: 0 },
+          held: { type: "boolean" },
+        },
+        required: ["count"],
+        additionalProperties: false,
+      },
+      { type: "null" },
+    ],
+    description:
+      "The messages that wait for the application, at the right end of its floor",
   },
 };
 const answer = {
@@ -184,6 +201,33 @@ export type Area = Omit<Placement, "work"> & {
   ref: { current: Attachment | null };
 };
 
+/** Who the assistant is with, which only the Shell knows. */
+export type Guest = {
+  /** The address of the Area that it works at, if there is one. */
+  floor?: string;
+  /** What the user looks at, as X and Z on the ground. */
+  near: [number, number];
+};
+/** How many cells the assistant stands over along X and Z. */
+const guestSize = 4;
+/** Where the assistant is. */
+export type Berth = {
+  /** Its middle, on a corner of four cells. */
+  x: number;
+  z: number;
+  /** How high what is below it is. */
+  elevation: number;
+  /** The address of the Area that it is at. */
+  of?: string;
+  /** The tiles that come out of the ground for it, beside those of the Area. */
+  pad?: Rect & { elevation: number };
+};
+
+const berthCells = ({ x, z }: Berth): Rect => ({
+  ...{ x: x - guestSize / 2, z: z - guestSize / 2 },
+  ...{ width: guestSize, depth: guestSize },
+});
+
 /** How long the floor of an Area needs for something, in seconds. */
 export type Times = {
   build(area: Rect): number;
@@ -227,11 +271,13 @@ function drawnAt(area: Rect, hand: Spot | undefined, others: Rect[]) {
   ].find((spot) => fits({ ...spot, width, depth }, others));
 }
 
+/** What is `kept` is only taken if there is no other place. */
 function place(
   p: ObjectValue,
   occupied: Rect[],
   owner: string,
   current?: Area,
+  kept: Rect[] = [],
 ): Placement {
   const number = (key: keyof Rect | "elevation", fallback?: number) => {
     const value = p[key] === undefined ? fallback : p[key];
@@ -281,6 +327,10 @@ function place(
       p.work === undefined ? (current?.work ?? null) : (p.work as FloorWork),
     waits:
       p.waits === undefined ? (current?.waits ?? []) : (p.waits as FloorWait[]),
+    queued:
+      p.queued === undefined
+        ? (current?.queued ?? null)
+        : (p.queued as FloorQueue | null),
   };
   let preferredX = -width / 2,
     preferredZ = -depth / 2;
@@ -289,24 +339,29 @@ function place(
       z = number("z", current?.z);
     if (!Number.isInteger(x) || !Number.isInteger(z))
       throw Error("Expected whole-cell coordinates");
-    if (fits({ x, z, width, depth }, occupied)) return { ...spec, x, z };
+    const others = p.allowFallback === true ? [...occupied, ...kept] : occupied;
+    if (fits({ x, z, width, depth }, others)) return { ...spec, x, z };
     if (p.allowFallback !== true)
       throw Error("An Area needs a free, whole-cell position within the room");
     preferredX = x;
     preferredZ = z;
   }
   // Find the nearest free position, with a stable row-major tie break.
-  let best: Placement | undefined,
-    distance = Infinity;
-  for (let z = -32; z + depth <= 32; z++) {
-    for (let x = -32; x + width <= 32; x++) {
-      const d = (x - preferredX) ** 2 + (z - preferredZ) ** 2;
-      if (d < distance && fits({ x, z, width, depth }, occupied)) {
-        best = { ...spec, x, z };
-        distance = d;
+  const nearest = (others: Rect[]) => {
+    let best: Placement | undefined,
+      distance = Infinity;
+    for (let z = -32; z + depth <= 32; z++) {
+      for (let x = -32; x + width <= 32; x++) {
+        const d = (x - preferredX) ** 2 + (z - preferredZ) ** 2;
+        if (d < distance && fits({ x, z, width, depth }, others)) {
+          best = { ...spec, x, z };
+          distance = d;
+        }
       }
     }
-  }
+    return best;
+  };
+  const best = nearest([...occupied, ...kept]) ?? nearest(occupied);
   if (!best) throw Error("No free Area of this size");
   return best;
 }
@@ -347,6 +402,8 @@ export class WorldManager {
   private known = new Map<string, { opener?: string; broken: boolean }>();
   /** Which owner a floor got from the Shell, by its id. */
   private openers = new Map<string, string>();
+  private guest?: Guest;
+  private berth?: Berth;
 
   constructor(private times: Times) {}
 
@@ -409,6 +466,66 @@ export class WorldManager {
       ? area
       : { ...area, connectTo, broken };
   }
+  /** The assistant comes, goes to another floor, or leaves. */
+  invite(guest?: Guest) {
+    this.guest = guest;
+  }
+  /**
+   * Where the assistant is among these Areas. A floor that is free to choose its
+   * place leaves these cells alone. The user and an exact place can take them,
+   * and then it goes to the next free one. It stays where it is for as long as
+   * that is right.
+   */
+  berthIn(areas: Area[]) {
+    this.berth = this.guest && this.berthOf(this.guest, areas, this.berth);
+    return this.berth;
+  }
+  private berthOf(
+    guest: Guest,
+    areas: Area[],
+    last?: Berth,
+  ): Berth | undefined {
+    const cells = (x: number, z: number): Rect => ({
+      ...{ x, z, width: guestSize, depth: guestSize },
+    });
+    const middle = ({ x, z }: Rect): Spot => ({
+      ...{ x: x + guestSize / 2, z: z + guestSize / 2 },
+    });
+    const host = areas.find(({ address }) => address === guest.floor);
+    if (host) {
+      // A floor that is full grows by a few rows, at its front.
+      const { x, z, width, depth, elevation, address, held } = host;
+      const front = z + depth - guestSize;
+      const sides = [cells(x + width, front), cells(x - guestSize, front)];
+      if (last?.of === address && last.x < x) sides.reverse();
+      const pad = sides.find((side) => fits(side, areas));
+      if (pad)
+        return {
+          ...middle(pad),
+          elevation,
+          of: address,
+          // While the user holds the floor, it only follows.
+          ...(!held && { pad: { ...pad, elevation } }),
+        };
+    }
+    const near: Spot = host
+      ? { x: host.x + host.width + 2, z: host.z + host.depth - 2 }
+      : { x: guest.near[0], z: guest.near[1] };
+    const stays = (at?: Berth) =>
+      at && !at.pad && at.of === host?.address && fits(berthCells(at), areas);
+    if (stays(last)) return last;
+    let best: Spot | undefined,
+      least = Infinity;
+    for (let z = -32; z + guestSize <= 32; z++)
+      for (let x = -32; x + guestSize <= 32; x++) {
+        const spot = middle(cells(x, z));
+        const far = (spot.x - near.x) ** 2 + (spot.z - near.z) ** 2;
+        if (far < least && fits(cells(x, z), areas))
+          [best, least] = [spot, far];
+      }
+    if (!best) return undefined;
+    return { ...best, elevation: 0, ...(host && { of: host.address }) };
+  }
   private change(to: (area: Area) => Area) {
     for (const [id, area] of this.byActor) this.byActor.set(id, to(area));
   }
@@ -439,6 +556,11 @@ export class WorldManager {
           : payload,
         this.areas,
         owner,
+        undefined,
+        // What comes back stands where the user has left it.
+        saved || payload.restored === true || !this.berth
+          ? []
+          : [berthCells(this.berth)],
       );
       const serial = ++this.serial;
       let area: Area = {

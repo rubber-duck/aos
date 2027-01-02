@@ -54,7 +54,7 @@ The [operator panel](web/access-center.mjs) is a native modal in the trusted pag
 
 ### The panel in IPP
 
-The same panel exists as an [IPP panel](grid/access-panel.jsx), with native controls and the same look on a desktop and a phone. Open AOS with [`?approvals=ipp`](http://127.0.0.1:8787/?approvals=ipp) to use it over the live scene in the browser. The page above stays the default, and takes over when IPP cannot protect a World or the panel fails.
+The same panel exists as an [IPP panel](grid/access-panel.tsx), with native controls and the same look on a desktop and a phone. Open AOS with [`?approvals=ipp`](http://127.0.0.1:8787/?approvals=ipp) to use it over the live scene in the browser. The page above stays the default, and takes over when IPP cannot protect a World or the panel fails.
 
 Any application with an IPP connection could cover an ordinary panel or press its buttons. The [World of this panel](web/access-world.mjs) is out of their reach:
 
@@ -68,7 +68,7 @@ An application can still draw something that looks like it. Nothing pressed ther
 
 - The [desk](web/access-desk.mjs) holds the selection and forms. It describes the page as blocks and knows nothing about drawing. A [link](web/access-link.mjs) shares the private port between the page and the panel.
 - The [rules](web/access-rules.mjs) hold the wording and what follows from the policy. Both versions use them.
-- The [parts](grid/panel-parts.jsx) and [controls](grid/panel-controls.jsx) can build other panels of the Shell. Give the canvas adapter `wheelStep: 100`, because these panels count in pixels.
+- The [parts](grid/panel-parts.tsx) and [controls](grid/panel-controls.tsx) can build other panels of the Shell. Give the canvas adapter `wheelStep: 100`, because these panels count in pixels.
 
 The [test in the running app](../../scripts/js/ipp-access-world.mjs) covers forged events, the Shell below, opening the request of a Waiting card, a key pressed too early and the user's own key and click. It is skipped with an IPP that lacks this protection.
 

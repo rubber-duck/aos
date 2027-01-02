@@ -25,7 +25,7 @@ The order is an estimate. Nothing has been measured yet.
 
 ## Three parts
 
-**Agents, top left.** One row per agent: its task, what it is doing right now and since when, with its windows below. The mark in front is the front row of the agent's floor: white cells while it works, an amber flag when it needs you, a red cell that is crossed out when it failed, and a green edge when it has finished. The rows are grouped by machine as soon as there is more than one.
+**Agents, top left.** One row per agent: its task, what it is doing right now and since when, with its windows below. The mark in front is the front row of the agent's floor: gold cells while it works, a blue flag when it needs you, a red cell that is crossed out when it failed, and a green edge when it has finished. The rows are grouped by machine as soon as there is more than one.
 
 **The World shows the same list in space.** Zoom out and every floor carries a sign with its agent and current step. Press a sign or a row and the camera flies there. This is the normal way to switch, and the list is for when you want text.
 

@@ -1,7 +1,7 @@
 // How messages between actors get to the World and what they look like there.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isBlocked, tileOf, wayOf } from "../../apps/ipp/grid/ways.js";
+import { isBlocked, tileOf, wayOf } from "../../apps/ipp/grid/ways.ts";
 import { partyOf, watchTraffic } from "../../apps/ipp/web/traffic.mjs";
 import { openWorld } from "./world-bench.mjs";
 

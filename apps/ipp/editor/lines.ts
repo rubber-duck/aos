@@ -1,21 +1,29 @@
-import { cut, folded } from "./page";
+import { lengthIn, widthOf, wrap } from "@ipp/letters";
+import { beginning } from "./page";
 import type { SideButton, SideRow } from "./side";
+
+/** How far a line of the next depth begins to the right. */
+const step = 1.1;
 
 /** The lines of a list in the navigator, one after the other. */
 export class Lines {
   readonly rows: SideRow[] = [];
-  /** `columns` is how many letters a line has. */
-  constructor(readonly columns: number) {}
+  /** `space` is how long a line is, in sizes of its letters. */
+  constructor(readonly space: number) {}
 
   say(text: string, more: Omit<SideRow, "text"> = {}): void {
     this.rows.push({ text, ...more });
   }
+  /** What the lines below it are about. */
+  heading(text: string, more: Omit<SideRow, "text"> = {}): void {
+    this.say(text, { face: "label", tone: "quiet", ...more });
+  }
   /** Words that go on in the next line where one is full. */
   words(text: string, more: Omit<SideRow, "text"> = {}): void {
     const { about, ...rest } = more;
-    // A step to the right is about two letters wide.
-    const room = this.columns - 2 * (more.depth ?? 0);
-    folded(text, room).forEach((line, i) => {
+    const { face, depth = 0 } = more;
+    const letters = { size: 1, ...(face && { face }) };
+    wrap(text, letters, this.space - step * depth).forEach((line, i) => {
       this.say(line, i ? rest : more);
     });
   }
@@ -25,8 +33,10 @@ export class Lines {
       used = 0;
     for (const one of all) {
       // They have smaller letters, and some room around them.
-      const wide = one.icon ? 5 : Array.from(one.text).length * 0.87 + 3.3;
-      if (row.length && used + wide > this.columns) {
+      const wide = one.icon
+        ? 2.7
+        : widthOf(one.text, { size: 0.8, face: "label" }) + 1.8;
+      if (row.length && used + wide > this.space) {
         this.rows.push({ ...more, buttons: row });
         [row, used] = [[], 0];
       }
@@ -56,7 +66,7 @@ export function inView(
   rows: readonly Listed[],
   at: number,
   fit: number,
-  columns: number,
+  space: number,
 ): { rows: SideRow[]; position: number; total: number } {
   const position = Math.max(0, Math.min(rows.length - fit, at));
   const first = Math.round(position);
@@ -73,23 +83,27 @@ export function inView(
     if (about) shown[0] = { ...shown[0], about: { ...about, label } };
   }
   return {
-    rows: shown.map((row) => short(row, columns)),
+    rows: shown.map((row) => short(row, space)),
     ...{ position, total: rows.length },
   };
 }
 
 /** What a line cannot show anyway does not go to the Shell. */
-function short(row: SideRow, columns: number): SideRow {
-  // One letter more than fits, so that the Shell says that it goes on.
-  const fits = (text?: string) => text && cut(text, columns + 1);
+function short(row: SideRow, space: number): SideRow {
+  // A little more than fits, so that the Shell says that it goes on. What stands
+  // beside the text has smaller letters.
+  const fits = (text?: string) =>
+    text?.slice(0, lengthIn(text, { size: 0.8 }, space) + 1);
   const { about, tip } = row;
   const label = about?.label ?? row.text;
   return {
     ...row,
     ...{ text: fits(row.text), note: fits(row.note), end: fits(row.end) },
-    tip: tip && cut(tip, 300),
+    tip: tip && beginning(tip, 300),
     // Whoever reads the screen gets more of it than the line shows.
-    ...(about && { about: { ...about, label: label && cut(label, 300) } }),
+    ...(about && {
+      about: { ...about, label: label && beginning(label, 300) },
+    }),
   };
 }
 

@@ -30,6 +30,11 @@ export type FloorWork = { done: number; running?: boolean; total?: number };
  */
 export type FloorWait = { id: string; column: number; row: number };
 /**
+ * The messages that wait until the application can take them. They stand at the
+ * right end of its floor. `held` ones wait for the user first.
+ */
+export type FloorQueue = { count: number; held?: boolean };
+/**
  * How the user answered something that waited. Without it nobody knows of an
  * answer, and the mark only goes away.
  */
@@ -54,6 +59,7 @@ export type Placement = {
   work: FloorWork | null;
   /** The newest one is last. */
   waits: FloorWait[];
+  queued: FloorQueue | null;
 };
 export type Allocation = Placement & {
   id: string;

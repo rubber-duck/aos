@@ -11,6 +11,7 @@ import {
   type Region,
   type SemanticNode,
 } from "@aos/semantic-vocabulary";
+import { cut, type Face, type Letters, widthOf, wrap } from "@ipp/letters";
 import { type Fold, transcript } from "./transcript";
 import type { ObjectValue } from "@aos";
 import {
@@ -61,10 +62,6 @@ function panel(chat: Chat, unread: boolean): WindowPanel {
           ? { ...status, seen: true }
           : status,
   };
-}
-function shorten(label: string, n: number) {
-  const chars = Array.from(label);
-  return chars.length > n ? chars.slice(0, n - 3).join("") + "..." : label;
 }
 function setting(value: string) {
   return value === "default" ? "Provider default" : value;
@@ -139,10 +136,29 @@ export function chatLayout(
     label: string,
     size = 14,
     color = ink.text,
-    bold = false,
+    face?: Face,
   ) {
     if (label)
-      parts.push({ x, y, label, size, color, layer: 4, ...(bold && { bold }) });
+      parts.push({ x, y, label, size, color, layer: 4, ...(face && { face }) });
+  }
+  /** Words in the middle of a control, as large as it has space for them. */
+  function centered(
+    at: Region,
+    label: string,
+    most: number,
+    face: Face,
+    color = ink.text,
+  ) {
+    const wide = widthOf(label, { size: 1, face });
+    const size = Math.min(most, (at.width - 8) / wide);
+    text(
+      at.x + (at.width - size * wide) / 2,
+      at.y + (at.height - size * 1.1) / 2,
+      label,
+      size,
+      color,
+      face,
+    );
   }
   function actionBar(
     action: string,
@@ -156,7 +172,7 @@ export function chatLayout(
     controls.push({ action, x: 24, y, width: 432, height: h });
     pressable(action, label, { x: 24, y, width: 432, height: h });
     box(24, y, 432, h, ink.surface, 1, finish);
-    text(24 + size, y + (h - size * 1.1) / 2, label, size, ink.text, true);
+    text(24 + size, y + (h - size * 1.1) / 2, label, size, ink.text, "label");
     box(
       456 - h * 0.54 - icon / 2,
       y + (h - icon) / 2,
@@ -178,16 +194,7 @@ export function chatLayout(
     controls.push({ x, y, width, height: h, action });
     pressable(action, label, { x, y, width, height: h });
     box(x, y, width, h, ink.surface, 2, "key");
-    const size = Math.min(
-      portrait ? 21 : 10,
-      (width - 8) / (label.length * 0.54),
-    );
-    text(
-      x + (width - size * 0.54 * label.length) / 2,
-      y + (h - 1 - size * 1.1) / 2,
-      label,
-      size,
-    );
+    centered({ x, y, width, height: h - 1 }, label, portrait ? 19 : 9, "label");
   }
   /**
    * Words that can be pressed. A thin line says so, and they get a ground when
@@ -195,7 +202,7 @@ export function chatLayout(
    */
   function words(x: number, y: number, label: string, size: number) {
     text(x, y, label, size);
-    box(x, y + size * 1.22, label.length * size * 0.54, 0.8, ink.neutral, 3);
+    box(x, y + size * 1.22, widthOf(label, { size }), 0.8, ink.neutral, 3);
   }
   box(0, 0, 480, bottom, ink.page, 0, "page");
   function divider(y: number) {
@@ -208,7 +215,7 @@ export function chatLayout(
     tone = ink.neutral,
     x = 464,
   ) {
-    text(x - size * 0.54 * label.length, y, label, size, tone);
+    text(x - widthOf(label, { size }), y, label, size, tone);
   }
   function position(id: string, from: number, max: number) {
     const value =
@@ -305,7 +312,7 @@ export function chatLayout(
     const large = portrait ? 30 : 16;
     const small = portrait ? 21 : 11;
     if (!state.providers.length) {
-      text(16, under + 18, "No providers configured", large, ink.text, true);
+      text(16, under + 18, "No providers configured", large, ink.text, "name");
       text(
         16,
         under + 18 + large * 1.7,
@@ -316,7 +323,7 @@ export function chatLayout(
       return;
     }
     if (!count && state.query) {
-      text(24, under + 30, "No matching chats", large, ink.neutral);
+      text(24, under + 30, "No matching chats", large, ink.neutral, "name");
       actionBar("clear", "Show all chats", under + 30 + large * 2.4);
       return;
     }
@@ -325,7 +332,7 @@ export function chatLayout(
         bottom / 2 -
         (portrait ? 82 : 44) -
         (state.canExplore ? (portrait ? 52 : 22) : 0);
-      text(24, y, "No conversations yet", large, ink.text, true);
+      text(24, y, "No conversations yet", large, ink.text, "name");
       text(
         24,
         y + (portrait ? 50 : 26),
@@ -359,7 +366,7 @@ export function chatLayout(
         });
       if (state.confirm === chat.id) {
         const top = y + size * 0.12;
-        text(20, top, "Delete this conversation?", title, ink.amber);
+        text(20, top, "Delete this conversation?", title, ink.waits);
         text(
           20,
           top + size * 0.42,
@@ -423,13 +430,14 @@ export function chatLayout(
       text(
         from,
         top,
-        shorten(
+        cut(
           chat.count ? chat.title : "New chat  #" + chat.id.slice(0, 6),
-          Math.floor(
-            (end - from - (turns.length + 2) * detail * 0.54) / (title * 0.54),
-          ),
+          { size: title, face: "name" },
+          end - from - widthOf(turns, { size: detail }) - detail,
         ),
         title,
+        ink.text,
+        "name",
       );
       const details =
         (chat.mode === "original"
@@ -444,7 +452,7 @@ export function chatLayout(
       text(
         from,
         top + title * 1.1 + detail * 0.4,
-        shorten(details, Math.floor((end - from) / (detail * 0.54))),
+        cut(details, { size: detail }, end - from),
         detail,
         ink.neutral,
       );
@@ -453,11 +461,11 @@ export function chatLayout(
         turns,
         detail,
         doing === "attention"
-          ? ink.amber
+          ? ink.waits
           : doing === "error"
             ? ink.error
             : doing
-              ? ink.text
+              ? ink.agent
               : ink.neutral,
         end,
       );
@@ -518,10 +526,7 @@ export function chatLayout(
       text(
         30,
         y + (size - 1 - font * 1.1) / 2,
-        shorten(
-          label,
-          Math.floor((id === selected ? 370 : 405) / (font * 0.54)),
-        ),
+        cut(label, { size: font }, id === selected ? 370 : 405),
         font,
         ink.text,
       );
@@ -569,24 +574,17 @@ export function chatLayout(
     state.providers.forEach((p, i) => {
       const x = 12 + i * width;
       const active = state.provider === p;
-      const label = shorten(
+      const label =
         portrait && p.label.length > 10 && p.id.length < 8
           ? p.id.toUpperCase()
-          : p.label,
-        13,
-      );
-      const size = Math.min(
-        portrait ? 20 : 10.5,
-        (width - 8) / (label.length * 0.54),
-      );
+          : p.label;
       if (active) box(x, top - h, width, h, ink.focus, 1, "current");
-      text(
-        x + (width - size * 0.54 * label.length) / 2,
-        top - (h + size * 1.1) / 2,
-        label,
-        size,
+      centered(
+        { x, y: top - h, width, height: h },
+        cut(label, { size: 1, face: "name" }, 7.5),
+        portrait ? 20 : 10.5,
+        "name",
         active ? ink.text : ink.neutral,
-        active,
       );
       controls.push({
         x,
@@ -629,13 +627,14 @@ export function chatLayout(
             year: "2-digit",
           })
         : "";
+      const title: Letters = { size: portrait ? 21 : 11.5, face: "name" };
       text(
         20,
         y + (portrait ? 12 : 5),
-        shorten(item.title, portrait ? 35 : 66),
-        portrait ? 21 : 11.5,
+        cut(item.title, title, 422),
+        title.size,
         ink.text,
-        true,
+        "name",
       );
       const details =
         [
@@ -648,7 +647,11 @@ export function chatLayout(
       text(
         20,
         y + (portrait ? 43 : 20),
-        shorten(details, portrait ? 30 : 66),
+        cut(
+          details,
+          { size: portrait ? 18 : 9.5 },
+          410 - widthOf(date, { size: portrait ? 17 : 9.5 }),
+        ),
         portrait ? 18 : 9.5,
         ink.neutral,
       );
@@ -676,7 +679,7 @@ export function chatLayout(
           : total + " session" + (total === 1 ? "" : "s");
       const font = portrait ? 17 : 9.5;
       text(
-        240 - label.length * font * 0.27,
+        240 - widthOf(label, { size: font }) / 2,
         y + (footer - font * 1.1) / 2,
         label,
         font,
@@ -703,21 +706,24 @@ export function chatLayout(
         state: { detail: details },
       }),
     );
-    const title = shorten(item.title, portrait ? 64 : 58);
-    const wrap = portrait && title.length > 32;
-    text(
-      24,
-      top - (wrap ? 19 : 0),
-      wrap ? title.slice(0, 32) : title,
-      portrait ? 24 : 13.5,
-      ink.text,
-      true,
-    );
-    if (wrap) text(24, top + 9, title.slice(32), 24, ink.text, true);
+    const title: Letters = { size: portrait ? 24 : 13.5, face: "name" };
+    const [line, ...more] = portrait
+      ? wrap(item.title, title, 432)
+      : [item.title];
+    const second = cut(more.join(" "), title, 432);
+    for (const [i, part] of [cut(line, title, 432), second].entries())
+      text(
+        24,
+        top - (second ? 19 : 0) + i * 28,
+        part,
+        title.size,
+        ink.text,
+        "name",
+      );
     text(
       24,
       top + (portrait ? 45 : 21),
-      shorten(details, portrait ? 41 : 74),
+      cut(details, { size: small }, 432),
       small,
     );
     text(24, top + (portrait ? 76 : 37), item.id, small, ink.neutral);
@@ -752,7 +758,7 @@ export function chatLayout(
         "New turns will update the original.",
         small,
         ink.text,
-        true,
+        "name",
       );
       text(
         24,
@@ -782,7 +788,7 @@ export function chatLayout(
     const agent = state.provider;
     const info = state.options;
     const { y: start } = windowHeader(surface, {
-      title: state.source ? shorten(state.source.title, 36) : "New chat",
+      title: state.source?.title ?? "New chat",
       back: state.source
         ? { ...toChats, action: "destination", label: "Change destination" }
         : toChats,
@@ -804,6 +810,9 @@ export function chatLayout(
     const width = 480 - inset * 2;
     const small = portrait ? 20 : 10.5;
     const large = portrait ? 28 : 14;
+    // Capitals look larger than other letters of their size.
+    const caption = small * 0.84;
+    const shown: Letters = { size: large, face: "name" };
     const arrow = portrait ? 28 : 15;
     const providerEnd = portrait ? 248 : 108;
     const modelEnd = portrait ? 382 : 162;
@@ -833,19 +842,16 @@ export function chatLayout(
     }
     const labelY = start + (portrait ? 25 : 8);
     const nameY = labelY + (portrait ? 36 : 14);
-    text(inset, labelY, "Provider", small, ink.neutral);
+    text(inset, labelY, "Provider", caption, ink.neutral, "label");
     const version = info?.version ? "v" + info.version : "";
-    const name = shorten(agent.label, portrait ? 14 : 22);
-    text(inset, nameY, name, large, ink.text, true);
-    const afterName = inset + name.length * large * 0.54 + 14;
+    const name = cut(agent.label, shown, width * 0.6);
+    text(inset, nameY, name, large, ink.text, "name");
+    const afterName = inset + widthOf(name, shown) + 14;
     if (version)
       text(
         afterName,
         nameY + large - small,
-        shorten(
-          version,
-          Math.floor((width - afterName - arrow) / (small * 0.54)),
-        ),
+        cut(version, { size: small }, width - afterName - arrow),
         small,
         ink.neutral,
       );
@@ -863,7 +869,7 @@ export function chatLayout(
           : info.status === "unsupported"
             ? "This CLI version is unsupported."
             : "Could not load settings.";
-      text(inset, noteY, problem, small, ink.text, true);
+      text(inset, noteY, problem, small, ink.text);
       rule(providerEnd);
       if (agent.discover)
         text(
@@ -889,7 +895,7 @@ export function chatLayout(
     text(
       inset,
       noteY,
-      shorten(detail, portrait ? 39 : 74),
+      cut(detail, { size: small }, width - arrow),
       small,
       info.listed === false ? ink.text : ink.neutral,
     );
@@ -932,12 +938,21 @@ export function chatLayout(
         }),
       );
     rule(providerEnd);
-    text(inset, providerEnd + (portrait ? 27 : 9), "Model", small, ink.neutral);
+    text(
+      inset,
+      providerEnd + (portrait ? 27 : 9),
+      "Model",
+      caption,
+      ink.neutral,
+      "label",
+    );
     text(
       inset,
       providerEnd + (portrait ? 62 : 25),
-      shorten(setting(state.model), portrait ? 26 : 52),
+      cut(setting(state.model), shown, width - 2 * arrow),
       large,
+      ink.text,
+      "name",
     );
     if (state.models.length > 1) disclosure("model", providerEnd, modelEnd);
     rule(modelEnd);
@@ -946,8 +961,9 @@ export function chatLayout(
       inset,
       modelEnd + (portrait ? 30 : 9),
       "Reasoning effort",
-      small,
+      caption,
       ink.neutral,
+      "label",
     );
     const top = modelEnd + (portrait ? 70 : 27);
     const values = state.efforts;
@@ -964,14 +980,16 @@ export function chatLayout(
       values.length <= 8 &&
       labels.every((label, i) => {
         const count = i < perRow ? perRow : values.length - perRow;
-        return label.length * size * 0.54 + 12 <= width / count;
+        return widthOf(label, { size, face: "name" }) + 12 <= width / count;
       });
     if (values.length < 2 || !fits) {
       text(
         inset,
         top,
-        shorten(setting(state.effort), portrait ? 26 : 52),
+        cut(setting(state.effort), shown, width - 2 * arrow),
         large,
+        ink.text,
+        "name",
       );
       if (values.length > 1) disclosure("effort", modelEnd, submit - 8);
     } else {
@@ -991,13 +1009,12 @@ export function chatLayout(
           } else if (i && values[first + i - 1] !== state.effort) {
             box(x, y + h * 0.25, 1, h * 0.5, ink.line, 2);
           }
-          text(
-            x + (w - label.length * size * 0.54) / 2,
-            y + (h - size * 1.1) / 2,
+          centered(
+            { x, y, width: w, height: h },
             label,
             size,
+            "name",
             selected ? ink.text : ink.neutral,
-            selected,
           );
           controls.push({
             action: "effort:" + value,
@@ -1058,7 +1075,7 @@ export function chatLayout(
       rowY(head, top + 1, small),
       caption,
       small,
-      reasons.size ? ink.amber : ink.neutral,
+      reasons.size ? ink.waits : ink.neutral,
     );
     elements.push(
       element("text", "queue", caption, {
@@ -1075,7 +1092,7 @@ export function chatLayout(
       h: number,
       letter = small,
     ) => {
-      const width = label.length * letter * 0.54 + (portrait ? 20 : 12);
+      const width = widthOf(label, { size: letter }) + (portrait ? 20 : 12);
       words(
         to - width + (portrait ? 10 : 6),
         rowY(h, y, letter),
@@ -1182,26 +1199,28 @@ export function chatLayout(
                 ? "Needs your OK"
                 : "";
       const noted = !!note && !portrait;
-      const room = edge - inset - (noted ? note.length * small * 0.54 + 14 : 6);
+      const noteWidth = widthOf(note, { size: small });
+      const room = edge - inset - (noted ? noteWidth + 14 : 6);
       const two = !!note && portrait;
       text(
         inset,
         two ? y + size * 0.12 : rowY(size, y, font),
-        shorten(
+        cut(
           (item.answer ? "Answer: " : item.spoken ? "Spoken: " : "") +
             item.text,
-          Math.floor(room / (font * 0.54)),
+          { size: font },
+          room,
         ),
         font,
       );
       if (note)
         text(
-          noted ? edge - note.length * small * 0.54 - 6 : inset,
+          noted ? edge - noteWidth - 6 : inset,
           two ? y + size * 0.53 : rowY(size, y, small),
           note,
           small,
           item.held === "unsure" || item.held === "confirm"
-            ? ink.amber
+            ? ink.waits
             : ink.neutral,
         );
       elements.push(
@@ -1299,7 +1318,7 @@ export function chatLayout(
     if (state.panel === "history") {
       const row = portrait ? 70 : 31;
       const title = portrait ? 19 : 10.5;
-      text(inset, y, "Stack · " + state.stack.length, title, ink.text, true);
+      text(inset, y, "Stack · " + state.stack.length, title, ink.text, "name");
       const pinX = portrait ? 280 : 380;
       words(pinX, y, "Move to first", title);
       controls.push({
@@ -1333,12 +1352,21 @@ export function chatLayout(
         Math.round(offset),
         Math.round(offset) + capacity,
       );
+      const beside = portrait ? 305 : 388;
+      const fitted = (label: string) =>
+        cut(label, { size: title, face: "name" }, beside - inset - 12);
       recent.forEach((item, i) => {
         const top = start + i * row;
         if ("index" in item) {
-          const x = portrait ? 305 : 388;
-          text(inset, top + (row - title) / 2, item.title, title, ink.neutral);
-          words(x, top + (row - title) / 2, "Show beside", title);
+          text(
+            inset,
+            top + (row - title) / 2,
+            fitted(item.title),
+            title,
+            ink.neutral,
+            "name",
+          );
+          words(beside, top + (row - title) / 2, "Show beside", title);
           controls.push({
             x: inset - 6,
             y: top,
@@ -1355,9 +1383,10 @@ export function chatLayout(
         text(
           inset,
           top + (portrait ? 5 : 4),
-          shorten(item.title, portrait ? 25 : 54),
+          fitted(item.title),
           title,
           ink.text,
+          "name",
         );
         text(
           inset,
@@ -1382,12 +1411,11 @@ export function chatLayout(
           ...(range && { scroll: { ...range, click: true } }),
         });
         if (!active) {
-          const x = portrait ? 305 : 388;
-          words(x, top + (row - title) / 2, "Show beside", title);
+          words(beside, top + (row - title) / 2, "Show beside", title);
           controls.push({
-            x: x - 10,
+            x: beside - 10,
             y: top,
-            width: 458 - x,
+            width: 458 - beside,
             height: row,
             action: "beside:" + item.id,
             ...(range && { scroll: { ...range, click: true } }),
@@ -1411,13 +1439,20 @@ export function chatLayout(
     if (state.panel === "details") {
       const size = portrait ? 17 : 9.2,
         step = portrait ? 26 : 13;
-      text(
-        inset,
-        y,
-        shorten("Model   " + setting(chat.model), portrait ? 46 : 80),
-        size,
-      );
-      text(inset, y + step, "Effort  " + setting(chat.effort), size);
+      const values = inset + widthOf("Effort", { size }) + size;
+      for (const [i, [label, value]] of [
+        ["Model", setting(chat.model)],
+        ["Effort", setting(chat.effort)],
+      ].entries()) {
+        text(inset, y + i * step, label, size, ink.neutral);
+        text(
+          values,
+          y + i * step,
+          cut(value, { size }, 456 - values),
+          size,
+          ink.text,
+        );
+      }
       text(inset, y + step * 2, chat.address, size, ink.neutral);
       y += step * 3;
       if (!agent.persistent) {
@@ -1440,6 +1475,8 @@ export function chatLayout(
         top,
         comparison ? "No messages" : "Talk to " + agent.label,
         portrait ? 26 : 14,
+        ink.text,
+        "name",
       );
       text(
         inset,
@@ -1628,7 +1665,7 @@ export function chatLayout(
     parts.push({
       x: left + 6,
       y: noticeY + (h - size * 1.1) / 2,
-      label: shorten(state.notice, Math.floor((456 - left) / (size * 0.54))),
+      label: cut(state.notice, { size }, 456 - left),
       size,
       color: ink.text,
       layer: 9,

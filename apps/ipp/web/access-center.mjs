@@ -21,8 +21,9 @@ import {
   targetOf,
   waitingScope,
 } from "./access-rules.mjs";
-import { palette, plates } from "./cyber-glass.mjs";
+import { colorsOf } from "./cyber-glass.mjs";
 import { iconSvg } from "./icons.mjs";
+import { properties } from "./schemes.mjs";
 
 // The embedding page and the AOS worker are trusted. Actor code lives in
 // separate opaque-origin workers. Keep policy off the IPP canvas, its input
@@ -1011,12 +1012,13 @@ export function accessCenter(post) {
   // Shadow DOM scopes layout and styles. Authority rests on the private
   // MessagePort, never on a DOM selector or an actor-supplied action name.
   const root = host.attachShadow({ mode: "open" });
-  for (const [name, value] of Object.entries(palette))
-    host.style.setProperty(`--${name}`, value);
-  for (const [name, [fill, edge]] of Object.entries(plates)) {
-    host.style.setProperty(`--${name}`, fill);
-    host.style.setProperty(`--${name}-edge`, edge);
+  /** The plain or the neon look, like the rest of AOS. */
+  function look({ neon }) {
+    host.dataset.look = neon ? "neon" : "plain";
+    for (const [name, value] of Object.entries(properties(colorsOf(neon))))
+      host.style.setProperty(name, value);
   }
+  look({ neon: false });
   const css = node("link");
   css.rel = "stylesheet";
   css.href = "/access-center.css";
@@ -1207,6 +1209,7 @@ export function accessCenter(post) {
   return {
     receive,
     open,
+    look,
     close() {
       dialog.close();
       host.remove();

@@ -244,13 +244,18 @@ async function run({ standalone = false, server, speech = true }) {
           const light = (type, payload, more) =>
             host
               .call(manager, type, payload)
-              .then(({ seconds }) => {
+              .then((answer) => {
+                const { seconds } = answer;
                 if (seconds) postMessage({ type: "lights", seconds, ...more });
+                return answer;
               })
               .catch((error) => console.warn("Could not show", error));
           senses = worldSenses(
             (kind, value) => light(`screen.${kind}`, value),
-            { view, reading, voice: talk, repaint },
+            {
+              ...{ view, reading, voice: talk, repaint },
+              find: (path) => agents?.find(path),
+            },
           );
           traffic = watchTraffic(host, alias, {
             isAgent: (path) => !!agents?.find(path),

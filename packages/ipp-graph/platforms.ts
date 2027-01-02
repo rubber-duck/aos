@@ -10,6 +10,7 @@ import {
   type Relations,
   bandsOf,
 } from "./bands";
+import { cut, type Face, type Letters, widthOf as spaceOf } from "@ipp/letters";
 import type { Placed } from "./layout";
 import type { Edge, Topology } from "./model";
 
@@ -17,13 +18,14 @@ import type { Edge, Topology } from "./model";
 export const spatialView = { yaw: 17, pitch: 24 };
 const sight = Math.tan((spatialView.pitch * Math.PI) / 180);
 
-/** The size of names and of captions on links, in units, and their advance. */
-export const nameSize = 0.8,
-  captionSize = 0.5;
+/** The size of names, in units. */
+export const nameSize = 0.8;
+/** How a link says what it is for. */
+export const captionLetters = { size: 0.5, face: "text" } as const;
 /** The size of the name of a tray. */
 export const trayName = 0.66;
-const advance = 0.54,
-  longest = 23;
+/** A name on a tray and a caption are at most this wide. */
+const longest = 10;
 /** How many units a tile has along X and Z. */
 export const tile = 2;
 const snap = (n: number, step: number) => Math.ceil((n - 1e-6) / step) * step;
@@ -48,20 +50,21 @@ export const inset = 0.04;
 export const linkReach = 0.15;
 
 /** Long names end in dots. */
-export function shorten(text: string, most = longest) {
-  const chars = Array.from(text);
-  return chars.length > most ? `${chars.slice(0, most - 3).join("")}...` : text;
-}
-export function textWidth(text: string, size = nameSize) {
-  return Array.from(text).length * advance * size;
-}
-/** A name on lines of at most `most` letters, broken where it has a gap. */
-function wrap(text: string, most: number) {
+export const shorten = (text: string, size = trayName, face: Face = "name") =>
+  cut(text, { size, face }, longest);
+export const textWidth = (text: string, size = nameSize, face: Face = "name") =>
+  spaceOf(text, { size, face });
+/** What a link says, and how wide that is. */
+export const captionOf = (text: string) =>
+  shorten(text, captionLetters.size, captionLetters.face);
+export const captionWidth = (text: string) => spaceOf(text, captionLetters);
+/** A name on lines that fit on a block, broken where it has a gap. */
+function wrap(text: string, fits: (line: string) => boolean) {
   const parts = text.split(/(?<=\S)(?=\s+\S)|(?<=\w[-_/.:])(?=\w)/);
   const lines = [""];
   for (const part of parts) {
     const line = lines[lines.length - 1] + part;
-    if (Array.from(line.trim()).length <= most || !lines[lines.length - 1])
+    if (fits(line.trim()) || !lines[lines.length - 1])
       lines[lines.length - 1] = line.trimStart();
     else lines.push(part.trimStart());
   }
@@ -71,20 +74,21 @@ function wrap(text: string, most: number) {
 const mostLines = 3;
 /** The lines of the name on the front of a block. */
 export function nameLines(node: Placed): string[] {
-  const most = lettersOn(node);
-  const all = wrap(node.label, most);
+  const all = wrap(node.label, fitsOn(node));
   const lines = all.slice(0, node.lines ?? 1);
   const last = lines.length - 1;
+  const letters: Letters = { size: labelSize(node), face: "name" };
   return lines.map((line, i) =>
     // The rest of a name that is too long is only hinted at.
     i === last && all.length > lines.length
-      ? shorten(`${line}...`.padEnd(most + 1, "."), most)
-      : shorten(line, most),
+      ? cut(all.slice(i).join(" "), letters, roomOn(node))
+      : cut(line, letters, roomOn(node)),
   );
 }
-/** How many letters one line on a block can have. */
-const lettersOn = (node: Placed) =>
-  Math.floor((widthOf(node) - 0.32) / textWidth("a", labelSize(node)) + 1e-6);
+/** How wide a line on a block can be. */
+const roomOn = (node: Placed) => widthOf(node) - 0.32;
+const fitsOn = (node: Placed) => (line: string) =>
+  textWidth(line, labelSize(node)) <= roomOn(node);
 /** How much space a placement leaves. The fit goes from roomy to tight. */
 export type Room = {
   /** Units between two nodes in a row. */
@@ -207,9 +211,7 @@ export function setLines(
 ): Lines {
   const all: Lines = new Map(before);
   const wordy = (node: Placed) =>
-    wrap(node.label, 1).some(
-      (word) => Array.from(word).length > lettersOn(node),
-    );
+    wrap(node.label, () => false).some((word) => !fitsOn(node)(word));
   for (const node of nodes) {
     node.compact = compact;
     const size = sizeOf(node);
@@ -222,7 +224,7 @@ export function setLines(
     const size = sizeOf(node);
     const { count, finer } = all.get(size) ?? { count: 1, finer: 0 };
     node.finer = finer;
-    const own = Math.min(mostLines, wrap(node.label, lettersOn(node)).length);
+    const own = Math.min(mostLines, wrap(node.label, fitsOn(node)).length);
     all.set(size, { count: Math.max(count, own), finer });
   }
   for (const node of nodes) node.lines = all.get(sizeOf(node))?.count;
@@ -600,7 +602,7 @@ function captionGap(edges: Edge[], room: Room): Gap {
           key,
           Math.max(
             words.get(key) ?? 0,
-            tiles(textWidth(shorten(label), captionSize) + 0.7),
+            tiles(captionWidth(captionOf(label)) + 0.7),
           ),
         );
   return (a, b) => Math.max(room.gap, words.get(`${a.id}\n${b.id}`) ?? 0);

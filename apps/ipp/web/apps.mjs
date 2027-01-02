@@ -1,9 +1,13 @@
 import { connection } from "./connection.mjs";
 import { palette } from "./cyber-glass.mjs";
+import { lightOf } from "./light.mjs";
 import { pickControl } from "./navigation.mjs";
 import { needsServer, overlayLayout } from "./overlay-layout.mjs";
 import { boxProjection, planeProjection } from "./projection.mjs";
 import { drawMarks } from "./screen-marks.mjs";
+import { schemes } from "./schemes.mjs";
+import { cut, widthOf } from "./semantics.mjs";
+import { berthBeside, poseWith } from "./assistant.ts";
 import { sideRoom } from "./side-panel.mjs";
 
 // Input regions are in canvas units on a plane in their owner's local world.
@@ -78,6 +82,16 @@ function checked(surface) {
   if (!good) throw Error("Invalid surface");
   return surface;
 }
+/** The light that the page says it has, and the colors that it can change to. */
+const lightFor = ({ bloom, neon, beacon, room, glow, scheme, at }) => ({
+  bloom: bloom !== false,
+  ...lightOf({ neon: neon === true, beacon, room, glow }),
+  ...{ scheme, at },
+  // A client without schemes has nothing to choose from.
+  schemes: scheme
+    ? Object.entries(schemes).map(([id, s]) => [id, s.title])
+    : [],
+});
 const unopened = "Could not open",
   undrawn = "Could not be drawn",
   undone = "That did not work";
@@ -151,6 +165,8 @@ export function applications(
   }
   const ask = (to, type, payload, text = undone) =>
     contain(to.address ?? to, text, () => draw(to, type, payload));
+  // How the user has set the light. The page says it, and its panel shows it.
+  let shownLight;
   let viewport,
     scene,
     phase = voice ? "idle" : "unsupported",
@@ -158,9 +174,11 @@ export function applications(
     focused,
     // The application whose window is under the pointer.
     touching,
-    // What the panel of the application in front takes of the screen's width.
-    // How much of the screen a panel covered when something was framed last.
-    aimed = 0,
+    // How much of the screen's width a panel covered when something was framed
+    // last, and where the assistant was beside it, if it was there already.
+    aimed = { covers: 0 },
+    // Where the assistant is in the World.
+    berth,
     // What is still to open. The Shell arrives empty.
     waiting = [],
     // Where the camera was last time. It starts in the World's home view,
@@ -481,27 +499,8 @@ export function applications(
       throw error;
     }
   }
-  // What waits for the user outside of a floor stands on the one of Chat. It
-  // hears of it with the next picture, also how the user has answered.
-  let asked = { list: [] };
-  function newsForChat() {
-    const entry = host.entries.get(chat);
-    if (!entry || !drawing(chat).length) return;
-    const list = stages
-      .asking()
-      .map(({ id, agent }) => ({ id, agent: agentOf(agent) }));
-    const key = JSON.stringify([entry.actor.id, list]);
-    if (key === asked.key) return;
-    const answers = asked.list
-      .filter(({ id }) => !list.some((item) => item.id === id))
-      .flatMap(({ id }) => {
-        const answer = access.decided(id) ?? stages.answered(id);
-        return answer ? [{ ...answer, id, shell: true }] : [];
-      });
-    asked = { key, list };
-    dirty.set(chat, entry.actor.id);
-    return { asks: list, answers };
-  }
+  /** How the user answered what does not wait any more, if so. */
+  const answerTo = (id) => access.decided(id) ?? stages.answered(id);
   const lost = () => connection.current.state === "lost";
   /** Without the server, a press on this application's window does nothing. */
   function rests({ owner }) {
@@ -547,6 +546,7 @@ export function applications(
       ...state,
       agents: { ...list, available: agents.available },
       waiting: { count: items.length, open: stages.open },
+      light: shownLight,
       lost: lost() && {
         since: connection.current.since,
         ...Object.fromEntries(
@@ -574,16 +574,22 @@ export function applications(
     }
     const overlay = overlayLayout(state, viewport);
     const { covers = 0, elements, over = 0 } = overlay.side ?? {};
+    berth = next.grid.berth;
     // What the Shell has framed stays in the middle of what is free, also if its
-    // panel comes only now that it is in front.
-    if (covers !== aimed && focused?.address === state.active) {
-      const area = next.areas.find((a) => a.address === state.active);
-      if (area)
+    // panel comes only now that it is in front, or the assistant beside it.
+    const framed =
+      focused?.address === state.active &&
+      next.areas.find((a) => a.address === state.active);
+    if (framed) {
+      const comes = berth?.of === framed.address && !aimed.met;
+      const beside = comes && berth.x - framed.x;
+      if (covers !== aimed.covers || (comes && beside !== aimed.beside))
         next = await host.call(
           manager,
           "screen.view",
-          jump(area, focused.hint),
+          jump(framed, focused.hint),
         );
+      else if (comes) aimed.met = true;
     }
     const controls = [...next.controls];
     const resting = [];
@@ -668,12 +674,20 @@ export function applications(
       camera: next.view,
       viewport,
       line,
-      surfaceOf,
+      areas,
       resting,
       agentOf,
       front,
+      berth,
       chat: next.areas.find((a) => a.owner === chat),
+      lost: lost(),
+      items: stages.waiting().map(({ id, agent, floor }) => ({
+        ...{ id, floor, owner: agent, agent: agentOf(agent) },
+      })),
+      button: overlay.controls.find((c) => c.action === "menu:waiting"),
+      answerTo,
     });
+    overlay.parts.push(...senses.lights);
     if (cards) {
       const who = view.by && agents.nameOf(agentOf(view.by));
       drawMarks(overlay, view.marks(), viewport, {
@@ -703,16 +717,12 @@ export function applications(
     if (composer) composer.editorLayer += 12;
     if (stages.editing && composer) {
       // There is one keyboard. While a card has it, the input line waits.
-      const label = Array.from(composer.editor.placeholder);
       const size = composer.height >= 54 ? 18 : 16;
-      const room = Math.floor((composer.width - 20) / (size * 0.54));
+      const room = composer.width - 20;
       overlay.parts.push({
         x: composer.x + 10,
         y: composer.y + (composer.height - size) / 2 - 1,
-        label:
-          label.length > room
-            ? `${label.slice(0, room - 1).join("")}…`
-            : label.join(""),
+        label: cut(composer.editor.placeholder, { size }, room),
         size,
         color: palette.neutral,
         layer: composer.editorLayer,
@@ -739,18 +749,25 @@ export function applications(
       side && shell.snapshot().active === area.address
         ? viewport.side.covers
         : 0;
-    aimed = covers;
+    const met = berth?.of === area.address;
+    // The view has room for it from the start, so nothing moves below the
+    // pointer when it comes.
+    const guest = met ? berth : area.owner === chat ? berthBeside(area) : null;
+    aimed = { covers, met, beside: guest ? guest.x - area.x : undefined };
     const free = viewport.width - covers;
+    const pane = surfaceOf(area);
     const aim = (x, y, z, yaw, pitch, height) => {
       // The camera moves to the side by half of what is covered.
       const aside = (covers / 2) * (height / viewport.height);
       const turn = (yaw * Math.PI) / 180;
-      return [
+      const pose = [
         ...[x - aside * Math.cos(turn), y, z + aside * Math.sin(turn)],
         ...[yaw, pitch, height],
       ];
+      return pane && guest
+        ? poseWith(pose, { berth: guest, floor: area, pane, viewport, covers })
+        : pose;
     };
-    const pane = surfaceOf(area);
     hint ??= pane?.view;
     // Keep the focused canvas clear of the Shell on short landscape screens.
     const fit = pane
@@ -980,10 +997,9 @@ export function applications(
       const { label, x, y } = payload;
       if (!label || scene.overlay.modal || scene.overlay.menu) return scene;
       const overlay = { ...scene.overlay, parts: [...scene.overlay.parts] };
-      const text = Array.from(label)
-        .slice(0, Math.floor((viewport.width - 32) / 7.56))
-        .join("");
-      const w = text.length * 7.56 + 20;
+      const letters = { size: 14 };
+      const text = cut(label, letters, viewport.width - 32);
+      const w = widthOf(text, letters) + 20;
       const left = Math.max(6, Math.min(viewport.width - w - 6, x - 12));
       const top = y < 50 ? y + 22 : y - 43;
       const group = `tip:${text}`;
@@ -1004,7 +1020,7 @@ export function applications(
           x: left + 10,
           y: top + 7,
           label: text,
-          size: 14,
+          ...letters,
           color: palette.text,
           layer: 101,
         },
@@ -1037,11 +1053,10 @@ export function applications(
     }
     if (name === "screen.called") {
       const { stage } = payload;
-      await host.call(
-        manager,
-        name,
-        stage ? { address: stages.floorOf(stage) ?? chat, id: stage } : {},
-      );
+      const address = stage && stages.floorOf(stage);
+      // What has no floor of its own stands on the assistant.
+      senses.called(address ? undefined : stage);
+      await host.call(manager, name, address ? { address, id: stage } : {});
       return {};
     }
     if (name === "screen.draft") {
@@ -1061,7 +1076,6 @@ export function applications(
       const ahead = stages.takeAsked() && (dirty.size > 0 || stages.busy);
       if (ahead) stages.repaint();
       else void placeStages();
-      const news = ahead ? undefined : newsForChat();
       const batch = ahead ? [] : [...dirty];
       if (!ahead) dirty.clear();
       for (const [owner, id] of batch) {
@@ -1075,10 +1089,7 @@ export function applications(
           await ask(
             entry.actor,
             "app.refresh",
-            {
-              active: surfaces.has(`${owner} ${active}`),
-              ...(owner === chat && news),
-            },
+            { active: surfaces.has(`${owner} ${active}`) },
             undrawn,
           );
         }
@@ -1208,12 +1219,13 @@ export function applications(
       viewport = { ...payload, side: sideRoom(payload) };
       services.reducedMotion = viewport.reducedMotion;
       const { width, height, reducedMotion } = payload;
+      if (first) shownLight = lightFor(payload);
       const saved = first && shell.session.saved;
       const { view: savedView, pose, ...restore } = saved || {};
       let next = await host.call(manager, name, {
         width,
         height,
-        bloom: saved?.bloom ?? payload.bloom,
+        ...lightFor(payload),
         restore: saved ? restore : undefined,
         reducedMotion,
       });
@@ -1260,6 +1272,7 @@ export function applications(
       focused = undefined;
       return decorate(await snapshot());
     }
+    if (name === "screen.effects") shownLight = lightFor(payload);
     if (name === "screen.act") {
       const next = await shellAction(payload.action);
       return decorate(next ?? (await snapshot()));

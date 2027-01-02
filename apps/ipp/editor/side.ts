@@ -2,12 +2,16 @@
 // draws and describes it, see apps/ipp/web/side-panel.mjs. These types are not
 // part of the published `@ipp/shell` yet.
 
-/** Colors with a meaning: the user's own, what waits for them, what failed. */
+/**
+ * Colors with a meaning: the user's own, an agent's, what waits for the user and
+ * what failed.
+ */
 export type Tone =
   | "normal"
   | "strong"
   | "quiet"
   | "accent"
+  | "agent"
   | "attention"
   | "error";
 export type SideButton = {
@@ -41,7 +45,8 @@ export type SideRow = {
   };
   icon?: string;
   text?: string;
-  bold?: boolean;
+  /** What the text is: the name of something, or a heading over what follows. */
+  face?: "name" | "label";
   tone?: Tone;
   /** Less important words behind the text, and at the end of the line. */
   note?: string;
@@ -64,7 +69,7 @@ export type SideRow = {
  * A panel at the left edge of the flat Shell, for what leads through the window
  * in front. The application says what is in it, and the Shell draws it. Which
  * lines are in view is up to the application: `app.layout` says as `side` how
- * many `rows` fit and how many letters a line has as `columns`. If it is
+ * many `rows` fit and how long a line is as `space`, in sizes of its letters. If it is
  * `docked`, the World is framed beside it. Presses arrive as `app.overlay`, the
  * wheel as `app.scroll` with the `id` of a block, and the pointer as `app.touch`.
  */
@@ -93,7 +98,8 @@ export type SidePanel = {
 };
 export type SideRoom = {
   rows: number;
-  columns: number;
+  /** In sizes of the letters, for the functions of `@ipp/letters`. */
+  space: number;
   docked: boolean;
   /** How much of the width it then takes from the World, in pixels. */
   covers: number;

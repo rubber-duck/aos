@@ -1,8 +1,11 @@
 // Runs links over the steps. A link lies on the surface of the tiles, in a gap
 // between them or through the middle of one, so it only ever has to be found in
 // X and Z. Its height is that of the tiles it crosses, and it climbs a step
-// where two of them meet. Everything counts in units, see platforms.ts.
+// where two of them meet. Where it would only go down to come up again it keeps
+// its height, and runs straight through the air. Everything counts in units, see
+// platforms.ts.
 import type { Point } from "./layout";
+import { corners, cover, meets, namesOf, views } from "./names";
 import {
   bodyHeight,
   linkReach,
@@ -52,6 +55,13 @@ const alongX = 1,
 const axisOf = (way: number) => (way < 2 ? alongX : alongZ);
 
 type Use = { keys: Set<string>; ways: number };
+/** The stretches for links that never go below a height. */
+type Ways = {
+  /** How high each of them runs, or NaN where nothing can run. */
+  tiles: Float64Array;
+  /** Which of them the opening view does not show. */
+  dim: Uint8Array;
+};
 
 export class Streets {
   readonly columns: number;
@@ -62,16 +72,18 @@ export class Streets {
   private roof: Float64Array;
   // Points are numbered row by row. Two stretches start at each: the half unit
   // to its right has the number of the point, and the one towards the viewer
-  // comes `points` later. This has the level of each, or NaN where nothing can
-  // run.
-  private tiles: Float64Array;
-  private dim: Uint8Array;
+  // comes `points` later. This has them by the height that links keep.
+  private ways = new Map<number, Ways>();
+  /** Where a link at a height would hide a name, by that height. */
+  private hiding = new Map<number, Uint8Array>();
   // For each way out of a point: how much further the number of the stretch
   // is, and that of the next point.
   private out: readonly number[];
   private step: readonly number[];
   // Which links use a stretch of tiles or a point, by its number.
   private taken: (Set<string> | undefined)[] = [];
+  /** How high they run there. */
+  private heights: number[] = [];
   private points = new Map<number, Use>();
   /** How many stretches the links with a key have. */
   private lengths = new Map<string, number>();
@@ -138,34 +150,76 @@ export class Streets {
     const points = across * (2 * d + 1);
     this.out = [0, -1, points, points - across];
     this.step = [1, -1, across, -across];
-    this.tiles = new Float64Array(2 * points).fill(NaN);
-    this.dim = new Uint8Array(2 * points);
     this.best = new Float64Array(4 * points).fill(Infinity);
     this.from = new Int32Array(4 * points);
+  }
+  /** What links can use that never go below the height `low`. */
+  private above(low: number): Ways {
+    const known = this.ways.get(low);
+    if (known) return known;
+    const { columns: w, rows: d, level, solid } = this;
+    const points = this.out[2];
+    const tiles = new Float64Array(2 * points).fill(NaN);
+    const dim = new Uint8Array(2 * points);
+    const hiding = this.hidingAt(low);
     const cell = (x: number, z: number) =>
       x < 0 || z < 0 || x >= w || z >= d ? -1 : x + w * z;
-    const between = (a: number, b: number) =>
-      a < 0 ||
-      b < 0 ||
-      this.solid[a] ||
-      this.solid[b] ||
-      this.level[a] !== this.level[b]
-        ? NaN
-        : this.level[a];
+    const set = (at: number, a: number, b: number, x: number, z: number) => {
+      if (a < 0 || b < 0 || solid[a] || solid[b]) return;
+      const high = Math.max(level[a], level[b]);
+      // Along the edge of a step only a half of it would lie on something.
+      if (level[a] !== level[b] && high >= low) return;
+      if (high < low && hiding[at]) return;
+      tiles[at] = Math.max(high, low);
+      if (this.covered(x, z, tiles[at])) dim[at] = 1;
+    };
     for (let j = 0; j <= 2 * d; j++)
       for (let i = 0; i < 2 * w; i++) {
-        const level = between(cell(i >> 1, (j - 1) >> 1), cell(i >> 1, j >> 1));
-        const at = this.point(i, j);
-        this.tiles[at] = level;
-        if (this.covered((i + 0.5) / 2, j / 2, level)) this.dim[at] = 1;
+        const [a, b] = [cell(i >> 1, (j - 1) >> 1), cell(i >> 1, j >> 1)];
+        set(this.point(i, j), a, b, (i + 0.5) / 2, j / 2);
       }
     for (let j = 0; j < 2 * d; j++)
       for (let i = 0; i <= 2 * w; i++) {
-        const level = between(cell((i - 1) >> 1, j >> 1), cell(i >> 1, j >> 1));
-        const at = points + this.point(i, j);
-        this.tiles[at] = level;
-        if (this.covered(i / 2, (j + 0.5) / 2, level)) this.dim[at] = 1;
+        const [a, b] = [cell((i - 1) >> 1, j >> 1), cell(i >> 1, j >> 1)];
+        set(points + this.point(i, j), a, b, i / 2, (j + 0.5) / 2);
       }
+    const ways = { tiles, dim };
+    this.ways.set(low, ways);
+    return ways;
+  }
+  /** Which stretches are in front of a name if they run at a height. */
+  private hidingAt(y: number) {
+    const known = this.hiding.get(y);
+    if (known) return known;
+    const { left, back } = this.room;
+    const points = this.out[2];
+    const hiding = new Uint8Array(2 * points);
+    const { trays, nodes } = namesOf(this.plan);
+    for (const view of views)
+      for (const name of [...trays, ...nodes]) {
+        const [x, low, z] = corners(name)[0];
+        const text = cover(view, corners(name), linkReach);
+        // A link in front of it is as much closer as it is higher.
+        const near = z + Math.max(0, (y - low) / view.up) + 1;
+        const right = x + text[2] - text[0] + view.across * (near - z) + 1;
+        const first = Math.max(-2 * left, Math.floor(2 * x) - 2);
+        const last = Math.min(2 * (this.columns - left), 2 * right);
+        for (let j = Math.floor(2 * z); j <= 2 * near; j++)
+          for (let i = first; i <= last; i++) {
+            const at = this.point(i + 2 * left, j + 2 * back);
+            // The floor ends before the space that is in front of the name.
+            if (at >= points) break;
+            const from: Point = [i / 2, y, j / 2];
+            for (const [k, to] of [
+              [0, [(i + 1) / 2, y, j / 2]],
+              [points, [i / 2, y, (j + 1) / 2]],
+            ] as [number, Point][])
+              if (to[2] > z && meets(text, cover(view, [from, to])))
+                hiding[at + k] = 1;
+          }
+      }
+    this.hiding.set(y, hiding);
+    return hiding;
   }
   private point(i: number, j: number) {
     return i + (2 * this.columns + 1) * j;
@@ -186,13 +240,16 @@ export class Streets {
     }
     return false;
   }
-  /** The level of the half unit that leaves a point one way. */
-  private leaving(i: number, j: number, way: number) {
-    return this.tiles[this.point(i, j) + this.out[way]] ?? NaN;
+  /** The height of the half unit that leaves a point one way. */
+  private leaving(i: number, j: number, way: number, low: number) {
+    return this.above(low).tiles[this.point(i, j) + this.out[way]] ?? NaN;
   }
 
-  /** Where links meet a node: its front, its sides and the edge behind it. */
-  nodePorts(index: number): Port[] {
+  /**
+   * Where links meet a node: its front, its sides and the edge behind it. They
+   * do not go below the height `low`.
+   */
+  nodePorts(index: number, low: number): Port[] {
     const { x, z, w, d, y, node } = this.plan.blocks[index];
     const h = bodyHeight(node);
     const left = 2 * (x + this.room.left),
@@ -209,20 +266,20 @@ export class Streets {
       const cost = 0.2 * Math.abs(n - w);
       ports.push({ i: left + n, j: back + 2 * d, way: 2, cost });
       // Behind a block a link only shows if it arrives at its top.
-      const level = this.leaving(left + n, back, 3);
+      const level = this.leaving(left + n, back, 3, low);
       const over = level - y - h >= -0.25;
       ports.push({ i: left + n, j: back, way: 3, cost: cost + (over ? 1 : 6) });
     }
     return ports;
   }
   /** Where links meet a platform: on its front beside the names, or its sides. */
-  platformPorts(index: number): Port[] {
+  platformPorts(index: number, low: number): Port[] {
     const { x, z, w, d } = this.plan.platforms[index];
     const j = 2 * (z + d + this.room.back);
     const left = 2 * (x + this.room.left);
     const ports: Port[] = [];
     for (let i = left + 1; i < left + 2 * w; i++) {
-      const street = this.leaving(i, j, 2);
+      const street = this.leaving(i, j, 2, low);
       if (this.walls.has(this.point(i, j)) || Number.isNaN(street)) continue;
       const beyond: Point = [
         i / 2 - this.room.left,
@@ -235,7 +292,7 @@ export class Streets {
     for (let k = j - 2 * d + 1; k < j; k++)
       for (const way of [0, 1]) {
         const side = way ? left : left + 2 * w;
-        const street = this.leaving(side, k, way);
+        const street = this.leaving(side, k, way, low);
         if (Number.isNaN(street)) continue;
         const [x, z] = [side / 2 - this.room.left, k / 2 - this.room.back];
         // The opening view shows the right side only.
@@ -261,13 +318,25 @@ export class Streets {
     return square ? cost.cross : cost.overlap;
   }
 
-  /** The cheapest way between two sets of ports, as points in units. */
-  route(ends: Ends): Point[] {
-    // Most ways stay near their ends. Look further only if there is none.
-    const near = this.search(ends, 24);
-    return near.length ? near : this.search(ends, Infinity);
+  /**
+   * The cheapest way between the ports that `ends` gives for the lowest height
+   * of the link, as points in units. `low` is that of its lower end.
+   */
+  route(ends: (low: number) => Ends, low: number): Point[] {
+    // Most ways stay near their ends. Look further only if there is none. If
+    // names are in the way everywhere, it goes down to the tiles after all.
+    for (const height of new Set([low, 0]))
+      for (const margin of [24, Infinity]) {
+        const path = this.search(ends(height), margin, height);
+        if (path.length) return path;
+      }
+    return [];
   }
-  private search({ source, target, keys, around }: Ends, margin: number) {
+  private search(
+    { source, target, keys, around }: Ends,
+    margin: number,
+    height: number,
+  ) {
     const { best, from } = this;
     const reached: number[] = [];
     const ports = [...source, ...target];
@@ -289,7 +358,8 @@ export class Streets {
       back = Math.min(back, port.j);
       front = Math.max(front, port.j);
     }
-    const { tiles, taken, out, step } = this;
+    const { taken, heights, out, step } = this;
+    const { tiles, dim } = this.above(height);
     const wide = step[2];
     // A bound for the rest of the way, which decides how far the search spreads.
     // Only the stretches that links with the same end have can be cheap.
@@ -336,8 +406,10 @@ export class Streets {
       }
       const next = 4 * to + way;
       const use = taken[stretch];
-      sum += !use ? 1 : this.shares(use, keys) ? cost.shared : cost.overlap;
-      if (this.dim[stretch]) sum += cost.hidden;
+      if (!use) sum += 1;
+      else if (!this.shares(use, keys)) sum += cost.overlap;
+      else sum += heights[stretch] === level ? cost.shared : 1;
+      if (dim[stretch]) sum += cost.hidden;
       if (around) {
         // The tile to the right of the stretch or in front of it.
         const x = Math.min(this.columns - 1, (way ? i : i - 1) >> 1);
@@ -375,40 +447,82 @@ export class Streets {
     if (end >= 0) for (; at >= 0; at = from[at]) states.push(at);
     for (const state of reached) best[state] = Infinity;
     if (end < 0) return [];
-    return this.claim(source[-2 - at], states.reverse(), keys, goals.get(end));
+    states.reverse();
+    const start = source[-2 - at];
+    const levels = this.profile(start, states, height);
+    return this.claim(start, states, levels, keys, goals.get(end));
+  }
+
+  /** How high a link runs on each of its stretches. */
+  private profile({ i, j }: Port, states: number[], low: number) {
+    const { tiles } = this.above(low);
+    let point = this.point(i, j);
+    const stretches = states.map((state) => {
+      const stretch = point + this.out[state & 3];
+      point = state >> 2;
+      return stretch;
+    });
+    const levels = stretches.map((stretch) => tiles[stretch]);
+    // Between two high places it stays as high as the lower one of them.
+    const highest = (all: number[]) => {
+      let most = 0;
+      return all.map((level) => {
+        most = Math.max(most, level);
+        return most;
+      });
+    };
+    const before = highest(levels),
+      after = highest([...levels].reverse()).reverse();
+    const full = levels.map((_, n) => Math.min(before[n], after[n]));
+    for (let n = 0; n < levels.length; n++) {
+      if (full[n] === levels[n]) continue;
+      let end = n;
+      while (full[end] > levels[end]) end++;
+      const over = stretches
+        .slice(n, end)
+        .some((stretch, k) => this.hidingAt(full[n + k])[stretch]);
+      if (!over) for (let k = n; k < end; k++) levels[k] = full[k];
+      n = end;
+    }
+    return levels;
   }
 
   /** Takes a way from before again, if it is still open. */
-  keep(path: Point[], keys: readonly string[]) {
+  keep(path: Point[], keys: readonly string[], low: number) {
     const [first] = path;
     let point = this.point(
       2 * (first[0] + this.room.left),
       2 * (first[2] + this.room.back),
     );
-    const start = point;
-    const states: number[] = [];
+    const [i, j] = this.place(point);
+    const start = { i, j, way: 0, cost: 0 };
+    const states: number[] = [],
+      heights: number[] = [];
     for (const [n, to] of path.slice(1).entries()) {
       const [x, z] = [to[0] - path[n][0], to[2] - path[n][2]];
       const way = x ? (x > 0 ? 0 : 1) : z > 0 ? 2 : 3;
       for (let left = 2 * Math.abs(x || z); left > 0; left--) {
         const stretch = point + this.out[way];
         const use = this.taken[stretch];
-        if (this.tiles[stretch] !== to[1]) return false;
         if (use && !this.shares(use, keys)) return false;
         point += this.step[way];
         states.push(4 * point + way);
+        heights.push(to[1]);
       }
     }
     if (!states.length) return false;
-    const [i, j] = this.place(start);
-    this.claim({ i, j, way: 0, cost: 0 }, states, keys);
-    return true;
+    const open = [low, 0].some((height) =>
+      this.profile(start, states, height).every((y, n) => y === heights[n]),
+    );
+    if (open) this.claim(start, states, heights, keys);
+    return open;
   }
 
   /** Takes the tiles of a route and returns its points. */
   private claim(
     start: Port,
     states: number[],
+    heights: number[],
     keys: readonly string[],
     goal?: Port,
   ) {
@@ -431,16 +545,18 @@ export class Streets {
     };
     let point = this.point(start.i, start.j),
       last = 0;
-    for (const state of states) {
+    for (const [n, state] of states.entries()) {
       const way = state & 3;
       const stretch = point + this.out[way];
-      const level = this.tiles[stretch];
+      const level = heights[n];
       add(point, level);
       const use = this.taken[stretch];
       for (const key of keys)
         this.lengths.set(key, (this.lengths.get(key) ?? 0) + 1);
-      if (!use) this.taken[stretch] = new Set(keys);
-      else if (!narrow(use)) this.overlaps++;
+      if (!use) {
+        this.taken[stretch] = new Set(keys);
+        this.heights[stretch] = level;
+      } else if (!narrow(use)) this.overlaps++;
       visit(point, last | axisOf(way));
       last = axisOf(way);
       point = state >> 2;

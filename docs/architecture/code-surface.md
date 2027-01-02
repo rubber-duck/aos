@@ -34,9 +34,9 @@ The section you are in is the editor: you type, select, complete, comment and fo
 | --- | --- |
 | **Five lists** | Files, review, problems, what was found, and history |
 | **What waits** | A conflict with the disk, a place that an agent wants to show, and what became of a press. It stands above every list |
-| **The list** | The files as a tree, with an [icon](visual-language.md#the-icons-of-files-and-code) for each kind. A file unfolds to its functions and types, and the sections that are open always stand below their file |
+| **The list** | The files as a tree, with an [icon](visual-language.md#the-icons) for each kind. A file unfolds to its functions and types, and the sections that are open always stand below their file |
 | **Where you are** | The section you are in, what leads there as **Used by**, and what it calls as **Uses** |
-| **How to look** | **One file** or **Connected**, back and forward, and the overview |
+| **How to look** | **File** or **Connected**, back and forward, and the overview |
 
 - **It is a map of the graph.** The row of the section you are in is lit. A press on an open section goes there. A press on a function that is not open opens it, and one under **Uses** opens it beside this one, with its arrow. While the pointer is on a row, its section lights up in the World.
 - **It takes its width from the World and covers nothing.** From 1000 pixels on, the Shell frames the code beside it. On a smaller screen it lies over the code until you choose something. On a low one, such as a phone on its side, all of it scrolls together. **⌘/Ctrl + B** or its button beside **Agents** closes it, and the code gets the room.
@@ -106,7 +106,7 @@ The window had a panel on each side of its text before.
 | Find a file, a symbol or text | The same line at the bottom, or **Files** in the navigator. What you choose opens as a section |
 | Open files | Sections below their file in the tree, and under **Open** in **Review**. A file with unsaved text also stands under **Not saved** |
 | Changes since a revision | **Lay them out**, or **Changes** on one section. **Compare** names another revision. A file that is gone has no section, so its old text shows as one file |
-| Conflict with the disk | On top of the navigator in amber, with the same three answers |
+| Conflict with the disk | On top of the navigator in blue, with the same three answers |
 | Proposals | A flow with the changes under their sections, and the same buttons |
 | Comments | Behind their line, and under **Review** |
 | Problems, results, history | Lists in the navigator. A press opens the place as a section that the next one replaces |
@@ -143,7 +143,7 @@ The window had a panel on each side of its text before.
 - With 117 sections, **Next** took about a second and a half and the overview about two. A pane is slow to make, so the overview draws all cards on one.
 - You cannot draw an arrow yourself, move a single panel, or name and keep a flow of your own.
 - A section that closes is gone at once, without a motion.
-- The note beside an agent's white frame can cover code in the section on its left. The Shell places it.
+- The note beside an agent's frame can cover code in the section on its left. The Shell places it.
 - Two users in one session share the sections, but the navigator does not say who opened which.
 
 ## Decisions for review

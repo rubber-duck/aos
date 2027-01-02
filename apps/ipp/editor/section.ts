@@ -6,11 +6,12 @@ import {
   type SectionEntry,
 } from "@aos/code-editor";
 import { element } from "@aos/semantic-vocabulary";
+import { wrap } from "@ipp/letters";
 import type { Buffer } from "./buffer";
 import { caption, comparison, type Shown, text } from "./code";
 import type { Diff, Editor } from "./model";
-import { folded, type Ink, Page } from "./page";
-import { measure, type Viewport } from "./viewport";
+import { type Ink, Page } from "./page";
+import { codeLetters, measure, type Viewport } from "./viewport";
 import { hiddenIn, spread, Wrap } from "./wrap";
 
 // One section: its code, and one line that says which code that is. All else
@@ -77,8 +78,7 @@ function foldsOf(view: View, buffer: Buffer): Folds {
 }
 function whyLines({ why, large }: View, width: number): string[] {
   if (!why) return [];
-  const small = large ? 18 : 10;
-  return folded(why.text, Math.floor((60 * width - 20) / (small * 0.54)));
+  return wrap(why.text, { size: large ? 18 : 10 }, 60 * width - 20);
 }
 /** How many letters stand before the text of a comparison. */
 function gutterOf({ rows }: Diff): number {
@@ -162,9 +162,7 @@ export function cardPage(ink: Ink, view: View, cells: number): Page {
   const { id, entry, focus, near, why } = view;
   const { small } = new Page(ink, cells, 1, false);
   const step = 14;
-  const lines = why
-    ? folded(why.text, Math.floor((60 * cells - 20) / (small * 0.54)))
-    : [];
+  const lines = whyLines(view, cells);
   const height = 21 + step * (1 + lines.length) + 5;
   const page = new Page(ink, cells, height / 60, false);
   const { width, edge } = page;
@@ -180,14 +178,16 @@ export function cardPage(ink: Ink, view: View, cells: number): Page {
     right -= page.widthOf("read", small);
     page.line(right, 2, "read", { size: small, color: ink.neutral });
   }
-  page.line(edge, 2, entry.name, { bold: true, room: right - edge - small });
+  page.line(edge, 2, entry.name, {
+    ...{ face: "name", room: right - edge - small },
+  });
   const say = (text: string, y: number, color: number[]) =>
     page.line(edge, y, text, {
       ...{ size: small, height: step, color },
       room: width - 2 * edge,
     });
   say(place, 21, ink.neutral);
-  const color = why?.by.kind === "user" ? ink.accent : ink.text;
+  const color = why?.by.kind === "user" ? ink.accent : ink.agent;
   lines.forEach((line, i) => {
     say(line, 21 + step * (i + 1), color);
   });
@@ -312,7 +312,7 @@ export function sectionPage(
   const page = new Page(ink, cut.width, cut.height, large);
   const { width, height, row, small, edge } = page;
   const name = `section:${id}`;
-  // Cyan says where the user is.
+  // White light says where the user is.
   if (focus)
     page.box(0, 0, width, 2, { color: ink.accent, layer: 5, key: "here" });
   page.press(
@@ -330,7 +330,7 @@ export function sectionPage(
   }).length;
   let right = width - 4;
   const tool = (action: string, label: string, tip: string, on = false) => {
-    const wide = page.widthOf(label, small) + small * 1.5;
+    const wide = page.keyWidth(label);
     // The name goes first.
     if (right - wide < width * (large ? 0.6 : 0.42)) return;
     right -= wide;
@@ -374,7 +374,7 @@ export function sectionPage(
     ],
   });
   if (view.why && !cut.above) {
-    const color = view.why.by.kind === "user" ? ink.accent : ink.text;
+    const color = view.why.by.kind === "user" ? ink.accent : ink.agent;
     const step = large ? 25 : 14;
     for (const line of whyLines(view, cut.width)) {
       page.line(edge, y + 1, line, { size: small, height: step, color });
@@ -388,7 +388,7 @@ export function sectionPage(
     row: step,
   } = buffer
     ? measure({ buffer, numbers: true }, large)
-    : { font: 11.5, letter: 6.21, row: 16.5 };
+    : { ...codeLetters(large), row: 16.5 };
   const shown: Shown = {
     ...{ top: y + 4, row: step, letter },
     ...{ left: 0, columns: 0, rows: [] },

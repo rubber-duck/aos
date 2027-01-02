@@ -133,7 +133,7 @@ export class Editor {
   /** Only the text shows, and one line that names it. */
   bare = false;
   /** How much of the navigator fits, and whether it has a place of its own. */
-  room: SideRoom = { rows: 20, columns: 38, docked: true, covers: 0 };
+  room: SideRoom = { rows: 20, space: 20, docked: true, covers: 0 };
   /** The user has closed the navigator, although it has a place of its own. */
   closed = false;
   /** What the files declare that are unfolded in the tree, or why nobody knows. */

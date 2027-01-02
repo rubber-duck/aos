@@ -1,13 +1,33 @@
+/* The letters of the World, see docs/architecture/visual-language.md. */
+@font-face {
+  font-family: "AOS Text";
+  src: url("/saira-text.ttf");
+  font-weight: 1 1000;
+}
+@font-face {
+  font-family: "AOS Wide";
+  src: url("/saira-wide.ttf");
+  font-weight: 1 1000;
+}
+@font-face {
+  font-family: "AOS Code";
+  src: url("/jetbrains-mono.ttf");
+  font-weight: 1 1000;
+}
 * {
   box-sizing: border-box;
 }
 body {
   margin: 0;
-  color: #f1f8f6;
-  background: #020c12;
-  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  color: var(--text);
+  background: var(--ground);
+  font-family: "AOS Text", system-ui, sans-serif;
 }
 .login {
+  /* The light of a white tube. */
+  --you:
+    0 0 9px color-mix(in srgb, var(--cold) 18%, #fffa),
+    0 0 24px color-mix(in srgb, var(--cold) 35%, #fff3), inset 0 0 9px #fff3;
   display: grid;
   grid-template-columns: 1fr 1fr;
   min-height: 100dvh;
@@ -26,39 +46,50 @@ header {
 form {
   width: min(360px, 100%);
 }
+/* What AOS itself says to do has the wide letters, in capitals. */
+h1,
+label,
+button {
+  font-family: "AOS Wide", system-ui, sans-serif;
+  font-weight: 600;
+  text-transform: uppercase;
+}
 h1 {
   margin: 0;
-  font-size: clamp(42px, 4vw, 60px);
-  font-weight: 500;
-  letter-spacing: -0.06em;
+  font-size: clamp(32px, 3vw, 44px);
+  line-height: 1.2;
 }
 p {
   line-height: 1.55;
   margin: 12px 0 36px;
-  color: #bed1d3;
+  color: var(--neutral);
 }
 label {
-  font-weight: 600;
-  font-size: 14px;
+  font-size: 12px;
 }
 .field {
   display: flex;
-  background: #07161c;
-  border: 1px solid #36494d;
-  border-bottom-color: #53676a;
-  box-shadow: inset 0 3px 0 #03090c;
+  background: var(--field);
+  border: 1px solid var(--field-edge);
+  border-bottom-color: var(--rule);
+  border-radius: 3px;
+  box-shadow: inset 0 3px 0 var(--hole);
   margin-top: 10px;
 }
 ::selection {
-  background: #1f6679;
+  background: var(--selection);
 }
 .field:hover {
-  border-color: #74f1fb;
+  border-color: #fff;
+  box-shadow:
+    inset 0 3px 0 var(--hole),
+    var(--you);
 }
-/* What has the focus: one cyan line a little apart. */
+/* What has the focus: one white line a little apart. */
 .field:has(input:focus-visible),
 button:focus-visible {
-  outline: 2px solid #74f1fb;
+  border-radius: 3px;
+  outline: 2px solid #fff;
   outline-offset: 3px;
 }
 input {
@@ -74,26 +105,31 @@ input {
 button,
 a {
   cursor: pointer;
-  font: inherit;
-  font-weight: 600;
+  font-size: 15px;
   color: inherit;
   border: none;
   background: none;
 }
 .field button {
   padding: 0 16px;
-  font-size: 13px;
+  font-size: 12px;
 }
-/* A block with a front, like the main button of the Shell: glass with a strong
-   rim. It rises under the pointer and is a hole while it is pressed, and its
+/* A block with a front, like the main button of the Shell: dark glass with a
+   tube around it, which is white under the pointer. It rises under the pointer and is a hole while it is pressed, and its
    text stays where it is. */
 button[type="submit"] {
-  --under: #6f878b;
-  background: #152b34;
-  border: 1px solid #a9c3c6;
+  --under: var(--rule);
+  --air:
+    0 0 10px rgb(from var(--cold) r g b / 60%),
+    0 0 26px rgb(from var(--cold) r g b / 25%),
+    inset 0 0 9px rgb(from var(--cold) r g b / 30%);
+  background: var(--main);
+  border: 1px solid var(--main-edge);
+  border-radius: 3px;
   box-shadow:
-    0 5px 0 #10222a,
-    0 6px 0 var(--under);
+    0 5px 0 var(--rail),
+    0 6px 0 var(--under),
+    var(--air);
   width: 100%;
   display: flex;
   align-items: center;
@@ -102,25 +138,31 @@ button[type="submit"] {
   height: 54px;
 }
 button[type="submit"]:hover:not(:active, :disabled) {
-  --under: #74f1fb;
-  background: #19343e;
-  border-color: #74f1fb;
+  --under: var(--neutral);
+  background: var(--hover);
+  border-color: #fff;
   box-shadow:
-    0 7px 0 #10222a,
-    0 8px 0 var(--under);
+    0 7px 0 var(--rail),
+    0 8px 0 var(--under),
+    var(--you);
 }
 /* It stays down until the server has answered. */
 button[type="submit"]:is(:active, :disabled) {
-  background: #07161c;
-  border-color: #74f1fb;
-  box-shadow: inset 0 5px 0 #03090c;
+  background: var(--field);
+  border-color: #fff;
+  box-shadow:
+    inset 0 5px 0 var(--hole),
+    var(--you);
 }
 /* If that went wrong it stays there, with a red rim, until it is pressed again. */
 form:has(#error:not(:empty))
   button[type="submit"]:not(:hover, :active, :disabled) {
-  background: #07161c;
-  border-color: #ff8e86;
-  box-shadow: inset 0 5px 0 #03090c;
+  background: var(--field);
+  border-color: #ff8f9a;
+  box-shadow:
+    inset 0 5px 0 var(--hole),
+    0 0 10px #ff304899,
+    0 0 26px #ff304840;
 }
 button svg {
   width: 24px;
@@ -132,20 +174,29 @@ button svg {
   height: 36px;
   padding-top: 6px;
   font-size: 13px;
-  color: #ff8e86;
+  color: #ff8f9a;
 }
-/* The ground of the World: tiles with thin rims and dark gaps between them. */
+/* The ground of the World: tiles with thin rims and dark gaps between them. The
+   mark stands on it as a sign and lights them. */
 aside {
-  --gap: #020c12 0 4px, transparent 4px;
-  --rim: transparent 0 4px, #1b3740 4px 5px, transparent 5px 63px, #1b3740 63px;
+  position: relative;
+  --gap: var(--veil) 0 4px, transparent 4px;
+  --rim: transparent 0 4px, var(--edge) 4px 5px, transparent 5px 63px, var(--edge) 63px;
   background:
-    url("/logo.svg") center / 46% no-repeat,
-    radial-gradient(ellipse at center, transparent 20%, #020c12 78%),
+    radial-gradient(circle at center, #74f1fb1f, rgb(from var(--cold) r g b / 8%) 34%, transparent 60%),
+    radial-gradient(ellipse at center, transparent 20%, var(--ground) 78%),
     linear-gradient(var(--gap)) center / 64px 64px,
     linear-gradient(90deg, var(--gap)) center / 64px 64px,
     linear-gradient(var(--rim)) center / 64px 64px,
     linear-gradient(90deg, var(--rim)) center / 64px 64px,
-    #091823;
+    var(--deck);
+}
+aside::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: url("/logo.svg") center / 46% no-repeat;
+  filter: drop-shadow(0 0 5px #74f1fb8c) drop-shadow(0 0 34px #74f1fb59);
 }
 .output {
   overflow: hidden;
@@ -160,7 +211,7 @@ canvas {
 #status:not([hidden]) {
   position: fixed;
   inset: 0;
-  background: #020c12;
+  background: var(--ground);
   display: grid;
   align-content: end;
   justify-items: center;
@@ -187,7 +238,7 @@ canvas {
   color: inherit;
 }
 #status a:hover {
-  color: #74f1fb;
+  color: #fff;
 }
 #loading {
   position: absolute;
@@ -207,7 +258,7 @@ canvas {
     transition-duration: 0.05s;
   }
   .field button:hover {
-    color: #74f1fb;
+    color: #fff;
   }
   form {
     animation: appear 0.45s ease-out;

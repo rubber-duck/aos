@@ -1039,6 +1039,7 @@ async function bundled(folder, contents) {
       "@aos": "./packages/aos/index.ts",
       "@aos/code-editor": "./packages/code-editor/index.ts",
       "@aos/semantic-vocabulary": "./packages/semantic-vocabulary/index.ts",
+      "@ipp/letters": "./packages/ipp/letters.ts",
     },
     logLevel: "error",
   });
@@ -1366,12 +1367,13 @@ async function screen(t, folder) {
 test("an arrow leads from a call to the name that it calls", async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "aos-code-arrows-"));
   t.after(() => rm(folder, { recursive: true, force: true }));
-  const { Board, Buffer, Editor, route } = await bundled(
+  const { Board, Buffer, Editor, codeLetters, route } = await bundled(
     folder,
     `export { route } from "./apps/ipp/editor/arrows.ts";
      export { Board } from "./apps/ipp/editor/board.ts";
      export { Buffer } from "./apps/ipp/editor/buffer.ts";
-     export { Editor } from "./apps/ipp/editor/model.ts";`,
+     export { Editor } from "./apps/ipp/editor/model.ts";
+     export { codeLetters } from "./apps/ipp/editor/viewport.ts";`,
   );
   const files = {
     "main.ts": `import { put as keep, last } from "./store";
@@ -1440,7 +1442,7 @@ export function last() {
   const ink = new Proxy({}, { get: (_, name) => name });
   const region = { width: 26, height: 24, large: false, alone: false };
   const row = 16.5,
-    letter = 11.5 * 0.54;
+    { letter } = codeLetters(false);
   /** What is drawn, and where the words of a line are in units of the group. */
   const draw = () => {
     const { panes, links } = board.draw(ink, region);

@@ -2,18 +2,21 @@
 // together so they stay aligned across window sizes and camera changes.
 import { agentsButton, agentsPanel, waitingButton } from "./agent-list.mjs";
 import { palette } from "./cyber-glass.mjs";
-import { roles } from "./language.mjs";
+import { pile, roles } from "./language.mjs";
+import { lightButton, lightPanel } from "./light-panel.mjs";
+import { cut, widthOf } from "./semantics.mjs";
 import { sideButton, sidePanel, sideRoom } from "./side-panel.mjs";
 
 const { page: surface, text: ink, neutral, line } = palette;
 const you = roles.you.text,
+  agent = roles.agent.text,
   waits = roles.waits.text;
 /** What the Shell itself offers that only the server can do. */
 export const needsServer = (action) =>
   /^(voice:|agent:|agents:(new|all)$)/.test(action);
 
-/** Who reads this screen, with as many names as fit into `n` characters. */
-function readers(names, n = Number.POSITIVE_INFINITY) {
+/** Who reads this screen, with as many names as `fits` has room for. */
+function readers(names, fits = () => true) {
   const verb = (count) => (count > 1 ? "are" : "is");
   for (let shown = names.length; shown > 0; shown--) {
     const rest = names.length - shown;
@@ -21,7 +24,7 @@ function readers(names, n = Number.POSITIVE_INFINITY) {
     const last = rest ? `${rest} more` : some.length > 1 && some.pop();
     const who = some.join(", ") + (last ? ` and ${last}` : "");
     const text = `${who} ${verb(names.length)} reading your screen`;
-    if (text.length <= n) return text;
+    if (fits(text)) return text;
   }
   const count = names.length > 1 ? `${names.length} agents` : "An agent";
   return `${count} ${verb(names.length)} reading`;
@@ -40,6 +43,7 @@ export function overlayLayout(
     views,
     page,
     lost,
+    light,
   },
   { width, height },
 ) {
@@ -52,7 +56,7 @@ export function overlayLayout(
     controls = [];
   let layer = 1;
   // Parts of the same group come and go together, next to the rectangle that
-  // they come `from`. See grid/motion.jsx.
+  // they come `from`. See grid/motion.tsx.
   let group, from;
   const add = (part) =>
     parts.push(group ? { ...part, group, ...(from && { from }) } : part);
@@ -77,9 +81,12 @@ export function overlayLayout(
         ...(press && { press, done, total, running }),
       });
   }
-  function text(x, y, label, size, color, bold) {
-    add({ x, y, label, size, color, layer: layer + 3, ...(bold && { bold }) });
+  function text(x, y, label, letters, color) {
+    add({ x, y, label, ...letters, color, layer: layer + 3 });
   }
+  /** A line of text in the middle of what has this height. */
+  const middle = (x, y, h, label, letters, color) =>
+    text(x, y + (h - letters.size * 1.12) / 2, label, letters, color);
   // Progress in the cells of a floor. An actor only says how far it is.
   function bar(x, y, w, h, value) {
     const done = Math.max(0, Math.min(1, value));
@@ -104,10 +111,16 @@ export function overlayLayout(
     });
   }
   const compact = width < 680;
-  const fontSize = compact ? 16 : 18;
-  const length = (label, size = fontSize) => label.length * size * 0.54;
+  // What can be pressed is written as all buttons of AOS are.
+  const lettersOf = ({ action }) =>
+    action
+      ? { size: compact ? 13 : 15, face: "label" }
+      : { size: compact ? 16 : 18 };
   const span = (item) =>
-    Math.max(item.action ? 44 : 0, length(item.text) + (item.action ? 25 : 8));
+    Math.max(
+      item.action ? 44 : 0,
+      widthOf(item.text, lettersOf(item)) + (item.action ? 25 : 8),
+    );
   const measure = (items) => items.reduce((n, item) => n + span(item), 0);
   function row(items, anchor, owner, x, y, w, h) {
     const total = measure(items);
@@ -134,20 +147,21 @@ export function overlayLayout(
         if (finish) ground(at + 2, y + 4, size - 4, h - 8, finish, item);
         target(anchor, owner, action, at, y, size, h);
       }
-      const font = Math.min(
-        anchor === "dialog" ? 18 : fontSize,
-        (size - 8) / (0.54 * label.length),
-      );
+      // The same with larger letters is as much wider.
+      const wanted = lettersOf(item);
+      const most = (size - 8) / widthOf(label || " ", { ...wanted, size: 1 });
+      const letters = { ...wanted, size: Math.min(wanted.size, most) };
       const left =
         !action && anchor === "dialog" && items.length > 1 && item === items[0];
       const right =
         !action && anchor === "dialog" && item === items.at(-1) && !left;
-      const free = size - label.length * font * 0.54;
-      text(
+      const free = size - widthOf(label, letters);
+      middle(
         at + (left ? 0 : right ? free : free / 2),
-        y + (h - font) / 2 - 1,
+        y,
+        h,
         label,
-        font,
+        letters,
         tone === "amber" ? waits : tone === "accent" ? you : ink,
       );
       at += size;
@@ -160,12 +174,6 @@ export function overlayLayout(
   const h = 44,
     bottom = height - top - h;
   const available = width - pad * 2;
-  const truncate = (label, pixels, size = fontSize) => {
-    const n = Math.floor(pixels / (size * 0.54));
-    return label.length <= n
-      ? label
-      : label.slice(0, Math.max(1, n - 3)) + "...";
-  };
   const input = widgets.find((w) => w.layout === "input");
   let left = pad,
     right = width - pad;
@@ -175,6 +183,7 @@ export function overlayLayout(
     box,
     ground,
     text,
+    middle,
     panel,
     /** What an agent does, around the height `y`. `key` tells whose it is. */
     mark: (state, x, y, key, seen = false) =>
@@ -182,11 +191,48 @@ export function overlayLayout(
         ...{ x, y: y - 4, w: 20, h: 8, layer },
         ...{ finish: "mark", state, seen, key },
       }),
-    length,
-    truncate,
+    /** The messages that wait for an agent, which can be counted up to nine. */
+    pile(count, held, x, bottom) {
+      const color = held ? waits : you;
+      if (count > pile.most)
+        return text(
+          x - 1,
+          bottom - 15,
+          String(count),
+          { size: 13, face: "name" },
+          color,
+        );
+      for (let i = 0; i < count; i++)
+        box(
+          x + 6 * (i % pile.across),
+          bottom - 4 - 6 * Math.floor(i / pile.across),
+          ...[4, 4, color],
+        );
+    },
     raise: () => layer++,
     lower: () => layer--,
     still,
+    /** A share from 0 to 1 that the user set, with the block to take it by. */
+    slider(part, x, y, w, h) {
+      const thumb = 14;
+      const at = Math.round(part * (w - thumb));
+      const run = (w, finish) =>
+        add({ x, y: y + h / 2 - 4, w, h: 8, finish, layer, alpha: 1 });
+      run(w, "track");
+      if (at > 0) run(at + thumb / 2, "level");
+      layer++;
+      ground(x + at, y, thumb, h, "primary");
+      parts.at(-1).handle = true;
+      layer--;
+    },
+    /** The line around what the keys move. */
+    focus: (x, y, w, h, of) =>
+      add({ x, y, w, h, of, finish: "focus", layer: layer + 4 }),
+    /** A press that the page itself answers, see `light` in light-panel.mjs. */
+    light(change, x, y, w, h) {
+      target("shell", shell, `light:${JSON.stringify(change)}`, x, y, w, h);
+      Object.assign(controls.at(-1), { tray: shell.id, light: change });
+    },
     press(action, x, y, w, h, tip) {
       if (still(action)) return;
       target("shell", shell, action, x, y, w, h);
@@ -242,16 +288,25 @@ export function overlayLayout(
   // Icons always reserve one touch target. Changing the count must not
   // displace adjacent controls, even when it crosses the 9+ threshold.
   function trayIcon(owner, item, x, y) {
-    const { icon, text: title, action, badge, tone, names = [] } = item;
+    const { icon, text: title, action, badge, tone, names = [], meters } = item;
     if (still(action))
       return box(x + 10, y + 10, 24, 24, line, 1, icon + "Icon");
     const count = typeof badge === "number" && badge > 0;
     const color = { amber: waits, accent: you }[tone] ?? ink;
     box(x + 10, y + 10, 24, 24, color, 1, icon + "Icon");
-    // The same small white tile as beside what they have read.
+    if (meters)
+      for (const [voice, at] of [
+        ["you", x + 2],
+        ["agent", x + 37],
+      ])
+        add({
+          ...{ x: at, y: y + 6, w: 5, h: 33, voice, layer, alpha: 1 },
+          finish: voice === "you" ? "ownVoice" : "agentVoice",
+        });
+    // The same small tile as beside what they have read.
     if (names.length) {
       layer++;
-      box(x + 30, y + 5, 7, 7, ink);
+      box(x + 30, y + 5, 7, 7, agent);
       layer += 4;
     }
     if (badge) {
@@ -268,7 +323,9 @@ export function overlayLayout(
           alpha: 1,
           layer,
         });
-        text(x + 34 - length(value, 14) / 2, y + 1, value, 14, surface);
+        const letters = { size: 14 };
+        const left = x + 34 - widthOf(value, letters) / 2;
+        middle(left, y + 1, 16, value, letters, surface);
       } else box(x + 30, y + 5, 7, 7, ink);
       layer += 4;
     }
@@ -293,6 +350,12 @@ export function overlayLayout(
     layer += 4;
   }
   const trays = rightWidgets.filter((w) => w.layout === "tray");
+  // The light of AOS comes first, so nothing that an application adds moves it.
+  if (light) {
+    trayX -= h;
+    lightButton(pen, light, { x: trayX, y: top, h });
+    controls.at(-1).anchor = "top-right";
+  }
   for (const { items, owner } of trays) {
     for (const item of items) {
       if (!item.icon) continue;
@@ -305,13 +368,13 @@ export function overlayLayout(
       trayIcon(owner, item, trayX, trayY);
     }
   }
-  let stack = trays.length || waiting.count ? trayY + h + 5 : top;
+  let stack = trays.length || waiting.count || light ? trayY + h + 5 : top;
   // Who reads can always be seen, so the names have a line that nothing else
   // may use. It is there without names too, and nothing jumps when they come.
   const sign = trays.flatMap((w) => w.items).find((i) => i.names);
   let signs = 0;
   if (sign) {
-    const size = 14;
+    const letters = { size: 14 };
     // The button of what waits is higher than an icon.
     const y = trayY + h - (waiting.count && trayY === top ? -1 : 7);
     signs = y + 15;
@@ -320,9 +383,10 @@ export function overlayLayout(
       menu === "agents" ? Math.min(available, 366) + 12 : 0,
       side ? nextMenu - pad - 18 : 0,
     );
-    const letters = Math.floor((available - taken) / (size * 0.54));
-    const label = sign.names.length && readers(sign.names, letters);
-    if (label) text(width - pad - length(label, size), y, label, size, ink);
+    const fits = (text) => widthOf(text, letters) <= available - taken;
+    const label = sign.names.length && readers(sign.names, fits);
+    if (label)
+      text(width - pad - widthOf(label, letters), y, label, letters, ink);
   }
   for (const widget of rightWidgets) {
     const { anchor, items, owner, layout } = widget;
@@ -339,11 +403,12 @@ export function overlayLayout(
     target(anchor, owner, "", x, y, w, h);
     if (layout === "message") {
       const [source, message, close] = items;
-      text(x + 12, y + 3, source.text, 14, neutral);
-      text(x + 12, y + 21, truncate(message.text, w - 58, 16), 16, ink);
+      const plain = { size: 16 };
+      text(x + 12, y + 3, source.text, { size: 14 }, neutral);
+      text(x + 12, y + 21, cut(message.text, plain, w - 58), plain, ink);
       if (close.text === "x")
         box(x + w - 32, y + 12, 20, 20, ink, 1, "closeIcon");
-      else text(x + w - 26, y + 11, close.text, 18, ink);
+      else text(x + w - 26, y + 11, close.text, { size: 18 }, ink);
       target(anchor, owner, close.action, x + w - h, y, h, h);
     } else row(items, anchor, owner, x + 5, y, w - 10, h);
     layer += 4;
@@ -508,7 +573,7 @@ export function overlayLayout(
     layer += 4;
   }
   if (lost) {
-    const size = 16;
+    const letters = { size: 16 };
     const at = new Date(lost.since).toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
@@ -516,8 +581,8 @@ export function overlayLayout(
     const label = [
       `Connection lost. What you see is from ${at}.`,
       `Connection lost at ${at}`,
-    ].find((text, i) => i || length(text, size) + 24 < available);
-    const w = length(label, size) + 24;
+    ].find((text, i) => i || widthOf(text, letters) + 24 < available);
+    const w = widthOf(label, letters) + 24;
     const composer = controls.find((c) => c.editor);
     const x = composer
       ? Math.max(pad, composer.x + composer.width / 2 - w / 2)
@@ -525,7 +590,7 @@ export function overlayLayout(
     const y = Math.min(above + h, composer?.y ?? height) - 36;
     group = "notice:lost";
     box(x, y, w, 30, surface, 1, "tip");
-    text(x + 12, y + 6, label, size, ink);
+    middle(x + 12, y, 30, label, letters, ink);
     layer += 4;
     group = undefined;
   }
@@ -541,6 +606,17 @@ export function overlayLayout(
       page,
     });
     layer += 4;
+    group = from = undefined;
+  }
+  if (menu === "light" && light) {
+    group = "menu:light";
+    from = { y: top, h };
+    lightPanel(pen, light, {
+      right: width - pad,
+      y: top + h + 4,
+      room: available,
+    });
+    layer += 6;
     group = from = undefined;
   }
   if (dialog) {
@@ -560,23 +636,14 @@ export function overlayLayout(
       y = (height - h) / 2;
     const inside = w - 40;
     panel(x, y, w, h, "dialog");
-    text(
-      x + 20,
-      y + 13,
-      owner.address.slice(0, Math.floor((w - 82) / 8)),
-      14,
-      neutral,
-    );
+    const small = { size: 14 };
+    text(x + 20, y + 13, cut(owner.address, small, w - 82), small, neutral);
     box(x + w - 34, y + 12, 20, 20, ink, 1, "closeIcon");
     target("dialog", owner, "dismiss", x + w - 48, y, 48, 44);
     box(x + 20, y + 43, inside, 1, line);
-    text(
-      x + 20,
-      y + 55,
-      title,
-      Math.min(27, inside / (title.length * 0.54)),
-      ink,
-    );
+    const most = inside / widthOf(title || " ", { size: 1, face: "name" });
+    const size = Math.min(23, most);
+    middle(x + 20, y + 52, 36, title, { size, face: "name" }, ink);
     rows.forEach((items, i) => {
       row(items, "dialog", owner, x + 20, y + 96 + i * step, inside, step - 9);
     });

@@ -28,6 +28,7 @@ const { outputFiles } = await build({
     "@aos/stage": "./packages/stage",
     "@aos": "./packages/aos/index.ts",
     "@ipp/area": "./packages/ipp/area.ts",
+    "@ipp/letters": "./packages/ipp/letters.ts",
     "@ipp/window": "./packages/ipp/window.ts",
     "@ipp/shell": "./packages/ipp/shell.ts",
     "@aos/semantic-vocabulary": "./packages/semantic-vocabulary/index.ts",

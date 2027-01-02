@@ -1,3 +1,5 @@
+import { loudnessOf } from "./meter.mjs";
+
 // Audio stays between the browser and the realtime peer. Only signaling and
 // how loud each side is cross the AOS bridge, a few times per second.
 const levels = 4;
@@ -54,11 +56,18 @@ function meter(context, stream, playback) {
     const rms = Math.sqrt(sum / samples.length);
     const level = Math.min(1, Math.sqrt(Math.max(0, rms - 0.003) * 8));
     envelope = Math.max(level, envelope * 0.78);
-    return envelope < 0.02 ? 0 : Math.ceil(envelope * levels) / levels;
+    return {
+      level: envelope < 0.02 ? 0 : Math.ceil(envelope * levels) / levels,
+      loudness: loudnessOf(rms * rms),
+    };
   };
 }
 
-export function createVoice(call, display) {
+/**
+ * `display` gets the phase of the conversation, and `hear` how loud each side is
+ * on the scale of a meter, many times a second and only in this page.
+ */
+export function createVoice(call, display, hear = () => {}) {
   let current;
   function end(reason = "idle") {
     const s = current;
@@ -105,7 +114,7 @@ export function createVoice(call, display) {
     await resumed;
     if (s !== current) return;
     const input = meter(audio, mic, false);
-    let output = () => 0;
+    let output = () => ({ level: 0, loudness: 0 });
     const peer = new RTCPeerConnection();
     s.peer = peer;
     const [track] = mic.getAudioTracks();
@@ -133,7 +142,12 @@ export function createVoice(call, display) {
     async function sample() {
       if (s !== current) return;
       const now = performance.now();
-      const heard = [you(input(), now), agent(output(), now)].filter(Boolean);
+      const [mine, its] = [input(), output()];
+      hear("you", mine.loudness);
+      hear("agent", its.loudness);
+      const heard = [you(mine.level, now), agent(its.level, now)].filter(
+        Boolean,
+      );
       try {
         // The next sample waits for these, so no old ones can queue up.
         for (const value of heard) await call("screen.level", value);

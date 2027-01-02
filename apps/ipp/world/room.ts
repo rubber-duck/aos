@@ -1,15 +1,28 @@
 import type { IppClient, IppHostClient } from "@ipp/sdk";
 import * as contract from "@ipp/sdk";
-import { WorldManager, type Area, type Times } from "./world-manager";
+import {
+  WorldManager,
+  type Area,
+  type Berth,
+  type Times,
+} from "./world-manager";
 
 export type Settings = {
   view: string;
   pose?: number[];
   active?: string;
   bloom: boolean;
+  /** Everything is dark wet glass, and light comes from tubes and holograms. */
+  neon?: boolean;
+  /** The rest of how the user has set the light, see web/light.mjs. */
+  beacon?: boolean;
+  room?: number;
+  glow?: number;
   /** The connection to the server is lost, so nothing here is current. */
   lost: boolean;
   hand?: Hand;
+  /** Where the assistant is, if there is one. */
+  berth?: Berth;
 };
 /** The user's pointer on the tiles of a floor, in cells from its middle. */
 export type Hand = {
@@ -61,6 +74,18 @@ export type Place = {
   side?: number;
   width?: number;
 };
+/** What the assistant can be doing, all at once, see grid/cube-glass.ts. */
+export type Mood =
+  /** Nobody hears the user yet. */
+  | "connecting"
+  | "listening"
+  | "thinking"
+  | "speaking"
+  | "working"
+  | "waits"
+  | "failed"
+  | "done"
+  | "asleep";
 /**
  * What agents do with the screen and the voice. Each replaces what it said
  * before, except for `level`.
@@ -78,16 +103,17 @@ export type Senses = {
   /** What an agent points at, and the Area where that agent is. */
   pointing: { from?: string; things: Place[] };
   /**
-   * Whose turn it is, or null when the conversation is over. It goes over the
-   * ground between two places, as X and Z. The agent is on the `floor` of an
-   * Area, where the panel stands `foot` cells from the back.
+   * What the agent does that hears the user. Without `moods` there is none. It is
+   * at a `floor`, or `near` what the user looks at, as X and Z. Their voices run
+   * over the ground between it and the place `from`.
    */
-  talking: {
-    turn: "connecting" | "listening" | "thinking" | "speaking" | "muted" | null;
-    from?: [number, number];
-    to?: [number, number];
+  assistant: {
+    moods: Mood[] | null;
     floor?: string;
-    foot?: number;
+    near?: [number, number];
+    from?: [number, number];
+    steps?: { done: number; running?: boolean };
+    touch?: "answered" | "reaches";
   };
   /**
    * One of them got louder, from 0 to 1. With `lift` it still is the same
@@ -100,7 +126,7 @@ export type Senses = {
 export const senses = [
   "reading",
   "pointing",
-  "talking",
+  "assistant",
   "level",
   "resting",
 ] as const;
@@ -171,6 +197,10 @@ export async function createRoom(
       change?: string,
       areas = manager.areas,
     ) {
+      // It goes along with every change of the floors.
+      const berth = manager.berthIn(areas);
+      if (berth) state.berth = berth;
+      else delete state.berth;
       this.frame = await grid.render(w, h, state, areas, change);
     },
     signal: grid.signal,

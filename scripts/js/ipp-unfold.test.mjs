@@ -4,7 +4,7 @@ import { build } from "esbuild";
 
 // Only the arithmetic runs here. The browser scenario covers IPP and React.
 const { outputFiles } = await build({
-  entryPoints: ["apps/ipp/grid/unfold.jsx"],
+  entryPoints: ["apps/ipp/grid/unfold.tsx"],
   bundle: true,
   format: "esm",
   jsx: "automatic",

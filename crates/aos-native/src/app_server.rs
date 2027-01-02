@@ -623,6 +623,7 @@ fn content_type(path: &Path) -> Option<&'static str> {
         "wasm" => Some("application/wasm"),
         "json" => Some("application/json"),
         "ippf" => Some("application/octet-stream"),
+        "ttf" => Some("font/ttf"),
         "txt" => Some("text/plain"),
         "svg" => Some("image/svg+xml"),
         _ => None,
@@ -945,7 +946,8 @@ async fn serve_one(mut tcp: TcpStream, server: Arc<Server>) -> Result<()> {
     let file = match path {
         "/" if expiry.is_none() => "login.html",
         "/" => "app.html",
-        "/login.css" | "/login.mjs" | "/logo.svg" | "/logo-name.svg" => &path[1..],
+        "/login.css" | "/login.mjs" | "/logo.svg" | "/logo-name.svg" | "/saira-text.ttf"
+        | "/saira-wide.ttf" => &path[1..],
         _ if expiry.is_none() => return deny(tcp).await,
         _ => path.trim_start_matches('/'),
     };

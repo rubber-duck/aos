@@ -16,7 +16,7 @@ const systems =
 /** Runs in the page. */
 async function start({ systems, reduced }) {
   const load = (path) => import(path);
-  const { createBench, iconFont, attachCanvasGuiInput } =
+  const { createBench, createFonts, fontFiles, iconFont, ...gui } =
     await load("/flat.js");
   const contract = await load("/ipp/generated.js");
   const { createWorkerHost } = await load("/ipp/worker.js");
@@ -33,11 +33,13 @@ async function start({ systems, reduced }) {
   const surface = await host.presentation.surface();
   const { reference } = await host.createWorld({ selectedSystems: systems });
   const world = await host.openWorld(reference);
-  const file = await fetch("/shure-tech-mono.ippf");
-  const font = await world.createAsset(17, await file.arrayBuffer());
+  const fonts = await Promise.all(
+    fontFiles.map(async (path) => (await fetch(path)).arrayBuffer()),
+  );
+  const font = await createFonts(world, fonts);
   const icons = await world.createAsset(17, iconFont());
   const flat = createBench(host, world, contract, {
-    font: font.source,
+    font,
     icons: icons.source,
     reduced,
     size,
@@ -49,7 +51,7 @@ async function start({ systems, reduced }) {
     devicePixelRatio: 1,
   });
   const view = await host.presentation.select(surface, binding);
-  attachCanvasGuiInput(canvas, await host.input.open(view), {
+  gui.attachCanvasGuiInput(canvas, await host.input.open(view), {
     wheelStep: 100,
     onError: (error) => reportError(error),
   });
@@ -69,6 +71,7 @@ const bundle = () =>
     stdin: {
       contents: `
         export * from "./scripts/js/fixtures/flat-bench.jsx";
+        export { createFonts, fontFiles } from "./apps/ipp/presentation.mjs";
         export { iconFont } from "./apps/ipp/web/icons.mjs";
         export { attachCanvasGuiInput } from "@ipp/react/gui";`,
       resolveDir: root,
@@ -134,7 +137,9 @@ export async function openFlat({
     page,
     errors,
     render: (parts, natives) => call("render", parts, natives),
+    look: (look) => call("look", look),
     touch: (at, pressed) => call("touch", at, pressed),
+    hear: (who, level) => call("hear", who, level),
     wait: (seconds) => page.waitForTimeout(1000 * seconds),
     async shot(path, clip) {
       await page.evaluate(() => window.flat.drawn());

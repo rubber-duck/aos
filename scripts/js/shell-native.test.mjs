@@ -511,7 +511,7 @@ test("the Shell runs without a browser: chat, Stages of an agent, and sign-out",
 
   // The wheel zooms over the open grid, beside the window.
   const distance = client.frame.scene.grid.pose[5];
-  input({ type: "wheel", x: 60, y: 300, dx: 0, dy: -300 });
+  input({ type: "wheel", x: 900, y: 300, dx: 0, dy: -300 });
   await until(
     ({ grid }) => grid.pose[5] < distance,
     "a camera that moved closer",

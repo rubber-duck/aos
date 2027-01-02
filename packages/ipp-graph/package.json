@@ -1,11 +1,13 @@
 {
   "manifestVersion": 1,
   "name": "@ipp/graph",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "description": "Graph layout, routing, Mermaid with 3D layout annotations and embeddable spatial views for AOS Web",
   "exports": {
     ".": "./index.ts",
     "./mermaid": "./mermaid.ts"
   },
-  "dependencies": {}
+  "dependencies": {
+    "@ipp": "^2.4.0"
+  }
 }

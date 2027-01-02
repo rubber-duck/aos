@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { compileUI, ipp } from "../../apps/ipp/compile.mjs";
-import { clipSeconds } from "../../apps/ipp/grid/arrival.js";
+import { clipSeconds } from "../../apps/ipp/grid/arrival.ts";
 import { palette } from "../../apps/ipp/web/cyber-glass.mjs";
 import { createApp } from "../../work/ipp-app/native/native.mjs";
 import { accessShield, operatorChange, verifyAccess } from "./ipp-access.mjs";
@@ -23,11 +23,13 @@ import {
   verifyAccessWorld,
   verifyReview,
 } from "./ipp-access-world.mjs";
+import { colors } from "../../apps/ipp/web/logo.mjs";
 import { boxProjection } from "../../apps/ipp/web/projection.mjs";
 import { withRendererSdk } from "../../apps/ipp/web/renderer-sdk.mjs";
 import { cable } from "./fixtures/cable.mjs";
 import { startAppServer } from "./ipp-app-server.mjs";
 import { launchBrowser } from "./launch-browser.mjs";
+import { picture } from "./picture.mjs";
 
 function center(scene, action) {
   const box = scene.controls.find((control) => control.action === action);
@@ -97,12 +99,14 @@ function emptyShell(frame, { reading = false } = {}) {
     "key",
     "logo",
     "expandIcon",
+    "lightIcon",
     ...(reading ? ["eyeIcon"] : []),
   ]);
   assert.deepEqual(
     scene.controls.map((c) => [c.owner, c.action, c.anchor]),
     [
       [shellActor, "menu:agents", "shell"],
+      [shellActor, "menu:light", "top-right"],
       ...(reading ? [[readingActor, "reading:access", "top-right"]] : []),
     ],
   );
@@ -163,7 +167,7 @@ test("two native IPP outputs under one host retain independent states", {
     bytes.slice(0, 4),
     bytes.slice((250 * 960 + 220) * 4, (250 * 960 + 220) * 4 + 4),
   );
-  const saved = await first.press(center(initial.scene, palette.amber));
+  const saved = await first.press(center(initial.scene, colors.amber));
   painted(saved);
   assert.ok(BigInt(saved.sequence) > BigInt(initial.sequence));
   assert.equal(saved.scene.model.selected, 1);
@@ -175,7 +179,7 @@ test("two native IPP outputs under one host retain independent states", {
   await second.close();
   const resized = await first.resize({ width: 390, height: 800 });
   assert.equal(resized.scene.model.selected, 1);
-  const restored = await first.press(center(resized.scene, palette.accent));
+  const restored = await first.press(center(resized.scene, colors.cyan));
   assert.deepEqual(restored.scene.model, initial.scene.model);
   t.diagnostic(
     `Native selection took ${saved.actorMs.toFixed(1)} ms for AOS and ${saved.presentationMs.toFixed(1)} ms for IPP capture`,
@@ -664,7 +668,9 @@ test("server login, authenticated AOS session, IPP motion, reconnect and disconn
     "cyber-glass.mjs",
     "grid.js",
     "grid.wasm",
-    "shure-tech-mono.ippf",
+    "saira-text.ippf",
+    "saira-wide.ippf",
+    "jetbrains-mono.ippf",
     "icons.mjs",
     "aos_browser_bg.wasm",
     "ipp/runtime.wasm",
@@ -1197,6 +1203,8 @@ test("the IPP world manager gives applications distinct world actors and keeps o
     { title: " " },
     { state: "happy" },
     { work: { done: -1 } },
+    { queued: { count: -1 } },
+    { queued: { held: true } },
     { id: initial.id },
   ]) {
     await assert.rejects(call(probeAddress, "probe.configure", change));
@@ -1404,9 +1412,9 @@ test("Shell swaps foreground contributions without moving the camera and keeps b
   );
   await desk.refresh();
   const trayParts = scene().overlay.parts;
-  // A number is what an application says. Amber is only for what waits.
+  // A number is what an application says. This light is only for what waits.
   assert.ok(trayParts.some((p) => p.h === 16 && p.color === palette.text));
-  assert.ok(!trayParts.some((p) => p.color === palette.amber));
+  assert.ok(!trayParts.some((p) => p.color === palette.waits));
   assert.ok(trayParts.some((p) => p.label === "9"));
   assert.ok(trayParts.some((p) => p.label === "9+"));
   assert.ok(!trayParts.some((p) => p.label === "0"));
@@ -1533,7 +1541,8 @@ test("an optional actor opens and retires without leaving decorations", {
 test("a single pinned actor can use the world without a companion", {
   timeout: 60000,
 }, async (t) => {
-  const desk = await room(t, "#app/chat", { chatFixture: true });
+  // In neon the light over the ground moves, and this compares still pictures.
+  const desk = await room(t, "?fx=day#app/chat", { chatFixture: true });
   // Exercise an unavailable publication after the real actor has already
   // created a chat. Only the frame request may be repeated.
   await desk.page.route("**/ipp/host-presentation.js", async (route) => {
@@ -1651,7 +1660,7 @@ test("the standalone benchmark route keeps a separate canvas without the grid ma
   const desk = await room(t, "#screen");
   await desk.login();
   assert.deepEqual(desk.current.outputs, ["canvas"]);
-  assert.equal((await desk.press(palette.amber)).selected, 1);
+  assert.equal((await desk.press(colors.amber)).selected, 1);
   assert.equal(
     await desk.page.evaluate(
       () => performance.getEntriesByName(location.origin + "/grid.js").length,
@@ -1665,10 +1674,95 @@ test("the standalone benchmark route keeps a separate canvas without the grid ma
   assert.deepEqual(desk.failures, []);
 });
 
-test("Cyber Glass defaults to bloom alone and keeps the Shell sharp", {
+test("the light is set by pointer and keys, and this browser remembers it", {
   timeout: 90000,
 }, async (t) => {
   const desk = await room(t, "#world");
+  const { page, key, press } = desk;
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await desk.login();
+  const kept = () =>
+    page.evaluate(() => JSON.parse(localStorage.getItem("aos-light") ?? "{}"));
+  /** Waits until the World has this light too. */
+  const light = async (expected) => {
+    for (let n = 0; n < 60; n++) {
+      await desk.refresh();
+      const { beacon, neon, room, glow } = desk.current.scene.grid;
+      const now = { beacon, neon, room, glow };
+      if (Object.keys(expected).every((name) => now[name] === expected[name]))
+        return;
+      await page.waitForTimeout(50);
+    }
+    assert.fail(`${JSON.stringify(desk.current.scene.grid)}`);
+  };
+  const of = (test) => {
+    const found = desk.current.scene.controls.find(
+      ({ light }) => light && test(light),
+    );
+    assert.ok(found, String(test));
+    return found;
+  };
+  const click = async (test) => {
+    const { x, y, width, height } = of(test);
+    await page.mouse.click(x + width / 2, y + height / 2);
+  };
+  await light({ beacon: false, neon: true, room: 1, glow: 1 });
+
+  // The same key turns the beacon on and off, and so does its row.
+  await page.keyboard.press("l");
+  await light({ beacon: true });
+  await page.keyboard.press("l");
+  await light({ beacon: false });
+  await press("menu:light");
+  await click(({ beacon }) => beacon === true);
+  await light({ beacon: true });
+
+  // A dial follows the pointer, also outside of its own bounds.
+  const dial = of(({ dial }) => dial === "room");
+  await page.mouse.move(dial.x + dial.width / 2, dial.y + 15);
+  await page.mouse.down();
+  await page.mouse.move(dial.x - 90, dial.y + 60, { steps: 5 });
+  await page.mouse.up();
+  await light({ room: 0.15, glow: 1 });
+  // The arrow keys move the dial that has the focus, and not the camera.
+  const { camera } = desk.current.scene;
+  for (const name of ["ArrowDown", "ArrowDown", "ArrowLeft", "ArrowLeft"])
+    await page.keyboard.press(name);
+  await light({ room: 0.15, glow: 0.9 });
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowRight");
+  await light({ room: 0.2, glow: 0.9 });
+  assert.deepEqual(desk.current.scene.camera, camera);
+  await click(({ neon }) => neon === false);
+  await light({ neon: false });
+  assert.ok(
+    !desk.current.scene.controls.some(({ light }) => light?.scheme),
+    "the plain look has no schemes",
+  );
+  await key("Escape");
+  const mine = { neon: false, beacon: true, room: 0.2, glow: 0.9 };
+  assert.deepEqual(await kept(), mine);
+
+  // All of it is there again, and another scheme opens the page anew.
+  await page.reload();
+  await page.waitForFunction(() => window.frame?.scene);
+  await light(mine);
+  await page.keyboard.press("b");
+  await light({ neon: true });
+  await press("menu:light");
+  const reloaded = page.waitForEvent("load");
+  await click(({ scheme }) => scheme === "purple");
+  await reloaded;
+  await page.waitForFunction(() => window.frame?.scene);
+  await light({ ...mine, neon: true });
+  assert.deepEqual(await kept(), { ...mine, neon: true, scheme: "purple" });
+  assert.deepEqual(desk.failures, []);
+});
+
+test("Cyber Glass starts in neon, B switches to the plain look and the Shell stays sharp", {
+  timeout: 90000,
+}, async (t) => {
+  const desk = await room(t, "?scheme=purple#world");
   const { page, next, call } = desk;
   await page.emulateMedia({ reducedMotion: "reduce" });
   await desk.login();
@@ -1692,10 +1786,9 @@ test("Cyber Glass defaults to bloom alone and keeps the Shell sharp", {
   });
   await desk.key("Home");
   const { camera, view, grid } = desk.current.scene;
-  assert.equal(grid.reflections, undefined);
   assert.equal(grid.bloom, true);
-  // Measure actual light in the World and in a Shell label. The Shell is
-  // translucent, so small changes in the underlying grid can show through.
+  assert.equal(grid.neon, true);
+  // Measure actual light in the World.
   const light = async (clip, inspectEdge = false) => {
     const png = await page.screenshot({ clip });
     return page.evaluate(
@@ -1729,24 +1822,53 @@ test("Cyber Glass defaults to bloom alone and keeps the Shell sharp", {
     );
   };
   const world = () => light({ x: 40, y: 170, width: 880, height: 375 });
-  const shell = () => light({ x: 35, y: 28, width: 156, height: 33 });
+  // The address asks for the scheme with violet glass. Only neon has schemes, so
+  // the plain look is teal. This is a piece of a button without text.
+  const glass = async () => {
+    const at = await picture(page);
+    let violet = 0;
+    for (let y = 16; y < 23; y++)
+      for (let x = 75; x < 135; x++) violet += at(x, y)[0] - at(x, y)[1];
+    return violet > 0 ? "violet" : "teal";
+  };
+  // The look of a panel needs a shader of its own, which takes a moment once.
+  const wears = async (expected) => {
+    for (let n = 0; n < 40 && (await glass()) !== expected; n++)
+      await page.waitForTimeout(50);
+    assert.equal(await glass(), expected);
+  };
+  /** How many pixels of its label are light. */
+  const letters = async () => {
+    const at = await picture(page);
+    let count = 0;
+    for (let y = 24; y < 46; y++)
+      for (let x = 62; x < 190; x++) if (Math.min(...at(x, y)) > 150) count++;
+    return count;
+  };
   const calls = desk.current.drawCalls;
-  const toggle = async (bloom) => {
+  const toggle = async (neon) => {
     await page.keyboard.press("b");
     await next("screen.effects");
     const { scene } = desk.current;
     assert.deepEqual(scene.camera, camera);
     assert.deepEqual(scene.view, view);
-    assert.deepEqual(scene.grid, { ...grid, bloom });
+    assert.deepEqual(scene.grid, { ...grid, neon });
     assert.equal(desk.current.drawCalls, calls, "no mirrored geometry");
   };
   const glow = await world();
-  const tray = await shell();
+  await wears("violet");
+  const label = await letters();
+  assert.ok(label > 100, `${label} pixels of text`);
   await toggle(false);
-  assert.ok(glow > (await world()), "bloom spreads highlights");
-  assert.ok(Math.abs((await shell()) - tray) < 0.5, "Shell stays sharp");
+  await wears("teal");
+  assert.ok(Math.abs(glow - (await world())) > 1, "the World changes");
+  const plain = await letters();
+  assert.ok(Math.abs(plain - label) < 0.1 * label, `${label} and ${plain}`);
   await toggle(true);
-  assert.ok(Math.abs((await world()) - glow) < 0.1, "bloom restored");
+  await wears("violet");
+  assert.ok(Math.abs((await world()) - glow) < 0.1, "neon restored");
+  // The edges below are measured without the haze of the tubes.
+  await toggle(false);
 
   await page.setViewportSize({ width: 1380, height: 855 });
   await next("screen.layout");
@@ -2249,15 +2371,15 @@ test("the tray microphone handles denied and cancelled microphone prompts withou
   await page.mouse.click(target.x, target.y);
   await phase(page, "denied");
   // Nobody listens yet, so nothing in the World says so.
-  const turn = () => page.evaluate(() => window.scene.senses.talking.turn);
-  assert.equal(await turn(), null);
+  const moods = () => page.evaluate(() => window.scene.senses.assistant.moods);
+  assert.equal(await moods(), null);
   await page.keyboard.press("Enter");
   await phase(page, "connecting");
-  assert.equal(await turn(), "connecting");
+  assert.deepEqual(await moods(), ["connecting"]);
   await page.keyboard.press("m");
   await page.keyboard.press("Escape");
   await phase(page, "idle");
-  assert.equal(await turn(), null);
+  assert.equal(await moods(), null);
   await page.evaluate(() => window.allowMic());
   await page.waitForFunction(() => window.track.readyState === "ended");
   assert.equal(await page.evaluate(() => window.requests), 2);
@@ -4804,7 +4926,7 @@ async function floorOf(desk, owner, test, what) {
   assert.fail(`${what}: ${JSON.stringify(floor)}`);
 }
 
-test("the floor of Chat shows the steps of a turn, how it ended and what waits for the user", {
+test("the floor of Chat shows the steps of a turn and how it ended", {
   timeout: 240000,
 }, async (t) => {
   const desk = await room(t, "#chat", { chatFixture: true });
@@ -4847,47 +4969,16 @@ test("the floor of Chat shows the steps of a turn, how it ended and what waits f
   assert.deepEqual(done.work, { done: 9, running: false });
   await shot("floor-done");
 
-  // The agent asks for a role. The mark stands beside the door of the floor,
-  // and goes with the answer from the Shell.
+  // The agent asks for a role. That stands on the agent and not here.
   await chat.send("chat-fixture: request role stage-presenter");
-  const asks = await floor(({ waits }) => waits.length === 1, "a request");
-  const [wait] = asks.waits;
-  assert.match(wait.id, /^access:\/server\//);
-  assert.deepEqual([wait.column, wait.row], [5, 2]);
-  await page.waitForTimeout(1500);
+  await chat.status("completed");
+  await sensed(
+    desk,
+    "the assistant waits",
+    ({ assistant }, { areas }) =>
+      assistant.moods.includes("waits") && !areas[0].waits.length,
+  );
   await shot("floor-asks");
-  // The flag answers while the pointer is on its card.
-  const card = await page.waitForFunction(
-    (id) =>
-      window.frame.scene.controls.find(
-        (c) => c.stage === id && c.action === "press:review",
-      ),
-    wait.id,
-  );
-  const { x, y, width, height } = await card.jsonValue();
-  await page.mouse.move(x + width / 2, y + height / 2);
-  await page.waitForTimeout(600);
-  assert.deepEqual((await news("screen.called")).at(-1), {
-    address: "/apps/chat",
-    id: wait.id,
-  });
-  await shot("floor-called");
-  const asked = (await news()).length;
-  await page.mouse.down();
-  await page.mouse.up();
-  await page
-    .getByRole("dialog", { name: "Access control" })
-    .getByRole("button", { name: "Deny" })
-    .click();
-  await floor(({ waits }) => !waits.length, "a denied request");
-  assert.deepEqual(
-    (await news()).slice(asked).filter((n) => n.answer),
-    [{ waits: [], answer: { id: wait.id, no: true, shell: true } }],
-  );
-  await page.keyboard.press("Escape");
-  await page.mouse.move(640, 300);
-  await page.waitForTimeout(600);
-  assert.deepEqual((await news("screen.called")).at(-1), {});
 
   // The provider dies in the middle of a turn.
   await chat.send("fail-session");
@@ -5339,6 +5430,23 @@ test("messages wait in order and can be changed, removed, let go or sent now", {
   for (let n = 0; n < 12; n++)
     assert.equal((await chat.send(say("n" + n))).status, "queued");
   assert.equal((await chat.history()).queue.length, 12);
+  // They stand on the floor of the chat and in the list of agents, where a number
+  // is easier to read than so many of them.
+  await openAgent(desk, id);
+  const queued = (count, held) =>
+    floorOf(
+      desk,
+      "/apps/chat",
+      ({ queued }) => queued?.count === count && queued.held === held,
+      `${count} wait`,
+    );
+  await queued(12, false);
+  await desk.press("menu:agents");
+  await desk.page.waitForFunction(() =>
+    window.frame.scene.overlay.parts.some(({ label }) => label === "12"),
+  );
+  await desk.refresh();
+  await desk.press("menu:agents");
 
   // Another login can do none of this, even when it knows the address.
   const stranger = await room(t, "#chat", { server: desk.server });
@@ -5723,7 +5831,7 @@ test("chat scrolls the session list and loads public history across control fram
   const track = desk.current.scene.controls.find(
     (c) => c.action === "scrollbar",
   );
-  assert.ok(track.scroll.max > 850);
+  assert.ok(track.scroll.max > 600, String(track.scroll.max));
   assert.equal(track.scroll.position, track.scroll.max);
   assert.deepEqual(desk.failures, []);
 });
@@ -7357,11 +7465,11 @@ test("the authoring catalog offers the graph library and the semantic vocabulary
   const { packages } = JSON.parse(
     await readFile("work/ipp-app/native/authoring.json", "utf8"),
   );
-  assert.ok(packages["@ipp/graph@3.5.0"].modules["./mermaid.ts"]);
-  assert.ok(packages["@aos/semantic-ipp@2.4.0"]);
+  assert.ok(packages["@ipp/graph@3.6.0"].modules["./mermaid.ts"]);
+  assert.ok(packages["@aos/semantic-ipp@2.5.0"]);
   // An application carries only what its own manifest asks for.
   assert.ok(chat.graph["@aos/semantic-vocabulary@1.2.0"]);
-  assert.ok(!chat.graph["@ipp/graph@3.5.0"]);
+  assert.ok(!chat.graph["@ipp/graph@3.6.0"]);
 });
 
 test("an ordinary IPP window embeds two independent graphs from direct data", {
@@ -7370,7 +7478,7 @@ test("an ordinary IPP window embeds two independent graphs from direct data", {
   const panel = JSON.parse(
     await compileUI("browser", "scripts/js/ipp-graph-fixture"),
   );
-  assert.ok(panel.graph["@ipp/graph@3.5.0"]);
+  assert.ok(panel.graph["@ipp/graph@3.6.0"]);
   const root = await mkdtemp(join(tmpdir(), "aos-graph-panel-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await cp("work/ipp-app/browser", root, { recursive: true });
@@ -7596,8 +7704,8 @@ test("the Shell reads as text, follows the pointer and highlights without taking
   assert.deepEqual(desk.failures, []);
 });
 
-// How many pixels are at least this bright, how many have the cyan light of the
-// user, and the average.
+// How many pixels are at least this bright, how many have the white light of the
+// user, and the average. Most text is white, too, but it does not change.
 async function brightness(page, clip, level = 150) {
   return page.evaluate(
     async ([data, level]) => {
@@ -7616,7 +7724,7 @@ async function brightness(page, clip, level = 150) {
         const mean = (r + g + b) / 3;
         sum += mean;
         if (mean > level) bright++;
-        if (g > 110 && g > 1.5 * r && b > 1.5 * r) yours++;
+        if (Math.min(r, g, b) > 190) yours++;
       }
       return { bright, yours, mean: sum / (width * height) };
     },
@@ -7668,7 +7776,7 @@ async function answersPointer(t, motion) {
   };
   // One belongs to an application, one to its graph and one to the Shell.
   // The hint over the node is dark, so it cannot pass for light.
-  // A flat control gets a cyan rim, and its face stays glass.
+  // A flat control gets a white rim, and its face stays glass.
   const rim = (now, calm) => now.yours > calm.yours + 60;
   for (const [action, answers] of [
     ["clean", rim],
@@ -7753,6 +7861,215 @@ const setConnection = (desk, value) =>
     setConnection(value);
   }, value);
 
+// The media peer is simulated. Both sounds are real, so they are measured on the
+// same path as a microphone and a reply.
+function soundPeer() {
+  const sound = () => {
+    const audio = new AudioContext();
+    const tone = audio.createOscillator();
+    const volume = audio.createGain();
+    const out = audio.createMediaStreamDestination();
+    volume.gain.value = 0;
+    tone.connect(volume).connect(out);
+    tone.start();
+    return { volume, stream: out.stream };
+  };
+  window.sounds = {};
+  // Speech comes in syllables.
+  window.say = (who, loud) => {
+    const { volume } = window.sounds[who];
+    clearInterval(volume.timer);
+    volume.gain.value = loud;
+    if (!loud) return;
+    let on = true;
+    volume.timer = setInterval(() => {
+      on = !on;
+      volume.gain.value = on ? loud : 0;
+    }, 130);
+  };
+  navigator.mediaDevices.getUserMedia = async () => {
+    window.sounds.you = sound();
+    return window.sounds.you.stream;
+  };
+  window.RTCPeerConnection = class {
+    addTrack() {}
+    createOffer() {
+      return {
+        sdp: "v=0\r\ns=browser-fixture-talk\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n",
+      };
+    }
+    setLocalDescription(offer) {
+      this.localDescription = offer;
+    }
+    setRemoteDescription() {
+      window.sounds.agent = sound();
+      const [track] = window.sounds.agent.stream.getAudioTracks();
+      this.ontrack({ track });
+      this.connectionState = "connected";
+      this.onconnectionstatechange();
+    }
+    close() {}
+  };
+}
+
+test("the assistant shows all that it does at once, and its requests and your answers run between it and the Shell", {
+  timeout: 240000,
+}, async (t) => {
+  const historyHome = await mkdtemp(join(tmpdir(), "aos-assistant-"));
+  t.after(() => rm(historyHome, { recursive: true, force: true }));
+  const desk = await room(t, "#world", {
+    chatFixture: true,
+    voice: true,
+    historyHome,
+    init: soundPeer,
+  });
+  const { page } = desk;
+  await desk.login();
+  const pages = process.env.AOS_TEST_SHOTS;
+  const shot = async (name) =>
+    pages && (await page.screenshot({ path: join(pages, `${name}.png`) }));
+  const all = (what, ...names) =>
+    sensed(
+      desk,
+      what,
+      ({ assistant }) => String(assistant.moods) === String(names),
+    );
+  const leads = ({ overlay }) =>
+    overlay.parts.filter((p) => p.finish === "lead");
+
+  const nobody = await sensed(desk, "nobody", (senses) => senses.assistant);
+  assert.equal(nobody.senses.assistant.moods, null);
+  assert.equal(nobody.grid.berth, undefined);
+
+  // It comes with the agent in the message line, and the floor of Chat gets rows
+  // of tiles for it. The camera has both in the picture.
+  await desk.key("c");
+  const address = await startChat(desk);
+  const { areas, grid, view } = await sensed(
+    desk,
+    "the assistant at Chat",
+    ({ assistant }, { grid }) =>
+      assistant.moods?.length === 0 && assistant.from && grid.berth?.pad,
+  );
+  const chat = areas.find((a) => a.owner === "/apps/chat");
+  const { berth } = grid;
+  assert.equal(berth.of, chat.address);
+  assert.equal(berth.pad.elevation, chat.elevation);
+  assert.ok(
+    berth.pad.x === chat.x + chat.width || berth.pad.x + 4 === chat.x,
+    JSON.stringify(berth),
+  );
+  const { width, height } = page.viewportSize();
+  const cube = boxProjection(
+    width,
+    height,
+    view,
+  )([berth.x, berth.elevation + 3, berth.z], [4, 4, 4]);
+  assert.ok(cube.x > 0 && cube.x + cube.width < width, JSON.stringify(cube));
+  await page.waitForTimeout(1800);
+  await shot("cube-rest");
+
+  // A request stands on it, and one light runs to the button of what waits.
+  const turn = fixtureTurn(desk, address, "request role screen-reader");
+  const asks = await sensed(desk, "it asks", ({ assistant }) =>
+    assistant.moods?.includes("waits"),
+  );
+  const [ask] = leads(asks);
+  const list = asks.controls.find((c) => c.action === "menu:waiting");
+  assert.match(ask?.key ?? "", /^ask /);
+  assert.ok(Math.abs(ask.to[0] - list.x) < list.width, "it ends there");
+  await shot("cube-asks");
+  await turn;
+  await page.waitForTimeout(1500);
+  await shot("cube-waits");
+
+  // It still hears and speaks while the question stands, and thinks with it.
+  await page.keyboard.press("v");
+  await all("it listens", "listening", "waits");
+  await page.evaluate(() => window.say("you", 0.2));
+  await page.waitForTimeout(1300);
+  await shot("cube-waits-listens");
+  await page.evaluate(() => window.say("you", 0));
+  const ack = await desk.call(address, "chat.send", {
+    prompt: "chat-fixture: steps hold",
+  });
+  // Between two steps it thinks as well.
+  await sensed(desk, "it works", ({ assistant }) =>
+    ["listening", "working", "waits"].every((m) => assistant.moods.includes(m)),
+  );
+  const { senses: works } = await sensed(
+    desk,
+    "ten steps",
+    ({ assistant }) => assistant.steps.done === 10,
+  );
+  assert.ok(works.assistant.moods.includes("waits"));
+  await page.waitForTimeout(900);
+  await shot("cube-waits-works");
+  await page.evaluate(() => window.say("agent", 0.2));
+  await sensed(desk, "it speaks", ({ assistant }) =>
+    ["speaking", "working", "waits"].every((m) => assistant.moods.includes(m)),
+  );
+  await page.waitForTimeout(900);
+  await shot("cube-waits-speaks");
+  // Somebody who talks over it is heard.
+  await page.evaluate(() => window.say("you", 0.2));
+  await sensed(
+    desk,
+    "both speak",
+    ({ assistant }) =>
+      assistant.moods.includes("speaking") &&
+      assistant.moods.includes("listening"),
+  );
+  await page.evaluate(() => {
+    window.say("you", 0);
+    window.say("agent", 0);
+  });
+
+  // The answer runs back, and only then the question is over.
+  const review = await page.waitForFunction(() =>
+    window.frame.scene.controls.find((c) => c.action === "press:review"),
+  );
+  const at = await review.jsonValue();
+  await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+  // While the pointer is on its card, a light shows where it came from.
+  await sensed(desk, "a call", (_, scene) =>
+    leads(scene).some((p) => p.key.startsWith("call ")),
+  );
+  await page.mouse.down();
+  await page.mouse.up();
+  const dialog = page.getByRole("dialog", { name: "Access control" });
+  await dialog.getByRole("button", { name: "Approve" }).click();
+  await dialog.getByText("Request approved.").waitFor();
+  await page.keyboard.press("Escape");
+  const answered = await sensed(desk, "the answer", (_, scene) =>
+    leads(scene).some((p) => p.key.startsWith("answer ")),
+  );
+  const back = leads(answered).find((p) => p.key.startsWith("answer "));
+  assert.deepEqual(back.from, ask.to);
+  await sensed(
+    desk,
+    "nothing waits",
+    ({ assistant }) =>
+      !assistant.moods.includes("waits") && assistant.touch === undefined,
+  );
+
+  // What it does ends, and it goes back to rest.
+  await desk.call(address, "chat.stop", { request: ack.request });
+  await page.keyboard.press("Escape");
+  await all("at rest");
+
+  // Without the server nobody hears the user.
+  await setConnection(desk, { state: "lost", since: Date.now() });
+  await all("it is off", "asleep");
+  await page.waitForTimeout(1900);
+  await shot("cube-asleep");
+  await setConnection(desk, { state: "connected" });
+  await sensed(desk, "it is back", ({ assistant }) =>
+    assistant.moods?.every((mood) => mood !== "asleep"),
+  );
+  assert.deepEqual(desk.failures, []);
+});
+
 test("the World shows what an agent reads, points at and says, and that the connection is gone", {
   timeout: 240000,
 }, async (t) => {
@@ -7763,56 +8080,7 @@ test("the World shows what an agent reads, points at and says, and that the conn
     chatFixture: true,
     voice: true,
     historyHome,
-    // The media peer is simulated. Both sounds are real, so they are measured
-    // on the same path as a microphone and a reply.
-    init: () => {
-      const sound = () => {
-        const audio = new AudioContext();
-        const tone = audio.createOscillator();
-        const volume = audio.createGain();
-        const out = audio.createMediaStreamDestination();
-        volume.gain.value = 0;
-        tone.connect(volume).connect(out);
-        tone.start();
-        return { volume, stream: out.stream };
-      };
-      window.sounds = {};
-      // Speech comes in syllables.
-      window.say = (who, loud) => {
-        const { volume } = window.sounds[who];
-        clearInterval(volume.timer);
-        volume.gain.value = loud;
-        if (!loud) return;
-        let on = true;
-        volume.timer = setInterval(() => {
-          on = !on;
-          volume.gain.value = on ? loud : 0;
-        }, 130);
-      };
-      navigator.mediaDevices.getUserMedia = async () => {
-        window.sounds.you = sound();
-        return window.sounds.you.stream;
-      };
-      window.RTCPeerConnection = class {
-        addTrack() {}
-        createOffer() {
-          return {
-            sdp: "v=0\r\ns=browser-fixture-talk\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n",
-          };
-        }
-        setLocalDescription(offer) {
-          this.localDescription = offer;
-        }
-        setRemoteDescription() {
-          window.sounds.agent = sound();
-          const [track] = window.sounds.agent.stream.getAudioTracks();
-          this.ontrack({ track });
-          this.connectionState = "connected";
-          this.onconnectionstatechange();
-        }
-        close() {}
-      };
-    },
+    init: soundPeer,
   });
   const { page } = desk;
   const pages = process.env.AOS_TEST_SHOTS;
@@ -7891,13 +8159,19 @@ test("the World shows what an agent reads, points at and says, and that the conn
   await page.keyboard.press("Escape");
   await sensed(desk, "no frame", ({ pointing }) => !pointing.things.length);
 
-  // Whose turn it is comes from the sound and from the provider.
-  const turn = (name) =>
-    sensed(desk, name, ({ talking }) => talking.turn === name);
+  // Whose turn it is comes from the sound and from the provider. While the agent
+  // has the words of the user, it still hears them.
+  const moods = (...names) =>
+    sensed(
+      desk,
+      names.join() || "at rest",
+      ({ assistant }) => String(assistant.moods) === String(names),
+    );
+  await moods();
   await page.keyboard.press("v");
-  const { senses: listening } = await turn("listening");
+  const { senses: listening } = await moods("listening");
   assert.equal(
-    listening.talking.floor,
+    listening.assistant.floor,
     areaOf(read, "/apps/chat").address,
     "the agent that the message line names",
   );
@@ -7907,17 +8181,17 @@ test("the World shows what an agent reads, points at and says, and that the conn
   await page.waitForTimeout(1300);
   await shot("voice-you");
   await page.evaluate(() => window.say("you", 0));
-  await turn("thinking");
+  await moods("listening", "thinking");
   await page.waitForTimeout(700);
   await shot("voice-thinking");
   await page.evaluate(() => window.say("agent", 0.2));
-  await turn("speaking");
+  await moods("speaking");
   await page.waitForTimeout(900);
   await shot("voice-agent");
   await page.evaluate(() => window.say("agent", 0));
-  await turn("listening");
+  await moods("listening");
   await page.keyboard.press("m");
-  await turn("muted");
+  await moods();
   assert.equal(await page.getAttribute("canvas", "data-voice"), "muted");
   assert.equal(
     await page.evaluate(
@@ -7928,7 +8202,7 @@ test("the World shows what an agent reads, points at and says, and that the conn
   await page.waitForTimeout(900);
   await shot("voice-muted");
   await page.keyboard.press("Escape");
-  await turn(null);
+  await moods();
 
   // Without the server, the World stays and says so.
   await shellEditor(desk).fill("Written before");
@@ -9093,9 +9367,9 @@ test("the agent in the message line hears what the user says, and its answer com
   const { senses, ...scene } = await sensed(
     desk,
     "the voice at the floor of the agent",
-    ({ talking }) => talking.floor,
+    ({ assistant }) => assistant.floor && assistant.moods.length,
   );
-  assert.equal(senses.talking.floor, floorOf(scene, "/apps/chat"));
+  assert.equal(senses.assistant.floor, floorOf(scene, "/apps/chat"));
   const pages = process.env.AOS_TEST_SHOTS;
   if (pages) {
     await desk.key("2");
@@ -9123,7 +9397,7 @@ test("the agent in the message line hears what the user says, and its answer com
   const alone = await sensed(
     desk,
     "the voice where the user looks",
-    ({ talking }) => talking.turn && !talking.floor,
+    ({ assistant }) => assistant.moods && !assistant.floor,
   );
   assert.equal(alone.voice, "live");
   assert.equal((await answered(second, 1)).length, 2);
@@ -9520,12 +9794,13 @@ test("the Shell outlives a lost link and takes up what changed meanwhile", {
   await said("Not sent, no connection");
   await editor.wait("Still there?");
   await shot("link-lost");
+  // One can still look around. From here all of the next Stages can be seen.
   const { view } = desk.current.scene;
   await page.mouse.move(60, 300);
-  await page.mouse.wheel(0, -300);
+  await page.mouse.wheel(0, 900);
   await page.waitForFunction(
-    (view) => String(window.frame.scene.view) !== view,
-    String(view),
+    (height) => window.frame.scene.view.at(-1) > 1.5 * height,
+    view.at(-1),
   );
 
   await send(report.stage, "stage.update", {
@@ -9658,7 +9933,11 @@ test("a voice conversation sees, marks and asks on its caller's screen, and forg
     ({ pointing }) => pointing.things.length === 1,
   );
   assert.equal(senses.pointing.from, undefined);
-  assert.equal(senses.talking.floor, undefined);
+  assert.equal(
+    senses.assistant.floor,
+    senses.pointing.things[0].area,
+    "it goes to what it points at",
+  );
   const option = await (
     await page.waitForFunction(() =>
       window.frame.scene.controls.find((c) => c.action === "pick:how:1"),

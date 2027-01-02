@@ -2,6 +2,7 @@ import { role } from "./areas.mjs";
 import { palette } from "./cyber-glass.mjs";
 import { seconds } from "./language.mjs";
 import {
+  cut,
   drawScrolled,
   messageParts,
   nextInput,
@@ -15,7 +16,6 @@ import {
 } from "./semantics.mjs";
 import { incoming } from "./shell.mjs";
 
-const advance = 0.54;
 const pageOfRows = 8;
 // A press this soon after a question changed was meant for the previous one.
 const settle = 350;
@@ -380,9 +380,12 @@ export async function startStages(
     const list = all().filter(waits);
     if (!list.length) open = false;
     return list.map((stage) => ({
+      id: stage.address,
       agent: stage.agent,
       title: titleOf(stage),
       request: stage.request,
+      /** The floor where it waits, if it has one of its own. */
+      floor: onGrid(stage) ? floors.get(stage.address) : undefined,
     }));
   }
 
@@ -550,24 +553,19 @@ export async function startStages(
     const parts = [],
       controls = [];
     const surface = { parts, controls, ink: palette, compact, scale };
-    const text = (x, y, value, size, color, more) =>
-      parts.push({ x, y, label: value, size, color, layer: 4, ...more });
-    const cut = (value, size, space) => {
-      const n = Math.max(1, Math.floor(space / (size * advance)));
-      return value.length > n ? `${value.slice(0, n - 1)}…` : value;
+    const text = (x, y, value, letters, color) => {
+      const label = cut(value, letters, inside - 34);
+      parts.push({ x, y, label, ...letters, color, layer: 4 });
     };
     const head = 50;
-    const title = 17,
-      small = 12;
-    text(pad, 8, cut(titleOf(stage), title, inside - 34), title, palette.text, {
-      bold: true,
-    });
+    const title = { size: 16, face: "name" };
+    text(pad, 8, titleOf(stage), title, palette.text);
     const from = nameOf(stage.agent);
     text(
       pad,
       30,
-      cut(stage.gone ? `${from} has ended` : from, small, inside - 34),
-      small,
+      stage.gone ? `${from} has ended` : from,
+      { size: 13 },
       stage.gone ? palette.text : palette.neutral,
     );
     // A request goes away with a decision, not before.
@@ -698,7 +696,8 @@ export async function startStages(
   // or turns to the Stage on the grid.
   function fold(stage, width) {
     const height = 40;
-    const label = titleOf(stage).slice(0, Math.floor((width - 56) / 8.1));
+    const letters = { size: 15, face: "name" };
+    const label = cut(titleOf(stage), letters, width - 56);
     return {
       width,
       height,
@@ -713,7 +712,7 @@ export async function startStages(
           layer: 0,
           finish: "dialog",
         },
-        { x: 14, y: 11, label, size: 15, color: palette.text, layer: 4 },
+        { x: 14, y: 11, label, ...letters, color: palette.text, layer: 4 },
         {
           x: width - 32,
           y: 11,
@@ -942,11 +941,6 @@ export async function startStages(
   return {
     cards: place,
     waiting,
-    /** What waits and has no floor of its own. The one of its agent shows it. */
-    asking: () =>
-      all()
-        .filter((stage) => waits(stage) && !onGrid(stage))
-        .map(({ address, agent }) => ({ id: address, agent })),
     /** How the user answered a card that does not wait any more, if so. */
     answered(address) {
       const answer = given.get(address);

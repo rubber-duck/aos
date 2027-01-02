@@ -1,23 +1,19 @@
-import { placeCaptions, type Written } from "./captions";
+import { placeCaptions } from "./captions";
 import type { DepthOptions } from "./depth";
 import type { Kind } from "./kinds";
 import { type Memory, type Point, type Route, settle } from "./layout";
 import type { EdgeState, Graph, Links, NodeState } from "./model";
+import { namesOf, type Written } from "./names";
 import {
   type Block,
   bodyHeight,
   figureSize,
   inset,
-  labelSize,
   layer,
-  lineHeight,
   lip,
-  nameLines,
   type Slab,
-  shorten,
-  textWidth,
+  captionOf,
   tile,
-  trayName,
 } from "./platforms";
 
 export type GraphOptions = {
@@ -78,7 +74,7 @@ export type GraphLink = Lit & {
 };
 /** `at` is the left end of its middle line, and `node` the block it is on. */
 export type GraphLabel = Written & {
-  tone: "text" | "neutral" | "amber" | "error";
+  tone: "text" | "neutral" | "error";
   node?: string;
 };
 
@@ -176,44 +172,29 @@ export function graphView(
         lit: litLink(touching.includes(i)),
         ...reported([edges[i].state]),
       });
-      captions.push({ text: shorten(label), path: routes[i] });
+      captions.push({ text: captionOf(label), path: routes[i] });
     }
     connections = touching.map((i) => ({ ...edges[i], path: routes[i] }));
   }
 
   const labels: GraphLabel[] = [];
   const urgent = new Set(options.attention);
-  for (const { kind, label, x, z, d, high } of plan.slabs) {
-    if (kind !== "tray" || !label) continue;
-    const at: Point = [x + 0.3, high - 0.5, z + d - inset + 0.02];
-    labels.push({ text: shorten(label), at, size: trayName, tone: "neutral" });
-  }
+  const names = namesOf(plan);
+  for (const tray of names.trays) labels.push({ ...tray, tone: "neutral" });
   const volumes: GraphVolume[] = [];
   const blocks = plan.blocks.map((block): GraphBlock => {
     const { node, x, y, z, w, d } = block;
     const h = bodyHeight(node);
-    const front = z + d - inset + 0.02;
-    const size = labelSize(node);
     // Whatever else is said about it, that it waits for the user comes first.
     const state = urgent.has(node.id) ? "attention" : node.state;
     const tone =
-      state === "attention"
-        ? "amber"
-        : state === "error"
-          ? "error"
-          : node.emphasis === "low"
-            ? "neutral"
-            : "text";
-    const lines = nameLines(node);
-    for (const [i, text] of lines.entries()) {
-      const up = ((lines.length - 1) / 2 - i) * lineHeight * size;
-      const at: Point = [
-        x + (w - textWidth(text, size)) / 2,
-        y + (h - lip) / 2 + up,
-        front,
-      ];
-      labels.push({ node: node.id, text, at, size, tone });
-    }
+      state === "error"
+        ? "error"
+        : node.emphasis === "low" && state !== "attention"
+          ? "neutral"
+          : "text";
+    for (const { node: owner, ...name } of names.nodes)
+      if (owner === node) labels.push({ node: node.id, ...name, tone });
     const { high, half, deep } = figureSize(node);
     const named = {
       viewId: id,

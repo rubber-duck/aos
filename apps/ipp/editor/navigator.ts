@@ -52,14 +52,14 @@ export function navigator(editor: Editor, board: Board): SidePanel {
     ...more,
   }));
 
-  const { rows, columns } = room;
-  const foot = tools(editor, board, columns);
-  const asked = editor.surface ? waiting(editor, columns) : [];
+  const { rows, space } = room;
+  const foot = tools(editor, board, space);
+  const asked = editor.surface ? waiting(editor, space) : [];
   let above = [
     ...asked,
-    ...(editor.side === "files" ? filesHead(editor, columns) : []),
+    ...(editor.side === "files" ? filesHead(editor, space) : []),
   ];
-  let [id, list, reveal] = listOf(editor, board, columns);
+  let [id, list, reveal] = listOf(editor, board, space);
   const spare = rows - foot.length - above.length - least;
   if (spare < 0) {
     // On a low screen it scrolls together, so that all of it can be reached.
@@ -70,7 +70,7 @@ export function navigator(editor: Editor, board: Board): SidePanel {
     above = [];
   }
   // Where the user is keeps its place, however long the list above it is.
-  const here = around(editor, board, columns);
+  const here = around(editor, board, space);
   const most = Math.max(least, Math.floor(rows * (room.docked ? 0.4 : 0.3)));
   const height = Math.min(here.length, most, Math.max(0, spare));
   if (editor.scroll.section !== Number(editor.section)) {
@@ -83,8 +83,8 @@ export function navigator(editor: Editor, board: Board): SidePanel {
     at = reveal - Math.floor(fit / 3);
   at = unfolded(editor, list, at, fit);
   for (;;) {
-    const shown = inView(list, at, fit, columns);
-    const near = inView(here, editor.scroll.here ?? 0, height, columns);
+    const shown = inView(list, at, fit, space);
+    const near = inView(here, editor.scroll.here ?? 0, height, space);
     editor.scroll[id] = shown.position;
     editor.scroll.here = near.position;
     panel.blocks = [
@@ -107,16 +107,16 @@ const conflict = (editor: Editor) =>
 function listOf(
   editor: Editor,
   board: Board,
-  columns: number,
+  space: number,
 ): [string, Listed[], number] {
   const { side, listing, scroll } = editor;
   if (side === "files") {
-    const rows = filesList(editor, board, columns);
+    const rows = filesList(editor, board, space);
     const at = rows.findIndex(({ on }) => on);
     // Where the user is stays in view until they look at another part of it.
     return [listing, rows, scroll.reveal ? at : -1];
   }
-  const lines = new Lines(columns);
+  const lines = new Lines(space);
   if (side === "problems") problemsList(editor, lines);
   else if (side === "results") resultsList(editor, lines);
   else if (side === "history") historyList(editor, lines);
@@ -157,9 +157,9 @@ function unfolded(
 }
 
 /** What needs an answer stays above every list. */
-function waiting(editor: Editor, columns: number): SideRow[] {
+function waiting(editor: Editor, space: number): SideRow[] {
   const { file, offer, notice } = editor;
-  const lines = new Lines(columns);
+  const lines = new Lines(space);
   const ask = (
     id: string,
     text: string,
@@ -199,18 +199,18 @@ function waiting(editor: Editor, columns: number): SideRow[] {
  * what it leads to. Those that are open are bright, and a press on another one
  * opens it beside this one.
  */
-function around(editor: Editor, board: Board, columns: number): SideRow[] {
+function around(editor: Editor, board: Board, space: number): SideRow[] {
   const { section: id } = editor;
   const entry = editor.entries.get(`section/${id}`) as SectionEntry | undefined;
   if (!editor.surface || !id || !entry) return [];
-  const lines = new Lines(columns);
+  const lines = new Lines(space);
   const last = (file: string) => file.split("/").at(-1) as string;
   lines.say(entry.name, {
     about: {
       ...{ id: `here:${id}`, kind: "section with the user" },
       state: { detail: `${entry.file}:${entry.from}–${entry.to}` },
     },
-    ...{ icon: symbolIcon(entry.kind), bold: true, action: `enter:${id}` },
+    ...{ icon: symbolIcon(entry.kind), face: "name", action: `enter:${id}` },
     end: entry.kind === "file" ? "" : `${last(entry.file)}:${entry.from}`,
     tip: `Go to ${entry.name}`,
   });
@@ -232,8 +232,7 @@ function around(editor: Editor, board: Board, columns: number): SideRow[] {
     );
   };
   const from = board.before(id);
-  lines.say("Used by", {
-    tone: "quiet",
+  lines.heading("Used by", {
     end: from.length ? "" : "nothing open",
     tools: [
       {
@@ -250,7 +249,7 @@ function around(editor: Editor, board: Board, columns: number): SideRow[] {
   const foreign = ({ file }: { file: string }) =>
     Number(/(?:^|\/)node_modules\//.test(file));
   const calls = board.after(id).sort((a, b) => foreign(a) - foreign(b));
-  if (calls.length) lines.say("Uses", { tone: "quiet" });
+  if (calls.length) lines.heading("Uses");
   calls.forEach(({ name, file, line, section, action }) => {
     const row = section && other("after", section, "Go to");
     lines.rows.push(
@@ -274,13 +273,13 @@ function around(editor: Editor, board: Board, columns: number): SideRow[] {
 }
 
 /** How the World shows the code, and the way back. */
-function tools(editor: Editor, board: Board, columns: number): SideRow[] {
-  const lines = new Lines(columns);
+function tools(editor: Editor, board: Board, space: number): SideRow[] {
+  const lines = new Lines(space);
   const { surface, project } = editor;
   lines.buttons(
     [
       {
-        ...{ action: "surface:off", text: "One file", on: !surface },
+        ...{ action: "surface:off", text: "File", on: !surface },
         tip: "Show one file at a time",
       },
       {
@@ -357,8 +356,8 @@ function flowsList(editor: Editor, board: Board, lines: Lines): void {
           detail: `by ${nameOf(flow.by)}, ${count} read`,
         },
       },
-      ...{ bold: true, icon: "flow", end: count, action: `flow:${id}` },
-      tone: waits ? "attention" : flow.by.kind === "user" ? "accent" : "strong",
+      ...{ face: "name", icon: "flow", end: count, action: `flow:${id}` },
+      tone: waits ? "attention" : flow.by.kind === "user" ? "accent" : "agent",
       tip: "Follow this flow",
     });
     if (flow.by.kind === "agent")
@@ -451,8 +450,7 @@ function flowsList(editor: Editor, board: Board, lines: Lines): void {
         !flows.some(([, f]) => f.sections.some((s) => s.section === id)),
     );
   if (alone.length && editor.surface) {
-    lines.say("Open", {
-      tone: "quiet",
+    lines.heading("Open", {
       tools: [{ action: "clear", text: "Close all" }],
     });
     for (const [id] of alone) row(id);
@@ -460,7 +458,7 @@ function flowsList(editor: Editor, board: Board, lines: Lines): void {
   }
   const unsaved = editor.tabs.filter((file) => editor.state(file)?.unsaved);
   if (unsaved.length) {
-    lines.say("Not saved", { tone: "quiet" });
+    lines.heading("Not saved");
     for (const file of unsaved) {
       const name = file.split("/").at(-1) as string;
       lines.say(name, {

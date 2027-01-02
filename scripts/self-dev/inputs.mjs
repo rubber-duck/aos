@@ -111,12 +111,13 @@ export async function snapshot(config, bundle, dir) {
   await copy(bundle, "runtime/js/actor.js", host);
   for (const entry of [...inputs.aos, inputs.v8])
     await copy(workspace, entry, join(dir, "aos"));
-  for (const entry of [...inputs.ipp, inputs.font])
+  // Releases before these fonts name them one by one.
+  const fonts = inputs.fonts ?? [inputs.font, inputs.mono];
+  for (const entry of [...inputs.ipp, ...fonts])
     await copy(ippRoot, entry, join(dir, "ipp"));
   if (config.browser) {
     for (const entry of [...inputs.browser, inputs.bindgen])
       await copy(workspace, entry, join(dir, "aos"));
-    await copy(ippRoot, inputs.mono, join(dir, "ipp"));
     // IPP computes its browser product identity with git ls-files and
     // rev-parse HEAD. Supply that view of the snapshot without exposing
     // operator Git settings, hooks, remotes, objects or ignored caches.

@@ -1,6 +1,6 @@
 # @ipp/graph
 
-Embed graph views in an AOS Web world. Add `"@ipp/graph": "3.5.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
+Embed graph views in an AOS Web world. Add `"@ipp/graph": "3.6.0"` to the app's AOS dependencies. The [comparison panel](../../scripts/js/ipp-graph-fixture/index.ts) puts two graphs beside an ordinary window. To give an assistant a readable version of the graph as well, use `graphElement` from [`@aos/semantic-ipp`](../semantic-ipp/README.md), as the [semantic panel](../../scripts/js/fixtures/semantic-panel/index.ts) does.
 
 ## Render and interact
 
@@ -25,7 +25,7 @@ Include `volumes: scene.volumes` in the app's existing `surface` reply alongside
 
 To follow the pointer, set `touch: true` in the `surface` reply and pass the payload of `app.touch` to `scene.touch(payload)`. The node under it rises, or sinks while it is pressed, and its links and neighbors come forward.
 
-`focus` puts the user's cyan line around a node, and `selected` gives a node a cyan face. Without `selected`, the node in focus is also the chosen one.
+`focus` puts the user's white line around a node, and `selected` gives a node a white face. Without `selected`, the node in focus is also the chosen one.
 
 **Pass the last view of a graph that changes**, as in `graphView(jobs, options, last)`. Nodes and links then [stay where they are](#on-the-grid) as far as possible, and a changed text costs next to nothing.
 
@@ -37,8 +37,8 @@ A node can have a `state` and so can a link. Leave it out when nothing is going 
 
 | `state` | Node | Link |
 | --- | --- | --- |
-| `busy` | It works. It lies a little lower with a white rim, and its figure moves: a gear turns, the bars of a voice play, an eye blinks, and a light climbs it | Something runs over it now |
-| `attention` | It waits for the user. It stands up in amber, and its figure floats above the block |  |
+| `busy` | It works. It lies a little lower with a gold rim, and its figure moves: a gear turns, the bars of a voice play, an eye blinks, and a light climbs it | Something runs over it now |
+| `attention` | It waits for the user. It stands up in blue, and its figure floats above the block |  |
 | `error` | It failed. It lies lower with a red rim, and its figure is still | It failed. It is red and ends before the target, at a bar |
 | `done` | It finished well. It has a green face, and its figure hops once |  |
 
@@ -71,7 +71,7 @@ const now: Graph = {
 - **`plain` is a block without a figure**, whatever its name says.
 - **A node stays what it was** while its name changes and says nothing else, as long as you pass the last view.
 
-The [list](kinds.ts) has all words, and the [World](../../apps/ipp/grid/models.js) has the figures. A new kind needs an entry in both, and its figure follows [the rules for all of them](../../docs/architecture/visual-language.md#the-figures-of-a-diagram).
+The [list](kinds.ts) has all words, and the [World](../../apps/ipp/grid/models.ts) has the figures. A new kind needs an entry in both, and its figure follows [the rules for all of them](../../docs/architecture/visual-language.md#the-figures-of-a-diagram).
 
 ## Mermaid input
 
@@ -131,7 +131,7 @@ Annotations can come before the nodes they name. A mistake, such as an unknown n
 - Edges reference existing nodes with `source` and `target`. Optional fields include `label`, `dotted`, `arrow` (`forward`, `both`, `none`) and [`state`](#what-a-graph-does). The reader and layout have no fixed node, edge or group counts. Large graphs take more time and memory to route and draw. When embedding a scene, account for the host’s message budget for hit volumes. An empty node list is valid.
 - `direction` defaults to `LR`. Other directions are `RL`, `TD`, `TB` and `BT`. `arrange(graph, spatial, depth, { origin, size })` returns nodes, enclosures and routes in cells of the floor, and the `step` they are built with. Use `arrange(graph, false)` for a flat layout.
 - `graphView` returns plain data: blocks, slabs, links, labels and hit volumes. `origin` is the lower corner at the back and defaults to the corner of the Area. `size` sets width, height and depth in cells. X points right, Y up and Z toward the viewer. Use `mode: "flat"` to put everything on the floor. For a camera hint use `graphCenter(options)` and the angles in `spatialView`.
-- Preparing data needs no IPP session. The World [draws](../../apps/ipp/grid/diagram.jsx) it with the tiles, the light and the motion of its own floors, in the browser and in the native client.
+- Preparing data needs no IPP session. The World [draws](../../apps/ipp/grid/diagram.tsx) it with the tiles, the light and the motion of its own floors, in the browser and in the native client.
 
 ## On the grid
 
@@ -144,7 +144,7 @@ Annotations can come before the nodes they name. A mistake, such as an unknown n
 | Small and large nodes | 2 × 2 tiles, and 4 wide and 3 deep, each with names of its own size |
 | Figure | About 2 tiles wide and 1½ high on a normal block, and never over its edge. It stands on the block without anything in between |
 | Platform and step | Whole tiles wide and deep. A step is a stack of tiles, each half as high as it is wide (`view.layer`) |
-| Link | Runs along the gaps or the middle of the tiles |
+| Link | Runs along the gaps or the middle of the tiles, and straight over lower ones |
 
 All blocks have the same gaps and rims as the tiles. Names are on the front of the blocks, and the name of a platform is on its front step. Rows further back stand higher, so nothing in front covers a name. Links go around the figures.
 
@@ -205,4 +205,4 @@ Use `inferDepthLayers` from `@ipp/graph` to reuse a plan across filtered views. 
 
 In spatial mode `links: "auto"` bundles dense connections and multi-module platforms. `links: "all"` draws the individual paths. `links: "bundled"` draws only connections between platforms, so a single platform can have no visible cables. [Links](routes.ts) lie on the tiles, climb the front of a step and walk around blocks and names. Each run follows one world axis. Set `focus` to obtain the node's visible `connections` in edge order. Pass a zero-based `connection` to show that route alone with the same framing. Use the returned connection's `label` in the host UI.
 
-An individual path ends at the grid boundary of a block, on any of its four sides. The [World mesh](../../apps/ipp/grid/link-mesh.js) closes the gap to the block on both ends, or turns down onto its roof from a higher step. Arrow tips touch the surface, including both tips of a two-way link. Bundles keep their platform endpoints.
+An individual path ends at the grid boundary of a block, on any of its four sides. The [World mesh](../../apps/ipp/grid/link-mesh.ts) closes the gap to the block on both ends, or turns down onto its roof from a higher step. Arrow tips touch the surface, including both tips of a two-way link. Bundles keep their platform endpoints.

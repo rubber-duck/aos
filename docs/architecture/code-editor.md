@@ -26,7 +26,7 @@ flowchart LR
 | [`@typescript`](../../packages/typescript/README.md) | The language service. It checks text that nobody has saved, because the session gives it [drafts](../../packages/typescript/README.md#drafts-of-an-editor) |
 | [Window](../../apps/ipp/editor/index.ts), `/apps/editor` | What one screen shows: which sections and lists, how far it is scrolled, what is folded, and letters that are on their way to the session |
 | [Host](../../crates/aos-native/src/app_code.rs) | The folder, the programs, who may send what, and the names of agents |
-| [Shell](semantic-view.md) | Numbers for what is on the screen, the white frame around what an agent points at, and how the [navigator](code-surface.md#the-navigator) looks. The window says what is in it |
+| [Shell](semantic-view.md) | Numbers for what is on the screen, the frame around what an agent points at, and how the [navigator](code-surface.md#the-navigator) looks. The window says what is in it |
 
 The session draws nothing and does not know IPP. Another client can use it with the same messages.
 
@@ -60,7 +60,7 @@ There are three ways to point, for different lengths of time:
 | --- | --- | --- |
 | `editor.review {op:"show"}` | Until the user moves on | "Come and look at this." It takes the view there. With `alone` it folds the rest of the file. While the user is typing, it only offers to |
 | `editor.review {op:"mark"}` | Until it is replaced or cleared | "These are the places." The areas move along with the text |
-| [`shell.focus`](semantic-view.md) | Until Esc or the next one | One white frame in the World. Each visible line is an element, and lines below each other share a frame |
+| [`shell.focus`](semantic-view.md) | Until Esc or the next one | One gold frame in the World. Each visible line is an element, and lines below each other share a frame |
 
 **Comments reach the agent.** An agent that follows the review gets comments and decisions about its proposals as prompts in its conversation, with the file, the line and the code. This wakes it up. It goes through the [inbox](../plans/scoped-agent-discovery.md) like any other message to an agent.
 

@@ -102,19 +102,19 @@ export function lampAt(x, z, view) {
  * something that stands on the ground.
  */
 export function tileColors(rgb, idle, level, lamp, glow = 0) {
-  const [ground, deck, line, accent] = ["ground", "deck", "line", "accent"].map(
+  const [ground, deck, line, cold] = ["ground", "deck", "line", "cold"].map(
     rgb,
   );
   const own = 0.16 + 1.05 * mix(0.6, level, awake(idle)) ** 2;
   const lit = own * (0.1 + 0.9 * lamp * lamp);
-  const dim = line.map((n, i) => mix(n, accent[i], 0.2));
+  const dim = line.map((n, i) => mix(n, cold[i], 0.2));
   const of = (face, rim) =>
     ground.map(
       (n, i) =>
         0.42 * n +
         deck[i] * lamp * (0.1 + 0.9 * lit * face) +
         dim[i] * 0.21 * lit * (0.06 * face + 1.1 * rim) +
-        accent[i] * glow * (0.012 * face + 0.1 * rim),
+        cold[i] * glow * (0.012 * face + 0.1 * rim),
     );
   return [of(1, 0), of(1, 1), of(0, 0)];
 }
@@ -239,16 +239,16 @@ float groundLamp(vec2 g) { return spot(length((g-groundEye.xy)*vec2(.78,1.)),1.1
 vec3 ground(vec2 g, vec3 ray, float glow) {
   GroundHit hit=groundHit(g,ray);
   float lamp=groundLamp(g), light=.1+.9*lamp*lamp;
-  vec3 dim=mix(${rgb("line")},${rgb("accent")},.2);
+  vec3 dim=mix(${rgb("line")},${rgb("cold")},.2);
   float a=groundOwn(hit.near)*light, b=groundOwn(hit.far)*light;
   vec3 c=${rgb("ground")}*.42;
   c+=${rgb("deck")}*lamp*(.1+.9*(hit.near.shape.x*a+(1.-hit.near.shape.x)*hit.far.shape.x*b));
   c+=groundLit(hit,a,b,dim*.21,.06,.1,.5);
-  if(glow>0.) c+=${rgb("accent")}*glow*(.1*hit.near.shape.y+.012*hit.near.shape.x);
+  if(glow>0.) c+=${rgb("cold")}*glow*(.1*hit.near.shape.y+.012*hit.near.shape.x);
   float fresh=max(hit.near.fresh,hit.far.fresh);
   if(fresh>0.) {
     // White where it rises, and the color of the ground again as it cools.
-    vec3 white=mix(mix(${rgb("line")},${rgb("accent")},.45),${rgb("text")},.75*smoothstep(.25,.8,fresh));
+    vec3 white=mix(mix(${rgb("line")},${rgb("cold")},.45),${rgb("text")},.75*smoothstep(.25,.8,fresh));
     vec3 lit=groundLit(hit,hit.near.fresh,hit.far.fresh,white*.72,.1,.1,.8);
     c+=lit;
     ippSetEmission(lit*.35);

@@ -1,11 +1,15 @@
 import { palette } from "./cyber-glass.mjs";
+import { roles } from "./language.mjs";
+import { cut, widthOf } from "./semantics.mjs";
 
-const size = 14;
-const advance = size * 0.54;
+/** All of it is the light of an agent. */
+const light = roles.agent.text;
+const letters = { size: 14 };
+const named = { size: 13, face: "name" };
 /** How wide the tile beside something is that an agent has read. */
 const wide = 4;
-/** The most letters of a name that stand before a note. */
-const longest = 24;
+/** The most room that a name has before a note. */
+const longest = 190;
 
 // What only the Shell can draw of an agent that looks or points: on a card of
 // its own, and the note. In the World, floors have the light, see senses.mjs.
@@ -18,7 +22,7 @@ export function drawMarks(
   { base = 0, read = [], who } = {},
 ) {
   const parts = [];
-  const box = (x, y, w, h, color = palette.text) =>
+  const box = (x, y, w, h, color = light) =>
     parts.push({ x, y, w, h, color, alpha: 1, layer: base });
   for (const { rect, held } of read) {
     // Like the tile beside a row in the World.
@@ -56,14 +60,13 @@ export function drawMarks(
         : "> ";
     const words = note ?? (visible ? "" : label);
     if (!words) continue;
-    const most = Math.floor((width - 40) / advance);
-    const text = Array.from(arrow + words)
-      .slice(0, most)
-      .join("");
+    const most = width - 40;
+    const text = cut(arrow + words, letters, most);
     // Who says it, if there is room for that too.
-    const name = who?.length > longest ? `${who.slice(0, longest - 1)}…` : who;
-    const from = note && name && text.length + longest + 2 <= most ? name : "";
-    const w = (text.length + (from && from.length + 2)) * advance + 20;
+    const own = widthOf(text, letters);
+    const from =
+      note && who && own + longest + 14 <= most ? cut(who, named, longest) : "";
+    const w = own + (from ? widthOf(from, named) + 14 : 0) + 20;
     const h = 30;
     const fit = ([x, y]) => [
       Math.max(6, Math.min(width - w - 6, x)),
@@ -98,10 +101,13 @@ export function drawMarks(
       layer: base,
       finish: "tip",
     });
-    const say = (label, x, color) =>
-      parts.push({ x, y: y + 7, label, size, color, layer: base + 1 });
-    if (from) say(from, x + 10, palette.neutral);
-    say(text, x + w - 10 - text.length * advance, palette.text);
+    const say = (label, letters, x, color) => {
+      const line = y + (h - letters.size * 1.12) / 2;
+      const words = { x, y: line, label, ...letters };
+      parts.push({ ...words, color, layer: base + 1 });
+    };
+    if (from) say(from, named, x + 10, light);
+    say(text, letters, x + w - 10 - own, palette.text);
   }
   for (const part of parts) part.group = "mark:all";
   overlay.parts.unshift(...parts);

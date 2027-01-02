@@ -45,7 +45,7 @@ function launch(name, args = [], env = process.env) {
 // A single AOS host manages the screen actors. Every output gets a separate
 // IPP surface and world, which can be closed without stopping its neighbors.
 export async function createApp({ state, onFailure, onClose } = {}) {
-  const bytes = await readFile(join(directory, "font.ippf"));
+  const bytes = await readFile(join(directory, "saira-text.ippf"));
   const font = bytes.buffer.slice(
     bytes.byteOffset,
     bytes.byteOffset + bytes.length,

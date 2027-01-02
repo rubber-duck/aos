@@ -1,13 +1,22 @@
 // The loading screen. It runs before any other part of the Shell has loaded
 // and shows real progress. See logoProgress for what lights when.
+import { colorsOf as colorsIn } from "./cyber-glass.mjs";
 import { idleSeconds, tileColors } from "./ground.mjs";
+import { lightAt } from "./light.mjs";
 import {
-  colors,
+  colors as mark,
   groundScene,
   logoGlow,
   logoProgress,
   logoScene,
 } from "./logo.mjs";
+import { scheme } from "./schemes.mjs";
+
+// The ground of the look that the World will have, see app.mjs.
+const { neon } = lightAt(new URLSearchParams(location.search));
+const { ground: page, deck, line, cold, page: dim } = colorsIn(neon).palette;
+document.documentElement.dataset.scheme = scheme;
+const colors = { ...mark, page, deck, line };
 
 const linear = (hex) =>
   [1, 3, 5].map((i) => {
@@ -24,7 +33,7 @@ const ground = {
   ground: linear(colors.page),
   deck: linear(colors.deck),
   line: linear(colors.line),
-  accent: linear(colors.cyan),
+  cold: linear(cold),
 };
 
 const steps = 16;
@@ -134,8 +143,9 @@ function cover(context, { x, y, width, height }) {
   const reach = Math.hypot(width, height) / 2;
   const dark = context.createRadialGradient(0, 0, reach, 0, 0, reach + 6);
   // Between the Shell's floor and the sky behind it. Either can be here.
-  dark.addColorStop(0, "#070c13");
-  dark.addColorStop(1, "#070c1300");
+  const shade = neon ? dim : "#070c13";
+  dark.addColorStop(0, shade);
+  dark.addColorStop(1, `${shade}00`);
   context.fillStyle = dark;
   context.fillRect(-reach - 6, -reach - 6, 2 * reach + 12, 2 * reach + 12);
   context.restore();

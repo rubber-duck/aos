@@ -1,13 +1,7 @@
 // What agents do with this screen and the voice, as the World shows it. The
 // Shell knows what was read, what is pointed at and who speaks, and where that
 // is. The World gets each only when it changes, see `Senses` in world/room.ts.
-import { groundBelow } from "./projection.mjs";
-
-/** The way of a voice is at least and at most this long, in cells. */
-const shortest = 2,
-  longest = 24;
-/** The camera rests when nothing has moved for this long, in ms. */
-const rest = 250;
+import { startAssistant } from "./assistant.ts";
 
 const round = (n) => Math.round(n * 1000) / 1000;
 const rounded = (at) => at.map(round);
@@ -47,16 +41,20 @@ export function joined(things) {
   return found;
 }
 
-/** `tell` sends one kind to the World. `voice` and `reading` can be missing. */
-export function worldSenses(tell, { view, voice, reading, repaint }) {
+/**
+ * `tell` sends one kind to the World. `voice` and `reading` can be missing, and
+ * `find` gives what the server knows of an agent.
+ */
+export function worldSenses(tell, { view, voice, reading, find, repaint }) {
   const told = {
     reading: { marks: [] },
     pointing: { things: [] },
-    talking: { turn: null },
     resting: { panels: [] },
   };
+  const assistant = startAssistant((value) => tell("assistant", value), {
+    ...{ voice, find, repaint },
+  });
   let seen,
-    settling,
     // What agents have read on a card of the Shell, which is not in the World.
     cards = [];
   function say(kind, value) {
@@ -96,55 +94,20 @@ export function worldSenses(tell, { view, voice, reading, repaint }) {
     say("pointing", { ...(from && { from }), things });
   }
 
-  function talk() {
-    clearTimeout(settling);
-    const turn = voice?.turn;
-    if (!turn) return say("talking", { turn: null });
-    const { chat, camera, viewport, line, surfaceOf } = seen;
-    const area = voice.partner && chat;
-    const middle = { left: 0, right: viewport.width };
-    const to = area
-      ? [area.x + area.width / 2, area.z + area.depth]
-      : // It speaks for nobody here, so it goes to where the user looks.
-        groundBelow(viewport, camera, camera.slice(0, 3), {
-          ...middle,
-          y: 0.55 * viewport.height,
-        });
-    const [x, z] = groundBelow(viewport, camera, to, {
-      y: line?.y ?? viewport.height,
-      left: line ? line.x : 0,
-      right: line ? line.x + line.width : viewport.width,
-    });
-    const reach = Math.max(shortest, Math.min(longest, z - to[1]));
-    const aside = Math.max(-longest / 2, Math.min(longest / 2, x - to[0]));
-    // The pages behind the front one stand further back.
-    const pane = area && surfaceOf(area);
-    const stands = pane?.planes?.length
-      ? Math.max(...pane.planes.map((page) => page.z))
-      : (pane?.z ?? 1);
-    const next = {
-      turn,
-      from: rounded([to[0] + aside, to[1] + reach]),
-      to: rounded(to),
-      ...(area && {
-        floor: area.address,
-        foot: round(Math.min(area.depth - 1, stands)),
-      }),
-    };
-    const { talking } = told;
-    if (turn === talking.turn && next.floor === talking.floor)
-      // Only the view has moved, and it may still do so.
-      settling = setTimeout(() => say("talking", next), rest);
-    else say("talking", next);
-  }
-
   return {
     /** The Shell has a new picture. `scene` says what is where in it. */
     update(scene) {
       seen = scene;
       read();
       point();
-      talk();
+      assistant.update({
+        ...scene,
+        by: view.by && scene.agentOf(view.by),
+        pointing: {
+          things: told.pointing.things,
+          cards: view.marks().filter((m) => m.card && m.visible),
+        },
+      });
       say("resting", { panels: scene.resting.map(placed) });
     },
     /** Something was read, or is no longer new. */
@@ -153,17 +116,26 @@ export function worldSenses(tell, { view, voice, reading, repaint }) {
     },
     /** Someone else has the turn. */
     turned() {
-      if (seen) talk();
+      if (seen) assistant.turned();
     },
     /** One of them got louder. */
     heard(level) {
       voice?.heard(level);
-      if (told.talking.turn) tell("level", level);
+      assistant.heard(level);
+      if (voice?.turn) tell("level", level);
     },
     get cards() {
       return cards;
     },
+    /** The user points at this request in the Shell, or at none. */
+    called: (id) => assistant.called(id),
+    /** The light between the World and the Shell, for the overlay. */
+    get lights() {
+      return assistant.lights;
+    },
     /** What the World knows now. */
-    told,
+    get told() {
+      return { ...told, assistant: assistant.told };
+    },
   };
 }

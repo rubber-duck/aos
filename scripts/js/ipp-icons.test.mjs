@@ -21,11 +21,11 @@ function characters(bytes) {
   const word = () => next("getUint32");
   const float = () => next("getFloat32");
   assert.equal(String.fromCharCode(...bytes.slice(0, 4)), "IPPF");
-  assert.equal(word(), 1);
+  assert.equal(word(), 2);
   const em = word();
   assert.deepEqual([float(), float(), float()], [em, 0, 0]);
-  const [glyphCount, mapped, pairs] = [word(), word(), word()];
-  assert.equal(pairs, 0);
+  const [glyphCount, mapped, ...more] = [word(), word(), word(), word()];
+  assert.deepEqual(more, [0, 0]);
   const glyphs = Array.from({ length: glyphCount }, () => {
     const [, , ...bounds] = Array.from({ length: 6 }, float);
     const loops = Array.from({ length: word() }, () => {

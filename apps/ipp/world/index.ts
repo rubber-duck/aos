@@ -16,8 +16,18 @@ let room: Awaited<ReturnType<typeof createRoom>> | undefined;
 let width = 0,
   height = 0;
 const grid: Settings = { view: "world", bloom: true, lost: false };
+/** Takes over how the user has set the light. */
+function setLight({ bloom, neon, beacon, room: lit, glow }: ObjectValue) {
+  grid.bloom = bloom !== false;
+  grid.neon = grid.bloom && neon === true;
+  grid.beacon = beacon === true;
+  grid.room = typeof lit === "number" ? lit : 1;
+  grid.glow = typeof glow === "number" ? glow : 1;
+}
 // What an application says about itself leaves the camera alone.
-const said = new Set(["state", "work", "waits", "answer", "seen", "folded"]);
+const said = new Set([
+  ...["state", "work", "waits", "queued", "answer", "seen", "folded"],
+]);
 
 export default defineWorldActor<ObjectValue, IppClient>({
   description: {
@@ -49,9 +59,9 @@ export default defineWorldActor<ObjectValue, IppClient>({
       ),
       "screen.reading": message(["incoming"], "What agents have just read"),
       "screen.pointing": message(["incoming"], "What an agent points at"),
-      "screen.talking": message(
+      "screen.assistant": message(
         ["incoming"],
-        "Whose turn it is in a voice conversation, and between which places",
+        "What the agent does that hears the user, and at which floor it is",
       ),
       "screen.level": message(["incoming"], "Somebody who talks got louder"),
       "screen.resting": message(
@@ -117,9 +127,7 @@ export default defineWorldActor<ObjectValue, IppClient>({
               apps: { name: string; shelves: number[][] }[];
             })
           : undefined;
-      if (!room) {
-        grid.bloom = p.bloom !== false;
-      }
+      if (!room) setLight(p);
       if (room) await room.refresh(width, height, grid);
       else
         room = await createRoom(
@@ -184,7 +192,15 @@ export default defineWorldActor<ObjectValue, IppClient>({
     const sense = senses.find((name) => type === `screen.${name}`);
     if (sense) {
       const seconds = active.sense(sense, p as Senses[typeof sense]);
-      await s.ctx.reply(request, "screen.signalled", { seconds });
+      if (sense === "assistant") {
+        const { moods, floor, near = [0, 0] } = p as Senses["assistant"];
+        active.manager.invite(moods ? { floor, near } : undefined);
+        await active.refresh(width, height, grid, "state");
+      }
+      await s.ctx.reply(request, "screen.signalled", {
+        seconds,
+        ...(sense === "assistant" && { berth: grid.berth ?? null }),
+      });
       return;
     }
     if (type === "screen.active") {
@@ -192,7 +208,7 @@ export default defineWorldActor<ObjectValue, IppClient>({
       await active.refresh(width, height, grid, "edit");
     } else if (type === "screen.effects") {
       if (typeof p.bloom !== "boolean") throw Error("Invalid camera effects");
-      grid.bloom = p.bloom;
+      setLight(p);
       await active.refresh(width, height, grid, "effects");
     } else if (type === "screen.floors") {
       active.manager.know(p.floors as Floor[]);

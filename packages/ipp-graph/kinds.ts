@@ -1,5 +1,5 @@
 // What a node can be. Each of these kinds has a figure that stands on its block,
-// see apps/ipp/grid/models.js. An application says it with a word, and otherwise
+// see apps/ipp/grid/models.ts. An application says it with a word, and otherwise
 // the name of the node does: an "Order service" is a service.
 
 type About = {
@@ -111,7 +111,7 @@ const table = {
   search: { figure: "a magnifying glass", words: "searchindex lookup" },
 
   // Who does it.
-  actor: { figure: "a pawn" },
+  actor: { figure: "an open box that a message falls into" },
   agent: {
     figure: "a head with two eyes",
     words: "aiagent assistant bot chatbot robot copilot",
@@ -142,7 +142,7 @@ const table = {
     words: "plugin connector adapter integration extension",
   },
   stage: {
-    figure: "a round stage with a ball of light",
+    figure: "a small floor with a page and a figure",
     loose: "floor scene canvas",
   },
 

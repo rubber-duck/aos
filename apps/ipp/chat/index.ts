@@ -35,46 +35,38 @@ let state: ChatModel;
 
 let session: ReturnType<typeof sessions>;
 let compact = false;
-// What waits for the user outside of this window, by the path of its agent, and
-// how the user answered what does not wait any more.
-let asks: { id: string; agent: string }[] = [];
+// How the user answered what does not wait any more.
 const answers = new Map<string, FloorAnswer>();
 
 const units = 60;
 // The panel stands on the floor from this cell on, in front of this row.
 const panel = { x: 1, z: 2 };
-/** What waits in the open chat, with the tile of the front row before it. */
+/**
+ * What waits in the open chat, with the tile of the front row before it. What
+ * its agent asks for outside of this window stands on the assistant.
+ */
 function waits({ controls }: ReturnType<typeof chatLayout>): FloorWait[] {
   const { active, holds } = state;
-  if (!active) return [];
-  const row = panel.z;
-  const path = `${active.provider}/${active.id}`;
   const held = controls.find((c) => c.action === holds);
+  if (!active || !held) return [];
+  const middle = (Number(held.x) + Number(held.width) / 2) / units;
   return [
-    ...(held
-      ? [
-          {
-            id: `queue:${active.id}`,
-            column:
-              panel.x +
-              Math.floor((Number(held.x) + Number(held.width) / 2) / units),
-            row,
-          },
-        ]
-      : []),
-    // The Shell shows these. On the floor they stand beside the door.
-    ...asks
-      .filter(({ agent }) => agent === path)
-      .map(({ id }) => ({
-        id,
-        column: Math.floor((area.allocation.width - 1) / 2) + 1,
-        row,
-      })),
+    {
+      id: `queue:${active.id}`,
+      column: panel.x + Math.floor(middle),
+      row: panel.z,
+    },
   ];
 }
 /** Tell the floor what is new about the open chat. */
 async function showFloor(ctx: Context, layout: ReturnType<typeof chatLayout>) {
-  const now = { state: state.floor, work: state.work, waits: waits(layout) };
+  const { queued: count, held = false } = state.active ?? {};
+  const now = {
+    state: state.floor,
+    work: state.work,
+    waits: waits(layout),
+    queued: count ? { count, held } : null,
+  };
   const { allocation } = area;
   const change = Object.entries(now).filter(
     ([key, value]) =>
@@ -286,9 +278,6 @@ export default defineActor<ObjectValue>({
         metadata = state.hover(String(payload.id));
     } else if (type === "app.refresh") {
       state.foreground = payload.active === true;
-      if (payload.asks) asks = payload.asks as typeof asks;
-      for (const answer of (payload.answers ?? []) as FloorAnswer[])
-        answers.set(answer.id, answer);
       for (const update of session.take()) state.result(update);
     } else if (type === "app.input") {
       const field = editor(state.active);

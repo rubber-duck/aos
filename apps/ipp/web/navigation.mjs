@@ -139,10 +139,10 @@ export function navigation(
   canvas,
   events,
   keys,
-  { move, activate, controlAt, scroll, reposition, select },
+  { move, activate, controlAt, scroll, reposition, select, dial },
 ) {
   const pointers = new Map();
-  let dragged, owner, dragScroll, dragArea, dragText, blocked;
+  let dragged, owner, dragScroll, dragArea, dragText, dragDial, blocked;
   canvas.style.touchAction = "none";
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
 
@@ -224,6 +224,16 @@ export function navigation(
     if (!inside) update(origin);
     return update;
   }
+  /** A dial goes to where it is pressed, and follows the pointer from there. */
+  function beginDial(target, event) {
+    const update = ({ offsetX }) =>
+      dial(
+        target,
+        Math.max(0, Math.min(1, (offsetX - target.x) / target.width)),
+      );
+    update(event);
+    return update;
+  }
   events.addEventListener("pointerdown", (event) => {
     const target = controlAt(event.offsetX, event.offsetY);
     if (target?.editor) return;
@@ -241,11 +251,13 @@ export function navigation(
           ? beginScroll(owner, event)
           : undefined;
       dragArea = owner?.area && !dragged ? beginDrag(owner, event) : undefined;
-      if (owner?.scroll?.thumb || dragText) dragged = true;
+      dragDial =
+        owner?.light?.dial && !dragged ? beginDial(owner, event) : undefined;
+      if (owner?.scroll?.thumb || dragText || dragDial) dragged = true;
     } else {
       dragged = true;
       blocked ||= !!target && !target.volume;
-      dragScroll = undefined;
+      dragScroll = dragDial = undefined;
       dragArea?.drop();
       dragArea = undefined;
     }
@@ -261,11 +273,13 @@ export function navigation(
           ? "text"
           : target?.scroll?.thumb
             ? "ns-resize"
-            : target?.area
-              ? "move"
-              : target && (!target.scroll || target.scroll.click)
-                ? "pointer"
-                : "grab";
+            : target?.light?.dial
+              ? "ew-resize"
+              : target?.area
+                ? "move"
+                : target && (!target.scroll || target.scroll.click)
+                  ? "pointer"
+                  : "grab";
       return;
     }
     const dx = event.clientX - before.clientX,
@@ -275,6 +289,10 @@ export function navigation(
     pointers.set(event.pointerId, event);
     if (dragText) {
       dragText("move", event);
+      return;
+    }
+    if (dragDial) {
+      dragDial(event);
       return;
     }
     if (dragScroll) {

@@ -41,7 +41,7 @@ export async function buildGrid(ipp, target, development = false) {
   );
   await copyFile(join(temp, "lattice_bg.wasm"), join(target, "grid.wasm"));
   await build({
-    entryPoints: ["apps/ipp/grid/world.jsx"],
+    entryPoints: ["apps/ipp/grid/world.tsx"],
     format: "iife",
     globalName: "ippGrid",
     outfile: join(target, "grid.js"),

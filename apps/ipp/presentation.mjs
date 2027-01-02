@@ -1,3 +1,21 @@
+/** The fonts of AOS in the order that a renderer expects: what is read, the wide
+ * face, and code. */
+export const fontFiles = Object.freeze([
+  "/saira-text.ippf",
+  "/saira-wide.ippf",
+  "/jetbrains-mono.ippf",
+]);
+/**
+ * Gives a World those fonts. One text names them all, so an application that only
+ * hands it on gets every face, see grid/letters.tsx.
+ */
+export async function createFonts(world, fonts) {
+  const assets = await Promise.all(
+    fonts.map((bytes) => world.createAsset(17, bytes)),
+  );
+  return assets.map(({ source }) => source).join(" ");
+}
+
 // The presentation connection is separate from the actor's authoring session.
 // Both target the exact retained world selected by world.info.
 export async function present(
@@ -16,7 +34,7 @@ export async function present(
   const world = { id: BigInt(ref.id), incarnation: BigInt(ref.incarnation) };
   const surface = await client.presentation.surface();
   const assets = await client.openWorld(world);
-  const font = await assets.createAsset(17, fontBytes);
+  const font = await createFonts(assets, [fontBytes].flat());
   const icons = iconBytes && (await assets.createAsset(17, iconBytes)).source;
   let view, sequence, size;
   // One change to the view at a time. An actor that takes long to answer
@@ -57,7 +75,7 @@ export async function present(
           scene.overlay,
           size.width,
           size.height,
-          font.source,
+          font,
           icons,
           scene,
           action,
@@ -129,7 +147,7 @@ export async function present(
         {
           width,
           height,
-          font: font.source,
+          font,
           ...(icons && { icons }),
           ...layout(),
         },

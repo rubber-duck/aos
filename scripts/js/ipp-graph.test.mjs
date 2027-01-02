@@ -8,12 +8,12 @@ import {
   faces,
   stepMeshes,
   symbolMesh,
-} from "../../apps/ipp/grid/diagram-mesh.js";
+} from "../../apps/ipp/grid/diagram-mesh.ts";
 import {
   createCast,
   partsOf,
   raised,
-} from "../../apps/ipp/grid/diagram-parts.js";
+} from "../../apps/ipp/grid/diagram-parts.ts";
 import {
   gap,
   headLength,
@@ -23,9 +23,9 @@ import {
   most,
   pitch,
   reach,
-} from "../../apps/ipp/grid/link-mesh.js";
-import { figuredMesh, models } from "../../apps/ipp/grid/models.js";
-import { moves } from "../../apps/ipp/grid/motion.js";
+} from "../../apps/ipp/grid/link-mesh.ts";
+import { figuredMesh, models } from "../../apps/ipp/grid/models.ts";
+import { moves } from "../../apps/ipp/grid/motion.ts";
 import {
   cellOf,
   circle,
@@ -34,12 +34,13 @@ import {
   Solid,
   soft,
   stroke,
-} from "../../apps/ipp/grid/solid.js";
-import { claimed } from "../../apps/ipp/grid/work.js";
+} from "../../apps/ipp/grid/solid.ts";
+import { claimed } from "../../apps/ipp/grid/work.ts";
 import { homeView, tileSize } from "../../apps/ipp/web/ground.mjs";
 import { height } from "../../apps/ipp/web/language.mjs";
 import { pickControl } from "../../apps/ipp/web/navigation.mjs";
 import { boxProjection } from "../../apps/ipp/web/projection.mjs";
+import { widthOf } from "../../packages/ipp/letters.ts";
 import { openDiagrams } from "./diagram-bench.mjs";
 import { launchBrowser } from "./launch-browser.mjs";
 
@@ -51,6 +52,7 @@ const { outputFiles } = await build({
   },
   alias: {
     "@ipp/graph": "./packages/ipp-graph/index.ts",
+    "@ipp/letters": "./packages/ipp/letters.ts",
   },
   bundle: true,
   format: "esm",
@@ -412,7 +414,7 @@ function touches(point, [a, b, c]) {
   );
 }
 
-// What the third color lane of a link says, see link-mesh.js.
+// What the third color lane of a link says, see link-mesh.ts.
 const faceOf = (v) => Math.floor(Math.round(v[5] * 32) / 4);
 const sideOf = (v) => Math.round(v[5] * 32) % 4;
 
@@ -547,7 +549,7 @@ test("A graph says what its nodes and links do, which changes nothing else in it
   );
   assert.deepEqual(
     view.labels.map((l) => l.tone),
-    ["amber", "error", "text", "text"],
+    ["text", "error", "text", "text"],
   );
   const plain = ({ blocks, links, labels, ...rest }) => ({
     ...rest,
@@ -630,7 +632,7 @@ test("A link says its kind and where it leads without light or motion", () => {
   ]);
 });
 
-test("A link is one ribbon without holes, with round corners", () => {
+test("A link is one ribbon without holes, with square corners", () => {
   const routes = [
     // Around a corner, up a wall, beside one that faces sideways, and down.
     [
@@ -658,7 +660,7 @@ test("A link is one ribbon without holes, with round corners", () => {
       [3, 0, 0],
       [1, 0, 0],
     ],
-    // A corner with less room than it wants.
+    // Corners right after each other.
     [
       [0, 0, 0],
       [0.5, 0, 0],
@@ -695,18 +697,21 @@ test("A link is one ribbon without holes, with round corners", () => {
         assert.ok(up > -1e-6, `${about}: folded at ${a}`);
       }
     }
-  // The corner itself stays free.
-  const [round] = routes;
+  // It turns on the spot, and its outer corner is there.
+  const [square] = routes;
   const { data } = linkMeshes({
-    links: [{ id: "a", arrow: "none", path: round, nodes: [] }],
+    links: [{ id: "a", arrow: "none", path: square, nodes: [] }],
     blocks: [],
     bundled: true,
   }).get("a");
-  assert.ok(
-    triangles(data)
-      .flat()
-      .every(([x, , z]) => Math.hypot(x - 4 - reach, z + reach) > 0.1),
-  );
+  const points = triangles(data).flat();
+  const near = (n, to) => Math.abs(n - to) < 1e-4;
+  assert.ok(points.some(([x, , z]) => near(x, 4 + reach) && near(z, -reach)));
+  for (const [x, , z] of points)
+    assert.ok(
+      [x - 4, z].some((n) => near(Math.abs(n), reach)),
+      `${[x, z]} is on neither of its two runs`,
+    );
 });
 
 test("A graph that changes in part keeps the rest and only lays what is new", () => {
@@ -1084,8 +1089,9 @@ test("Nothing hides or crosses a name in the opening view of a desktop and a pho
             high: [0, 1, 2].map((k) => Math.max(a[k], b[k], c[k])),
           })),
         );
-        const names = labels.map(({ text, at: [x, y, z], size }) => {
-          const wide = Array.from(text).length * 0.54 * size;
+        const names = labels.map(({ text, at: [x, y, z], ...letters }) => {
+          const { size } = letters;
+          const wide = widthOf(text, letters);
           // Where the text is on the screen, with X along the names.
           const [across, up] = [x, y].map((n, k) => n - (z * ray[k]) / ray[2]);
           for (let i = 0; i <= 6; i++)
@@ -1549,6 +1555,33 @@ test("All blocks of a graph have one size, and all of it consists of whole tiles
   );
   const levels = new Set(front.flat().map(([, y]) => y.toFixed(3)));
   assert.deepEqual([...levels].sort(), ["0.000", "1.000", "1.160", "2.000"]);
+});
+
+test("A link never goes down only to come up again", () => {
+  const options = { id: "level", size: [40, 14, 24], links: "all" };
+  for (const [name, text] of Object.entries(graphs)) {
+    if (name === "systems") continue;
+    for (const direction of ["LR", "TD"]) {
+      const graph = parseMermaid(turned(text, direction));
+      const { blocks, links } = graphView(graph, options);
+      for (const { id, nodes, path } of links) {
+        const high = path.map(([, y]) => y);
+        const top = high.indexOf(Math.max(...high));
+        const rises = (all) => all.every((y, i) => !i || y >= all[i - 1]);
+        assert.ok(
+          rises(high.slice(0, top + 1)) && rises(high.slice(top).reverse()),
+          `${name} ${direction}: ${id} at ${high}`,
+        );
+        // Nor below both of the blocks that it joins.
+        const ends = nodes.map((n) => blocks.find((b) => b.id === n).at[1]);
+        assert.ok(Math.min(...high) >= Math.min(...ends), `${name}: ${id}`);
+      }
+    }
+  }
+  // Two blocks on steps with a lane between them: one straight line.
+  const near = parseMermaid("flowchart LR\n a[One] --> b[Two]");
+  const [{ path }] = graphView(near, options).links;
+  assert.equal(path.length, 2, JSON.stringify(path));
 });
 
 test("Links go around the figures and end at the block below them", () => {
@@ -2225,7 +2258,7 @@ const storage = (more = {}, extra = []) => ({
   },
   focus: more.focus,
 });
-// Whether a part is drawn, see the time in its `home` in diagram.jsx.
+// Whether a part is drawn, see the time in its `home` in diagram.tsx.
 const there = ({ appear, home }) =>
   home[2] < -1000 || (appear > 0.999 && home[2] < 1000);
 /** The parts that are drawn with the glass of a diagram, when they fulfil `is`. */

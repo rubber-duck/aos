@@ -4,11 +4,10 @@ import {
   type Region,
   type SemanticNode,
 } from "@aos/semantic-vocabulary";
+import { cut, type Face, widthOf } from "@ipp/letters";
 
 export type Ink = Record<string, number[]>;
 type Colour = number[] | string;
-/** The advance of the mono face, in sizes of its letters. */
-export const advance = 0.54;
 
 /** One of the panes. `elements` say what the drawing means, for agents. */
 export class Page {
@@ -18,6 +17,8 @@ export class Page {
   /** Letters, rows and bars. A page that a phone shows alone has larger ones. */
   readonly size: number;
   readonly small: number;
+  /** The capitals of buttons, which look larger than they are. */
+  readonly caps: number;
   readonly row: number;
   readonly bar: number;
   readonly edge: number;
@@ -33,6 +34,7 @@ export class Page {
   ) {
     this.size = large ? 21 : 11.5;
     this.small = large ? 18 : 10;
+    this.caps = large ? 16 : 9;
     this.row = large ? 42 : 19;
     this.bar = large ? 58 : 30;
     this.edge = large ? 16 : 10;
@@ -72,25 +74,25 @@ export class Page {
     label: string,
     {
       size = this.size,
+      face,
       color = this.ink.text,
       room,
       ...part
     }: {
       size?: number;
+      face?: Face;
       color?: Colour;
       room?: number;
-      bold?: boolean;
       layer?: number;
       key?: string;
     } = {},
   ): number {
-    const shown =
-      room === undefined
-        ? label
-        : cut(label, Math.floor(room / (size * advance)));
-    if (shown.trim())
-      this.parts.push({ x, y, label: shown, size, color, layer: 4, ...part });
-    return Array.from(shown).length * size * advance;
+    const letters = { size, ...(face && { face }) };
+    const shown = room === undefined ? label : cut(label, letters, room);
+    if (!shown.trim()) return 0;
+    const words = { x, y, label: shown, ...letters, color, layer: 4 };
+    this.parts.push({ ...words, ...part });
+    return widthOf(shown, letters);
   }
   /** Words in the middle of a row that begins at `y`. */
   line(
@@ -103,8 +105,8 @@ export class Page {
     const size = rest.size ?? this.size;
     return this.text(x, y + (height - size * 1.12) / 2, label, rest);
   }
-  widthOf(label: string, size = this.size): number {
-    return Array.from(label).length * size * advance;
+  widthOf(label: string, size = this.size, face?: Face): number {
+    return widthOf(label, { size, ...(face && { face }) });
   }
 
   /** Put all of another page on this one, in cells. `name` keeps its parts
@@ -132,6 +134,10 @@ export class Page {
     if (at.width > 0 && at.height > 0)
       this.controls.push({ action, ...at, ...more });
   }
+  /** How wide a button with these words is. */
+  keyWidth(label: string): number {
+    return this.widthOf(label, this.caps, "label") + this.small * 1.5;
+  }
   /** A button with words. It answers with its width. */
   button(
     action: string,
@@ -156,8 +162,7 @@ export class Page {
       keeps?: boolean;
     } = {},
   ): number {
-    const size = this.small;
-    const width = this.widthOf(label, size) + size * 1.5;
+    const width = this.keyWidth(label);
     const h = height - 4;
     const at = { x, y: y + 2, width, height: h };
     this.press(action, at, { ...(tip && { tip }), ...(keeps && { keeps }) });
@@ -165,7 +170,9 @@ export class Page {
       finish: on ? "selected" : finish,
       layer: 2,
     });
-    this.line(x + size * 0.75, y + 1, label, { size, height: h });
+    this.line(x + this.small * 0.75, y + 1, label, {
+      ...{ size: this.caps, face: "label", height: h },
+    });
     if (!hidden)
       this.elements.push(element("button", action, tip ?? label, { at }));
     return width;
@@ -199,6 +206,10 @@ export class Page {
     this.press(action, at, { tip: label, ...(keeps && { keeps }) });
     this.elements.push(element("button", action, label, { at }));
   }
+  /** How wide a choice has to be for all of its words. */
+  choiceWidth(options: { label: string }[]): number {
+    return options.reduce((n, { label }) => n + this.keyWidth(label), 0);
+  }
   /** Pick one of a few. The chosen one stays lit. */
   choice(
     id: string,
@@ -209,15 +220,12 @@ export class Page {
     width: number,
     height = this.row,
   ): void {
-    const { ink, small: size } = this;
+    const { ink, caps: size } = this;
     this.box(x, y, width, height, { finish: "field" });
-    const total = options.reduce(
-      (n, o) => n + Array.from(o.label).length + 2,
-      0,
-    );
+    const total = this.choiceWidth(options);
     let at = x;
     options.forEach((option, i) => {
-      const w = (width * (Array.from(option.label).length + 2)) / total;
+      const w = (width * this.keyWidth(option.label)) / total;
       if (option.on)
         this.box(at, y, w, height, { finish: "current", layer: 2 });
       else if (i && !options[i - 1].on)
@@ -226,14 +234,12 @@ export class Page {
           layer: 2,
         });
       this.line(
-        at + (w - this.widthOf(option.label, size)) / 2,
+        at + (w - this.widthOf(option.label, size, "label")) / 2,
         y,
         option.label,
         {
-          size,
-          height,
+          ...{ size, face: "label", height },
           color: option.on ? ink.text : ink.neutral,
-          bold: option.on,
         },
       );
       this.press(option.action, { x: at, y, width: w, height });
@@ -290,30 +296,8 @@ export class Page {
   }
 }
 
-export function cut(label: string, room: number): string {
-  const chars = Array.from(label);
-  if (chars.length <= room) return label;
-  return room < 2 ? "" : `${chars.slice(0, room - 1).join("")}…`;
-}
-/** Words in lines of at most `room` letters. */
-export function folded(text: string, room: number): string[] {
-  const lines: string[] = [];
-  for (const paragraph of text.split("\n")) {
-    let line = "";
-    for (const word of paragraph.split(/(?<=\s)/)) {
-      if (line && Array.from(line + word.trimEnd()).length > room) {
-        lines.push(line.trimEnd());
-        line = "";
-      }
-      line += word;
-      for (let rest = Array.from(line); rest.length > room && line.trim(); ) {
-        if (Array.from(line.trimEnd()).length <= room) break;
-        lines.push(rest.slice(0, room).join(""));
-        rest = rest.slice(room);
-        line = rest.join("");
-      }
-    }
-    lines.push(line.trimEnd());
-  }
-  return lines;
+/** The beginning of a text, with at most so many letters. */
+export function beginning(text: string, most: number): string {
+  const all = Array.from(text);
+  return all.length <= most ? text : `${all.slice(0, most - 1).join("")}…`;
 }

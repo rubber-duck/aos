@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, realpath } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { join, posix, relative, resolve } from "node:path";
 
 /** The IPP checkout. */
 export const ipp = resolve(process.env.IPP_ROOT ?? "../ipp");
@@ -91,11 +91,11 @@ export async function withDependencies(packages, provided = []) {
 /** Paths that let esbuild bundle a package and its dependencies. */
 export async function packageAliases(name) {
   const aliases = {};
-  for (const { manifest } of await withDependencies([name]))
-    aliases[manifest.name] = resolve(
-      await packageDirectory(manifest.name),
-      manifest.exports["."],
-    );
+  for (const { manifest } of await withDependencies([name])) {
+    const directory = await packageDirectory(manifest.name);
+    for (const [entry, path] of Object.entries(manifest.exports))
+      aliases[posix.join(manifest.name, entry)] = resolve(directory, path);
+  }
   return aliases;
 }
 

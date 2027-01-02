@@ -1,0 +1,46 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2024", "ESNext.TypedArrays", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "allowJs": true,
+    "checkJs": false,
+    "jsx": "react-jsx",
+    "strict": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": [],
+    "paths": {
+      "@ipp/react": ["../../../../ipp/packages/ipp-react/src/index.ts"],
+      "@ipp/react/*": ["../../../../ipp/packages/ipp-react/src/*.ts"],
+      "@ipp/client": [
+        "../../../../ipp/target/react-gui-contract/generated.d.ts"
+      ],
+      "@ipp/sdk": ["../../../../ipp/target/react-gui-contract/generated.d.ts"],
+      "@ipp/gui-authoring-contract": [
+        "../../../../ipp/target/react-gui-contract/generated.d.ts"
+      ],
+      "@ipp/host-contract": [
+        "../../../../ipp/target/react-gui-contract/generated.d.ts"
+      ],
+      "react": ["../../../../ipp/node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": [
+        "../../../../ipp/node_modules/@types/react/jsx-runtime.d.ts"
+      ],
+      "@aos": ["../../../packages/aos/index.ts"],
+      "@ipp": ["../../../packages/ipp/index.ts"],
+      "@ipp/graph": ["../../../packages/ipp-graph/index.ts"],
+      "@ipp/*": ["../../../packages/ipp/*.ts"]
+    }
+  },
+  "include": ["**/*.ts", "**/*.tsx", "../web/*.ts"]
+}

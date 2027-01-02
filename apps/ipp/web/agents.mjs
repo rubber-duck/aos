@@ -1,3 +1,4 @@
+import { working } from "./agent-status.ts";
 import { role } from "./areas.mjs";
 import { incoming } from "./shell.mjs";
 
@@ -7,8 +8,6 @@ function stepOf({ step, stopping, writing }) {
   if (stopping) return "Stopping…";
   return step || (writing ? "Writes" : "Thinks");
 }
-export const working = ({ status }) =>
-  status === "accepted" || status === "streaming";
 
 /**
  * The state, in the colors of the floors, and a few words about it. The last
@@ -67,6 +66,8 @@ export function agentList(rows, { windows, asks, current, labels, now }) {
         updated: row.updated,
         current: row.path === current,
         windows: windows.filter((w) => w.agent === row.path),
+        queued: row.queued ?? 0,
+        held: row.held === true,
       };
     })
     .sort(

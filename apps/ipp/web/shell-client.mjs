@@ -1,7 +1,8 @@
 import { iconFont } from "./icons.mjs";
+import { dialled, dialStep, dials, lightOf } from "./light.mjs";
 import { navigation, onFloor, pickControl } from "./navigation.mjs";
 import { overlayCanvas } from "./overlay-canvas.mjs";
-import { present } from "./presentation.mjs";
+import { fontFiles, present } from "./presentation.mjs";
 
 /**
  * Draw the Shell and take its input. The browser page and the native client
@@ -27,7 +28,9 @@ export async function attachShell({
   taken = () => false,
   createConversation,
   launch,
+  light = lightOf({ neon: false }),
   bloom = true,
+  relit = () => {},
   reducedMotion,
   pixelRatio,
   watchSize,
@@ -46,8 +49,30 @@ export async function attachShell({
     input,
     closed = false;
 
-  const font = await loadFont(spatial ? "/shure-tech-mono.ippf" : "/font.ippf");
-  const effects = { bloom };
+  // The page without the World only has the face that is read.
+  const font = await Promise.all(
+    fontFiles.slice(0, spatial ? undefined : 1).map((path) => loadFont(path)),
+  );
+  // How the user has set the light, and the dial that the arrow keys move.
+  const effects = { bloom, ...light };
+  let dimming = false;
+  function setLight(change) {
+    Object.assign(effects, change);
+    relit(change);
+    // Only the latest place of a dial matters.
+    if (dimming) return;
+    dimming = true;
+    draw(() => {
+      dimming = false;
+      return screen.effects({ ...effects });
+    });
+  }
+  /** `part` is how far along its way a dial is, from 0 to 1. */
+  const setDial = ({ dial, low, high }, part) => {
+    const value = dialled(dial, low + part * (high - low));
+    if (value !== effects[dial] || effects.at)
+      setLight({ [dial]: value, at: undefined });
+  };
   const notice = (label) =>
     draw(() =>
       screen.hint({
@@ -172,8 +197,10 @@ export async function attachShell({
     if (!closed) opened(latest);
   }
   if (createConversation)
-    conversation = createConversation(call, (phase) =>
-      draw(() => screen.voice(phase)),
+    conversation = createConversation(
+      call,
+      (phase) => draw(() => screen.voice(phase)),
+      (who, level) => compositor?.hear(who, level),
     );
   // A conversation has its other end on the server.
   const talk = (action) => !overlay?.lost && conversation?.[action]();
@@ -387,6 +414,7 @@ export async function attachShell({
     // Pressing anything else keeps the conversation going, so you can point
     // at something while you talk about it.
     if (target?.voice) return talk(target.voice);
+    if (target?.light) return setLight(target.light);
     if (target?.editor) return;
     if (target?.inputAction === "submit") return input.send();
     if (target?.inputAction === "attach") return input.attach();
@@ -494,6 +522,22 @@ export async function attachShell({
       },
       true,
     );
+    // The arrow keys belong to the dials while their panel is open.
+    shortcutKeys.addEventListener("keydown", (event) => {
+      if (menu !== "light" || modal || !event.key.startsWith("Arrow")) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const names = Object.keys(dials);
+      const at = names.indexOf(effects.at);
+      const way = ["ArrowRight", "ArrowDown"].includes(event.key) ? 1 : -1;
+      if (["ArrowUp", "ArrowDown"].includes(event.key))
+        return setLight({
+          at: names[Math.max(0, Math.min(names.length - 1, at + way))],
+        });
+      const name = names[Math.max(0, at)];
+      const value = dialled(name, effects[name] + way * dialStep);
+      setLight({ [name]: value, at: name });
+    });
     shortcutKeys.addEventListener("keydown", (event) => {
       if (
         event.isComposing ||
@@ -521,9 +565,9 @@ export async function attachShell({
       } else if (key === "home" || key === "p")
         draw(() => screen.view(key === "home" ? "world" : "plan"));
       else if (key === "b") {
-        effects.bloom = !effects.bloom;
-        const settings = { ...effects };
-        draw(() => screen.effects(settings));
+        setLight({ neon: !effects.neon });
+      } else if (key === "l") {
+        setLight({ beacon: !effects.beacon });
       } else if (Object.hasOwn(shortcuts, key)) {
         draw(() => screen.toggle(shortcuts[key]));
       } else if (key === "a") {
@@ -549,6 +593,7 @@ export async function attachShell({
     navigation(canvas, events, shortcutKeys, {
       activate,
       controlAt,
+      dial: (target, part) => setDial(target.light, part),
       reposition(update) {
         if ((modal || menu) && update.held) return;
         if (pendingArea?.address === update.address) {

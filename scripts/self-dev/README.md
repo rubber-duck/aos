@@ -33,7 +33,7 @@ The [launcher’s policy service](../../crates/aos-native/src/bin/aos-studio-aut
 
 ### Additional browser prerequisites
 
-Follow [first installation](#first-installation) below through the host build. Use `npm ci` in AOS, install the pinned Rust toolchain's `rust-analyzer` and `rust-src` components and prepare the WebAssembly target and CLI. Run the normal IPP browser build once in its checkout to prepare offline dependencies and both fonts, including `target/font-assets/shure-tech-mono.ippf`. The workspace requires Linux Bubblewrap at `/usr/bin/bwrap`. Chromium needs WebGL and worker support.
+Follow [first installation](#first-installation) below through the host build. Use `npm ci` in AOS, install the pinned Rust toolchain's `rust-analyzer` and `rust-src` components and prepare the WebAssembly target and CLI. Run the normal IPP browser build once in its checkout to prepare offline dependencies and the fonts, including `target/font-assets/saira-text.ippf`. The workspace requires Linux Bubblewrap at `/usr/bin/bwrap`. Chromium needs WebGL and worker support.
 
 ```sh
 rustup component add rust-analyzer rust-src

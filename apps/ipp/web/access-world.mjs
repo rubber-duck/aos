@@ -1,6 +1,7 @@
 import { accessDesk } from "./access-desk.mjs";
 import { iconFont } from "./icons.mjs";
 import * as contract from "./ipp/generated.js";
+import { createFonts, fontFiles } from "./presentation.mjs";
 
 const systems = [
   "ipp.animation",
@@ -192,11 +193,10 @@ export function accessWorld({ post, canvas, reducedMotion }) {
         selectedSystems: systems,
       });
       const client = await host.openWorld(reference);
-      const asset = async (bytes) =>
-        (await client.createAsset(17, bytes)).source;
-      const [font, icons] = await Promise.all([
-        loadFont("/shure-tech-mono.ippf").then(asset),
-        asset(iconFont()),
+      const fonts = await Promise.all(fontFiles.map((path) => loadFont(path)));
+      const [font, { source: icons }] = await Promise.all([
+        createFonts(client, fonts),
+        client.createAsset(17, iconFont()),
       ]);
       world = reference;
       trusted = host.trusted;

@@ -1,7 +1,7 @@
 import type { By, Folds } from "@aos/code-editor";
+import { codeAdvance } from "@ipp/letters";
 import type { Buffer } from "./buffer";
 import type { Diff } from "./model";
-import { advance } from "./page";
 
 /**
  * One place where a text shows, with as much around it as that place needs.
@@ -59,13 +59,18 @@ export function whole(buffer: Buffer): Viewport {
   };
 }
 
+/** The letters of code, which are as high as those around it at this size. */
+export function codeLetters(large: boolean) {
+  const font = large ? 14.8 : 10.6;
+  return { font, letter: font * codeAdvance };
+}
+
 /** The sizes of a text in units of its page, also to fit a page around it. */
 export function measure(
   { buffer, numbers }: Pick<Viewport, "buffer" | "numbers">,
   large: boolean,
 ) {
-  const font = large ? 16 : 11.5;
-  const letter = font * advance;
+  const { font, letter } = codeLetters(large);
   const digits = Math.max(3, String(buffer.lines.count).length);
   // Between the numbers and the text: what folds, and what has changed.
   const aside = large ? 30 : 21;

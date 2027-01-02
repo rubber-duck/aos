@@ -14,7 +14,7 @@ import { codePane, type Shown, textAt } from "./code";
 import { Board, type Region } from "./board";
 import { type Diff, Editor, type Side } from "./model";
 import { navigator } from "./navigator";
-import { cut, type Page } from "./page";
+import { beginning, type Page } from "./page";
 import type { SideRoom } from "./side";
 import { linesOf, press, type, type Typed, wordAt, write } from "./typing";
 
@@ -229,7 +229,7 @@ function field(): InputField | undefined {
     ...words,
     // Words that were not sent yet stay with their file.
     key: `comment-${hash(buffer.file)}`,
-    placeholder: `Comment on ${cut(name, 90)}:${from === to ? from : `${from}–${to}`}`,
+    placeholder: `Comment on ${beginning(name, 90)}:${from === to ? from : `${from}–${to}`}`,
     label: "Send comment",
   };
 }

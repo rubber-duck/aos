@@ -41,7 +41,7 @@ async function copy(source, dest) {
 // native profile expects, with a private copy of the TypeScript client.
 async function fixture(dir) {
   const ipp = resolve(process.env.IPP_ROOT ?? "../ipp");
-  for (const entry of [...inputs.ipp, inputs.font])
+  for (const entry of [...inputs.ipp, ...inputs.fonts])
     await copy(join(ipp, entry), join(dir, entry));
 }
 

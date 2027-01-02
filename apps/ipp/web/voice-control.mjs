@@ -54,6 +54,8 @@ export async function startVoice(host, shell, { turned, ask, ended }) {
             text: labels[phase],
             action: "voice:toggle",
             tone: tones[phase],
+            // How loud both are, beside it. The page knows that.
+            ...((phase === "live" || phase === "muted") && { meters: true }),
           },
         ];
         if (phase === "live" || phase === "muted")
@@ -136,6 +138,10 @@ export async function startVoice(host, shell, { turned, ask, ended }) {
     /** Whose turn it is, as in the `Senses` of world/room.ts. */
     get turn() {
       return turn;
+    },
+    /** Whether the microphone is open, also while the agent thinks or speaks. */
+    get hears() {
+      return entry.state.phase === "live";
     },
     /** The agent this voice speaks for. Without one it is the voice agent. */
     get partner() {

@@ -45,9 +45,10 @@ The npm engine checks reject mismatched Node or npm versions during installation
 | `npm run format` | Apply Rust, JavaScript/TypeScript/JSON, Markdown, and YAML formatting |
 | `npm run format:check` | Check formatting without edits |
 | `npm run lint` | Run Biome recommended lint rules and native Clippy with warnings treated as errors |
+| `npm run check:types` | Check the types of the [World](../../apps/ipp/grid/tsconfig.json) and of the Shell’s files that are in TypeScript. The [build](../../apps/ipp/build.mjs) turns those into plain modules for the browser. They come in part from a built IPP checkout in `IPP_ROOT`, so without one, as in CI, it only says that it checked nothing |
 | `npm run check:rust` | Check all native workspace targets |
 | `npm run check:wasm` | Compile-check the shared core for `wasm32-unknown-unknown` |
-| `npm run check` | Run package version, formatting, lint, native, and WebAssembly checks. The [version check](../architecture/package-sharing.md#what-is-built) needs the full git history |
+| `npm run check` | Run package version, formatting, lint, type, native, and WebAssembly checks. The [version check](../architecture/package-sharing.md#what-is-built) needs the full git history |
 | `npm run demo` | Run the two-process filesystem/reader/observer scenario and verify exact bytes |
 | `npm run test:integration` | Run maintained scenarios that launch both actual host processes |
 | `npm test` | Run native workspace, policy, JavaScript actor and Chromium tests |

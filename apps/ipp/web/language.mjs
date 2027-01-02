@@ -11,9 +11,9 @@ export const roles = Object.freeze({
   /** The user: pointer, focus, choice, message and voice. */
   you: { text: palette.accent, light: palette.accent },
   /** An agent at work: its messages, steps, reading and voice. */
-  agent: { text: palette.text, light: palette.text },
+  agent: { text: palette.agent, light: signals.busy },
   /** It waits for the user. Nothing else has this color. */
-  waits: { text: palette.amber, light: signals.attention },
+  waits: { text: palette.waits, light: signals.attention },
   failed: { text: palette.error, light: signals.error },
   /** Finished well, and not looked at yet. */
   done: { text: palette.online, light: signals.done },
@@ -78,8 +78,10 @@ export const springs = Object.freeze({
   /** Under the hand. */
   touch: { frequency: 5, damping: 0.8 },
   press: { frequency: 6, damping: 1 },
-  /** A part changes its state. */
+  /** A part changes its state. What waits for the user gets warm like this. */
   turn: { frequency: 2.4, damping: 1 },
+  /** It has failed. Nobody can see that this takes time at all. */
+  strike: { frequency: 14, damping: 1 },
   /** Something takes a new place, and passes it a little. */
   rise: { frequency: 2.1, damping: 0.55 },
   /** A light calms down. */
@@ -90,3 +92,31 @@ export const springs = Object.freeze({
   /** The ground forgets a light. Half of it is gone after a good minute. */
   forget: { frequency: 0.004, damping: 1 },
 });
+
+/**
+ * How soon the light of a state is there. The more urgent it is, the sooner.
+ */
+export const appears = Object.freeze({
+  error: springs.strike,
+  attention: springs.turn,
+  busy: springs.turn,
+  done: springs.cool,
+});
+/**
+ * When the light of what has just failed goes out, twice, in seconds after it
+ * failed. From then on it stays still.
+ */
+export const blinks = Object.freeze([
+  [0.2, 0.29],
+  [0.42, 0.51],
+]);
+
+/**
+ * The times of every meter, as on a mixing desk: its scale in dB, how many of
+ * them it falls in a second, and for how many seconds the highest lamp stays on.
+ * See meter.mjs.
+ */
+export const meterTimes = Object.freeze({ range: 36, fall: 20 / 1.5, hold: 2 });
+
+/** Messages that wait for an agent lie in rows. More than `most` are a number. */
+export const pile = Object.freeze({ most: 9, across: 3 });

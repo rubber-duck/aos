@@ -40,12 +40,7 @@ async function fixture(home) {
     inputs.v8,
     "docs",
   ]);
-  await copy(config.ippRoot, ippRoot, [
-    ...inputs.ipp,
-    inputs.font,
-    inputs.mono,
-    "docs",
-  ]);
+  await copy(config.ippRoot, ippRoot, [...inputs.ipp, ...inputs.fonts, "docs"]);
   return build(home, null, { config: { ...config, workspace, ippRoot } });
 }
 

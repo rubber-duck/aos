@@ -6,10 +6,13 @@ import "./login.mjs";
 import { inputPlatform } from "./input-platform.mjs";
 import { IppHostClient, MAX_MESSAGE_BYTES } from "./ipp/generated.js";
 import { createWorkerHost } from "./ipp/worker.js";
+import { keepLight, lightAt, lightOf } from "./light.mjs";
 import { loading } from "./loading.mjs";
 import { drawerMark } from "./logo.mjs";
+import { remember } from "./remembered.mjs";
 import { createIsolatedWorker } from "./runtime/browser/actor.mjs";
 import { sendScreen } from "./screen-image.mjs";
+import { scheme } from "./schemes.mjs";
 import { attachShell } from "./shell-client.mjs";
 import { createVoice } from "./voice.mjs";
 
@@ -46,8 +49,20 @@ const spatial = location.hash !== "#screen";
 const canvas = document.querySelector("canvas");
 const lessMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const reducedMotion = () => lessMotion.matches;
+// How the user has set the light on this screen. The camera tells the World, see
+// grid/neon.js. Panels are drawn by each application, by the Shell and by this
+// page.
+const look = lightAt(query);
+const dressed = new Set();
+/** `wear` takes the look that AOS has now, and every other one from then on. */
+function dress(wear) {
+  dressed.add(wear);
+  wear({ ...look });
+  return () => dressed.delete(wear);
+}
 const link = spatial ? accessLink() : null;
 const accessPage = link?.join(accessCenter);
+if (accessPage) dress(accessPage.look);
 // The same in IPP, if the address asks for it with `approvals=ipp`.
 const accessPanel =
   query.get("approvals") === "ipp"
@@ -131,18 +146,24 @@ async function startActor({ source, channel, deferred }) {
   const [library, binary] = spatial ? await gridRuntime() : [""];
   const grid = binary?.slice(0);
   const worker = await createIsolatedWorker(`
+    globalThis.aosScheme=${JSON.stringify(scheme)};
     ${library}
     addEventListener("message",e=>{
       if(e.data.kind==="endpoint") {
         if(e.data.grid) ippGrid.initialize(e.data.grid);
         globalThis.ippEndpoint=e.data.endpoint;
+      } else if(e.data.kind==="look") {
+        e.stopImmediatePropagation();
+        if(typeof ippGrid!=="undefined") ippGrid.setLook(e.data.look);
       }
     });
     ${source}`);
   if (closed) return worker.close();
   let endpoint;
+  const undress = dress((look) => worker.send({ kind: "look", look }));
   const close = () => {
     isolates.delete(close);
+    undress();
     channel.close();
     worker.close();
     endpoint?.dispose();
@@ -166,6 +187,17 @@ async function startActor({ source, channel, deferred }) {
   };
 }
 
+/**
+ * Opens this page again with other colors. Every material, panel and picture has
+ * them from the start, and the server and this browser keep all that is open.
+ */
+function repaint(scheme) {
+  remember({ scheme });
+  const address = new URL(location.href);
+  address.searchParams.delete("scheme");
+  history.replaceState(null, "", address);
+  location.reload();
+}
 async function loadFont(path) {
   const response = await fetch(path);
   if (!response.ok) throw Error("Font unavailable " + path);
@@ -179,6 +211,7 @@ const keys = {
 async function attach(voice, shortcuts) {
   const client = await IppHostClient.connectTransport(owner.connect());
   const renderer = spatial && (await shellRenderer());
+  if (renderer) dress(renderer.setLook);
   // Its page stays in charge until IPP has shown that it can do this.
   void accessPanel
     ?.attach({
@@ -205,6 +238,13 @@ async function attach(voice, shortcuts) {
     createConversation: spatial && voice ? createVoice : undefined,
     launch: location.hash.slice(1),
     bloom: query.get("fx") !== "off",
+    light: { ...look, scheme },
+    relit({ scheme: other, ...change }) {
+      if (other && other !== scheme) return repaint(other);
+      Object.assign(look, lightOf({ ...look, ...change }));
+      keepLight(look);
+      for (const wear of dressed) wear({ ...look });
+    },
     reducedMotion,
     pixelRatio: () => devicePixelRatio,
     watchSize(changed) {

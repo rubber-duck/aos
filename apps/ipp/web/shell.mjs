@@ -149,17 +149,18 @@ function widget(owner, value, contextual = false) {
   if (layout === "tray") {
     const system = ["/apps/voice", "/apps/reading"].includes(owner.address);
     if (anchor !== "top-right") throw Error("Invalid tray contribution");
-    for (const [i, { icon, badge, names }] of items.entries()) {
+    for (const [i, { icon, badge, names, meters }] of items.entries()) {
       if (
         !parts[i].action ||
         !(trayIcons.has(icon) || (system && systemIcons.has(icon))) ||
         (names && !(system && names.every((n) => typeof n === "string"))) ||
+        (meters && !system) ||
         (badge !== undefined &&
           badge !== "dot" &&
           !(Number.isSafeInteger(badge) && badge >= 0))
       )
         throw Error("Invalid tray icon or badge");
-      Object.assign(parts[i], { icon, badge, names });
+      Object.assign(parts[i], { icon, badge, names, meters });
     }
     return { anchor, items: parts, owner, layout };
   }

@@ -23,7 +23,7 @@ export const checked = ({ checks }: ProposalEntry): string =>
 export const several = ({ files }: ProposalEntry): boolean =>
   files.length > 1 || files.some(({ changes }) => changes.length > 1);
 export const toneOf = (by: By): Tone =>
-  by.kind === "user" ? "accent" : "normal";
+  by.kind === "user" ? "accent" : "agent";
 const last = (file: string) => file.split("/").at(-1) as string;
 
 /** One of the changes of a proposal, with what the user can do about it. */
@@ -85,7 +85,7 @@ export function reviewList(
           detail: agent.file ? `${agent.file}:${agent.from}` : undefined,
         },
       },
-      bold: true,
+      face: "name",
       ...(agent.file && {
         action: `agent:${address}`,
         tip: `Go to where ${agent.name} is`,
@@ -105,13 +105,12 @@ export function reviewList(
     );
   if (threads.length) {
     lines.gap();
-    lines.say("Comments", { tone: "quiet" });
+    lines.heading("Comments");
   }
   for (const [id, comment] of threads) thread(editor, lines, id, comment);
   if (marks.length) {
     lines.gap();
-    lines.say("Marked", {
-      tone: "quiet",
+    lines.heading("Marked", {
       tools: [{ action: "unmark", text: "Clear marks" }],
     });
   }
@@ -145,7 +144,7 @@ function propose(lines: Lines, id: string, proposal: ProposalEntry): void {
         detail: `by ${nameOf(proposal.by)}`,
       },
     },
-    ...{ bold: true, tone: waits ? "attention" : "quiet" },
+    ...{ face: "name", tone: waits ? "attention" : "quiet" },
     ...{ action: `proposal:${id}`, tip: "Show what would change" },
   });
   lines.say(nameOf(proposal.by), {
@@ -192,7 +191,7 @@ function thread(
         detail: `${nameOf(comment.by)} on ${comment.file}:${span}`,
       },
     },
-    bold: true,
+    face: "name",
     tone: comment.resolved ? "quiet" : toneOf(comment.by),
     end: `${last(comment.file)}:${span}${comment.lost ? " (gone)" : ""}`,
     action: `comment:${id}`,
@@ -207,7 +206,7 @@ function thread(
     lines.words(comment.text);
     for (const [, answer] of answers) {
       const tone = toneOf(answer.by);
-      lines.say(nameOf(answer.by), { bold: true, tone, depth: 1 });
+      lines.say(nameOf(answer.by), { face: "name", tone, depth: 1 });
       lines.words(answer.text, { depth: 1 });
     }
     lines.buttons([
@@ -245,7 +244,7 @@ export function problemsList(editor: Editor, lines: Lines): void {
       ...{ id: `problem:${file}:${line}:${column}:${i}`, label: message },
       ...{ kind: severity, state: { detail: `${file}:${line}` } },
     };
-    const words = new Lines(lines.columns - 6);
+    const words = new Lines(lines.space - 3.2);
     words.words(message, {
       ...{ about, action: `problem:${i}`, depth: 1 },
       tone: severity === "error" ? "error" : "normal",

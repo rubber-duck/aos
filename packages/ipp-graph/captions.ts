@@ -1,41 +1,15 @@
 // Finds a place for the words on links. They stand on the tiles next to their
 // own link, where neither another name nor another link gets in the way.
 import type { Point } from "./layout";
+import { corners, cover, meets, views, type Written } from "./names";
 import {
-  captionSize,
+  captionLetters,
+  captionWidth,
   inset,
   linkReach,
   type Plan,
   solids,
-  textWidth,
 } from "./platforms";
-
-type Rect = [left: number, low: number, right: number, high: number];
-
-// Everything written stands upright and faces the viewer. Seen from any one
-// side, that makes it a rectangle in these coordinates.
-const views = [
-  { yaw: 17, pitch: 24 },
-  { yaw: 14, pitch: 39 },
-].map(({ yaw, pitch }) => {
-  const [a, b] = [yaw, pitch].map((n) => (n * Math.PI) / 180);
-  const [across, up] = [Math.tan(a), Math.tan(b) / Math.cos(a)];
-  return ([x, y, z]: Point) => [x - across * z, y - up * z];
-});
-type View = (typeof views)[number];
-
-function cover(view: View, points: Point[], margin = 0): Rect {
-  const at = points.map(view);
-  const [u, v] = [0, 1].map((k) => at.map((p) => p[k]));
-  return [
-    Math.min(...u) - margin,
-    Math.min(...v) - margin,
-    Math.max(...u) + margin,
-    Math.max(...v) + margin,
-  ];
-}
-const meets = (a: Rect, b: Rect) =>
-  a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
 
 // Short pieces, so that a slanted line covers no more than itself.
 function pieces(path: Point[]) {
@@ -49,17 +23,7 @@ function pieces(path: Point[]) {
   });
 }
 
-export type Written = { text: string; at: Point; size: number };
-const height = captionSize * 1.1;
-
-/** Texts that are already there: the names of blocks and trays. */
-export function corners({ text, at: [x, y, z], size }: Written): Point[] {
-  const [right, half] = [x + textWidth(text, size), 0.55 * size];
-  return [
-    [x, y - half, z],
-    [right, y + half, z],
-  ];
-}
+const height = captionLetters.size * 1.1;
 
 /**
  * Places the text of each link. `at` is the left end of its middle line. A text
@@ -96,7 +60,7 @@ export function placeCaptions(
         used.set(name, (used.get(name) ?? 0) + 1);
   return links.map(({ text }, index): Written | undefined => {
     if (!text) return undefined;
-    const w = textWidth(text, captionSize);
+    const w = captionWidth(text);
     const line = lines[index];
     // Only where the link runs alone, or nobody could tell whose text it is.
     const places = line.flatMap(([from, to], i) => {
@@ -132,7 +96,7 @@ export function placeCaptions(
           z < s.z + s.d,
       );
       if (within) continue;
-      const found = { text, at, size: captionSize };
+      const found: Written = { text, at, ...captionLetters };
       const rects = views.map((view) => cover(view, corners(found)));
       const free = rects.every(
         (rect, k) =>

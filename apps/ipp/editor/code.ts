@@ -11,8 +11,8 @@ import {
 import { element, type SemanticNode } from "@aos/semantic-vocabulary";
 import type { Buffer } from "./buffer";
 import { type Diff, type Editor, nameOf, offered } from "./model";
-import { advance, type Ink, Page } from "./page";
-import { measure, type Viewport, whole } from "./viewport";
+import { type Ink, Page } from "./page";
+import { codeLetters, measure, type Viewport, whole } from "./viewport";
 import { hiddenIn, spread, Wrap } from "./wrap";
 
 /** The kinds of words, in tones that stand for nothing else in AOS. */
@@ -73,7 +73,10 @@ function letters(
       shown.left + start * shown.letter,
       y + (shown.row - size * 1.12) / 2,
       layer.slice(start).join(""),
-      { size, color, key: `${slot}/${[...layers.keys()].indexOf(color)}` },
+      {
+        ...{ size, face: "code", color },
+        key: `${slot}/${[...layers.keys()].indexOf(color)}`,
+      },
     );
   }
 }
@@ -107,13 +110,13 @@ export function codePane(
       ? nameLine(editor, page, file)
       : tools(editor, page, size, file);
   if (!own) y = bars(editor, page, y);
-  const font = size.large ? 16 : 11.5;
+  const { font, letter } = codeLetters(size.large);
   const shown: Shown = {
     top: y + 4,
     row: size.large ? 25 : 16.5,
     left: 0,
     columns: 0,
-    letter: font * advance,
+    letter,
     rows: [],
   };
   if (!buffer && !comparing) {
@@ -206,7 +209,7 @@ export function caption(
 
 /** All that is left above a bare text. A press on it brings the rest back. */
 function nameLine(editor: Editor, page: Page, file: string): number {
-  const { width, row, ink, small, edge } = page;
+  const { width, row, ink, edge } = page;
   const comparing = editor.view === "changes";
   const entry = editor.state(file);
   const change = editor.change(file);
@@ -225,7 +228,7 @@ function nameLine(editor: Editor, page: Page, file: string): number {
   });
   let right = width - row - 4;
   const button = (action: string, label: string) => {
-    right -= page.widthOf(label, small) + small * 1.5;
+    right -= page.keyWidth(label);
     page.button(action, label, right, 0, { height: row + 4 });
     right -= 5;
   };
@@ -300,7 +303,7 @@ function tools(editor: Editor, page: Page, size: Size, file: string): number {
     }
     right -= 6;
     if (editor.state(file)?.unsaved) {
-      right -= page.widthOf("Save", small) + small * 1.5;
+      right -= page.keyWidth("Save");
       page.button("save", "Save", right, y + 3, {
         height: h - 5,
         finish: "primary",
@@ -310,20 +313,21 @@ function tools(editor: Editor, page: Page, size: Size, file: string): number {
     const change = editor.change(file);
     if (project?.git && (change || comparing)) {
       const count = change ? ` +${change.added} −${change.removed}` : "";
-      const w = page.widthOf(`Code Changes${count}`, small) + small * 2.7;
+      const views = [
+        { action: "view:code", label: "Code", on: !comparing },
+        {
+          action: "view:changes",
+          label: `Changes${count}`,
+          on: comparing?.of === "base",
+        },
+      ];
+      const w = page.choiceWidth(views);
       right -= w;
       const inset = size.large ? 4 : 5;
       page.choice(
         "view",
         "Show the text or its changes",
-        [
-          { action: "view:code", label: "Code", on: !comparing },
-          {
-            action: "view:changes",
-            label: `Changes${count}`,
-            on: comparing?.of === "base",
-          },
-        ],
+        views,
         right,
         y + inset,
         w,
@@ -422,7 +426,7 @@ function tabName(file: string, all: readonly string[]): string {
 
 /** What needs an answer or was just said, above the text. */
 function bars(editor: Editor, page: Page, y: number): number {
-  const { width, edge, ink, row, small } = page;
+  const { width, edge, ink, row } = page;
   const { file, offer, notice } = editor;
   const entry = file === null ? undefined : editor.state(file);
   const bar = (
@@ -438,7 +442,7 @@ function bars(editor: Editor, page: Page, y: number): number {
     });
     let right = width - edge;
     for (const { action, label } of [...actions].reverse()) {
-      right -= page.widthOf(label, small) + small * 1.5;
+      right -= page.keyWidth(label);
       page.button(action, label, right, y + 2, { height: h - 3 });
       right -= 5;
     }
@@ -616,9 +620,9 @@ export function text(
     const line = folds.first(at);
     said.set(line, [...(said.get(line) ?? []), { text, color }]);
   };
-  const lit = (by: By) => (by.kind === "user" ? ink.accent : ink.text);
+  const lit = (by: By) => (by.kind === "user" ? ink.accent : ink.agent);
 
-  // Areas that an agent points at are white, and what the user said is cyan.
+  // Areas that an agent points at are gold, and what the user said is white.
   const area = (
     key: string,
     from: number,
@@ -630,7 +634,7 @@ export function text(
     if (!at) return;
     page.box(gutter - 5, at.y, end - gutter + 9, at.height, {
       color,
-      // Light adds up, so a little white is already bright on this ground.
+      // Light adds up, so a little of it is already bright on this ground.
       alpha: strong ? 0.022 : 0.009,
       key: `area/${key}`,
     });
@@ -763,8 +767,7 @@ export function text(
     const number = String(line);
     if (view.numbers)
       page.line(gutter - aside - number.length * letter, y, number, {
-        size: font,
-        height: row,
+        ...{ size: font, face: "code", height: row },
         color: line === caret ? ink.neutral : ink.line,
         key: `n${name}`,
       });
@@ -1171,8 +1174,7 @@ export function comparison(
         key: `g${name}`,
       });
       page.line(gutter, y, line.text, {
-        size: font,
-        height: row,
+        ...{ size: font, face: "code", height: row },
         color: ink.neutral,
         key: `t${name}`,
       });
@@ -1219,16 +1221,14 @@ export function comparison(
       if (value) {
         const text = String(value);
         page.line(x + numbers - text.length * letter, y, text, {
-          size: font,
-          height: row,
+          ...{ size: font, face: "code", height: row },
           color: on ? ink.neutral : ink.line,
           key: `${x === 8 ? "b" : "a"}${name}`,
         });
       }
     const sign = { added: "+", removed: "−", same: "" }[line.kind];
     page.line(gutter - letter * 1.7, y, sign, {
-      size: font,
-      height: row,
+      ...{ size: font, face: "code", height: row },
       key: `g${name}`,
     });
     const colours: (string | number[])[] = Array(chars.length).fill(

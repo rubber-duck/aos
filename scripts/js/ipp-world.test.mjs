@@ -2,19 +2,19 @@
 // and what they leave behind. ipp-app.test.mjs has the same with AOS around it.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { build } from "esbuild";
-import { apart, lineMesh } from "../../apps/ipp/grid/focus.js";
-import { bounds } from "../../apps/ipp/grid/links.js";
-import { basics } from "../../apps/ipp/grid/shade.js";
-import { tileHeight } from "../../apps/ipp/grid/tile-glass.js";
-import { lift, tileMotion, tileParameters } from "../../apps/ipp/grid/tiles.js";
-import { wayOf } from "../../apps/ipp/grid/ways.js";
+import { apart, lineMesh } from "../../apps/ipp/grid/focus.ts";
+import { bounds } from "../../apps/ipp/grid/links.ts";
+import { basics } from "../../apps/ipp/grid/shade.ts";
+import { tileHeight } from "../../apps/ipp/grid/tile-glass.ts";
+import { lift, tileMotion, tileParameters } from "../../apps/ipp/grid/tiles.ts";
+import { wayOf } from "../../apps/ipp/grid/ways.ts";
 import { groundBreath, tileSize } from "../../apps/ipp/web/ground.mjs";
 import { height } from "../../apps/ipp/web/language.mjs";
 import { onFloor } from "../../apps/ipp/web/navigation.mjs";
 import { boxProjection } from "../../apps/ipp/web/projection.mjs";
 import { launchBrowser } from "./launch-browser.mjs";
-import { openWorld } from "./world-bench.mjs";
+import { picture } from "./picture.mjs";
+import { openWorld, worldManager } from "./world-bench.mjs";
 
 let browser;
 before(async () => {
@@ -282,10 +282,9 @@ async function lightOn(world, cells) {
         const lit = { agent: 0, waits: 0, failed: 0, done: 0 };
         for (let i = 0; i < data.length; i += 4) {
           const [r, g, b] = data.subarray(i, i + 3);
-          if (Math.min(r, g, b) > 70 && Math.max(r, g, b) < 1.4 * r)
-            lit.agent++;
-          else if (r > 70 && g > 0.6 * r && b < 0.65 * r) lit.waits++;
-          else if (r > 70 && g < 0.6 * r && b < 0.6 * r) lit.failed++;
+          if (r > 60 && g > 0.5 * r && g < 0.9 * r && b < 0.7 * r) lit.agent++;
+          else if (b > 70 && r < 0.65 * b && g < 0.8 * b) lit.waits++;
+          else if (r > 70 && g < 0.5 * r && b < 0.6 * r) lit.failed++;
           else if (g > 70 && r < 0.7 * g && b < 0.85 * g) lit.done++;
         }
         return lit;
@@ -364,6 +363,126 @@ test("a floor counts the steps of its agent, and shows where a turn failed or th
   const seen = await row();
   for (const { done, agent } of seen)
     assert.ok(done < 10 && agent < 20, text(seen));
+  assert.deepEqual(world.errors, []);
+});
+
+test("with the beacon only what works, waits or failed has light, and it comes back", {
+  timeout: 90000,
+}, async (t) => {
+  const world = await openWorld({
+    ...size,
+    browser,
+    areas: [floor],
+    settings: above,
+  });
+  t.after(() => world.close());
+  const shown = async (state, more, cells) => {
+    await world.render([{ ...floor, state, said: 1, ...more }]);
+    await world.wait(2);
+    const lights = [];
+    for (const beacon of [false, true, false]) {
+      await world.render(
+        [{ ...floor, state, said: 1, ...more }],
+        { bloom: true, beacon },
+        "effects",
+      );
+      await world.wait(1);
+      lights.push(await lightOn(world, cells));
+    }
+    return lights.map((cells) =>
+      cells.reduce(
+        (all, { agent, waits, failed, done }) => ({
+          agent: all.agent + agent,
+          waits: all.waits + waits,
+          failed: all.failed + failed,
+          done: all.done + done,
+        }),
+        { agent: 0, waits: 0, failed: 0, done: 0 },
+      ),
+    );
+  };
+  const steps = { done: 3, running: false, total: 0 };
+  for (const [state, more, cells, role] of [
+    [
+      "busy",
+      { work: { ...steps, running: true } },
+      [
+        [0, front],
+        [1, front],
+      ],
+      "agent",
+    ],
+    [
+      "attention",
+      { waits: [{ id: "a", column: 7, row: 2 }] },
+      [[7, 3]],
+      "waits",
+    ],
+    ["error", { work: steps }, [[3, front]], "failed"],
+  ]) {
+    const [before, on, again] = (await shown(state, more, cells)).map(
+      (light) => light[role],
+    );
+    const what = `${state}: ${[before, on, again]}`;
+    assert.ok(before > 60 && on > 0.8 * before, what);
+    assert.ok(Math.abs(again - before) < 0.1 * before, what);
+  }
+  const all = Array.from({ length: 10 }, (_, i) => [i, front]);
+  const [before, on] = await shown("done", { work: steps }, all);
+  assert.ok(
+    before.done > 60 && on.done < 0.5 * before.done,
+    text([before, on]),
+  );
+  assert.deepEqual(world.errors, []);
+});
+
+test("messages that wait for an agent stand on its floor and can be counted", {
+  timeout: 90000,
+}, async (t) => {
+  const world = await openWorld({
+    ...size,
+    browser,
+    areas: [floor],
+    settings: above,
+  });
+  t.after(() => world.close());
+  const show = async (queued, more) => {
+    await world.render([{ ...floor, queued, ...more }]);
+    await world.wait(1.2);
+    const part = (name) => world.values(`${floor.id}-queued-${name}`);
+    const pieces = await Promise.all(
+      Array.from({ length: 10 }, (_, i) => part(i)),
+    );
+    return {
+      pieces: pieces.filter((p) => p?.appear > 0.9),
+      count: await part("count"),
+    };
+  };
+  assert.equal((await show(null)).pieces.length, 0);
+  const three = await show({ count: 3 });
+  assert.equal(three.pieces.length, 3);
+  // They are in the last column, and no panel is behind it.
+  for (const { place } of three.pieces)
+    assert.ok(place.x > floor.width - 1 && place.x < floor.width, `${place.x}`);
+  const nine = (await show({ count: 9, held: true })).pieces;
+  assert.equal(nine.length, 9);
+  const places = nine.map(
+    ({ place: { x, y } }) => `${x.toFixed(2)} ${y.toFixed(2)}`,
+  );
+  assert.equal(new Set(places).size, 9);
+  // Now they wait for the user, so the beacon leaves them on.
+  assert.ok(nine.every(({ signal }) => signal[0] === 1));
+  // More are a number, and any number can wait.
+  const many = await show({ count: 120, held: true });
+  assert.equal(many.pieces.length, 0);
+  assert.equal(many.count.signal[1], 120);
+  // They make room for a question that waits in front of them.
+  const beside = await show(
+    { count: 1 },
+    { state: "attention", said: 1, waits: [{ id: "a", column: 9, row: 2 }] },
+  );
+  assert.ok(beside.pieces[0].place.x < floor.width - 1);
+  assert.equal((await show(null)).pieces.length, 0);
   assert.deepEqual(world.errors, []);
 });
 
@@ -893,33 +1012,7 @@ test("a floor that is carried takes the line around it along", {
 });
 
 test("a floor in the hand is drawn where the hand is, but never in another floor", async () => {
-  const { outputFiles } = await build({
-    stdin: {
-      contents: 'export * from "./apps/ipp/world/world-manager.ts";',
-      resolveDir: process.cwd(),
-    },
-    bundle: true,
-    write: false,
-    format: "esm",
-    alias: { "@aos": "./packages/aos/index.ts" },
-    plugins: [
-      {
-        name: "ipp",
-        setup(build) {
-          build.onResolve({ filter: /^@ipp$/ }, () => ({
-            path: "ipp",
-            namespace: "ipp",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "ipp" }, () => ({
-            contents: "export const storeWorld = (world) => world;",
-          }));
-        },
-      },
-    ],
-  });
-  const { WorldManager } = await import(
-    `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`
-  );
+  const { WorldManager } = await worldManager();
   const manager = new WorldManager({ build: () => 0, grow: () => 0, fold: 0 });
   let drawn;
   const render = async (areas) => {
@@ -991,3 +1084,67 @@ test("the pointer is on the tile that is drawn below it, from every side", () =>
     assert.equal(onFloor(rect, { x: rect.x + 9999, y: 300 }).x, w / 2);
   }
 });
+
+for (const neon of [false, true])
+  test(`a bar in the World is a stack of lamps${neon ? ", in neon" : ""}`, {
+    timeout: 60000,
+  }, async (t) => {
+    const size = { width: 400, height: 500 };
+    const world = await openWorld({
+      ...{ ...size, browser, reduced: true },
+      areas: [{ id: "a", x: -2, z: -2, width: 4, depth: 4 }],
+      settings: { active: "/world/b", neon, pose: [0, 1.5, 0, 17, 24, 4.2] },
+    });
+    t.after(() => world.close());
+    const draw = async (high) => {
+      await world.page.evaluate(async (high) => {
+        const { bench } = window;
+        const { host, contract, grid } = bench;
+        bench.scene ??= await grid.createScene(
+          await host.openWorld(bench.refs.get("a").current.world),
+          ...[contract, true, host],
+        );
+        const at = [1.5, 0, 1.5];
+        await bench.scene.render([
+          {
+            id: "bar",
+            kind: "glass",
+            at,
+            size: [1, high, 1],
+            color: "#d6a021",
+          },
+        ]);
+      }, high);
+      await world.wait(0.3);
+      return picture(world.page);
+    };
+    // The red light on the middle of its front, between its white edges.
+    const x = 220;
+    const front = (at, from, to) => {
+      const edge = (low, high) => {
+        const rows = Array.from({ length: high - low }, (_, n) => low + n);
+        return rows.reduce((a, b) => (at(x, b)[2] > at(x, a)[2] ? b : a));
+      };
+      const [top, bottom] = [edge(...from), edge(...to)];
+      return (part) => at(x, Math.round(top + part * (bottom - top)))[0];
+    };
+    const at = await draw(3);
+    const red = front(at, [40, 80], [365, 400]);
+    for (let n = 1; n < 12; n++) {
+      const [above, seam, below] = [n - 0.5, n, n + 0.5].map((k) =>
+        red(k / 12),
+      );
+      const light = (above + below) / 2;
+      assert.ok(seam < 0.72 * light, `seam ${n}: ${[above, seam, below]}`);
+    }
+    // Its light lies around its foot, and does not stand in front of it.
+    for (let x = 120; x < 260; x += 10) {
+      const [r, , b] = at(x, 435);
+      assert.ok(r - b < 40, `light on the front of the floor at ${x}`);
+    }
+    // A cube is no amount.
+    const cube = front(await draw(0.5), [305, 345], [365, 400]);
+    const middle = [0.3, 0.4, 0.5, 0.6, 0.7].map(cube);
+    assert.ok(Math.min(...middle) > 0.85 * Math.max(...middle), `${middle}`);
+    assert.deepEqual(world.errors, []);
+  });

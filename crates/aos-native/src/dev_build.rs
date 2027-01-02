@@ -24,9 +24,8 @@ struct Inputs {
     ipp: Vec<String>,
     browser: Vec<String>,
     bindgen: String,
-    mono: String,
     v8: String,
-    font: String,
+    fonts: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -95,7 +94,6 @@ fn profiles(config: &Config, cache: &Path, stage: &Path) -> Result<BTreeMap<Stri
             "/wasm-bindgen",
             false,
         );
-        mount(ipp.join(inputs.mono), "/mono.ippf", false);
         mount(ipp.join("source-metadata"), "/ipp/.git", false);
     }
     for (root, target, entries) in [
@@ -186,7 +184,10 @@ fn profiles(config: &Config, cache: &Path, stage: &Path) -> Result<BTreeMap<Stri
     }
     // IPP's generated assets are input to packaging only. Do not mount a
     // file through a writable target directory owned by a previous build.
-    mount(ipp.join(inputs.font), "/font.ippf", false);
+    for font in &inputs.fonts {
+        let name = font.rsplit('/').next().unwrap_or(font);
+        mount(ipp.join(font), &format!("/fonts/{name}"), false);
+    }
     Ok([
         ("dev-cargo", toolchain.join("bin/cargo")),
         ("dev-ipp", "python3".into()),

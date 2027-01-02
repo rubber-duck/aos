@@ -3,6 +3,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { build } from "esbuild";
+import { roles } from "../../apps/ipp/web/language.mjs";
+import { schemes } from "../../apps/ipp/web/schemes.mjs";
+import { widthOf } from "../../packages/ipp/letters.ts";
 
 const root = process.cwd();
 const { outputFiles } = await build({
@@ -15,6 +18,7 @@ const { outputFiles } = await build({
       export { Editor } from "./apps/ipp/editor/model.ts";
       export { navigator } from "./apps/ipp/editor/navigator.ts";
       export { pickControl } from "./apps/ipp/web/navigation.mjs";
+      export { agentList } from "./apps/ipp/web/agents.mjs";
       export { overlayLayout } from "./apps/ipp/web/overlay-layout.mjs";
       export { startShell } from "./apps/ipp/web/shell.mjs";
       export { checkedSide, sideRoom } from "./apps/ipp/web/side-panel.mjs";`,
@@ -26,6 +30,7 @@ const { outputFiles } = await build({
     "@aos/semantic-ipp": `${root}/packages/semantic-ipp/index.ts`,
     "@aos/code-editor": `${root}/packages/code-editor/index.ts`,
     "@ipp/graph": `${root}/packages/ipp-graph/index.ts`,
+    "@ipp/letters": `${root}/packages/ipp/letters.ts`,
   },
   plugins: [
     {
@@ -52,6 +57,7 @@ const { outputFiles } = await build({
   write: false,
 });
 const {
+  agentList,
   Board,
   Editor,
   Text,
@@ -105,6 +111,16 @@ const overlayOf = (side, width = 1440, height = 900) =>
       owner: { address: "/world/shell", id: "shell" },
       agents: { available: true, agents: [], windows: [], count: () => 0 },
       ...{ waiting: { count: 0 }, views: [], page: 0 },
+    },
+    { width, height },
+  );
+/** What the Shell draws with this menu and these agents. */
+const shellOf = (more, width = 1440, height = 900) =>
+  overlayLayout(
+    {
+      ...{ widgets: [], owner: { address: "/world/shell", id: "shell" } },
+      agents: { available: true, agents: [], windows: [], count: () => 0 },
+      ...{ waiting: { count: 0 }, views: [], page: 0, ...more },
     },
     { width, height },
   );
@@ -164,6 +180,71 @@ test("a project of any size has one message for what is in view", () => {
       range: { start: { line: 1, column: 1 }, end: { line: 1, column: 2 } },
     });
   assert.ok(Buffer.byteLength(JSON.stringify(told())) < 50_000);
+});
+
+test("the list of agents shows how many messages wait for each of them", () => {
+  const context = { windows: [], asks: new Map(), labels: new Map(), now: 0 };
+  const row = (id, more) => ({
+    ...{ id, path: `/${id}`, title: id, provider: "codex", count: 1 },
+    ...{ updated: 0, status: "streaming", ...more },
+  });
+  const drawn = (more) => {
+    const list = agentList([row("a", more)], context);
+    return shellOf({ menu: "agents", agents: { ...list, available: true } })
+      .parts;
+  };
+  const pieces = (parts) => parts.filter(({ w, h }) => w === 4 && h === 4);
+  assert.equal(pieces(drawn({})).length, 0);
+  for (const queued of [1, 5, 9]) {
+    const found = pieces(drawn({ queued }));
+    assert.equal(found.length, queued);
+    // Each one has a place of its own, in rows of three from below.
+    assert.equal(new Set(found.map(({ x, y }) => `${x} ${y}`)).size, queued);
+    const low = Math.max(...found.map(({ y }) => y));
+    assert.equal(
+      found.filter(({ y }) => y === low).length,
+      Math.min(3, queued),
+    );
+  }
+  // More would be hard to count, and no number is too large.
+  const many = drawn({ queued: 128 });
+  assert.equal(pieces(many).length, 0);
+  assert.ok(many.some(({ label }) => label === "128"));
+  // Those that wait for the user have that color.
+  const colors = [false, true].map(
+    (held) => pieces(drawn({ queued: 2, held }))[0].color,
+  );
+  assert.deepEqual(colors, [roles.you.text, roles.waits.text]);
+});
+
+test("the light panel offers the beacon, both dials, the look and its colors", () => {
+  const light = {
+    ...{ neon: true, beacon: false, room: 0.15, glow: 1, scheme: "teal" },
+    schemes: Object.entries(schemes).map(([id, { title }]) => [id, title]),
+  };
+  const offers = (more) =>
+    shellOf({ menu: "light", light: { ...light, ...more } }).controls.flatMap(
+      (control) => control.light ?? [],
+    );
+  const all = offers({});
+  assert.deepEqual(all[0], { beacon: true });
+  assert.deepEqual(
+    all.flatMap(({ dial, low, high }) => (dial ? [[dial, low, high]] : [])),
+    [
+      ["room", 0.15, 1.3],
+      ["glow", 0, 1],
+    ],
+  );
+  assert.deepEqual(
+    all.flatMap(({ scheme }) => scheme ?? []),
+    Object.keys(schemes),
+  );
+  assert.deepEqual(offers({ beacon: true })[0], { beacon: false });
+  // The plain look has one set of colors, and a client without any has only it.
+  const names = (more) => offers(more).map((change) => Object.keys(change)[0]);
+  const shared = ["beacon", "dial", "dial"];
+  assert.deepEqual(names({ neon: false }), [...shared, "neon", "neon"]);
+  assert.deepEqual(names({ neon: false, schemes: [] }), shared);
 });
 
 test("a name with any letter in it is one line of the tree", () => {
@@ -342,7 +423,7 @@ test("an application draws and takes presses only within its panel", () => {
       assert.ok(inside(c.x, c.y, c.width, c.height), c.action);
     for (const p of overlay.parts)
       if (p.group === `side:${owner.address}`) {
-        const w = p.w ?? p.label.length * p.size * 0.54;
+        const w = p.w ?? widthOf(p.label, p);
         assert.ok(inside(p.x, p.y, w, p.h ?? p.size), JSON.stringify(p));
       }
     return overlay;

@@ -9,7 +9,11 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import inputs from "../../crates/aos-native/src/dev_inputs.json" with {
+  type: "json",
+};
+import { checkLetters } from "../../scripts/letters.mjs";
 import { packageAliases } from "../../scripts/packages.mjs";
 import {
   compileAgent,
@@ -21,6 +25,7 @@ import {
   product,
 } from "./compile.mjs";
 import { logoSvg } from "./web/logo.mjs";
+import { schemesCss } from "./web/schemes.mjs";
 
 // The native Shell is the browser Shell with other devices around it. Take the
 // files that were built for the web, and IPP's client for this machine.
@@ -35,6 +40,26 @@ export async function shellClient(web, target, client) {
   await cp("apps/ipp/shell-native", join(shell, "native"), { recursive: true });
   // Every build holds the renderer SDK as a separate package.
   await copyFile(join(target, "screen.json"), join(shell, "sdk.json"));
+}
+
+// A browser loads the files of the Shell one by one. Those in TypeScript lose
+// their types on the way, and all others import them by their new name.
+async function shellFiles(target, transform) {
+  await cp("apps/ipp/web", target, { recursive: true });
+  for (const name of await readdir("apps/ipp/web")) {
+    const typed = name.endsWith(".ts");
+    if (!typed && !name.endsWith(".mjs")) continue;
+    const path = join(target, name);
+    let code = await readFile(path, "utf8");
+    if (typed) {
+      code = (await transform(code, { loader: "ts", target: "es2023" })).code;
+      await rm(path);
+    }
+    await writeFile(
+      path.replace(/\.ts$/, ".mjs"),
+      code.replace(/(\bfrom\s*"\.\/[\w-]+)\.ts"/g, '$1.mjs"'),
+    );
+  }
 }
 
 export async function bundle(platform, target, development = false, web) {
@@ -56,14 +81,16 @@ export async function bundle(platform, target, development = false, web) {
     )
       await copyFile(join(client, name), join(target, "ipp", name));
   }
-  await copyFile(
-    development ? "/font.ippf" : join(ipp, "target/font-assets/noto-sans.ippf"),
-    join(target, "font.ippf"),
-  );
-  await copyFile(
-    join(ipp, "licences/fonts/NotoSans-OFL.txt"),
-    join(target, "NotoSans-OFL.txt"),
-  );
+  if (!development) await checkLetters(ipp);
+  for (const path of inputs.fonts) {
+    const name = basename(path);
+    await copyFile(
+      development ? join("/fonts", name) : join(ipp, path),
+      join(target, name),
+    );
+  }
+  for (const name of ["Saira-OFL.txt", "JetBrainsMono-OFL.txt"])
+    await copyFile(join(ipp, "licences/fonts", name), join(target, name));
   await mkdir(join(target, "runtime/js"), { recursive: true });
   await copyFile("runtime/js/actor.js", join(target, "runtime/js/actor.js"));
   await copyFile("apps/ipp/presentation.mjs", join(target, "presentation.mjs"));
@@ -73,25 +100,17 @@ export async function bundle(platform, target, development = false, web) {
     const { buildGrid } = await import("./grid/build.mjs");
     await buildGrid(ipp, target, development);
     await copyFile(
-      development
-        ? "/mono.ippf"
-        : join(ipp, "target/font-assets/shure-tech-mono.ippf"),
-      join(target, "shure-tech-mono.ippf"),
-    );
-    for (const name of [
-      "ShureTechMono-OFL.txt",
-      "ShureTechMono-Nerd-Font-README.md",
-    ])
-      await copyFile(join(ipp, "licences/fonts", name), join(target, name));
-    await copyFile(
       join(client, "runtime.wasm"),
       join(target, "ipp/runtime.wasm"),
     );
-    await cp("apps/ipp/web", target, { recursive: true });
+    // Native-only builds have no esbuild, so load it here.
+    const { build: bundleModule, transform } = await import("esbuild");
+    await shellFiles(target, transform);
+    // Both pages show before any script of theirs runs.
+    const style = await readFile("apps/ipp/web/login.css", "utf8");
+    await writeFile(join(target, "login.css"), schemesCss() + style);
     await writeFile(join(target, "logo.svg"), logoSvg());
     await writeFile(join(target, "logo-name.svg"), logoSvg({ name: true }));
-    // Native-only builds have no esbuild, so load it here.
-    const { build: bundleModule } = await import("esbuild");
     await bundleModule({
       entryPoints: ["apps/ipp/semantics.ts"],
       outfile: join(target, "semantics.mjs"),

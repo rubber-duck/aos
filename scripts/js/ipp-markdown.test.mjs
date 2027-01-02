@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { build } from "esbuild";
+import { widthOf } from "../../packages/ipp/letters.ts";
 
 const { outputFiles } = await build({
   stdin: {
@@ -8,6 +9,7 @@ const { outputFiles } = await build({
       'export { ChatModel } from "./model"; export { markdown } from "./markdown"; export { transcript } from "./transcript";',
     resolveDir: "apps/ipp/chat",
   },
+  alias: { "@ipp/letters": "./packages/ipp/letters.ts" },
   bundle: true,
   format: "esm",
   write: false,
@@ -33,10 +35,13 @@ test("Markdown styles survive wrapping, and unclosed output and input stay reada
   assert.ok(runs.find((r) => r.text === "Docs").link);
   assert.equal(text(lines.at(-1)), "*escape* app_chat_id **stream");
   assert.equal(text(markdown("**raw input**", 40, true)[0]), "**raw input**");
+  // A word without an end is broken between its characters.
   const long = markdown("**" + "🌤".repeat(90) + "**", 10);
-  assert.equal(long.length, 9);
+  assert.ok(long.length > 1);
+  assert.equal(long.map(text).join(""), "🌤".repeat(90));
   for (const row of long) {
-    assert.equal(text(row), "🌤".repeat(10));
+    assert.match(text(row), /^(?:🌤)+$/u);
+    assert.ok(widthOf(text(row), { size: 1 }) <= 10);
     assert.ok(row.runs[0].bold);
   }
 });
@@ -44,27 +49,28 @@ test("Markdown styles survive wrapping, and unclosed output and input stay reada
 test("tables wrap, align and preserve escaped pipes within the canvas", () => {
   const source =
     "| Key | Description | Count |\n| :-- | :--: | --: |\n| A | **long text** with \\| | 3 |\n| B | small | 123 |";
-  const rows = markdown(source, 27);
+  const rows = markdown(source, 13);
   assert.equal(rows[0].kind, "header");
   assert.ok(rows.some((row) => row.kind === "table" && !row.end));
   assert.ok(rows.flatMap((r) => r.runs).some((r) => r.text.includes("|")));
   for (const row of rows) {
-    assert.equal(row.tableWidth, 27);
-    for (const run of row.runs) assert.ok(run.x + run.width <= 27);
+    assert.equal(row.tableWidth, 13);
+    for (const run of row.runs) assert.ok(run.x + run.width <= 13);
     for (const run of row.runs.filter((r) => /^\d+$/.test(r.text)))
-      assert.equal(run.x + run.width, 26);
+      assert.ok(Math.abs(run.x + run.width - 12.5) < 1e-9);
   }
 });
 
 test("code, list and quote blocks keep their boundaries", () => {
   const rows = markdown(
     "~~~ts\n  **x**\n~~~\n- a long message that wraps\n> text",
-    14,
+    7,
   );
   assert.equal(text(rows[0]), "  **x**");
   assert.equal(rows[0].kind, "code");
   assert.equal(rows[1].runs[0].text, "•");
-  assert.equal(rows[2].runs[0].x, 2);
+  // What goes on stands below the words, not below the mark.
+  assert.equal(rows[2].runs[0].x, rows[1].runs[1].x);
   assert.equal(rows.at(-1).kind, "quote");
 });
 
@@ -110,7 +116,7 @@ test("the speaker gutter moves above the text on phones and skips pending turns"
     ]) {
       assert.equal(part(name).y, hits[i].y);
       assert.equal(part(name).x, phone ? 26 : 50);
-      assert.equal(part(body).x, phone ? 26 : 98);
+      assert.equal(part(body).x, phone ? 26 : 100);
       assert.equal(part(body).y, part(name).y + (phone ? step : 0));
       assert.equal(hits[i].height, step * (phone ? 2 : 1));
     }
@@ -128,7 +134,7 @@ test("clipped messages return their visible height and tables only draw horizont
   const { hits } = paint(parts, { focus: [1, 0, 0] }, 60, 2, 5);
   assert.deepEqual(hits, [{ index: 0, y: 60, height: 5 * step }]);
   assert.ok(parts.some((p) => p.label === "Codex" && p.y === 60));
-  const table = parts.filter((p) => p.x >= 98 && p.width);
+  const table = parts.filter((p) => p.x >= 100 && p.width);
   assert.ok(table.every((p) => p.width > p.height && p.x + p.width <= 460));
   assert.equal(table.filter((p) => p.height <= 1).length, 3);
   assert.deepEqual(table[0].color, [1, 0, 0]);
@@ -354,7 +360,7 @@ test("a twelve-session stack keeps its own order, dismissal, reading position an
   assert.ok(!state.prompt({ address: chats[9].address, prompt: "wrong chat" }));
 });
 
-test("the floor of Chat is amber only for what waits, and a turn that broke off is a failure", () => {
+test("the floor of Chat has the light of what waits only for that, and a turn that broke off is a failure", () => {
   const provider = { id: "builder", label: "Builder" };
   const looks = (chat) => {
     const state = new ChatModel(

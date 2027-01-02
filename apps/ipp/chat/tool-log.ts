@@ -1,4 +1,5 @@
 import type { ObjectValue } from "@aos";
+import { cut, widthOf } from "@ipp/letters";
 import type { Scale } from "./scale";
 
 /** One call as the server reports it. It never sends arguments or results. */
@@ -84,24 +85,15 @@ function duration(ms: number) {
   if (ms < 60_000) return (ms / 1000).toFixed(ms < 10_000 ? 1 : 0) + " s";
   return Math.round(ms / 60_000) + " min";
 }
-const cut = (text: string, room: number) => {
-  const chars = Array.from(text);
-  return chars.length > room
-    ? chars
-        .slice(0, Math.max(1, room - 1))
-        .join("")
-        .trimEnd() + "…"
-    : text;
-};
 /** As many names as fit, then how many more. */
-function phrase({ text, items }: Row, room: number) {
-  if (!items) return cut(text, room);
+function phrase({ text, items }: Row, size: number, room: number) {
+  if (!items) return cut(text, { size }, room);
   for (let shown = items.length; shown > 0; shown--) {
     const rest = items.length - shown;
     const line =
       `${text} ${items.slice(0, shown).join(", ")}` +
       (rest ? ` and ${rest} more` : "");
-    if (Array.from(line).length <= room) return line;
+    if (widthOf(line, { size }) <= room) return line;
   }
   return `${text} ${items.length} things`;
 }
@@ -156,7 +148,6 @@ export function toolLog(
     end: number,
   ) {
     const { font } = scale;
-    const advance = font * 0.54;
     const line = (row: number) => y + row * step;
     const visible = (row: number) => row >= start && row < end;
     const label = (
@@ -198,11 +189,11 @@ export function toolLog(
       let right = x + width;
       for (const [note, color] of notes) {
         if (!note) continue;
-        label(note, right - note.length * advance, at, color);
-        right -= (note.length + 2) * advance;
+        right -= widthOf(note, { size: font });
+        label(note, right, at, color);
+        right -= font;
       }
-      const room = Math.floor((right - left) / advance);
-      label(phrase(row, room), left, at, color);
+      label(phrase(row, font, right - left), left, at, color);
     };
     const inset = font * 1.5;
     if (visible(0)) {

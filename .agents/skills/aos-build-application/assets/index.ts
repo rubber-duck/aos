@@ -30,7 +30,7 @@ let scene: Awaited<ReturnType<typeof ippGrid.createScene>>;
 
 async function draw(ctx: Context) {
   const high = ctx.state.high;
-  const color = high ? ippGrid.palette.amber : ippGrid.palette.accent;
+  const color = high ? ippGrid.palette.waits : ippGrid.palette.accent;
   await scene.render([
     {
       id: "signal",
